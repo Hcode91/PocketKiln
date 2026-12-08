@@ -49,6 +49,7 @@ class GameActivity : Activity() {
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("config") ?: "",
                 i.getStringExtra("logDir") ?: "",
+                i.getStringExtra("cheats") ?: "", i.getBooleanExtra("perfOverlay", true),
             )
         }
     }

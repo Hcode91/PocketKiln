@@ -106,6 +106,29 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     if (const J* e = root.get("extra_entries")) for (auto& x : e->a) out.extra_entries.push_back(num(x));
     if (const J* h = root.get("hle")) for (auto& [k, v] : h->o) out.hle[(uint32_t)strtoul(k.c_str(), nullptr, 0)] = v.s;
     if (const J* t = root.get("tasks")) for (auto& [k, v] : t->o) out.tasks[k] = num(v);
+    // "cheats": { "id": { "name": "...", "writes": "addr:size:value,addr:size:value" } }
+    if (const J* ch = root.get("cheats"))
+        for (auto& [id, v] : ch->o) {
+            GameConfig::Cheat c;
+            if (const J* n = v.get("name")) c.name = n->s;
+            if (const J* w = v.get("writes")) {
+                std::string all = w->s;
+                size_t i = 0;
+                while (i < all.size()) {
+                    size_t j = all.find(',', i);
+                    if (j == std::string::npos) j = all.size();
+                    std::string e = all.substr(i, j - i);
+                    GameConfig::CheatWrite cw{};
+                    char* q = nullptr;
+                    cw.addr = (uint32_t)strtoul(e.c_str(), &q, 0);
+                    if (q && *q == ':') cw.size = (uint32_t)strtoul(q + 1, &q, 0);
+                    if (q && *q == ':') cw.value = (uint32_t)strtoul(q + 1, &q, 0);
+                    if (cw.size == 1 || cw.size == 2 || cw.size == 4) c.writes.push_back(cw);
+                    i = j + 1;
+                }
+            }
+            out.cheats[id] = c;
+        }
     return true;
 }
 

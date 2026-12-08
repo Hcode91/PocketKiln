@@ -9,6 +9,8 @@ struct KilnStartInfo {
     std::string save_dir;   // host folder for saves/config written by the game
     std::string args;       // extra command line
     std::string config_path; // games/<id>.json (optional)
+    std::string cheats;      // comma-separated ids from the game config's "cheats" to hold on
+    int perf_overlay = 1;    // FPS / frame timing overlay
     int trace_imports = 0;
 };
 

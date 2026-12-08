@@ -1095,7 +1095,104 @@ static void debug_camdump(Device* d) {
     }
 }
 
+// ------------------------------------------------------------------ performance overlay / log
+// Once a second the log gets the frame time split into game code and runtime categories; the overlay shows
+// FPS (big) and below it ms per frame for: game code (white), rendering (orange), present/swap (cyan),
+// audio + waits + other runtime calls (grey).
+bool g_perf_overlay = true;
+static uint32_t g_draw_count, g_const_count;
+struct PerfSec { double fps, game, render, present, rest; };
+static PerfSec g_perf_shown{};
+
+static void ov_rect(int x, int ytop, int w, int h, int sh) {
+    glScissor(x, sh - (ytop + h), w, h);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+static int ov_text(int x, int ytop, int s, const char* txt, int sh) {
+    static const uint8_t segs[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+    int t = std::max(2, s / 4);
+    for (const char* p = txt; *p; ++p) {
+        if (*p == '.') { ov_rect(x, ytop + 2 * s + 2 * t, t, t, sh); x += 2 * t; continue; }
+        if (*p < '0' || *p > '9') { x += s / 2; continue; }
+        uint8_t m = segs[*p - '0'];
+        if (m & 0x01) ov_rect(x + t, ytop, s, t, sh);
+        if (m & 0x02) ov_rect(x + s + t, ytop + t, t, s, sh);
+        if (m & 0x04) ov_rect(x + s + t, ytop + 2 * t + s, t, s, sh);
+        if (m & 0x08) ov_rect(x + t, ytop + 2 * s + 2 * t, s, t, sh);
+        if (m & 0x10) ov_rect(x, ytop + 2 * t + s, t, s, sh);
+        if (m & 0x20) ov_rect(x, ytop + t, t, s, sh);
+        if (m & 0x40) ov_rect(x + t, ytop + s + t, s, t, sh);
+        x += s + 3 * t;
+    }
+    return x;
+}
+static void perf_overlay(int sh) {
+    const PerfSec& p = g_perf_shown;
+    if (p.fps <= 0) return;
+    glEnable(GL_SCISSOR_TEST);
+    char b[32];
+    int x0 = 24, y0 = 24;
+    glClearColor(0, 0, 0, 0.6f);
+    ov_rect(x0 - 8, y0 - 8, 380, 112, sh);
+    snprintf(b, sizeof b, "%.0f", p.fps);
+    if (p.fps >= 50) glClearColor(0.3f, 1, 0.3f, 1); else if (p.fps >= 28) glClearColor(1, 0.85f, 0.2f, 1); else glClearColor(1, 0.3f, 0.3f, 1);
+    ov_text(x0, y0, 18, b, sh);
+    const struct { double v; float r, g, bl; } parts[] = {
+        {p.game, 1, 1, 1}, {p.render, 1, 0.6f, 0.2f}, {p.present, 0.3f, 0.9f, 1}, {p.rest, 0.6f, 0.6f, 0.6f}};
+    int x = x0;
+    for (auto& q : parts) {
+        snprintf(b, sizeof b, "%.1f", q.v);
+        glClearColor(q.r, q.g, q.bl, 1);
+        x = ov_text(x, y0 + 62, 9, b, sh) + 16;
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 1);
+}
+
+static void perf_frame_start() {
+    static double last = -1, sec_start = -1;
+    static double acc_frame, acc_game, acc_render, acc_present, acc_audio, acc_wait, acc_other;
+    static uint32_t frames, acc_draws, acc_consts;
+    extern double g_last_present_secs;
+    double now = now_seconds();
+    double secs[4];
+    uint32_t calls[4];
+    perf_take(secs, calls);
+    if (last >= 0) {
+        double ft = now - last;
+        double render = std::max(0.0, secs[1] - g_last_present_secs);
+        acc_frame += ft;
+        acc_render += render;
+        acc_present += g_last_present_secs;
+        acc_audio += secs[2];
+        acc_wait += secs[3];
+        acc_other += secs[0];
+        acc_game += std::max(0.0, ft - secs[0] - secs[1] - secs[2] - secs[3]);
+        acc_draws += g_draw_count;
+        acc_consts += g_const_count;
+        frames++;
+    } else {
+        sec_start = now;
+    }
+    g_draw_count = g_const_count = 0;
+    last = now;
+    if (now - sec_start >= 1.0 && frames) {
+        double n = frames, ms = 1000.0 / n;
+        g_perf_shown = {n / (now - sec_start), acc_game * ms, acc_render * ms, acc_present * ms, (acc_audio + acc_wait + acc_other) * ms};
+        krt::log("perf: %.1f fps | frame %.1f ms = game %.1f + render %.1f + present %.1f + audio %.1f + wait %.1f + other %.1f | %u draws, %u const uploads per frame",
+                 g_perf_shown.fps, acc_frame * ms, acc_game * ms, acc_render * ms, acc_present * ms, acc_audio * ms, acc_wait * ms, acc_other * ms,
+                 (unsigned)(acc_draws / n), (unsigned)(acc_consts / n));
+        acc_frame = acc_game = acc_render = acc_present = acc_audio = acc_wait = acc_other = 0;
+        acc_draws = acc_consts = frames = 0;
+        sec_start = now;
+    }
+}
+double g_last_present_secs = 0;
+
 static void present(Device* d) {
+    double present_t0 = now_seconds();
+    perf_frame_start();
+    cheats_apply();
     debug_camdump(d);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     int sw = kplat::surface_width(), sh = kplat::surface_height();
@@ -1119,8 +1216,10 @@ static void present(Device* d) {
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (g_perf_overlay) perf_overlay(sh);
     kplat::gl_swap();
     kplat::on_frame(d->frame++);
+    g_last_present_secs = now_seconds() - present_t0;
 }
 static void Dev_Present(KCpu* c) { DEV; present(d); ret(c, 5, 0); }
 static void Dev_GetBackBuffer(KCpu* c) {
@@ -1308,6 +1407,7 @@ static void Dev_GetScissorRect(KCpu* c) { DEV; memcpy(KMEM + A(1), d->scissor, 1
 
 static void Dev_DrawPrimitive(KCpu* c) {
     DEV;
+    g_draw_count++;
     if (!kplat::draw_enabled()) { ret(c, 4, 0); return; }
     uint32_t type = A(1), start = A(2), count = A(3);
     if (count && setup_draw(d, 0, nullptr, 0, 0))
@@ -1316,6 +1416,7 @@ static void Dev_DrawPrimitive(KCpu* c) {
 }
 static void Dev_DrawIndexedPrimitive(KCpu* c) {
     DEV;
+    g_draw_count++;
     if (!kplat::draw_enabled()) { ret(c, 7, 0); return; }
     uint32_t type = A(1), start_index = A(5), count = A(6);
     int32_t base = (int32_t)A(2);
@@ -1329,6 +1430,7 @@ static void Dev_DrawIndexedPrimitive(KCpu* c) {
 }
 static void Dev_DrawPrimitiveUP(KCpu* c) {
     DEV;
+    g_draw_count++;
     if (!kplat::draw_enabled()) { d->streams[0].buf = nullptr; ret(c, 5, 0); return; }
     uint32_t type = A(1), count = A(2), data = A(3), stride = A(4);
     uint32_t nv = prim_verts(type, count);
@@ -1339,6 +1441,7 @@ static void Dev_DrawPrimitiveUP(KCpu* c) {
 }
 static void Dev_DrawIndexedPrimitiveUP(KCpu* c) {
     DEV;
+    g_draw_count++;
     if (!kplat::draw_enabled()) { d->streams[0].buf = nullptr; d->ib = nullptr; ret(c, 9, 0); return; }
     uint32_t type = A(1), minv = A(2), numv = A(3), count = A(4), idx = A(5), ifmt = A(6), data = A(7), stride = A(8);
     uint32_t ni = prim_verts(type, count);
@@ -1383,6 +1486,7 @@ static void Dev_SetVertexShaderConstantF(KCpu* c) {
     DEV;
     uint32_t r = A(1), n = A(3);
     if (r + n <= 256) memcpy(d->vsc[r], KMEM + A(2), 16 * n);
+    g_const_count++;
     if (dbg_log_now()) {
         const float* f = (const float*)(KMEM + A(2));
         krt::log("VSC c%u n%u from %08X src %08X: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", r, n, rd32(c->esp), A(2), f[0], f[1], f[2],

@@ -14,6 +14,7 @@
 
 namespace krt {
 void bind_main_thread(KCpu* c);
+void cheat_add(uint32_t addr, uint32_t size, uint32_t value);
 void tasks_configure(uint32_t current_ptr, uint32_t sp_offset, uint32_t scheduler, uint32_t exit_handler, KCpu* cpu);
 void register_d3dx9();
 }
@@ -22,6 +23,7 @@ using namespace krt;
 
 int kiln_start(const KilnStartInfo& si) {
     g_trace_imports = si.trace_imports;
+    g_perf_overlay = si.perf_overlay != 0;
     if (!mem_init()) return 10;
 
     kiln::PeImage pe;
@@ -68,7 +70,15 @@ int kiln_start(const KilnStartInfo& si) {
         kiln::GameConfig gc;
         std::string err;
         if (!kiln::load_game_config(si.config_path, gc, err)) log("config: %s", err.c_str());
-        else if (gc.tasks.count("current_task_ptr")) {
+        else {
+            std::string want = "," + si.cheats + ",";
+            for (auto& [id, ch] : gc.cheats)
+                if (want.find("," + id + ",") != std::string::npos) {
+                    for (auto& w : ch.writes) cheat_add(w.addr, w.size, w.value);
+                    log("cheat on: %s", ch.name.c_str());
+                }
+        }
+        if (gc.tasks.count("current_task_ptr")) {
             tasks_configure(gc.tasks["current_task_ptr"], gc.tasks.count("sp_offset") ? gc.tasks["sp_offset"] : 0x10,
                             gc.tasks["scheduler"], gc.tasks["exit_handler"], c);
             log("task system: current=%08X scheduler=%08X", gc.tasks["current_task_ptr"], gc.tasks["scheduler"]);

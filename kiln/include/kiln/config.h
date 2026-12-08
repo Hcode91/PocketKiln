@@ -13,6 +13,9 @@ struct GameConfig {
     std::vector<uint32_t> extra_entries;
     std::map<uint32_t, std::string> hle;            // guest function -> runtime replacement name
     std::map<std::string, uint32_t> tasks;          // task-system parameters (see rt_fiber.cpp)
+    struct CheatWrite { uint32_t addr; uint32_t size; uint32_t value; };
+    struct Cheat { std::string name; std::vector<CheatWrite> writes; };
+    std::map<std::string, Cheat> cheats;            // id -> memory values held every frame while enabled
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);

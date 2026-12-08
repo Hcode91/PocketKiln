@@ -280,7 +280,7 @@ uint32_t gstrdup(const std::string& s) {
 }
 
 // ------------------------------------------------------------------ thunks / imports
-struct Thunk { std::string name; HostFn fn; };
+struct Thunk { std::string name; HostFn fn; uint8_t cat; };
 static std::vector<Thunk> g_thunks;
 static std::unordered_map<std::string, HostFn> g_imports; // "dll!name" (lowercase dll)
 static std::mutex g_thunk_mu;
@@ -291,9 +291,20 @@ static std::string lower(std::string s) {
     return s;
 }
 
+// timing buckets for runtime calls (see perf_take): 0 other, 1 rendering, 2 audio, 3 waiting
+static uint8_t thunk_category(const std::string& n) {
+    std::string l = lower(n);
+    if (l.find("idirect3d") != std::string::npos || l.rfind("d3d9", 0) == 0 || l.rfind("d3dx9", 0) == 0 || l.find("id3dx") != std::string::npos) return 1;
+    if (l.find("idirectsound") != std::string::npos || l.rfind("dsound", 0) == 0) return 2;
+    if (l.find("!sleep") != std::string::npos || l.find("waitforsingleobject") != std::string::npos ||
+        l.find("waitformultipleobjects") != std::string::npos || l.find("switchtothread") != std::string::npos)
+        return 3;
+    return 0;
+}
+
 uint32_t reg_thunk(const std::string& name, HostFn fn) {
     std::lock_guard<std::mutex> lk(g_thunk_mu);
-    g_thunks.push_back({name, fn});
+    g_thunks.push_back({name, fn, thunk_category(name)});
     return KTHUNK_BASE + 4u * (uint32_t)(g_thunks.size() - 1);
 }
 
@@ -321,6 +332,18 @@ uint32_t resolve_import(const std::string& dll, const std::string& name) {
     return reg_thunk("MISSING " + dll + "!" + name, missing_import);
 }
 
+// ------------------------------------------------------------------ cheats (values held every frame)
+struct CheatW { uint32_t addr, size, value; };
+static std::vector<CheatW> g_cheats;
+void cheat_add(uint32_t addr, uint32_t size, uint32_t value) { g_cheats.push_back({addr, size, value}); }
+void cheats_apply() {
+    for (auto& w : g_cheats) {
+        if (w.size == 1) wr8(w.addr, (uint8_t)w.value);
+        else if (w.size == 2) wr16(w.addr, (uint16_t)w.value);
+        else wr32(w.addr, w.value);
+    }
+}
+
 // ------------------------------------------------------------------ dispatcher
 static KFunc find_func(uint32_t va) {
     size_t lo = 0, hi = g_func_count;
@@ -333,6 +356,14 @@ static KFunc find_func(uint32_t va) {
     return nullptr;
 }
 
+// per-thread time spent in runtime calls, by category (only the outermost call is timed)
+static thread_local double t_perf[4];
+static thread_local uint32_t t_perf_calls[4];
+static thread_local int t_perf_depth;
+void perf_take(double secs[4], uint32_t calls[4]) {
+    for (int k = 0; k < 4; ++k) { secs[k] = t_perf[k]; calls[k] = t_perf_calls[k]; t_perf[k] = 0; t_perf_calls[k] = 0; }
+}
+
 static thread_local uint32_t t_cache_va[256];
 static thread_local KFunc t_cache_fn[256];
 
@@ -343,7 +374,15 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
         if (g_trace_imports) log("-> %s (esp=%08X ret=%08X)", g_thunks[idx].name.c_str(), c->esp, rd32(c->esp));
         if (g_thunks[idx].fn == missing_import) log("missing: %s", g_thunks[idx].name.c_str());
         t_current_thunk = t;
-        g_thunks[idx].fn(c);
+        if (t_perf_depth++ == 0) {
+            double t0 = now_seconds();
+            g_thunks[idx].fn(c);
+            t_perf[g_thunks[idx].cat] += now_seconds() - t0;
+            t_perf_calls[g_thunks[idx].cat]++;
+        } else {
+            g_thunks[idx].fn(c);
+        }
+        --t_perf_depth;
         return;
     }
     uint32_t slot = (t >> 2) & 255;

@@ -11,6 +11,12 @@
     "0x005A4D70": "task_yield",
     "0x005A4E00": "task_resume"
   },
+  "cheats": {
+    "infinite_lives_rings": {
+      "name": "Infinite lives and rings",
+      "writes": "0x05B3EA14:1:9,0x05B3EBB8:2:50"
+    }
+  },
   "tasks": {
     "current_task_ptr": "0x05EDA1D8",
     "sp_offset": "0x10",

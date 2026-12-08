@@ -14,6 +14,10 @@ namespace krt {
 
 // ---------- logging ----------
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+extern bool g_perf_overlay; // FPS / timing overlay on screen (rt_d3d9.cpp)
+void cheats_apply();
+// time this thread spent in runtime calls since the last call: [0] other [1] rendering [2] audio [3] waiting
+void perf_take(double secs[4], uint32_t calls[4]);     // writes the enabled cheat values (called once per presented frame)
 void fatal(const char* fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
 extern int g_trace_imports; // 1 = log every import call
 

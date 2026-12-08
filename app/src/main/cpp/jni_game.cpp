@@ -53,7 +53,7 @@ void* game_thread(void* p) {
 } // namespace
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_hcode91_pocketkiln_Kiln_startGame(JNIEnv* env, jclass, jstring lib, jstring exe, jstring gameDir, jstring saveDir, jstring config, jstring logDir) {
+Java_com_hcode91_pocketkiln_Kiln_startGame(JNIEnv* env, jclass, jstring lib, jstring exe, jstring gameDir, jstring saveDir, jstring config, jstring logDir, jstring cheats, jboolean perfOverlay) {
     std::string logs = jstr(env, logDir);
     if (!logs.empty()) {
         kiln_log_set_file((logs + "/game.log").c_str());
@@ -65,6 +65,8 @@ Java_com_hcode91_pocketkiln_Kiln_startGame(JNIEnv* env, jclass, jstring lib, jst
     a->si.game_dir = jstr(env, gameDir);
     a->si.save_dir = jstr(env, saveDir);
     a->si.config_path = jstr(env, config);
+    a->si.cheats = jstr(env, cheats);
+    a->si.perf_overlay = perfOverlay ? 1 : 0;
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 64u << 20); // deep recursion in recompiled code

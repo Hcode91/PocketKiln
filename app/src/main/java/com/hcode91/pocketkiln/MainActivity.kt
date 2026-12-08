@@ -13,6 +13,7 @@ import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -132,6 +133,7 @@ class MainActivity : Activity() {
 
     private fun play(cfg: GameConfig) {
         val lib = gameLibrary(cfg) ?: return
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val path = getSharedPreferences(PREFS, MODE_PRIVATE).getString("path_${cfg.id}", "") ?: ""
         if (!Environment.isExternalStorageManager()) {
             AlertDialog.Builder(this).setTitle("File access needed")
@@ -155,7 +157,9 @@ class MainActivity : Activity() {
             .putExtra("gameDir", path)
             .putExtra("saveDir", File(gameDir(cfg.id), "save").path)
             .putExtra("config", cfgFile.path)
-            .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
+            .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path)
+            .putExtra("cheats", cfg.cheats.keys.filter { prefs.getBoolean("cheat_${cfg.id}_$it", false) }.joinToString(","))
+            .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true)))
     }
 
     private fun copyAndHash(src: Uri, dest: File): String {
@@ -233,6 +237,19 @@ class MainActivity : Activity() {
                 setOnClickListener { play(cfg) }
             })
             card.addView(row)
+            if (gameLibrary(cfg) != null) {
+                // testing options, remembered per game
+                card.addView(CheckBox(this).apply {
+                    text = "Show FPS and frame timing"
+                    isChecked = prefs.getBoolean("perf_${cfg.id}", true)
+                    setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("perf_${cfg.id}", on).apply() }
+                })
+                for ((id, name) in cfg.cheats) card.addView(CheckBox(this).apply {
+                    text = "Cheat: $name"
+                    isChecked = prefs.getBoolean("cheat_${cfg.id}_$id", false)
+                    setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("cheat_${cfg.id}_$id", on).apply() }
+                })
+            }
             library.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = 24 })
         }
     }

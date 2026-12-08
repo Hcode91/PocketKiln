@@ -11,6 +11,8 @@ data class GameConfig(
     val exe: String,
     val sha1: String,
     val notes: String,
+    /** id -> display name of the memory cheats the game config defines */
+    val cheats: Map<String, String> = emptyMap(),
 )
 
 object GameCatalog {
@@ -28,6 +30,9 @@ object GameCatalog {
                         exe = j.getString("exe"),
                         sha1 = j.getString("sha1").lowercase(),
                         notes = j.optString("notes"),
+                        cheats = j.optJSONObject("cheats")?.let { o ->
+                            o.keys().asSequence().associateWith { k -> o.getJSONObject(k).optString("name", k) }
+                        } ?: emptyMap(),
                     )
                 }.getOrNull()
             }
