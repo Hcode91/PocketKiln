@@ -6,54 +6,70 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 
 /**
- * On-screen controller drawn over the game: analog stick on the left, A/B/X/Y on the right,
- * Start at the top centre, LB/RB in the top corners. Reports XInput-style state.
+ * Touch controls made for phones rather than a drawn controller:
+ *  - left half: a movement stick that appears wherever the thumb lands
+ *  - right half: drag sideways to turn the camera (sent as the L/R triggers the game rotates the
+ *    camera with, plus the right stick)
+ *  - Jump (A) and Action (B) buttons bottom right, a small Pause (Start) button top centre
+ * Reports XInput-style state: buttons, left stick, right stick, triggers.
  */
-class TouchControls(context: Context, private val onChange: (Int, Int, Int) -> Unit) : View(context) {
+class TouchControls(
+    context: Context,
+    private val onChange: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) -> Unit,
+) : View(context) {
 
     private data class Btn(val bit: Int, val label: String, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
 
-    private val buttons = listOf(
-        Btn(0x1000, "A"), Btn(0x2000, "B"), Btn(0x4000, "X"), Btn(0x8000, "Y"),
-        Btn(0x0010, "START"), Btn(0x0100, "LB"), Btn(0x0200, "RB"),
-    )
-    private var stickCx = 0f
-    private var stickCy = 0f
-    private var stickR = 0f
-    private var stickPointer = -1
-    private var stickX = 0f
-    private var stickY = 0f
+    private val jump = Btn(0x1000, "JUMP")
+    private val action = Btn(0x2000, "ACTION")
+    private val pause = Btn(0x0010, "II")
+    private val buttons = listOf(jump, action, pause)
     private val held = HashMap<Int, Int>() // pointer id -> button bit
 
+    // movement stick (floating)
+    private var unit = 0f
+    private var stickR = 0f
+    private var stickPointer = -1
+    private var stickOx = 0f
+    private var stickOy = 0f
+    private var stickX = 0f
+    private var stickY = 0f
+
+    // camera drag
+    private var camPointer = -1
+    private var camOx = 0f
+    private var camX = 0f
+    private var camY = 0f
+
+    private val ghost = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(35, 255, 255, 255) }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(70, 255, 255, 255) }
     private val pressed = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(140, 255, 255, 255) }
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 0, 0, 0); textAlign = Paint.Align.CENTER }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(210, 255, 255, 255); textAlign = Paint.Align.CENTER; isFakeBoldText = true
+    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        val u = min(w, h) / 10f
-        stickR = u * 1.6f
-        stickCx = u * 2.6f
-        stickCy = h - u * 2.6f
-        val bx = w - u * 2.6f
-        val by = h - u * 2.6f
-        val r = u * 0.75f
-        buttons[0].apply { cx = bx; cy = by + u * 1.3f; this.r = r }        // A bottom
-        buttons[1].apply { cx = bx + u * 1.3f; cy = by; this.r = r }        // B right
-        buttons[2].apply { cx = bx - u * 1.3f; cy = by; this.r = r }        // X left
-        buttons[3].apply { cx = bx; cy = by - u * 1.3f; this.r = r }        // Y top
-        buttons[4].apply { cx = w / 2f; cy = u * 0.9f; this.r = r * 0.8f }  // START
-        buttons[5].apply { cx = u * 1.2f; cy = u * 0.9f; this.r = r * 0.8f }
-        buttons[6].apply { cx = w - u * 1.2f; cy = u * 0.9f; this.r = r * 0.8f }
-        text.textSize = u * 0.45f
+        unit = min(w, h) / 10f
+        stickR = unit * 1.5f
+        jump.apply { r = unit * 1.05f; cx = w - unit * 1.9f; cy = h - unit * 1.9f }
+        action.apply { r = unit * 0.75f; cx = jump.cx - unit * 2.4f; cy = h - unit * 1.3f }
+        pause.apply { r = unit * 0.5f; cx = w / 2f; cy = unit * 0.8f }
+        text.textSize = unit * 0.38f
     }
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawCircle(stickCx, stickCy, stickR, fill)
-        canvas.drawCircle(stickCx + stickX * stickR * 0.6f, stickCy + stickY * stickR * 0.6f, stickR * 0.45f, pressed)
+        if (stickPointer >= 0) {
+            canvas.drawCircle(stickOx, stickOy, stickR, fill)
+            canvas.drawCircle(stickOx + stickX * stickR, stickOy + stickY * stickR, stickR * 0.42f, pressed)
+        } else {
+            // faint hint of where the stick lives until the thumb goes down
+            canvas.drawCircle(unit * 2.6f, height - unit * 2.6f, stickR, ghost)
+        }
         val mask = held.values.fold(0) { a, b -> a or b }
         for (b in buttons) {
             canvas.drawCircle(b.cx, b.cy, b.r, if (mask and b.bit != 0) pressed else fill)
@@ -67,7 +83,10 @@ class TouchControls(context: Context, private val onChange: (Int, Int, Int) -> U
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> press(e.getPointerId(i), e.getX(i), e.getY(i))
             MotionEvent.ACTION_MOVE -> for (k in 0 until e.pointerCount) move(e.getPointerId(k), e.getX(k), e.getY(k))
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> release(e.getPointerId(i))
-            MotionEvent.ACTION_CANCEL -> { held.clear(); stickPointer = -1; stickX = 0f; stickY = 0f }
+            MotionEvent.ACTION_CANCEL -> {
+                held.clear(); stickPointer = -1; camPointer = -1
+                stickX = 0f; stickY = 0f; camX = 0f; camY = 0f
+            }
         }
         report()
         invalidate()
@@ -75,27 +94,44 @@ class TouchControls(context: Context, private val onChange: (Int, Int, Int) -> U
     }
 
     private fun press(id: Int, x: Float, y: Float) {
-        if (hypot(x - stickCx, y - stickCy) < stickR * 1.4f) { stickPointer = id; move(id, x, y); return }
-        for (b in buttons) if (hypot(x - b.cx, y - b.cy) < b.r * 1.3f) { held[id] = b.bit; return }
+        for (b in buttons) if (hypot(x - b.cx, y - b.cy) < b.r * 1.25f) { held[id] = b.bit; return }
+        if (x < width / 2f) {
+            if (stickPointer < 0) { stickPointer = id; stickOx = x; stickOy = y; stickX = 0f; stickY = 0f }
+        } else if (camPointer < 0) {
+            camPointer = id; camOx = x; camX = 0f; camY = 0f
+        }
     }
 
     private fun move(id: Int, x: Float, y: Float) {
-        if (id != stickPointer) return
-        var dx = (x - stickCx) / stickR
-        var dy = (y - stickCy) / stickR
-        val len = hypot(dx, dy)
-        if (len > 1f) { dx /= len; dy /= len }
-        stickX = dx
-        stickY = dy
+        if (id == stickPointer) {
+            var dx = (x - stickOx) / stickR
+            var dy = (y - stickOy) / stickR
+            val len = hypot(dx, dy)
+            if (len > 1f) {
+                dx /= len; dy /= len
+                // let the stick follow a thumb that keeps going, so it never feels stuck at the edge
+                stickOx = x - dx * stickR; stickOy = y - dy * stickR
+            }
+            stickX = dx; stickY = dy
+        } else if (id == camPointer) {
+            // sideways distance from where the finger went down sets the turning speed
+            var dx = (x - camOx) / (unit * 1.5f)
+            if (dx > 1f) { camOx = x - unit * 1.5f; dx = 1f }
+            if (dx < -1f) { camOx = x + unit * 1.5f; dx = -1f }
+            camX = if (abs(dx) < 0.12f) 0f else dx
+        }
     }
 
     private fun release(id: Int) {
         if (id == stickPointer) { stickPointer = -1; stickX = 0f; stickY = 0f }
+        if (id == camPointer) { camPointer = -1; camX = 0f; camY = 0f }
         held.remove(id)
     }
 
     private fun report() {
         val mask = held.values.fold(0) { a, b -> a or b }
-        onChange(mask, (stickX * 32767).toInt(), (-stickY * 32767).toInt())
+        val lt = if (camX < 0f) (-camX * 255).toInt() else 0
+        val rt = if (camX > 0f) (camX * 255).toInt() else 0
+        onChange(mask, (stickX * 32767).toInt(), (-stickY * 32767).toInt(), (camX * 32767).toInt(), 0, lt, rt)
     }
 }

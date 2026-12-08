@@ -6,7 +6,7 @@
 //   KILN_SHOT_EVERY   screenshot every N frames (default 60, 0 = off)
 //   KILN_SKIP_DRAW    1 = only draw the frames that get screenshotted (runs much faster)
 //   KILN_MAX_FRAMES   exit after N frames (default 0 = never)
-//   KILN_INPUT        "frame:BUTTON:1,frame:BUTTON:0,..."  BUTTON = A B X Y START BACK UP DOWN LEFT RIGHT LB RB or vk<num>
+//   KILN_INPUT        "frame:BUTTON:1,frame:BUTTON:0,..."  BUTTON = A B X Y START BACK UP DOWN LEFT RIGHT LB RB, LX LY RX RY (-100..100), LT RT (0..100) or vk<num>
 #include "../runtime/platform.h"
 
 #include <EGL/egl.h>
@@ -108,6 +108,10 @@ void poll() {
         if (!done && e.what.rfind("vk", 0) == 0) g_keys[atoi(e.what.c_str() + 2) & 255] = e.down != 0;
         if (e.what == "LX") g_pad.lx = (int16_t)(e.down * 327);
         if (e.what == "LY") g_pad.ly = (int16_t)(e.down * 327);
+        if (e.what == "RX") g_pad.rx = (int16_t)(e.down * 327);
+        if (e.what == "RY") g_pad.ry = (int16_t)(e.down * 327);
+        if (e.what == "LT") g_pad.lt = (uint8_t)(e.down * 255 / 100);
+        if (e.what == "RT") g_pad.rt = (uint8_t)(e.down * 255 / 100);
     }
 }
 Pad pad() { return g_pad; }
