@@ -10,6 +10,7 @@
 #include "platform.h"
 
 #include <GLES3/gl3.h>
+#include <EGL/egl.h>
 
 #include <algorithm>
 #include <cmath>
@@ -256,14 +257,61 @@ struct Device {
     // constant change serials (see Program::vs_seen)
     uint32_t cser = 1;
     uint32_t vsc_ser[256], psc_ser[224];
-    uint32_t up_voff = 0, up_ioff = 0;   // ring positions in up_vbo / up_ibo
 };
 
 // Everything outside setup_draw that touches GL binding/enable state bumps this, which makes the
 // draw-path caches below re-send their state on the next draw.
 static uint32_t g_gl_epoch = 1;
 static inline void gl_touched() { ++g_gl_epoch; }
-static constexpr uint32_t k_up_ring = 8u << 20;
+static uint64_t g_up_bytes, g_vb_bytes;  // streamed vertex data since the last perf line: *UP draws, locked buffers
+
+// Streaming ring for DrawPrimitiveUP data. Split into 3 segments; a frame (or an overflowing run of
+// draws) fills one segment, then a fence marks it and the next is reused only once the GPU is done
+// with it. Where GL_EXT_buffer_storage exists the buffer stays mapped (writes are a plain memcpy);
+// otherwise glBufferSubData is used. Per-draw glMapBufferRange stalls badly on Adreno.
+struct StreamRing {
+    GLenum target = 0;
+    GLuint buf = 0;
+    uint8_t* ptr = nullptr;
+    uint32_t seg = 0, cur = 0, off = 0;
+    GLsync fence[3] = {};
+};
+static StreamRing g_vring, g_iring;
+typedef void (*PFN_BufferStorageEXT)(GLenum, GLsizeiptr, const void*, GLbitfield);
+static constexpr GLbitfield k_map_persistent = 0x0040, k_map_coherent = 0x0080;  // GL_MAP_PERSISTENT/COHERENT_BIT_EXT
+
+static void ring_init(StreamRing& r, GLenum target, uint32_t seg_bytes) {
+    r.target = target;
+    r.seg = seg_bytes;
+    glGenBuffers(1, &r.buf);
+    glBindBuffer(target, r.buf);
+    static PFN_BufferStorageEXT storage = [] {
+        const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+        PFN_BufferStorageEXT f = nullptr;
+        if (ext && strstr(ext, "GL_EXT_buffer_storage")) f = (PFN_BufferStorageEXT)eglGetProcAddress("glBufferStorageEXT");
+        krt::log("UP stream buffers: %s", f ? "persistent mapping" : "glBufferSubData");
+        return f;
+    }();
+    if (storage) {
+        storage(target, (GLsizeiptr)seg_bytes * 3, nullptr, GL_MAP_WRITE_BIT | k_map_persistent | k_map_coherent);
+        r.ptr = (uint8_t*)glMapBufferRange(target, 0, (GLsizeiptr)seg_bytes * 3, GL_MAP_WRITE_BIT | k_map_persistent | k_map_coherent);
+    }
+    if (!r.ptr) glBufferData(target, (GLsizeiptr)seg_bytes * 3, nullptr, GL_STREAM_DRAW);
+}
+
+// Moves on to the next segment, waiting until the GPU has finished reading it.
+static void ring_next(StreamRing& r) {
+    if (!r.buf) return;
+    if (r.fence[r.cur]) glDeleteSync(r.fence[r.cur]);
+    r.fence[r.cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    r.cur = (r.cur + 1) % 3;
+    r.off = 0;
+    if (r.fence[r.cur]) {
+        glClientWaitSync(r.fence[r.cur], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        glDeleteSync(r.fence[r.cur]);
+        r.fence[r.cur] = nullptr;
+    }
+}
 
 static std::mutex g_mu;
 static ComClass c_d3d9{"IDirect3D9", {}}, c_dev{"IDirect3DDevice9", {}}, c_tex{"IDirect3DTexture9", {}},
@@ -841,6 +889,11 @@ static void upload_dirty(Buf* b, GLenum target) {
     if (b->dirty_lo < b->dirty_hi) {
         glBindBuffer(target, b->gl);
         glBufferSubData(target, b->dirty_lo, b->dirty_hi - b->dirty_lo, KMEM + b->mem + b->dirty_lo);
+        g_vb_bytes += b->dirty_hi - b->dirty_lo;
+        if (getenv("KILN_VBLOG")) {
+            static int n = 0;
+            if (n++ < 400) krt::log("VBUP buf %p size %u usage %X pool %u range %u-%u", (void*)b, b->size, b->usage, b->pool, b->dirty_lo, b->dirty_hi);
+        }
         b->dirty_lo = 0xFFFFFFFFu; b->dirty_hi = 0;
     }
 }
@@ -1026,7 +1079,7 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         GLuint vbo;
         if (up_stride) {
             if (e.stream != 0) continue;
-            stride = up_stride; base = 0; vbo = d->up_vbo;
+            stride = up_stride; base = 0; vbo = g_vring.buf;
         } else {
             Stream& s = d->streams[e.stream];
             if (!s.buf) continue;
@@ -1062,30 +1115,29 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
     return true;
 }
 
-// Appends `bytes` to a streaming ring buffer, aligned to `align`; returns the byte offset written.
-// Wrapping orphans the buffer, so the GPU never reads a region being overwritten.
-static uint32_t ring_put(GLenum target, GLuint buf, uint32_t& off, const void* data, uint32_t bytes, uint32_t align) {
-    glBindBuffer(target, buf);
-    if (bytes > k_up_ring) {  // never expected; fall back to a one-off buffer of the right size
-        glBufferData(target, bytes, data, GL_STREAM_DRAW);
-        off = k_up_ring;  // forces re-orphaning at normal size next time
-        return 0;
+// Appends `bytes` to a stream ring, aligned (as an absolute buffer offset) to `align`; returns that
+// offset. Data bigger than a segment is not expected (a segment is several MB).
+static uint32_t ring_put(StreamRing& r, const void* data, uint32_t bytes, uint32_t align) {
+    auto place = [&]() -> uint32_t {
+        uint32_t base = r.cur * r.seg;
+        uint32_t abs = base + r.off;
+        if (align > 1) abs = (abs + align - 1) / align * align;
+        return abs;
+    };
+    uint32_t abs = place();
+    if (abs + bytes > (r.cur + 1) * r.seg) {
+        ring_next(r);
+        abs = place();
     }
-    if (align > 1) off = (off + align - 1) / align * align;
-    if (off + bytes > k_up_ring) {
-        glBufferData(target, k_up_ring, nullptr, GL_STREAM_DRAW);
-        off = 0;
-    }
-    void* p = glMapBufferRange(target, off, bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
-    if (p) {
-        memcpy(p, data, bytes);
-        glUnmapBuffer(target);
+    g_up_bytes += bytes;
+    if (r.ptr) {
+        memcpy(r.ptr + abs, data, bytes);
     } else {
-        glBufferSubData(target, off, bytes, data);
+        glBindBuffer(r.target, r.buf);
+        glBufferSubData(r.target, abs, bytes, data);
     }
-    uint32_t r = off;
-    off += bytes;
-    return r;
+    r.off = abs + bytes - r.cur * r.seg;
+    return abs;
 }
 
 // ------------------------------------------------------------------ IDirect3D9
@@ -1182,13 +1234,9 @@ static void D3D9_CreateDevice(KCpu* c) {
     for (int k = 0; k < 14; ++k) wr32(pp + 4 * k, d->pp[k]);
     d->d3d9 = A(0);
     glGenVertexArrays(1, &d->vao);
-    glGenBuffers(1, &d->up_vbo);
-    glGenBuffers(1, &d->up_ibo);
-    glBindBuffer(GL_ARRAY_BUFFER, d->up_vbo);
-    glBufferData(GL_ARRAY_BUFFER, k_up_ring, nullptr, GL_STREAM_DRAW);
+    ring_init(g_vring, GL_ARRAY_BUFFER, 4u << 20);
     glBindVertexArray(d->vao);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, d->up_ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, k_up_ring, nullptr, GL_STREAM_DRAW);
+    ring_init(g_iring, GL_ELEMENT_ARRAY_BUFFER, 2u << 20);
     glBindVertexArray(0);
     for (auto& v : d->vsc_ser) v = 1;
     for (auto& v : d->psc_ser) v = 1;
@@ -1385,9 +1433,10 @@ static void perf_frame_start() {
     if (now - sec_start >= 1.0 && frames) {
         double n = frames, ms = 1000.0 / n;
         g_perf_shown = {n / (now - sec_start), acc_game * ms, acc_render * ms, acc_present * ms, (acc_audio + acc_wait + acc_other) * ms};
-        krt::log("perf: %.1f fps | frame %.1f ms = game %.1f + render %.1f + present %.1f + audio %.1f + wait %.1f + other %.1f | %u draws, %u const uploads per frame",
+        krt::log("perf: %.1f fps | frame %.1f ms = game %.1f + render %.1f + present %.1f + audio %.1f + wait %.1f + other %.1f | %u draws, %u const uploads, %u KB UP + %u KB buffer data per frame",
                  g_perf_shown.fps, acc_frame * ms, acc_game * ms, acc_render * ms, acc_present * ms, acc_audio * ms, acc_wait * ms, acc_other * ms,
-                 (unsigned)(acc_draws / n), (unsigned)(acc_consts / n));
+                 (unsigned)(acc_draws / n), (unsigned)(acc_consts / n), (unsigned)(g_up_bytes / n / 1024), (unsigned)(g_vb_bytes / n / 1024));
+        g_up_bytes = g_vb_bytes = 0;
         static int nsec = 0;
         static uint32_t top_frames = 0;
         top_frames += frames;
@@ -1402,6 +1451,8 @@ double g_last_present_secs = 0;
 static void present(Device* d) {
     double present_t0 = now_seconds();
     gl_touched();
+    ring_next(g_vring);
+    ring_next(g_iring);
     perf_frame_start();
     cheats_apply();
     debug_camdump(d);
@@ -1617,13 +1668,34 @@ static void Dev_ValidateDevice(KCpu* c) { wr32(A(1), 1); ret(c, 2, 0); }
 static void Dev_SetScissorRect(KCpu* c) { DEV; memcpy(d->scissor, KMEM + A(1), 16); ret(c, 2, 0); }
 static void Dev_GetScissorRect(KCpu* c) { DEV; memcpy(KMEM + A(1), d->scissor, 16); ret(c, 2, 0); }
 
+// Dynamic vertex buffers are refilled a little at a time between draws (lock with NOOVERWRITE,
+// draw, repeat). Mirroring that with glBufferSubData into one large GL buffer the GPU is still
+// reading makes mobile drivers stall or copy the whole buffer on every draw, so such draws instead
+// copy just the vertices they use into the stream ring, as the *UP draws do.
+static Buf* streamed_vb(Device* d) {
+    Stream& s0 = d->streams[0];
+    if (!s0.buf || !(s0.buf->usage & 0x200) || !s0.stride) return nullptr;
+    VDecl* decl = d->decl ? d->decl : (d->fvf ? fvf_to_decl(d, d->fvf) : nullptr);
+    if (!decl) return nullptr;
+    for (auto& e : decl->elems) if (e.type != 17 && e.stream != 0) return nullptr;
+    return s0.buf;
+}
+
 static void Dev_DrawPrimitive(KCpu* c) {
     DEV;
     g_draw_count++;
     if (!kplat::draw_enabled()) { ret(c, 4, 0); return; }
     uint32_t type = A(1), start = A(2), count = A(3);
-    if (count && setup_draw(d, 0, 0))
-        glDrawArrays(prim_mode(type), (GLint)start, (GLsizei)prim_verts(type, count));
+    uint32_t nv = prim_verts(type, count);
+    if (Buf* vb = count ? streamed_vb(d) : nullptr) {
+        uint32_t stride = d->streams[0].stride;
+        uint64_t src = (uint64_t)d->streams[0].offset + (uint64_t)start * stride;
+        if (src + (uint64_t)nv * stride <= vb->size && setup_draw(d, 0, stride)) {
+            uint32_t off = ring_put(g_vring, KMEM + vb->mem + src, nv * stride, stride);
+            glDrawArrays(prim_mode(type), (GLint)(off / stride), (GLsizei)nv);
+        }
+    } else if (count && setup_draw(d, 0, 0))
+        glDrawArrays(prim_mode(type), (GLint)start, (GLsizei)nv);
     ret(c, 4, 0);
 }
 static void Dev_DrawIndexedPrimitive(KCpu* c) {
@@ -1632,7 +1704,28 @@ static void Dev_DrawIndexedPrimitive(KCpu* c) {
     if (!kplat::draw_enabled()) { ret(c, 7, 0); return; }
     uint32_t type = A(1), start_index = A(5), count = A(6);
     int32_t base = (int32_t)A(2);
-    if (count && d->ib && setup_draw(d, base, 0)) {
+    uint32_t minv = A(3), numv = A(4);
+    Buf* vb = count && d->ib ? streamed_vb(d) : nullptr;
+    if (vb) {
+        // copy vertices base+minv .. base+minv+numv and rebase the indices onto where they land
+        uint32_t stride = d->streams[0].stride;
+        uint32_t ni = prim_verts(type, count);
+        bool i32 = d->ib->fmt == F_INDEX32;
+        int64_t src = (int64_t)d->streams[0].offset + ((int64_t)base + minv) * stride;
+        uint64_t ib_end = (uint64_t)start_index * (i32 ? 4 : 2) + (uint64_t)ni * (i32 ? 4 : 2);
+        if (src >= 0 && (uint64_t)src + (uint64_t)numv * stride <= vb->size && ib_end <= d->ib->size && setup_draw(d, 0, stride)) {
+            uint32_t off = ring_put(g_vring, KMEM + vb->mem + src, numv * stride, stride);
+            int64_t first = (int64_t)(off / stride) - minv;
+            static std::vector<uint32_t> ix;
+            ix.resize(ni);
+            uint32_t ia = d->ib->mem + start_index * (i32 ? 4 : 2);
+            if (i32) for (uint32_t k = 0; k < ni; ++k) ix[k] = (uint32_t)(rd32(ia + 4 * k) + first);
+            else for (uint32_t k = 0; k < ni; ++k) ix[k] = (uint32_t)(rd16(ia + 2 * k) + first);
+            uint32_t ioff = ring_put(g_iring, ix.data(), ni * 4, 4);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iring.buf);
+            glDrawElements(prim_mode(type), (GLsizei)ni, GL_UNSIGNED_INT, (const void*)(uintptr_t)ioff);
+        }
+    } else if (count && d->ib && setup_draw(d, base, 0)) {
         upload_dirty(d->ib, GL_ELEMENT_ARRAY_BUFFER);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, d->ib->gl);  // VAO state; the *UP path points it at its ring
         bool i32 = d->ib->fmt == F_INDEX32;
@@ -1648,7 +1741,7 @@ static void Dev_DrawPrimitiveUP(KCpu* c) {
     uint32_t type = A(1), count = A(2), data = A(3), stride = A(4);
     uint32_t nv = prim_verts(type, count);
     if (count && stride && setup_draw(d, 0, stride)) {
-        uint32_t off = ring_put(GL_ARRAY_BUFFER, d->up_vbo, d->up_voff, KMEM + data, nv * stride, stride);
+        uint32_t off = ring_put(g_vring, KMEM + data, nv * stride, stride);
         glDrawArrays(prim_mode(type), (GLint)(off / stride), (GLsizei)nv);
     }
     d->streams[0].buf = nullptr;
@@ -1662,14 +1755,15 @@ static void Dev_DrawIndexedPrimitiveUP(KCpu* c) {
     uint32_t ni = prim_verts(type, count);
     bool i32 = ifmt == F_INDEX32;
     if (count && stride && setup_draw(d, 0, stride)) {
-        uint32_t off = ring_put(GL_ARRAY_BUFFER, d->up_vbo, d->up_voff, KMEM + data, (minv + numv) * stride, stride);
+        uint32_t off = ring_put(g_vring, KMEM + data, (minv + numv) * stride, stride);
         // the vertices land at ring offset `first`; rebase the indices instead of re-pointing attributes
         uint32_t first = off / stride;
         static std::vector<uint32_t> ix;
         ix.resize(ni);
         if (i32) for (uint32_t k = 0; k < ni; ++k) ix[k] = rd32(idx + 4 * k) + first;
         else for (uint32_t k = 0; k < ni; ++k) ix[k] = (uint32_t)rd16(idx + 2 * k) + first;
-        uint32_t ioff = ring_put(GL_ELEMENT_ARRAY_BUFFER, d->up_ibo, d->up_ioff, ix.data(), ni * 4, 4);
+        uint32_t ioff = ring_put(g_iring, ix.data(), ni * 4, 4);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iring.buf);
         glDrawElements(prim_mode(type), (GLsizei)ni, GL_UNSIGNED_INT, (const void*)(uintptr_t)ioff);
     }
     d->streams[0].buf = nullptr;
