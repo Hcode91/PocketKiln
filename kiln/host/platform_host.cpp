@@ -152,7 +152,8 @@ bool draw_enabled() {
 }
 
 void on_frame(int idx) {
-    if (idx == 10 && kiln_protect_now) kiln_protect_now();
+    static const int protect_at = getenv("KILN_PROTECT_FRAME") ? atoi(getenv("KILN_PROTECT_FRAME")) : 10;
+    if (idx == protect_at && kiln_protect_now) kiln_protect_now();
     g_frame = idx + 1;
     static int every = getenv("KILN_SHOT_EVERY") ? atoi(getenv("KILN_SHOT_EVERY")) : 60;
     static int maxf = getenv("KILN_MAX_FRAMES") ? atoi(getenv("KILN_MAX_FRAMES")) : 0;

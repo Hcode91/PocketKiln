@@ -17,6 +17,7 @@ import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
 import org.json.JSONObject
 import java.io.File
@@ -49,6 +50,28 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
         }
         refreshLibrary()
+        if (savedInstanceState == null) launchFromIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        launchFromIntent(intent)
+    }
+
+    /** Starts a game asked for by another app or a link (see the manifest); unknown or missing games stay on the library. */
+    private fun launchFromIntent(i: Intent?) {
+        val id = when (i?.action) {
+            "com.hcode91.pocketkiln.PLAY" -> i.getStringExtra("game_id")
+            Intent.ACTION_VIEW -> i.data?.takeIf { it.scheme == "pocketkiln" && it.host == "play" }?.lastPathSegment
+            else -> null
+        } ?: return
+        val cfg = catalog.firstOrNull { it.id == id }
+        if (cfg == null || gameLibrary(cfg) == null) {
+            Toast.makeText(this, "PocketKiln: \"$id\" isn't set up on this phone yet", Toast.LENGTH_LONG).show()
+            return
+        }
+        play(cfg)
     }
 
     override fun onResume() {

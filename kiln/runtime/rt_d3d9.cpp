@@ -2005,7 +2005,21 @@ static void Surf_GetContainer(KCpu* c) {
 static void Surf_LockRect(KCpu* c) {
     Surf* s = H<Surf>(A(0));
     uint32_t out = A(1);
-    if (s->tex) { tex_lock(s->tex, s->face, (uint32_t)s->level, out); ret(c, 4, 0); return; }
+    uint32_t rect = A(2);
+    if (getenv("KILN_MOVIELOG") && rect) {
+        static int n = 0;
+        if (n++ < 5) log("Surf_LockRect rect %d,%d-%d,%d flags %X", rd32(rect), rd32(rect + 4), rd32(rect + 8), rd32(rect + 12), A(3));
+    }
+    if (s->tex) {
+        tex_lock(s->tex, s->face, (uint32_t)s->level, out);
+        if (rect) {  // point at the rectangle's first pixel, as Tex_LockRect does
+            uint32_t x = rd32(rect), y = rd32(rect + 4), pitch = rd32(out);
+            uint32_t off = is_dxt(s->fmt) ? (y / 4) * pitch + (x / 4) * (s->fmt == F_DXT1 ? 8 : 16) : y * pitch + x * bpp(s->fmt);
+            wr32(out + 4, rd32(out + 4) + off);
+        }
+        ret(c, 4, 0);
+        return;
+    }
     if (!s->lockmem) s->lockmem = galloc(level_bytes(s->fmt, s->w, s->h), true);
     wr32(out, pitch_of(s->fmt, s->w));
     wr32(out + 4, s->lockmem);
@@ -2013,6 +2027,16 @@ static void Surf_LockRect(KCpu* c) {
 }
 static void Surf_UnlockRect(KCpu* c) {
     Surf* s = H<Surf>(A(0));
+    if (getenv("KILN_MOVIELOG") && s->tex) {
+        static int n = 0;
+        if (++n % 60 == 0) {
+            const uint8_t* p = KMEM + s->tex->mem[s->face * s->tex->levels + s->level];
+            uint32_t pitch = pitch_of(s->fmt, s->w);
+            const uint8_t* m = p + (s->h / 2) * pitch + (s->w / 2) * bpp(s->fmt);
+            log("UnlockRect %ux%u fmt %u mem %08X mid: %02X %02X %02X %02X %02X %02X %02X %02X", s->w, s->h, s->fmt, s->tex->mem[s->face * s->tex->levels + s->level],
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+        }
+    }
     if (s->tex) tex_upload(s->tex, s->face, s->level);
     ret(c, 1, 0);
 }

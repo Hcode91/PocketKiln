@@ -98,3 +98,12 @@ names are trademarks of their respective owners and are used only to identify
 compatible software.
 
 Code in this repository is MIT licensed. Zydis is MIT licensed.
+
+## Starting a game from another app
+
+Launchers and frontends can start an installed game directly:
+
+- Intent action `com.hcode91.pocketkiln.PLAY` with the string extra `game_id` (for example `sadx-steam`), or
+- the link `pocketkiln://play/<game id>`, for example `pocketkiln://play/sadx-steam`.
+
+If the game hasn't been added on the phone yet, PocketKiln opens its library and says so.

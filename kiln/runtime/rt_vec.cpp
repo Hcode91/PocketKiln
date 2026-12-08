@@ -182,6 +182,12 @@ extern "C" void kiln_mmx_op(KCpu* c, uint32_t va, int m, int dst, int src, uint3
     case ZYDIS_MNEMONIC_PEXTRW:
         *gpr(c, dst) = c->mm[src] >> (16 * (imm & 3)) & 0xFFFF;
         return;
+    case ZYDIS_MNEMONIC_PMOVMSKB: {
+        uint32_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= (uint32_t)((c->mm[src] >> (8 * i + 7)) & 1) << i;
+        *gpr(c, dst) = v;
+        return;
+    }
     case ZYDIS_MNEMONIC_PINSRW: {
         uint16_t v = src_mem ? rd16(ea) : (uint16_t)*gpr(c, src);
         d.w[imm & 3] = v;

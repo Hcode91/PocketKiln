@@ -1,3 +1,4 @@
+#include <cstdlib>
 // PocketKiln runtime - CPU helpers called from recompiled code (cpuid, 80-bit floats, string ops).
 // SPDX-License-Identifier: MIT
 #include "kiln_rt.h"
@@ -25,6 +26,7 @@ extern "C" void kiln_cpuid(KCpu* c) {
         c->ebx = 0x00010800;
         c->ecx = 0;
         c->edx = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 25) | (1u << 26); // FPU TSC CX8 CMOV MMX SSE SSE2
+        if (const char* o = getenv("KILN_CPUID_EDX")) c->edx = (uint32_t)strtoul(o, nullptr, 16);  // debugging aid
         break;
     default:
         c->eax = c->ebx = c->ecx = c->edx = 0;

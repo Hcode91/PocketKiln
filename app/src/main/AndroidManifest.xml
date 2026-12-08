@@ -12,10 +12,23 @@
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Other apps can start a game directly: action com.hcode91.pocketkiln.PLAY with extra "game_id",
+                 or the link pocketkiln://play/<game id> (e.g. pocketkiln://play/sadx-steam). -->
+            <intent-filter>
+                <action android:name="com.hcode91.pocketkiln.PLAY" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="pocketkiln" android:host="play" />
             </intent-filter>
         </activity>
         <activity

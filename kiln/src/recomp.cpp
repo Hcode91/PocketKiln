@@ -584,6 +584,8 @@ std::string FuncEmitter::emit_vec(const Insn& i) {
     }
     // conversions producing a GPR
     if (dst >= 100) {
+        // MMX sources (pextrw r32, mm / pmovmskb r32, mm) read the 64-bit mm registers, not xmm
+        if (mmx) return fmt("kiln_mmx_op(c,0x%08Xu,%d,%d,%d,%s,%d,%uu);", i.va, (int)m, dst, src, mk >= 0 ? "ea" : "0", mk >= 0 ? 1 : 0, imm);
         return fmt("kiln_sse_op(c,0x%08Xu,%d,%d,%d,%s,%d,%uu);", i.va, (int)m, dst, src, mk >= 0 ? "ea" : "0", mk >= 0 ? 1 : 0, imm);
     }
     if (mmx) return fmt("kiln_mmx_op(c,0x%08Xu,%d,%d,%d,%s,%d,%uu);", i.va, (int)m, dst, src, mk >= 0 ? "ea" : "0", mk >= 0 ? 1 : 0, imm);
