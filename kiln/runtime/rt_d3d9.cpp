@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <sys/stat.h>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -357,6 +358,90 @@ static GLuint link(GLuint vs, GLuint fs, std::string& log_) {
         log_ = buf;
         glDeleteProgram(p);
         return 0;
+    }
+    return p;
+}
+
+// Linked programs are kept on disk (save folder/shadercache) as the driver's own binaries, so a shader
+// is compiled once per phone instead of the first time it's seen in every session. Keyed by the driver
+// and both sources; a binary the driver refuses (e.g. after a driver update) is simply rebuilt.
+static uint64_t fnv64(uint64_t h, const std::string& s) {
+    for (unsigned char ch : s) { h ^= ch; h *= 1099511628211ull; }
+    return h;
+}
+static std::string shader_cache_dir() {
+    static std::string dir;
+    if (dir.empty() && !g_proc.save_dir.empty()) {
+        dir = g_proc.save_dir + "/shadercache";
+        mkdir(dir.c_str(), 0755);
+    }
+    return dir;
+}
+static GLuint build_program(const std::string& vs, const std::string& fs, std::string& err) {
+    static std::string driver = std::string((const char*)glGetString(GL_RENDERER)) + "|" + (const char*)glGetString(GL_VERSION);
+    uint64_t h = fnv64(fnv64(fnv64(1469598103934665603ull, driver), vs), "\x01" + fs);
+    char name[32];
+    snprintf(name, sizeof name, "/%016llx.bin", (unsigned long long)h);
+    std::string dir = shader_cache_dir();
+    std::string path = dir.empty() ? std::string() : dir + name;
+    static int hits = 0, misses = 0;
+    if (!path.empty()) {
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            std::vector<uint8_t> data;
+            uint8_t buf[65536];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)) > 0) data.insert(data.end(), buf, buf + n);
+            fclose(f);
+            if (data.size() > 4) {
+                GLenum fmt;
+                memcpy(&fmt, data.data(), 4);
+                GLuint p = glCreateProgram();
+                glProgramBinary(p, fmt, data.data() + 4, (GLsizei)(data.size() - 4));
+                GLint ok = 0;
+                glGetProgramiv(p, GL_LINK_STATUS, &ok);
+                if (ok) { if (++hits % 50 == 1) log("shader cache: %d loaded, %d built", hits, misses); return p; }
+                glDeleteProgram(p);
+            }
+        }
+    }
+    misses++;
+    GLuint v = compile(GL_VERTEX_SHADER, vs, err);
+    GLuint f = v ? compile(GL_FRAGMENT_SHADER, fs, err) : 0;
+    if (!v || !f) { if (v) glDeleteShader(v); return 0; }
+    GLuint p = glCreateProgram();
+    glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char buf[4096];
+        glGetProgramInfoLog(p, sizeof buf, nullptr, buf);
+        err = buf;
+        glDeleteProgram(p);
+        return 0;
+    }
+    if (!path.empty()) {
+        GLint len = 0;
+        glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &len);
+        if (len > 0) {
+            std::vector<uint8_t> data(4 + (size_t)len);
+            GLenum fmt = 0;
+            GLsizei got = 0;
+            glGetProgramBinary(p, len, &got, &fmt, data.data() + 4);
+            memcpy(data.data(), &fmt, 4);
+            std::string tmp = path + ".tmp";
+            if (got > 0) {
+                if (FILE* o = fopen(tmp.c_str(), "wb")) {
+                    bool good = fwrite(data.data(), 1, 4 + (size_t)got, o) == 4 + (size_t)got;
+                    fclose(o);
+                    if (good) rename(tmp.c_str(), path.c_str()); else remove(tmp.c_str());
+                }
+            }
+        }
     }
     return p;
 }
@@ -808,9 +893,7 @@ static Program* ff_program_build(Device* d, VDecl* decl, uint32_t* tex_mask) {
 
     Program pr;
     std::string err;
-    GLuint v = compile(GL_VERTEX_SHADER, vs, err);
-    GLuint f = v ? compile(GL_FRAGMENT_SHADER, fs, err) : 0;
-    if (v && f) pr.prog = link(v, f, err);
+    pr.prog = build_program(vs, fs, err);
     if (!pr.prog) log("fixed-function program failed (%s): %s", key.c_str(), err.c_str());
     else {
         pr.ok = true;
@@ -841,14 +924,8 @@ static Program* shader_program(Device* d) {
     if (it != d->programs.end()) return &it->second;
     Program pr;
     std::string err;
-    GLuint v = compile(GL_VERTEX_SHADER, d->vs->tr.glsl, err);
-    if (!v) log("vertex shader compile failed: %s\n%s", err.c_str(), d->vs->tr.glsl.c_str());
-    GLuint f = compile(GL_FRAGMENT_SHADER, d->ps->tr.glsl, err);
-    if (!f) log("pixel shader compile failed: %s\n%s", err.c_str(), d->ps->tr.glsl.c_str());
-    if (v && f) {
-        pr.prog = link(v, f, err);
-        if (!pr.prog) log("program link failed: %s", err.c_str());
-    }
+    pr.prog = build_program(d->vs->tr.glsl, d->ps->tr.glsl, err);
+    if (!pr.prog) log("shader program failed: %s\n--- vs\n%s\n--- ps\n%s", err.c_str(), d->vs->tr.glsl.c_str(), d->ps->tr.glsl.c_str());
     if (pr.prog) {
         pr.ok = true;
         pr.loc_c = glGetUniformLocation(pr.prog, "c");
@@ -949,11 +1026,31 @@ static void scene_frame_end() {
     if (slog && ++f % 30 == 0) krt::log("scene: frame %d depth draws %d menu %d paused %d", f, g_depth_draws, kiln_in_menu(), kiln_is_paused());
     g_depth_draws = 0;
 }
+// Where the time of a draw goes, for the perf log: [0] states, [1] program + constants + textures,
+// [2] vertex layout, [3] whole draw call (the rest is copying data and the GL draw itself).
+static inline uint64_t dticks() {
+#if defined(__aarch64__)
+    uint64_t v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return __builtin_ia32_rdtsc();
+#endif
+}
+static uint64_t g_dt[4];
+static uint64_t g_dt_draws = 0;
+struct DrawTimer {
+    uint64_t t0 = dticks();
+    ~DrawTimer() { g_dt[3] += dticks() - t0; g_dt_draws++; }
+};
 static void menu_quads_frame_end();
 static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
+    uint64_t st0 = dticks();
     if (d->rs[7] && d->rs[14]) g_depth_draws++;
     bind_fbo(d);
     apply_states(d);
+    uint64_t st1 = dticks();
+    g_dt[0] += st1 - st0;
     VDecl* decl = d->decl ? d->decl : (d->fvf ? fvf_to_decl(d, d->fvf) : nullptr);
     if (!decl) return false;
     bool use_shaders = d->vs && d->ps;
@@ -1056,6 +1153,9 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         bind_textures(d, nullptr, ff_mask);
     }
 
+    uint64_t st2 = dticks();
+    g_dt[1] += st2 - st1;
+    struct VTime { uint64_t t; ~VTime() { g_dt[2] += dticks() - t; } } vtime{st2};
     // vertex attributes: re-point them only when the layout or the buffers behind it changed
     uint64_t key[2 + 16 * 2];
     int nk = 0;
@@ -1457,7 +1557,21 @@ static void perf_frame_start() {
         static int nsec = 0;
         static uint32_t top_frames = 0;
         top_frames += frames;
-        if (++nsec % 5 == 0) { perf_log_top(top_frames, 10); top_frames = 0; }
+        if (++nsec % 5 == 0) {
+            perf_log_top(top_frames, 10);
+            top_frames = 0;
+            // the cost of one draw on average, split up (microseconds)
+            static double us = 0;
+            if (us == 0) { uint64_t c0 = dticks(); double w0 = now_seconds(); while (now_seconds() - w0 < 0.002) {} us = (now_seconds() - w0) * 1e6 / (double)(dticks() - c0); }
+            if (g_dt_draws) {
+                double n = (double)g_dt_draws;
+                krt::log("draw cost (us per draw over %llu draws): total %.1f = states %.1f + program/constants/textures %.1f + vertex layout %.1f + copy and GL draw %.1f",
+                         (unsigned long long)g_dt_draws, g_dt[3] * us / n, g_dt[0] * us / n, g_dt[1] * us / n, g_dt[2] * us / n,
+                         (double)(g_dt[3] - g_dt[0] - g_dt[1] - g_dt[2]) * us / n);
+            }
+            memset(g_dt, 0, sizeof g_dt);
+            g_dt_draws = 0;
+        }
         acc_frame = acc_game = acc_render = acc_present = acc_audio = acc_wait = acc_other = 0;
         acc_draws = acc_consts = frames = 0;
         sec_start = now;
@@ -1708,6 +1822,7 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
 static void Dev_DrawPrimitive(KCpu* c) {
     DEV;
     g_draw_count++;
+    DrawTimer dtimer;
     if (!kplat::draw_enabled()) { ret(c, 4, 0); return; }
     uint32_t type = A(1), start = A(2), count = A(3);
     uint32_t nv = prim_verts(type, count);
@@ -1726,6 +1841,7 @@ static void Dev_DrawPrimitive(KCpu* c) {
 static void Dev_DrawIndexedPrimitive(KCpu* c) {
     DEV;
     g_draw_count++;
+    DrawTimer dtimer;
     if (!kplat::draw_enabled()) { ret(c, 7, 0); return; }
     uint32_t type = A(1), start_index = A(5), count = A(6);
     int32_t base = (int32_t)A(2);
@@ -1843,6 +1959,7 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride) 
 static void Dev_DrawPrimitiveUP(KCpu* c) {
     DEV;
     g_draw_count++;
+    DrawTimer dtimer;
     if (!kplat::draw_enabled()) { d->streams[0].buf = nullptr; ret(c, 5, 0); return; }
     uint32_t type = A(1), count = A(2), data = A(3), stride = A(4);
     uint32_t nv = prim_verts(type, count);
@@ -1857,6 +1974,7 @@ static void Dev_DrawPrimitiveUP(KCpu* c) {
 static void Dev_DrawIndexedPrimitiveUP(KCpu* c) {
     DEV;
     g_draw_count++;
+    DrawTimer dtimer;
     if (!kplat::draw_enabled()) { d->streams[0].buf = nullptr; d->ib = nullptr; ret(c, 9, 0); return; }
     uint32_t type = A(1), minv = A(2), numv = A(3), count = A(4), idx = A(5), ifmt = A(6), data = A(7), stride = A(8);
     uint32_t ni = prim_verts(type, count);
