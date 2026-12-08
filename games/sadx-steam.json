@@ -13,8 +13,84 @@
   },
   "touch": {
     "mode_addr": "0x05B3E05C",
-    "play_modes": [4, 5, 6, 9, 10],
-    "highlight_colors": ["0xFFEC9800", "0xFFFFEB00"]
+    "play_modes": [
+      4,
+      5,
+      6,
+      9,
+      10
+    ],
+    "highlight_colors": [
+      "0xFFEC9800",
+      "0xFFFFEB00"
+    ],
+    "pause_addr": "0x05B3DFF0"
+  },
+  "achievements": {
+    "table": "0x062994FC",
+    "stride": 652,
+    "list": [
+      {
+        "name": "Miles \"Tails\" Prower",
+        "desc": "Become friends with Tails."
+      },
+      {
+        "name": "Knuckles the Echidna",
+        "desc": "Become friends with Knuckles."
+      },
+      {
+        "name": "Amy Rose",
+        "desc": "Become friends with Amy."
+      },
+      {
+        "name": "E-102 \"γ\"",
+        "desc": "Become friends with E-102."
+      },
+      {
+        "name": "Big the Cat",
+        "desc": "Become friends with Big."
+      },
+      {
+        "name": "Sonic the Hedgehog",
+        "desc": "Clear the Sonic story."
+      },
+      {
+        "name": "Super Sonic",
+        "desc": "Clear all characters stories."
+      },
+      {
+        "name": "The Fastest & Strongest",
+        "desc": "Get Level A on all the Action Stages."
+      },
+      {
+        "name": "Sub Game Master",
+        "desc": "Get all Emblems of the Sub Games."
+      },
+      {
+        "name": "Chao's Best Friend",
+        "desc": "Get all Emblems of the Chao Race."
+      },
+      {
+        "name": "The Adventurer",
+        "desc": "Get all Emblems in the Adventure Field."
+      },
+      {
+        "name": "The Perfect Adventurer",
+        "desc": "Get all 130 Emblems."
+      },
+      {
+        "name": "Metal Sonic",
+        "desc": "Get all 130 Emblems by playing Sonic Adventure DX."
+      },
+      {
+        "name": "Metal Sonic Master",
+        "desc": "Get Level A on all the Action Stages by using Metal Sonic."
+      },
+      {
+        "name": "Mission All Accomplished",
+        "desc": "Clear all 60 missions."
+      }
+    ]
   },
   "cheats": {
     "infinite_lives_rings": {

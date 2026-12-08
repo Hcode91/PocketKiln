@@ -175,6 +175,7 @@ class MainActivity : Activity() {
             runCatching { JSONObject(assets.open(name).bufferedReader().readText()).getString("id") == cfg.id }.getOrDefault(false)
         }).use { input -> cfgFile.outputStream().use { input.copyTo(it) } }
         startActivity(Intent(this, GameActivity::class.java)
+            .putExtra("gameId", cfg.id)
             .putExtra("lib", lib.path)
             .putExtra("exe", File(path, cfg.exe).path)
             .putExtra("gameDir", path)
@@ -261,6 +262,13 @@ class MainActivity : Activity() {
                 setOnClickListener { play(cfg) }
             })
             card.addView(row)
+            if (cfg.achievements.isNotEmpty()) {
+                val save = File(gameDir(cfg.id), "save")
+                card.addView(Button(this).apply {
+                    text = "★ Achievements  ${Achievements.unlocked(save).size} / ${cfg.achievements.size}"
+                    setOnClickListener { Achievements.showList(this@MainActivity, cfg, save) { refreshLibrary() } }
+                })
+            }
             if (gameLibrary(cfg) != null) {
                 // testing options, remembered per game
                 card.addView(CheckBox(this).apply {

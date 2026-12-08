@@ -43,4 +43,12 @@ object Kiln {
     /** A tap at screen pixel (x, y) in a menu: true if it was on a menu item (the game is steered there). */
     @JvmStatic
     external fun menuTap(x: Float, y: Float): Boolean
+
+    /** True while the game's own pause menu is open. */
+    @JvmStatic
+    external fun isPaused(): Boolean
+
+    /** Index of the next achievement unlocked since the last call, or -1. */
+    @JvmStatic
+    external fun pollAchievement(): Int
 }

@@ -13,7 +13,11 @@ data class GameConfig(
     val notes: String,
     /** id -> display name of the memory cheats the game config defines */
     val cheats: Map<String, String> = emptyMap(),
+    /** The game's achievements, in the game's own order. */
+    val achievements: List<Achievement> = emptyList(),
 )
+
+data class Achievement(val name: String, val desc: String)
 
 object GameCatalog {
     fun load(context: Context): List<GameConfig> {
@@ -33,6 +37,9 @@ object GameCatalog {
                         cheats = j.optJSONObject("cheats")?.let { o ->
                             o.keys().asSequence().associateWith { k -> o.getJSONObject(k).optString("name", k) }
                         } ?: emptyMap(),
+                        achievements = j.optJSONObject("achievements")?.optJSONArray("list")?.let { a ->
+                            (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc")) } }
+                        } ?: emptyList(),
                     )
                 }.getOrNull()
             }

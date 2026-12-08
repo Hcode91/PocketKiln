@@ -19,6 +19,14 @@ void cheats_apply();
 void touch_modes_configure(uint32_t addr, const std::vector<uint32_t>& play);
 extern "C" int kiln_in_menu();
 void menu_touch_configure(const std::vector<uint32_t>& highlight_cols);
+void pause_configure(uint32_t addr);
+extern "C" int kiln_is_paused();
+void achievements_configure(uint32_t table, uint32_t stride, uint32_t count, const std::string& save_dir);
+extern "C" int kiln_poll_achievement();
+bool achievements_enabled();
+int achievement_index(uint32_t name_ptr);   // -1 if not one of the game's achievements
+bool achievement_unlocked(int i);
+void achievement_unlock(int i);
 // time this thread spent in runtime calls since the last call: [0] other [1] rendering [2] audio [3] waiting
 void perf_take(double secs[4], uint32_t calls[4]);
 void perf_log_top(uint32_t frames, int n);     // writes the enabled cheat values (called once per presented frame)

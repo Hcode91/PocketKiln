@@ -946,7 +946,7 @@ static void scene_frame_end() {
     g_depth_draws_last = g_depth_draws;
     static const bool slog = getenv("KILN_SCENELOG") != nullptr;
     static int f = 0;
-    if (slog && ++f % 30 == 0) krt::log("scene: frame %d depth draws %d menu %d", f, g_depth_draws, kiln_in_menu());
+    if (slog && ++f % 30 == 0) krt::log("scene: frame %d depth draws %d menu %d paused %d", f, g_depth_draws, kiln_in_menu(), kiln_is_paused());
     g_depth_draws = 0;
 }
 static void menu_quads_frame_end();

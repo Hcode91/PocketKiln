@@ -42,6 +42,7 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_user32.cpp
         runtime/rt_misc.cpp
         runtime/rt_menutouch.cpp
+        runtime/rt_achieve.cpp
         runtime/rt_dsound.cpp
         runtime/rt_d3d9.cpp
         runtime/rt_d3d9_shader.cpp

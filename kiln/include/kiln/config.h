@@ -21,6 +21,10 @@ struct GameConfig {
     uint32_t mode_addr = 0;
     std::vector<uint32_t> play_modes;
     std::vector<uint32_t> highlight_cols;  // vertex colours (ARGB) of the menu highlights, for tapping menu items
+    uint32_t pause_addr = 0;               // 32-bit value that is non-zero while the game's pause menu is open
+    // Achievements: the game's table of achievement records (SetAchievement is handed a pointer into it)
+    // and the number of achievements; their names live in the app.
+    uint32_t ach_array = 0, ach_stride = 0, ach_count = 0;
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);

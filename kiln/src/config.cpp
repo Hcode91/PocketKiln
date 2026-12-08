@@ -111,6 +111,13 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
         if (const J* a = t->get("mode_addr")) out.mode_addr = num(*a);
         if (const J* m = t->get("play_modes")) for (auto& x : m->a) out.play_modes.push_back(num(x));
         if (const J* h = t->get("highlight_colors")) for (auto& x : h->a) out.highlight_cols.push_back(num(x));
+        if (const J* p = t->get("pause_addr")) out.pause_addr = num(*p);
+    }
+    // "achievements": { "table": "0x...", "stride": 652, "list": [ { "name": "...", "desc": "..." }, ... ] }
+    if (const J* a = root.get("achievements")) {
+        if (const J* t = a->get("table")) out.ach_array = num(*t);
+        if (const J* s2 = a->get("stride")) out.ach_stride = num(*s2);
+        if (const J* l = a->get("list")) out.ach_count = (uint32_t)l->a.size();
     }
     // "cheats": { "id": { "name": "...", "writes": "addr:size:value,addr:size:value" } }
     if (const J* ch = root.get("cheats"))

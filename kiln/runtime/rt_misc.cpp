@@ -37,6 +37,59 @@ static void SteamAPI_RegisterCallback(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamAPI_UnregisterCallback(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamNull(KCpu* c) { ret_cdecl(c, 0); }
 
+// Stand-ins for ISteamUser and ISteamUserStats so the game's achievement code runs: it unlocks through
+// SetAchievement and saves with StoreStats. Unlocks are kept in the save folder (rt_achieve.cpp). The
+// methods are C++ virtual calls (thiscall: `this` in ecx, the callee pops its stack arguments).
+static void SU_GetHSteamUser(KCpu* c) { ret(c, 0, 1); }
+static void SU_BLoggedOn(KCpu* c) { ret(c, 0, 1); }
+static ComClass g_steam_user{"ISteamUser", {{"GetHSteamUser", 0, SU_GetHSteamUser}, {"BLoggedOn", 0, SU_BLoggedOn}}};
+static void SS_True0(KCpu* c) { ret(c, 0, 1); }
+static void SS_Zero0(KCpu* c) { ret(c, 0, 0); }
+static void SS_Zero1(KCpu* c) { ret(c, 1, 0); }
+static void SS_Zero2(KCpu* c) { ret(c, 2, 0); }
+static void SS_Zero3(KCpu* c) { ret(c, 3, 0); }
+static void SS_Zero4(KCpu* c) { ret(c, 4, 0); }
+static void SS_GetAchievement(KCpu* c) {  // (name, bool* achieved)
+    int i = achievement_index(A(0));
+    if (A(1)) wr8(A(1), i >= 0 && achievement_unlocked(i) ? 1 : 0);
+    ret(c, 2, i >= 0 ? 1 : 0);
+}
+static void SS_SetAchievement(KCpu* c) {  // (name)
+    int i = achievement_index(A(0));
+    if (i >= 0) achievement_unlock(i);
+    else log("SetAchievement: unknown achievement %08X", A(0));
+    ret(c, 1, i >= 0 ? 1 : 0);
+}
+static void SS_GetAchievementAndUnlockTime(KCpu* c) {  // (name, bool*, uint32*)
+    int i = achievement_index(A(0));
+    if (A(1)) wr8(A(1), i >= 0 && achievement_unlocked(i) ? 1 : 0);
+    if (A(2)) wr32(A(2), 0);
+    ret(c, 3, i >= 0 ? 1 : 0);
+}
+static void SS_DisplayAttribute(KCpu* c) {  // (name, key) -> const char*
+    static uint32_t empty = 0;
+    if (!empty) empty = galloc(4, true);
+    ret(c, 2, empty);
+}
+static ComClass g_steam_stats{"ISteamUserStats", {
+    {"RequestCurrentStats", 0, SS_True0}, {"GetStatInt", 2, SS_Zero2}, {"GetStatFloat", 2, SS_Zero2},
+    {"SetStatInt", 2, SS_Zero2}, {"SetStatFloat", 2, SS_Zero2}, {"UpdateAvgRateStat", 4, SS_Zero4},
+    {"GetAchievement", 2, SS_GetAchievement}, {"SetAchievement", 1, SS_SetAchievement}, {"ClearAchievement", 1, SS_Zero1},
+    {"GetAchievementAndUnlockTime", 3, SS_GetAchievementAndUnlockTime}, {"StoreStats", 0, SS_True0},
+    {"GetAchievementIcon", 1, SS_Zero1}, {"GetAchievementDisplayAttribute", 2, SS_DisplayAttribute},
+    {"IndicateAchievementProgress", 3, SS_Zero3}, {"GetNumAchievements", 0, SS_Zero0}, {"GetAchievementName", 1, SS_Zero1},
+}};
+static void SteamUser(KCpu* c) {
+    static uint32_t obj = 0;
+    if (!obj) obj = com_new(g_steam_user, nullptr);
+    ret_cdecl(c, achievements_enabled() ? obj : 0);
+}
+static void SteamUserStats(KCpu* c) {
+    static uint32_t obj = 0;
+    if (!obj) obj = com_new(g_steam_stats, nullptr);
+    ret_cdecl(c, achievements_enabled() ? obj : 0);
+}
+
 // ------------------------------------------------------------------ GDI+ (text drawing for some menus) - minimal
 static void GdipOk(KCpu* c, int n) { ret(c, n, 0); }
 static uint32_t gdip_obj() { return galloc(64, true); }
@@ -188,8 +241,8 @@ void register_misc() {
     reg_import("steam_api.dll", "SteamAPI_RegisterCallback", SteamAPI_RegisterCallback);
     reg_import("steam_api.dll", "SteamAPI_UnregisterCallback", SteamAPI_UnregisterCallback);
     reg_import("steam_api.dll", "SteamUtils", SteamNull);
-    reg_import("steam_api.dll", "SteamUser", SteamNull);
-    reg_import("steam_api.dll", "SteamUserStats", SteamNull);
+    reg_import("steam_api.dll", "SteamUser", SteamUser);
+    reg_import("steam_api.dll", "SteamUserStats", SteamUserStats);
 #define G(n) reg_import("gdiplus.dll", #n, n)
     G(GdiplusStartup); G(GdiplusShutdown); G(GdipAlloc); G(GdipFree); G(GdipCreateBitmapFromScan0);
     G(GdipGetImageGraphicsContext); G(GdipGetImageWidth); G(GdipGetImageHeight); G(GdipBitmapGetPixel);

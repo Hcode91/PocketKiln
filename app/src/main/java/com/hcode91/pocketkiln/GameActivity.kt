@@ -1,7 +1,13 @@
 package com.hcode91.pocketkiln
 
 import android.app.Activity
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.view.Gravity
+import android.widget.TextView
+import java.io.File
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -26,6 +32,27 @@ class GameActivity : Activity() {
     private var padLt = 0
     private var padRt = 0
     private lateinit var controls: TouchControls
+    private var cfg: GameConfig? = null
+    private var saveDir: File? = null
+    private var popup: Achievements.Popup? = null
+    private var trophy: TextView? = null
+    private var listOpen = false
+
+    // Unlock pop-ups, and the Achievements button that shows while the game's pause menu is open
+    private val tick = object : Runnable {
+        override fun run() {
+            val c = cfg
+            if (c != null && c.achievements.isNotEmpty()) {
+                while (true) {
+                    val i = Kiln.pollAchievement()
+                    if (i < 0) break
+                    c.achievements.getOrNull(i)?.let { popup?.show(it) }
+                }
+                trophy?.visibility = if (Kiln.isPaused() && !listOpen) View.VISIBLE else View.GONE
+            }
+            trophy?.postDelayed(this, 250)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,6 +67,32 @@ class GameActivity : Activity() {
             { vk, down -> Kiln.setKey(vk, down) })
         root.addView(surface)
         root.addView(controls)
+        cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
+        saveDir = intent.getStringExtra("saveDir")?.let { File(it) }
+        popup = Achievements.Popup(root)
+        val d = resources.displayMetrics.density
+        trophy = TextView(this).apply {
+            text = "★  Achievements"
+            setTextColor(Color.WHITE); textSize = 16f; setTypeface(typeface, Typeface.BOLD)
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(Color.rgb(32, 110, 220), Color.rgb(10, 40, 130))).apply {
+                cornerRadius = 22 * d
+                setStroke((2.5f * d).toInt(), Color.rgb(236, 152, 0))
+            }
+            setPadding((18 * d).toInt(), (9 * d).toInt(), (18 * d).toInt(), (9 * d).toInt())
+            visibility = View.GONE
+            setOnClickListener {
+                val c = cfg ?: return@setOnClickListener
+                val s = saveDir ?: return@setOnClickListener
+                listOpen = true
+                visibility = View.GONE
+                Achievements.showList(this@GameActivity, c, s) { listOpen = false; hideSystemUi() }
+            }
+        }
+        root.addView(trophy, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.END
+            topMargin = (16 * d).toInt(); rightMargin = (24 * d).toInt()
+        })
+        trophy?.post(tick)
         setContentView(root)
         hideSystemUi()
 

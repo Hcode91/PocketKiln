@@ -81,7 +81,12 @@ int kiln_start(const KilnStartInfo& si) {
         if (gc.mode_addr) {
             touch_modes_configure(gc.mode_addr, gc.play_modes);
             menu_touch_configure(gc.highlight_cols);
+            pause_configure(gc.pause_addr);
             log("touch: mode at %08X, %d gameplay modes", gc.mode_addr, (int)gc.play_modes.size());
+        }
+        if (gc.ach_count) {
+            achievements_configure(gc.ach_array, gc.ach_stride, gc.ach_count, g_proc.save_dir);
+            log("achievements: %u, table at %08X", gc.ach_count, gc.ach_array);
         }
         if (gc.tasks.count("current_task_ptr")) {
             tasks_configure(gc.tasks["current_task_ptr"], gc.tasks.count("sp_offset") ? gc.tasks["sp_offset"] : 0x10,

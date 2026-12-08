@@ -344,6 +344,10 @@ extern "C" int kiln_in_menu() {
     return 1;
 }
 
+static uint32_t g_pause_addr = 0;
+void pause_configure(uint32_t addr) { g_pause_addr = addr; }
+extern "C" int kiln_is_paused() { return g_pause_addr && rd32(g_pause_addr) ? 1 : 0; }
+
 // ------------------------------------------------------------------ cheats (values held every frame)
 struct CheatW { uint32_t addr, size, value; };
 static std::vector<CheatW> g_cheats;
