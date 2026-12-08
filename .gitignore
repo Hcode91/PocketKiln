@@ -19,3 +19,4 @@ local.properties
 /kiln_out/
 report.json
 functions.tsv
+build*/

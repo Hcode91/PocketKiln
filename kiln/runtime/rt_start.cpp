@@ -4,6 +4,7 @@
 #include "rt_host.h"
 
 #include "kiln/pe.h"
+#include "kiln/config.h"
 
 #include <sys/stat.h>
 
@@ -13,6 +14,7 @@
 
 namespace krt {
 void bind_main_thread(KCpu* c);
+void tasks_configure(uint32_t current_ptr, uint32_t sp_offset, uint32_t scheduler, uint32_t exit_handler, KCpu* cpu);
 void register_d3dx9();
 }
 
@@ -62,6 +64,16 @@ int kiln_start(const KilnStartInfo& si) {
 
     KCpu* c = cpu_new(8u << 20);
     bind_main_thread(c);
+    if (!si.config_path.empty()) {
+        kiln::GameConfig gc;
+        std::string err;
+        if (!kiln::load_game_config(si.config_path, gc, err)) log("config: %s", err.c_str());
+        else if (gc.tasks.count("current_task_ptr")) {
+            tasks_configure(gc.tasks["current_task_ptr"], gc.tasks.count("sp_offset") ? gc.tasks["sp_offset"] : 0x10,
+                            gc.tasks["scheduler"], gc.tasks["exit_handler"], c);
+            log("task system: current=%08X scheduler=%08X", gc.tasks["current_task_ptr"], gc.tasks["scheduler"]);
+        }
+    }
     // test mode: KILN_TEST_CALL=addr,arg,arg...  (args starting with ' are strings)
     if (const char* tc = getenv("KILN_TEST_CALL")) {
         std::vector<std::string> parts;

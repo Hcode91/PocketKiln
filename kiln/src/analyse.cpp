@@ -19,6 +19,7 @@
 #include <set>
 #include <sstream>
 #include <unordered_set>
+#include <cstdlib>
 
 namespace kiln {
 
@@ -169,6 +170,18 @@ void Analyser::analyse_function(Function& f) {
             }
             f.insn_count++;
             f.end = std::max<uint32_t>(f.end, va + d.insn.length);
+            // immediates that point at a function prologue are callbacks / vtable stores
+            for (int k = 0; k < d.insn.operand_count_visible; ++k) {
+                const auto& op = d.ops[k];
+                if (op.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op.size != 32 || op.imm.is_relative) continue;
+                uint32_t v = (uint32_t)op.imm.value.u;
+                if (!in_code(v) || funcs_.count(v) || v == va) continue;
+                const uint8_t* q = pe_.ptr_va(v);
+                bool prologue = (q[0] == 0x55 && q[1] == 0x8B && q[2] == 0xEC) || (q[0] == 0x8B && q[1] == 0xFF && q[2] == 0x55) ||
+                                (q[0] == 0x6A && q[1] == 0xFF && q[2] == 0x68) || (q[0] == 0x83 && q[1] == 0xEC) ||
+                                (q[0] == 0x81 && q[1] == 0xEC) || (q[0] == 0x64 && q[1] == 0xA1);
+                if (prologue) queue(v, FuncOrigin::DataPtr);
+            }
             hist.push_back(d);
             if (hist.size() > 24) hist.erase(hist.begin());
 
@@ -308,7 +321,7 @@ void Analyser::analyse_function(Function& f) {
                         // small masks are exact; big ones (e.g. 0xFF) are clipped by the scan
                         count = bound <= 64 ? (uint32_t)bound : (uint32_t)std::min<int64_t>(bound, scanned);
                     } else if (bound > 0 && bound <= 4096) {
-                        count = std::max<uint32_t>((uint32_t)bound, scanned);
+                        count = (uint32_t)bound;
                     } else {
                         count = scanned;
                     }
@@ -356,7 +369,32 @@ size_t Analyser::scan_data_pointers() {
         for (uint32_t off = 0; off + 4 <= len; off += 4) {
             uint32_t v;
             if (!pe_.read_u32(lo + off, v) || !in_code(v)) continue;
-            if (mark_at(v) != B_NONE || funcs_.count(v)) continue;
+            if (funcs_.count(v)) continue;
+            bool readonly = !s.writable();
+            if (getenv("KILN_DBG_PTR") && v == (uint32_t)strtoul(getenv("KILN_DBG_PTR"), nullptr, 16))
+                fprintf(stderr, "dbg ptr at %08X -> %08X mark %d readonly %d sec %s\n", lo + off, v, mark_at(v), readonly, s.name.c_str());
+            if (readonly && mark_at(v) != B_TABLE) {
+                // vtables: runs of code pointers in read-only data
+                uint32_t pv = 0, nv = 0;
+                bool neighbour = (off >= 4 && pe_.read_u32(lo + off - 4, pv) && in_code(pv)) ||
+                                 (pe_.read_u32(lo + off + 4, nv) && in_code(nv));
+                const uint8_t* q = pe_.ptr_va(v);
+                bool prologue = (q[0] == 0x8B && q[1] == 0xFF) || (q[0] == 0x55 && q[1] == 0x8B) || (q[0] == 0x83 && q[1] == 0xEC) ||
+                                (q[0] == 0x81 && q[1] == 0xEC);
+                if (neighbour || prologue) { queue(v, FuncOrigin::DataPtr); ++added; continue; }
+                if (mark_at(v) != B_NONE) continue;
+            }
+            if (mark_at(v) == B_INSN) {
+                // a pointer in data to an instruction start inside another function's body:
+                // the code is shared (fall-through into a separately callable function)
+                const uint8_t* q = pe_.ptr_va(v);
+                bool prologue = (q[0] == 0x8B && q[1] == 0xFF) || q[0] == 0x55 || (q[0] == 0x83 && q[1] == 0xEC) ||
+                                (q[0] == 0x81 && q[1] == 0xEC) || q[0] == 0x56 || q[0] == 0x53 || q[0] == 0x57 || q[0] == 0x6A || q[0] == 0x68;
+                uint8_t prev = *pe_.ptr_va(v - 1);
+                if (prologue || prev == 0xC3 || prev == 0xCC || prev == 0x90) { queue(v, FuncOrigin::DataPtr); ++added; }
+                continue;
+            }
+            if (mark_at(v) != B_NONE) continue;
             // must not start in padding
             const uint8_t* p = pe_.ptr_va(v);
             if (*p == 0xCC || *p == 0x00) continue;

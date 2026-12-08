@@ -15,6 +15,7 @@ namespace kiln {
 struct RecompOptions {
     std::string out_dir;
     uint32_t funcs_per_file = 300;
+    std::map<uint32_t, std::string> hle; // functions replaced by runtime implementations (kiln_hle_<name>)
     std::function<void(const char*, uint64_t, uint64_t)> progress;
 };
 

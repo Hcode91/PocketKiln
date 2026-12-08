@@ -4,6 +4,7 @@
 #include "kiln/analyse.h"
 #include "kiln/pe.h"
 #include "kiln/recomp.h"
+#include "kiln/config.h"
 
 #include <chrono>
 #include <cstdio>
@@ -36,14 +37,23 @@ static int snippets(const char* in, const char* out) {
 
 int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--snippets") return snippets(argv[2], argv[3]);
-    if (argc < 3) { std::fprintf(stderr, "usage: %s <game.exe> <out_dir>\n", argv[0]); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: %s <game.exe> <out_dir> [game.json]\n", argv[0]); return 2; }
     kiln::PeImage pe;
     if (!pe.load(argv[1])) { std::fprintf(stderr, "load failed: %s\n", pe.error().c_str()); return 1; }
     auto t0 = std::chrono::steady_clock::now();
+    kiln::GameConfig gc;
+    if (argc >= 4) {
+        std::string err;
+        if (!kiln::load_game_config(argv[3], gc, err)) { std::fprintf(stderr, "config: %s\n", err.c_str()); return 1; }
+    }
     kiln::Analyser a(pe);
-    a.run({});
+    kiln::AnalysisOptions aopt;
+    aopt.extra_entries = gc.extra_entries;
+    for (auto& [va, n] : gc.hle) aopt.extra_entries.push_back(va);
+    a.run(aopt);
     kiln::RecompOptions opt;
     opt.out_dir = argv[2];
+    opt.hle = gc.hle;
     opt.progress = [](const char* p, uint64_t d, uint64_t t) { std::fprintf(stderr, "\r%s %llu/%llu  ", p, (unsigned long long)d, (unsigned long long)t); };
     kiln::RecompStats st;
     std::string err;

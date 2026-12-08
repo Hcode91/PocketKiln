@@ -1,0 +1,123 @@
+// PocketKiln - minimal JSON reader for game configs
+// SPDX-License-Identifier: MIT
+#include "kiln/config.h"
+
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+
+namespace kiln {
+namespace {
+
+struct J {
+    enum T { NUL, BOOL, NUM, STR, ARR, OBJ } t = NUL;
+    double n = 0;
+    bool b = false;
+    std::string s;
+    std::vector<J> a;
+    std::vector<std::pair<std::string, J>> o;
+    const J* get(const std::string& k) const {
+        for (auto& [key, v] : o) if (key == k) return &v;
+        return nullptr;
+    }
+};
+
+struct P {
+    const std::string& t;
+    size_t i = 0;
+    std::string err;
+    explicit P(const std::string& s) : t(s) {}
+    void ws() { while (i < t.size() && isspace((unsigned char)t[i])) ++i; }
+    bool str(std::string& out) {
+        if (t[i] != '"') return false;
+        ++i;
+        while (i < t.size() && t[i] != '"') {
+            if (t[i] == '\\' && i + 1 < t.size()) { ++i; out += t[i] == 'n' ? '\n' : t[i]; }
+            else out += t[i];
+            ++i;
+        }
+        ++i;
+        return true;
+    }
+    bool val(J& v) {
+        ws();
+        if (i >= t.size()) { err = "unexpected end"; return false; }
+        char ch = t[i];
+        if (ch == '{') {
+            v.t = J::OBJ; ++i; ws();
+            if (t[i] == '}') { ++i; return true; }
+            while (true) {
+                ws();
+                std::string k;
+                if (!str(k)) { err = "expected key"; return false; }
+                ws();
+                if (t[i++] != ':') { err = "expected ':'"; return false; }
+                J x;
+                if (!val(x)) return false;
+                v.o.emplace_back(k, std::move(x));
+                ws();
+                if (t[i] == ',') { ++i; continue; }
+                if (t[i] == '}') { ++i; return true; }
+                err = "expected ',' or '}'";
+                return false;
+            }
+        }
+        if (ch == '[') {
+            v.t = J::ARR; ++i; ws();
+            if (t[i] == ']') { ++i; return true; }
+            while (true) {
+                J x;
+                if (!val(x)) return false;
+                v.a.push_back(std::move(x));
+                ws();
+                if (t[i] == ',') { ++i; continue; }
+                if (t[i] == ']') { ++i; return true; }
+                err = "expected ',' or ']'";
+                return false;
+            }
+        }
+        if (ch == '"') { v.t = J::STR; return str(v.s); }
+        if (t.compare(i, 4, "true") == 0) { v.t = J::BOOL; v.b = true; i += 4; return true; }
+        if (t.compare(i, 5, "false") == 0) { v.t = J::BOOL; i += 5; return true; }
+        if (t.compare(i, 4, "null") == 0) { i += 4; return true; }
+        char* end;
+        v.n = strtod(t.c_str() + i, &end);
+        if (end == t.c_str() + i) { err = "bad value"; return false; }
+        v.t = J::NUM;
+        i = end - t.c_str();
+        return true;
+    }
+};
+
+uint32_t num(const J& v) {
+    if (v.t == J::STR) return (uint32_t)strtoul(v.s.c_str(), nullptr, 0);
+    return (uint32_t)v.n;
+}
+
+} // namespace
+
+bool parse_game_config(const std::string& text, GameConfig& out, std::string& err) {
+    P p(text);
+    J root;
+    if (!p.val(root) || root.t != J::OBJ) { err = p.err.empty() ? "not an object" : p.err; return false; }
+    auto s = [&](const char* k) { const J* v = root.get(k); return v && v->t == J::STR ? v->s : std::string(); };
+    out.id = s("id"); out.title = s("title"); out.platform = s("platform"); out.exe = s("exe"); out.sha1 = s("sha1");
+    if (const J* e = root.get("extra_entries")) for (auto& x : e->a) out.extra_entries.push_back(num(x));
+    if (const J* h = root.get("hle")) for (auto& [k, v] : h->o) out.hle[(uint32_t)strtoul(k.c_str(), nullptr, 0)] = v.s;
+    if (const J* t = root.get("tasks")) for (auto& [k, v] : t->o) out.tasks[k] = num(v);
+    return true;
+}
+
+bool load_game_config(const std::string& path, GameConfig& out, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "cannot open " + path; return false; }
+    std::string text;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+    std::fclose(f);
+    return parse_game_config(text, out, err);
+}
+
+} // namespace kiln

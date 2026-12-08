@@ -16,6 +16,7 @@ int main(int argc, char** argv) {
     si.game_dir = argv[2];
     si.save_dir = argv[3];
     if (argc > 4) si.args = argv[4];
+    if (getenv("KILN_CONFIG")) si.config_path = getenv("KILN_CONFIG");
     si.trace_imports = getenv("KILN_TRACE") ? atoi(getenv("KILN_TRACE")) : 0;
     return kiln_start(si);
 }

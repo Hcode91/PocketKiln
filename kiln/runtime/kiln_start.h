@@ -8,6 +8,7 @@ struct KilnStartInfo {
     std::string game_dir;   // host folder with the game's files
     std::string save_dir;   // host folder for saves/config written by the game
     std::string args;       // extra command line
+    std::string config_path; // games/<id>.json (optional)
     int trace_imports = 0;
 };
 

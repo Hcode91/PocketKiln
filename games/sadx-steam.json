@@ -5,6 +5,16 @@
   "exe": "Sonic Adventure DX.exe",
   "sha1": "9017b2de4a59edf005d6220cb1564cdd0bf8c31d",
   "image_base": "0x00400000",
-  "notes": "2014 Steam build. Direct3D 9, DirectSound, XInput/DirectInput, steam_api. No relocations. Heavy x87 FPU use.",
-  "extra_entries": []
+  "notes": "2014 Steam build. Direct3D 9, DirectSound, XInput/DirectInput, steam_api. No relocations. Heavy x87 FPU use. Cooperative task system switches guest stacks (0x5A4D70 yield, 0x5A4E00 resume): replaced by host fibers.",
+  "extra_entries": [],
+  "hle": {
+    "0x005A4D70": "task_yield",
+    "0x005A4E00": "task_resume"
+  },
+  "tasks": {
+    "current_task_ptr": "0x05EDA1D8",
+    "sp_offset": "0x10",
+    "scheduler": "0x005A4D10",
+    "exit_handler": "0x005A4D90"
+  }
 }

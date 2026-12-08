@@ -16,6 +16,7 @@ add_library(kiln_core STATIC
     src/pe.cpp
     src/analyse.cpp
     src/recomp.cpp
+    src/config.cpp
 )
 target_include_directories(kiln_core PUBLIC include)
 target_link_libraries(kiln_core PUBLIC Zydis)
@@ -35,6 +36,7 @@ if(KILN_BUILD_RUNTIME)
     add_library(kiln_runtime STATIC
         runtime/rt_core.cpp
         runtime/rt_cpu.cpp
+        runtime/rt_fiber.cpp
         runtime/rt_vec.cpp
         runtime/rt_kernel32.cpp
         runtime/rt_user32.cpp
