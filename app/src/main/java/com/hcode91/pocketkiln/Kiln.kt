@@ -39,4 +39,8 @@ object Kiln {
     /** 1 on title screens, menus and movies, 0 in gameplay, -1 if the game's config doesn't say. */
     @JvmStatic
     external fun inMenu(): Int
+
+    /** A tap at screen pixel (x, y) in a menu: true if it was on a menu item (the game is steered there). */
+    @JvmStatic
+    external fun menuTap(x: Float, y: Float): Boolean
 }

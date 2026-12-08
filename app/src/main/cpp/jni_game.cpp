@@ -90,6 +90,9 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setKey(JNIEnv*, jclass, jint vk, jboolean down) { kplat::android_set_key(vk, down); }
 
 extern "C" int kiln_in_menu();
+extern "C" int kiln_menu_tap(float, float);
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_hcode91_pocketkiln_Kiln_menuTap(JNIEnv*, jclass, jfloat x, jfloat y) { return kiln_menu_tap(x, y) != 0; }
 extern "C" JNIEXPORT jint JNICALL
 Java_com_hcode91_pocketkiln_Kiln_inMenu(JNIEnv*, jclass) { return kiln_in_menu(); }
 

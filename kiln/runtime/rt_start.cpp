@@ -80,6 +80,7 @@ int kiln_start(const KilnStartInfo& si) {
         }
         if (gc.mode_addr) {
             touch_modes_configure(gc.mode_addr, gc.play_modes);
+            menu_touch_configure(gc.highlight_cols);
             log("touch: mode at %08X, %d gameplay modes", gc.mode_addr, (int)gc.play_modes.size());
         }
         if (gc.tasks.count("current_task_ptr")) {

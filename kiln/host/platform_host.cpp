@@ -30,6 +30,7 @@ extern "C" void kiln_protect_now() __attribute__((weak));
 #include <string>
 #include <vector>
 
+extern "C" int kiln_menu_tap(float, float);
 namespace kplat {
 
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
@@ -154,6 +155,19 @@ bool draw_enabled() {
 void on_frame(int idx) {
     static const int protect_at = getenv("KILN_PROTECT_FRAME") ? atoi(getenv("KILN_PROTECT_FRAME")) : 10;
     if (idx == protect_at && kiln_protect_now) kiln_protect_now();
+    // KILN_TAP="frame:x:y,...": tap the screen (surface pixels) at those frames, as the phone's touch layer would
+    static const char* taps = getenv("KILN_TAP");
+    if (taps) {
+        std::string all = std::string(",") + taps;
+        std::string key = "," + std::to_string(idx) + ":";
+        size_t at = all.find(key);
+        if (at != std::string::npos) {
+            float x = 0, y = 0;
+            sscanf(all.c_str() + at + key.size(), "%f:%f", &x, &y);
+            int r = kiln_menu_tap(x, y);
+            fprintf(stderr, "[kiln] tap %d at %.0f,%.0f -> %d\n", idx, x, y, r);
+        }
+    }
     g_frame = idx + 1;
     static int every = getenv("KILN_SHOT_EVERY") ? atoi(getenv("KILN_SHOT_EVERY")) : 60;
     static int maxf = getenv("KILN_MAX_FRAMES") ? atoi(getenv("KILN_MAX_FRAMES")) : 0;

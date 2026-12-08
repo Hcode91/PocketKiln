@@ -110,6 +110,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     if (const J* t = root.get("touch")) {
         if (const J* a = t->get("mode_addr")) out.mode_addr = num(*a);
         if (const J* m = t->get("play_modes")) for (auto& x : m->a) out.play_modes.push_back(num(x));
+        if (const J* h = t->get("highlight_colors")) for (auto& x : h->a) out.highlight_cols.push_back(num(x));
     }
     // "cheats": { "id": { "name": "...", "writes": "addr:size:value,addr:size:value" } }
     if (const J* ch = root.get("cheats"))

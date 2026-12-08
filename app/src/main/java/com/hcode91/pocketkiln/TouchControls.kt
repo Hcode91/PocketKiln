@@ -16,8 +16,8 @@ import kotlin.math.min
  *  - right half: drag sideways to turn the camera (holds LB / RB, the Steam version's camera
  *    buttons; it ignores the triggers)
  *  - Jump (A), Action (B) and Whistle (Y) bottom right, a small Pause (Start) button top centre
- *  - on title screens, menus and movies (when the game says so): tap anywhere to confirm (A),
- *    swipe to move the menu cursor, two-finger tap to go back (B)
+ *  - on title screens, menus and movies (when the game says so): tap a menu item to pick it (anywhere
+ *    else confirms, like A), swipe to move the menu cursor, two-finger tap to go back (B)
  * Reports XInput-style state (buttons, left stick) through onChange and keyboard keys through onKey.
  */
 class TouchControls(
@@ -197,7 +197,13 @@ class TouchControls(
         if (menuMode && menuFingers > 0) {
             if (id == menuPointer) {
                 val quick = android.os.SystemClock.uptimeMillis() - menuDownAt < TAP_MS
-                if (!menuSwiped && quick) pulse(if (menuMaxFingers >= 2) 0x2000 else 0x1000) // B with two fingers, else A
+                if (!menuSwiped && quick) {
+                    when {
+                        menuMaxFingers >= 2 -> pulse(0x2000) // B
+                        Kiln.menuTap(menuOx, menuOy) -> Unit  // on an item: the game is steered to it
+                        else -> pulse(0x1000) // A
+                    }
+                }
                 menuPointer = -1
             }
             menuFingers--

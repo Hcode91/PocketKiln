@@ -18,6 +18,7 @@ extern bool g_perf_overlay; // FPS / timing overlay on screen (rt_d3d9.cpp)
 void cheats_apply();
 void touch_modes_configure(uint32_t addr, const std::vector<uint32_t>& play);
 extern "C" int kiln_in_menu();
+void menu_touch_configure(const std::vector<uint32_t>& highlight_cols);
 // time this thread spent in runtime calls since the last call: [0] other [1] rendering [2] audio [3] waiting
 void perf_take(double secs[4], uint32_t calls[4]);
 void perf_log_top(uint32_t frames, int n);     // writes the enabled cheat values (called once per presented frame)

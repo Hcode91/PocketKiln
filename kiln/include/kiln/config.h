@@ -20,6 +20,7 @@ struct GameConfig {
     // (title screens, menus, movies) get tap / swipe controls instead of the stick and camera.
     uint32_t mode_addr = 0;
     std::vector<uint32_t> play_modes;
+    std::vector<uint32_t> highlight_cols;  // vertex colours (ARGB) of the menu highlights, for tapping menu items
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);

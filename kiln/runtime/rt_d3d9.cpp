@@ -949,6 +949,7 @@ static void scene_frame_end() {
     if (slog && ++f % 30 == 0) krt::log("scene: frame %d depth draws %d menu %d", f, g_depth_draws, kiln_in_menu());
     g_depth_draws = 0;
 }
+static void menu_quads_frame_end();
 static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
     if (d->rs[7] && d->rs[14]) g_depth_draws++;
     bind_fbo(d);
@@ -1463,6 +1464,8 @@ static void perf_frame_start() {
     }
 }
 double g_last_present_secs = 0;
+std::atomic<int> g_bb_w{0}, g_bb_h{0};  // back buffer size, for mapping screen taps
+std::atomic<uint32_t> g_presents{0};     // frames shown so far
 
 static void present(Device* d) {
     double present_t0 = now_seconds();
@@ -1470,6 +1473,7 @@ static void present(Device* d) {
     ring_next(g_vring);
     ring_next(g_iring);
     scene_frame_end();
+    menu_quads_frame_end();
     perf_frame_start();
     cheats_apply();
     debug_camdump(d);
@@ -1481,6 +1485,8 @@ static void present(Device* d) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     float bw = (float)d->backbuffer->w, bh = (float)d->backbuffer->h;
+    g_bb_w = d->backbuffer->w; g_bb_h = d->backbuffer->h;
+    g_presents++;
     float sx = sw / bw, sy = sh / bh, s = std::min(sx, sy);
     float w = bw * s / sw * 2, h = bh * s / sh * 2;
     glUseProgram(d->blit_prog);
@@ -1698,6 +1704,7 @@ static Buf* streamed_vb(Device* d) {
     return s0.buf;
 }
 
+static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
 static void Dev_DrawPrimitive(KCpu* c) {
     DEV;
     g_draw_count++;
@@ -1707,6 +1714,7 @@ static void Dev_DrawPrimitive(KCpu* c) {
     if (Buf* vb = count ? streamed_vb(d) : nullptr) {
         uint32_t stride = d->streams[0].stride;
         uint64_t src = (uint64_t)d->streams[0].offset + (uint64_t)start * stride;
+        if (src + (uint64_t)nv * stride <= vb->size) quad_log(d, KMEM + vb->mem + src, nv, stride);
         if (src + (uint64_t)nv * stride <= vb->size && setup_draw(d, 0, stride)) {
             uint32_t off = ring_put(g_vring, KMEM + vb->mem + src, nv * stride, stride);
             glDrawArrays(prim_mode(type), (GLint)(off / stride), (GLsizei)nv);
@@ -1751,12 +1759,94 @@ static void Dev_DrawIndexedPrimitive(KCpu* c) {
     }
     ret(c, 7, 0);
 }
+// KILN_QUADLOG=<frame,frame>: list the screen rectangles of pre-transformed (2D) draws at those frames
+// Menu touch: while the game is in a menu, the flat quads drawn this frame (in 0..1 of the viewport)
+struct MenuQuad { float x0, y0, x1, y1; const void* tex; uint32_t col; };
+static std::vector<MenuQuad> g_mq_build, g_mq_last;
+static std::mutex g_mq_mu;
+static bool g_mq_on = false;  // set per frame: game is in a menu
+static void menu_quads_frame_end() {
+    {
+        std::lock_guard<std::mutex> lk(g_mq_mu);
+        g_mq_last.swap(g_mq_build);
+    }
+    g_mq_build.clear();
+    g_mq_on = kiln_in_menu() == 1;
+}
+std::vector<MenuQuad> menu_quads_snapshot() {
+    std::lock_guard<std::mutex> lk(g_mq_mu);
+    return g_mq_last;
+}
+
+static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride) {
+    static const char* spec = getenv("KILN_QUADLOG");
+    if (!nv || !stride) return;
+    bool logit = spec && (std::string(",") + spec + ",").find("," + std::to_string(g_dbg_frame) + ",") != std::string::npos;
+    bool record = g_mq_on && nv == 4;
+    if (!logit && !record) return;
+    VDecl* decl = d->decl ? d->decl : (d->fvf ? fvf_to_decl(d, d->fvf) : nullptr);
+    if (!decl) return;
+    int pos = -1, col = -1;
+    for (auto& e : decl->elems) { if (e.usage == 9) pos = e.offset; if (e.usage == 10 && e.index == 0) col = e.offset; }
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    bool xyz = pos < 0;
+    float m[16];
+    if (xyz) {
+        for (auto& e : decl->elems) if (e.usage == 0 && e.index == 0) pos = e.offset;
+        if (pos < 0) return;
+        if (logit && d->vs && getenv("KILN_QUADRAW")) {
+            float a[3], b[3];
+            memcpy(a, v + pos, 12); memcpy(b, v + 2 * stride + pos, 12);
+            krt::log("quadraw v0 %g %g %g v2 %g %g %g | c0 %g %g %g %g c1 %g %g %g %g c2 %g %g %g %g c3 %g %g %g %g c4 %g %g %g %g c5 %g %g %g %g",
+                     a[0], a[1], a[2], b[0], b[1], b[2], d->vsc[0][0], d->vsc[0][1], d->vsc[0][2], d->vsc[0][3], d->vsc[1][0], d->vsc[1][1],
+                     d->vsc[1][2], d->vsc[1][3], d->vsc[2][0], d->vsc[2][1], d->vsc[2][2], d->vsc[2][3], d->vsc[3][0], d->vsc[3][1], d->vsc[3][2],
+                     d->vsc[3][3], d->vsc[4][0], d->vsc[4][1], d->vsc[4][2], d->vsc[4][3], d->vsc[5][0], d->vsc[5][1], d->vsc[5][2], d->vsc[5][3]);
+            static bool dumped = false;
+            if (!dumped) { dumped = true; krt::log("quad vs: %s", d->vs->tr.glsl.c_str()); }
+        }
+        if (d->vs) {
+            // the game's 2D shader: r0 = v0.x*c[N] + v0.y*c[N+1] + v0.z*c[N+2]; oPos = r0 + c[N+3]
+            size_t at = d->vs->tr.glsl.find("v0.xxxx*c[");
+            if (at == std::string::npos) return;
+            int base = atoi(d->vs->tr.glsl.c_str() + at + 10);
+            if (base < 0 || base > 252) return;
+            for (int r = 0; r < 4; ++r) for (int k = 0; k < 4; ++k) m[r * 4 + k] = d->vsc[base + r][k];
+        } else {
+            float wv[16];
+            mat_mul(d->transforms[256], d->transforms[2], wv);
+            mat_mul(wv, d->transforms[3], m);
+        }
+    }
+    for (uint32_t i = 0; i < nv; ++i) {
+        float x, y;
+        memcpy(&x, v + i * stride + pos, 4); memcpy(&y, v + i * stride + pos + 4, 4);
+        if (xyz) {
+            float z; memcpy(&z, v + i * stride + pos + 8, 4);
+            float cx = x * m[0] + y * m[4] + z * m[8] + m[12], cy = x * m[1] + y * m[5] + z * m[9] + m[13];
+            float cw = x * m[3] + y * m[7] + z * m[11] + m[15];
+            if (cw == 0) cw = 1;
+            x = d->viewport[0] + (cx / cw * 0.5f + 0.5f) * d->viewport[2];
+            y = d->viewport[1] + (0.5f - cy / cw * 0.5f) * d->viewport[3];
+        }
+        x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+    }
+    uint32_t cv = 0;
+    if (col >= 0) memcpy(&cv, v + col, 4);
+    if (logit) krt::log("quad f%d %.0f,%.0f-%.0f,%.0f nv %u tex %p col %08X", g_dbg_frame, x0, y0, x1, y1, nv, (void*)d->tex[0], cv);
+    if (record) {
+        float vw = (float)std::max(1u, d->viewport[2]), vh = (float)std::max(1u, d->viewport[3]);
+        MenuQuad q{(x0 - d->viewport[0]) / vw, (y0 - d->viewport[1]) / vh, (x1 - d->viewport[0]) / vw, (y1 - d->viewport[1]) / vh, d->tex[0], cv};
+        if (q.x1 - q.x0 < 0.9f && q.y1 - q.y0 < 0.9f && q.x1 > q.x0 && q.y1 > q.y0 && g_mq_build.size() < 512) g_mq_build.push_back(q);
+    }
+}
+
 static void Dev_DrawPrimitiveUP(KCpu* c) {
     DEV;
     g_draw_count++;
     if (!kplat::draw_enabled()) { d->streams[0].buf = nullptr; ret(c, 5, 0); return; }
     uint32_t type = A(1), count = A(2), data = A(3), stride = A(4);
     uint32_t nv = prim_verts(type, count);
+    quad_log(d, KMEM + data, nv, stride);
     if (count && stride && setup_draw(d, 0, stride)) {
         uint32_t off = ring_put(g_vring, KMEM + data, nv * stride, stride);
         glDrawArrays(prim_mode(type), (GLint)(off / stride), (GLsizei)nv);

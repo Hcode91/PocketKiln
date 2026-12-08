@@ -91,12 +91,14 @@ static void GdipMeasureString(KCpu* c) {
     ret(c, 9, 0);
 }
 
+void menu_touch_inject(uint32_t* buttons, int16_t* lx, int16_t* ly);
 // ------------------------------------------------------------------ XInput 1.3 (ordinals 2,3,4)
 static uint32_t g_xi_packet = 0;
 static void XInputGetState(KCpu* c) {
     uint32_t idx = A(0), st = A(1);
     if (idx != 0) { ret(c, 2, 1167); return; } // ERROR_DEVICE_NOT_CONNECTED
     kplat::Pad p = kplat::pad();
+    { uint32_t b = p.buttons; menu_touch_inject(&b, &p.lx, &p.ly); p.buttons = (uint16_t)b; }
     wr32(st, ++g_xi_packet);
     wr16(st + 4, p.buttons);
     wr8(st + 6, p.lt);
