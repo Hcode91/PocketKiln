@@ -280,7 +280,7 @@ uint32_t gstrdup(const std::string& s) {
 }
 
 // ------------------------------------------------------------------ thunks / imports
-struct Thunk { std::string name; HostFn fn; uint8_t cat; };
+struct Thunk { std::string name; HostFn fn; uint8_t cat; double secs = 0; uint32_t calls = 0; };
 static std::vector<Thunk> g_thunks;
 static std::unordered_map<std::string, HostFn> g_imports; // "dll!name" (lowercase dll)
 static std::mutex g_thunk_mu;
@@ -304,7 +304,7 @@ static uint8_t thunk_category(const std::string& n) {
 
 uint32_t reg_thunk(const std::string& name, HostFn fn) {
     std::lock_guard<std::mutex> lk(g_thunk_mu);
-    g_thunks.push_back({name, fn, thunk_category(name)});
+    g_thunks.push_back({name, fn, thunk_category(name), 0, 0});
     return KTHUNK_BASE + 4u * (uint32_t)(g_thunks.size() - 1);
 }
 
@@ -364,6 +364,24 @@ void perf_take(double secs[4], uint32_t calls[4]) {
     for (int k = 0; k < 4; ++k) { secs[k] = t_perf[k]; calls[k] = t_perf_calls[k]; t_perf[k] = 0; t_perf_calls[k] = 0; }
 }
 
+// Logs the runtime calls that took the most time since the last report, per frame, then resets.
+void perf_log_top(uint32_t frames, int n) {
+    if (!frames) frames = 1;
+    std::vector<std::pair<double, size_t>> v;
+    for (size_t i = 0; i < g_thunks.size(); ++i)
+        if (g_thunks[i].calls) v.push_back({g_thunks[i].secs, i});
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::string out = "perf top calls (ms/frame, calls/frame):";
+    char buf[160];
+    for (int k = 0; k < n && k < (int)v.size(); ++k) {
+        const Thunk& t = g_thunks[v[k].second];
+        snprintf(buf, sizeof buf, " %s %.2f/%u", t.name.c_str(), t.secs * 1000.0 / frames, t.calls / frames);
+        out += buf;
+    }
+    for (auto& t : g_thunks) { t.secs = 0; t.calls = 0; }
+    log("%s", out.c_str());
+}
+
 static thread_local uint32_t t_cache_va[256];
 static thread_local KFunc t_cache_fn[256];
 
@@ -377,8 +395,11 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
         if (t_perf_depth++ == 0) {
             double t0 = now_seconds();
             g_thunks[idx].fn(c);
-            t_perf[g_thunks[idx].cat] += now_seconds() - t0;
+            double dt = now_seconds() - t0;
+            t_perf[g_thunks[idx].cat] += dt;
             t_perf_calls[g_thunks[idx].cat]++;
+            g_thunks[idx].secs += dt;  // profiling only: unsynchronised across threads
+            g_thunks[idx].calls++;
         } else {
             g_thunks[idx].fn(c);
         }
@@ -582,7 +603,8 @@ struct ThreadObj : KObject {
     uint32_t start = 0, param = 0;
     std::mutex mu;
     std::condition_variable cv;
-    bool started = false, done = false, suspended = false;
+    bool started = false, done = false;
+    uint32_t suspend_count = 0;  // the thread runs only while this is 0 (Windows SuspendThread/ResumeThread)
     uint32_t exit_code = 0;
     bool wait(uint32_t ms) override {
         std::unique_lock<std::mutex> lk(mu);
@@ -591,11 +613,14 @@ struct ThreadObj : KObject {
     }
 };
 
+static thread_local ThreadObj* t_self_thread = nullptr;
+
 static void* thread_main(void* p) {
     ThreadObj* t = (ThreadObj*)p;
+    t_self_thread = t;
     {
         std::unique_lock<std::mutex> lk(t->mu);
-        t->cv.wait(lk, [&] { return !t->suspended; });
+        t->cv.wait(lk, [&] { return t->suspend_count == 0; });
     }
     bind_thread(t->cpu);
     uint32_t r = call_guest(t->cpu, t->start, {t->param});
@@ -613,7 +638,7 @@ uint32_t create_thread(uint32_t start, uint32_t param, bool suspended, uint32_t*
     t->cpu = cpu_new(1u << 20);
     t->start = start;
     t->param = param;
-    t->suspended = suspended;
+    t->suspend_count = suspended ? 1 : 0;
     if (tid) *tid = t->cpu->thread_id;
     uint32_t h = handle_new(t);
     pthread_attr_t at;
@@ -625,11 +650,29 @@ uint32_t create_thread(uint32_t start, uint32_t param, bool suspended, uint32_t*
     return h;
 }
 
-void resume_thread(uint32_t h) {
-    ThreadObj* t = dynamic_cast<ThreadObj*>(handle_get(h));
-    if (!t) return;
-    { std::lock_guard<std::mutex> lk(t->mu); t->suspended = false; }
+uint32_t resume_thread(uint32_t h) {
+    ThreadObj* t = h == 0xFFFFFFFEu ? t_self_thread : dynamic_cast<ThreadObj*>(handle_get(h));
+    if (!t) return 0xFFFFFFFFu;
+    uint32_t prev;
+    {
+        std::lock_guard<std::mutex> lk(t->mu);
+        prev = t->suspend_count;
+        if (t->suspend_count) --t->suspend_count;
+    }
     t->cv.notify_all();
+    return prev;
+}
+
+// A thread can only really be stopped when it suspends itself (games use this to park worker
+// threads until there is work); suspending another thread just counts, as it would have to be
+// interrupted at an arbitrary point.
+uint32_t suspend_thread(uint32_t h) {
+    ThreadObj* t = h == 0xFFFFFFFEu ? t_self_thread : dynamic_cast<ThreadObj*>(handle_get(h));
+    if (!t) return 0xFFFFFFFFu;
+    std::unique_lock<std::mutex> lk(t->mu);
+    uint32_t prev = t->suspend_count++;
+    if (t == t_self_thread) t->cv.wait(lk, [&] { return t->suspend_count == 0; });
+    return prev;
 }
 
 void bind_main_thread(KCpu* c) { bind_thread(c); }

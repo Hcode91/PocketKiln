@@ -407,9 +407,16 @@ static void GetConsoleCP(KCpu* c) { ret(c, 0, 437); }
 static std::mutex g_cs_mu;
 static std::unordered_map<uint32_t, std::recursive_mutex*> g_cs;
 static std::recursive_mutex* cs_get(uint32_t a) {
+    // per-thread direct-mapped cache in front of the shared table (mutexes are never freed)
+    static thread_local uint32_t t_addr[64];
+    static thread_local std::recursive_mutex* t_mu[64];
+    uint32_t slot = (a >> 3) & 63;
+    if (t_addr[slot] == a && t_mu[slot]) return t_mu[slot];
     std::lock_guard<std::mutex> lk(g_cs_mu);
     auto& m = g_cs[a];
     if (!m) m = new std::recursive_mutex();
+    t_addr[slot] = a;
+    t_mu[slot] = m;
     return m;
 }
 static void InitializeCriticalSection(KCpu* c) { memset(KMEM + A(0), 0, 24); cs_get(A(0)); ret(c, 1, 0); }
@@ -446,7 +453,7 @@ static void CreateThread(KCpu* c) {
     if (A(5)) wr32(A(5), tid);
     ret(c, 6, h);
 }
-static void ResumeThread(KCpu* c) { resume_thread(A(0)); ret(c, 1, 1); }
+static void ResumeThread(KCpu* c) { ret(c, 1, resume_thread(A(0))); }
 static void GetCurrentThreadId(KCpu* c) { KCpu* t = cpu_current(); ret(c, 0, t ? t->thread_id : 1); }
 static void GetThreadPriority(KCpu* c) { ret(c, 1, 0); }
 static void SetThreadPriority(KCpu* c) { ret(c, 2, 1); }
@@ -701,7 +708,7 @@ static void LCMapStringW(KCpu* c) {
     for (uint32_t k = 0; k < n; ++k) wr16(dst + 2 * k, w[k]);
     ret(c, 6, n);
 }
-static void SuspendThread(KCpu* c) { ret(c, 1, 0); }
+static void SuspendThread(KCpu* c) { ret(c, 1, suspend_thread(A(0))); }
 static void GetExitCodeThread(KCpu* c) { wr32(A(1), 0); ret(c, 2, 1); }
 static void RtlUnwind(KCpu* c) { fatal("RtlUnwind (C++ exception unwinding) not supported"); }
 static void ExitThread(KCpu* c) { log("ExitThread(%u)", A(0)); pthread_exit(nullptr); }
