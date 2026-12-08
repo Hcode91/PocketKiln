@@ -312,7 +312,11 @@ void Analyser::analyse_function(Function& f) {
                         uint8_t mx = 0;
                         for (int64_t i = 0; i < bound; ++i) {
                             const uint8_t* bp = pe_.ptr_va(byte_table + (uint32_t)i);
-                            if (bp) mx = std::max(mx, *bp);
+                            if (!bp) break;
+                            // a byte that indexes past the valid dword entries means the bound overran the byte table
+                            // (bound taken from an unrelated compare); stop there so code after it isn't hidden
+                            if (scanned && *bp >= scanned) { bound = i; break; }
+                            mx = std::max(mx, *bp);
                         }
                         count = mx + 1u;
                         if (in_code(byte_table))
@@ -321,7 +325,7 @@ void Analyser::analyse_function(Function& f) {
                         // small masks are exact; big ones (e.g. 0xFF) are clipped by the scan
                         count = bound <= 64 ? (uint32_t)bound : (uint32_t)std::min<int64_t>(bound, scanned);
                     } else if (bound > 0 && bound <= 4096) {
-                        count = (uint32_t)bound;
+                        count = scanned ? (uint32_t)std::min<int64_t>(bound, scanned) : (uint32_t)bound;
                     } else {
                         count = scanned;
                     }
@@ -336,6 +340,12 @@ void Analyser::analyse_function(Function& f) {
                             if (!pe_.read_u32(table - 4 * k, e) || !in_code(e) || e > va + 0x10000 || e + 0x10000 < va) break;
                             targets.push_back(e);
                         }
+                    }
+                    if (const char* dbg = getenv("KILN_DBG_TBL")) {
+                        uint32_t a = (uint32_t)strtoul(dbg, nullptr, 16);
+                        if ((a >= table && a < table + count * 4) || (byte_table && a >= byte_table && a < byte_table + (uint32_t)bound))
+                            fprintf(stderr, "table covering %08X: jmp at %08X table %08X count %u byte_table %08X bound %lld\n", a, va, table,
+                                    count, byte_table, (long long)bound);
                     }
                     if (!targets.empty()) {
                         JumpTable jt{va, table, count, byte_table, {}};
