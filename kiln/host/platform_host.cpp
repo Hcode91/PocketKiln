@@ -12,6 +12,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+extern "C" void kiln_prof_dump() __attribute__((weak));
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "../../third_party/stb/stb_image_write.h"
@@ -140,7 +141,7 @@ void on_frame(int idx) {
         snprintf(name, sizeof name, "%s/frame_%05d.png", dir.c_str(), idx);
         stbi_write_png(name, g_w, g_h, 4, flip.data(), g_w * 4);
     }
-    if (maxf && idx >= maxf) { fprintf(stderr, "[host] reached %d frames, exiting\n", maxf); fflush(stderr); _exit(0); }
+    if (maxf && idx >= maxf) { fprintf(stderr, "[host] reached %d frames, exiting\n", maxf); fflush(stderr); if (kiln_prof_dump) kiln_prof_dump(); _exit(0); }
 }
 
 } // namespace kplat

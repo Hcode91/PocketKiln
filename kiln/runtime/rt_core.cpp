@@ -356,6 +356,37 @@ static KFunc find_func(uint32_t va) {
     return nullptr;
 }
 
+// Cheap timestamps for timing runtime calls: a few CPU cycles to read, where clock_gettime costs
+// tens of nanoseconds, which adds up over ~60k calls a frame.
+static inline uint64_t fast_ticks() {
+#if defined(__aarch64__)
+    uint64_t v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#elif defined(__x86_64__)
+    return __builtin_ia32_rdtsc();
+#else
+    return (uint64_t)(now_seconds() * 1e9);
+#endif
+}
+static double tick_seconds() {
+    static const double s = [] {
+#if defined(__aarch64__)
+        uint64_t f;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+        return f ? 1.0 / (double)f : 1e-9;
+#elif defined(__x86_64__)
+        double t0 = now_seconds();
+        uint64_t c0 = fast_ticks();
+        while (now_seconds() - t0 < 0.02) {}
+        return (now_seconds() - t0) / (double)(fast_ticks() - c0);
+#else
+        return 1e-9;
+#endif
+    }();
+    return s;
+}
+
 // per-thread time spent in runtime calls, by category (only the outermost call is timed)
 static thread_local double t_perf[4];
 static thread_local uint32_t t_perf_calls[4];
@@ -393,9 +424,9 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
         if (g_thunks[idx].fn == missing_import) log("missing: %s", g_thunks[idx].name.c_str());
         t_current_thunk = t;
         if (t_perf_depth++ == 0) {
-            double t0 = now_seconds();
+            uint64_t t0 = fast_ticks();
             g_thunks[idx].fn(c);
-            double dt = now_seconds() - t0;
+            double dt = (double)(fast_ticks() - t0) * tick_seconds();
             t_perf[g_thunks[idx].cat] += dt;
             t_perf_calls[g_thunks[idx].cat]++;
             g_thunks[idx].secs += dt;  // profiling only: unsynchronised across threads

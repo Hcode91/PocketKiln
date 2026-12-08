@@ -257,6 +257,7 @@ struct Device {
     // constant change serials (see Program::vs_seen)
     uint32_t cser = 1;
     uint32_t vsc_ser[256], psc_ser[224];
+    uint32_t vs_last = 1, ps_last = 1;  // newest serial in each bank
 };
 
 // Everything outside setup_draw that touches GL binding/enable state bumps this, which makes the
@@ -908,8 +909,9 @@ static uint32_t prim_verts(uint32_t t, uint32_t n) {
 
 // Sends the constant registers changed since this program last drew. `ser` holds each register's
 // change serial; `elem` the GL location of each array element (-1 past the array's active size).
-static void upload_consts(const float (*src)[4], const uint32_t* ser, int n, uint32_t& seen, uint32_t now,
+static void upload_consts(const float (*src)[4], const uint32_t* ser, int n, uint32_t& seen, uint32_t now, uint32_t bank_last,
                           const std::vector<ShaderDefF>& deff, const std::vector<GLint>& elem) {
+    if (seen >= bank_last) { seen = now; return; }  // nothing in this bank changed since the last upload
     int lo = -1, hi = -1;
     for (int r = 0; r < n; ++r)
         if (ser[r] > seen) { if (lo < 0) lo = r; hi = r; }
@@ -947,8 +949,8 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         pr = shader_program(d);
         if (!pr->ok) return false;
         use_program(pr->prog);
-        upload_consts(d->vsc, d->vsc_ser, 256, pr->vs_seen, d->cser, d->vs->tr.deff, pr->c_elem);
-        upload_consts(d->psc, d->psc_ser, 224, pr->ps_seen, d->cser, d->ps->tr.deff, pr->pc_elem);
+        upload_consts(d->vsc, d->vsc_ser, 256, pr->vs_seen, d->cser, d->vs_last, d->vs->tr.deff, pr->c_elem);
+        upload_consts(d->psc, d->psc_ser, 224, pr->ps_seen, d->cser, d->ps_last, d->ps->tr.deff, pr->pc_elem);
         if (!pr->ints_valid || memcmp(pr->last_ci, d->vsi, sizeof pr->last_ci) || memcmp(pr->last_pci, d->psi, sizeof pr->last_pci) ||
             memcmp(pr->last_cb, d->vsb, sizeof pr->last_cb) || memcmp(pr->last_pcb, d->psb, sizeof pr->last_pcb)) {
             if (pr->loc_ci >= 0) glUniform4iv(pr->loc_ci, 16, &d->vsi[0][0]);
@@ -1804,6 +1806,7 @@ static void Dev_SetVertexShaderConstantF(KCpu* c) {
         memcpy(d->vsc[r], KMEM + A(2), 16 * n);
         ++d->cser;
         for (uint32_t k = 0; k < n; ++k) d->vsc_ser[r + k] = d->cser;
+        d->vs_last = d->cser;
     }
     g_const_count++;
     if (dbg_log_now()) {
@@ -1844,6 +1847,7 @@ static void Dev_SetPixelShaderConstantF(KCpu* c) {
         memcpy(d->psc[r], KMEM + A(2), 16 * n);
         ++d->cser;
         for (uint32_t k = 0; k < n; ++k) d->psc_ser[r + k] = d->cser;
+        d->ps_last = d->cser;
     }
     ret(c, 4, 0);
 }
