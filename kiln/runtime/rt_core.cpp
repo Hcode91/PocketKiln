@@ -442,7 +442,12 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     if (t_cache_va[slot] == t && t_cache_fn[slot]) f = t_cache_fn[slot];
     else {
         f = find_func(t);
-        if (!f) fatal("%s to unknown guest address 0x%08X (add it to the game config's extra_entries)", how, t);
+        if (!f) {
+            log("regs eax=%08X ecx=%08X edx=%08X ebx=%08X esi=%08X edi=%08X ebp=%08X", c->eax, c->ecx, c->edx, c->ebx, c->esi, c->edi, c->ebp);
+            log("thread %u esp=%08X stack: %08X %08X %08X %08X %08X %08X %08X %08X", c->thread_id, c->esp, rd32(c->esp), rd32(c->esp + 4),
+                rd32(c->esp + 8), rd32(c->esp + 12), rd32(c->esp + 16), rd32(c->esp + 20), rd32(c->esp + 24), rd32(c->esp + 28));
+            fatal("%s to unknown guest address 0x%08X (add it to the game config's extra_entries)", how, t);
+        }
         t_cache_va[slot] = t;
         t_cache_fn[slot] = f;
     }

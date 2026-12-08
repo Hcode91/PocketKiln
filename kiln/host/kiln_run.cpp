@@ -2,6 +2,7 @@
 // Usage: kiln-run <game.exe> <game_dir> <save_dir> [args]
 // SPDX-License-Identifier: MIT
 #include "../runtime/kiln_start.h"
+#include "../runtime/rt_host.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -69,6 +70,37 @@ static void prof_start(const char* file) {
     itimerspec its{{0, 1000000}, {0, 1000000}};
     timer_settime(tid, 0, &its, nullptr);
     atexit(kiln_prof_dump);
+}
+
+// KILN_PROTECT=<guest addr>: from frame 10, make that guest page read-only and report the host PC of
+// the first write to it (symbolise with nm against kiln_prof_dump's printed address).
+#include <sys/mman.h>
+static void protect_segv(int, siginfo_t* si, void* uc) {
+#if defined(__x86_64__)
+    uint64_t pc = (uint64_t)((ucontext_t*)uc)->uc_mcontext.gregs[REG_RIP];
+#else
+    uint64_t pc = 0;
+#endif
+    char buf[200];
+    int n = snprintf(buf, sizeof buf, "PROTECT: write to %p from pc=%llx (kiln_prof_dump=%p)\n", si->si_addr, (unsigned long long)pc, (void*)&kiln_prof_dump);
+    (void)!write(2, buf, n);
+    if (KCpu* c = krt::cpu_current()) {
+        n = snprintf(buf, sizeof buf, "PROTECT: guest eax=%08X ecx=%08X edx=%08X esi=%08X edi=%08X esp=%08X\nPROTECT: stack", c->eax, c->ecx, c->edx, c->esi, c->edi, c->esp);
+        (void)!write(2, buf, n);
+        for (int k = 0; k < 24; ++k) { n = snprintf(buf, sizeof buf, " %08X", rd32(c->esp + 4 * k)); (void)!write(2, buf, n); }
+        (void)!write(2, "\n", 1);
+    }
+    _exit(3);
+}
+extern "C" void kiln_protect_now() {
+    const char* a = getenv("KILN_PROTECT");
+    if (!a) return;
+    uint64_t g = strtoull(a, nullptr, 16);
+    struct sigaction sa {};
+    sa.sa_sigaction = protect_segv;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, nullptr);
+    mprotect((void*)((0x2000000000ull + g) & ~0xFFFull), 4096, PROT_READ);
 }
 
 int main(int argc, char** argv) {

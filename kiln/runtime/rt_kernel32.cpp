@@ -217,7 +217,8 @@ static uint32_t open_file(const std::string& name, uint32_t access, uint32_t dis
 static void CreateFileA(KCpu* c) {
     std::string n = gstr(A(0));
     uint32_t h = open_file(n, A(1), A(4));
-    if (g_trace_imports || h == 0xFFFFFFFFu) log("CreateFileA(\"%s\") -> %X", n.c_str(), h);
+    static const bool file_log = getenv("KILN_FILELOG") != nullptr;
+    if (g_trace_imports || file_log || h == 0xFFFFFFFFu) log("CreateFileA(\"%s\") -> %X", n.c_str(), h);
     ret(c, 7, h);
 }
 static void CreateFileW(KCpu* c) {

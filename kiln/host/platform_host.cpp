@@ -13,6 +13,7 @@
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 extern "C" void kiln_prof_dump() __attribute__((weak));
+extern "C" void kiln_protect_now() __attribute__((weak));
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "../../third_party/stb/stb_image_write.h"
@@ -119,7 +120,29 @@ bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
 bool quit_requested() { return false; }
 
 void audio_init(int) { g_audio_t0 = now(); }
-void audio_write(const int16_t*, int frames) { g_audio_written += frames; }
+// KILN_WAV=<file>: also save the mixed output as a 44.1 kHz stereo WAV (header fixed up as it grows)
+static FILE* g_wav = nullptr;
+static uint32_t g_wav_bytes = 0;
+static void wav_header() {
+    uint32_t rate = 44100, byte_rate = rate * 4, riff = 36 + g_wav_bytes, fmt_len = 16;
+    uint16_t pcm = 1, ch = 2, align = 4, bits = 16;
+    fseek(g_wav, 0, SEEK_SET);
+    fwrite("RIFF", 1, 4, g_wav); fwrite(&riff, 4, 1, g_wav); fwrite("WAVEfmt ", 1, 8, g_wav);
+    fwrite(&fmt_len, 4, 1, g_wav); fwrite(&pcm, 2, 1, g_wav); fwrite(&ch, 2, 1, g_wav); fwrite(&rate, 4, 1, g_wav);
+    fwrite(&byte_rate, 4, 1, g_wav); fwrite(&align, 2, 1, g_wav); fwrite(&bits, 2, 1, g_wav);
+    fwrite("data", 1, 4, g_wav); fwrite(&g_wav_bytes, 4, 1, g_wav);
+    fseek(g_wav, 0, SEEK_END);
+}
+void audio_write(const int16_t* s, int frames) {
+    g_audio_written += frames;
+    static bool tried = false;
+    if (!tried) { tried = true; if (const char* f = getenv("KILN_WAV")) { g_wav = fopen(f, "wb"); if (g_wav) wav_header(); } }
+    if (g_wav) {
+        fwrite(s, 4, frames, g_wav);
+        g_wav_bytes += frames * 4;
+        if ((g_wav_bytes & 0xFFFFF) < (uint32_t)frames * 4) { wav_header(); fflush(g_wav); }
+    }
+}
 int audio_queued_frames() { return (int)(g_audio_written - (long long)((now() - g_audio_t0) * 44100.0)); }
 
 bool draw_enabled() {
@@ -129,6 +152,7 @@ bool draw_enabled() {
 }
 
 void on_frame(int idx) {
+    if (idx == 10 && kiln_protect_now) kiln_protect_now();
     g_frame = idx + 1;
     static int every = getenv("KILN_SHOT_EVERY") ? atoi(getenv("KILN_SHOT_EVERY")) : 60;
     static int maxf = getenv("KILN_MAX_FRAMES") ? atoi(getenv("KILN_MAX_FRAMES")) : 0;

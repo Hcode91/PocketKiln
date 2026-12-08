@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "rt_host.h"
 #include "platform.h"
+#include "rt_d3d9.h"  // com_addref_obj
 
 #include <algorithm>
 #include <atomic>
@@ -117,6 +118,20 @@ static void DS_DuplicateSoundBuffer(KCpu* c) {
     wr32(A(2), b->obj);
     ret(c, 3, 0);
 }
+// The device object is both IDirectSound8 {C50A7E93-...} and IDirectSound {279AFA83-...}; games
+// created through DirectSoundCreate8 still ask for IDirectSound8 and give up on sound if refused.
+static void DS_QueryInterface(KCpu* c) {
+    uint32_t g = A(1), d1 = rd32(g);
+    if (d1 == 0xC50A7E93u || d1 == 0x279AFA83u) {
+        com_addref_obj(A(0));
+        wr32(A(2), A(0));
+        ret(c, 3, 0);
+        return;
+    }
+    log("IDirectSound8::QueryInterface unsupported IID %08X", d1);
+    wr32(A(2), 0);
+    ret(c, 3, 0x80004002u);
+}
 static void DS_GetCaps(KCpu* c) { memset(KMEM + A(1), 0, 96); wr32(A(1), 96); ret(c, 2, 0); }
 static void DS_GetSpeakerConfig(KCpu* c) { wr32(A(1), 4); ret(c, 2, 0); }
 
@@ -124,6 +139,7 @@ static void DSB_QueryInterface(KCpu* c) {
     // Only IDirectSoundBuffer8 {6825A449-...} / IDirectSoundBuffer {279AFA85-...} share this object
     uint32_t d1 = rd32(A(1));
     if (d1 == 0x6825A449u || d1 == 0x279AFA85u) {
+        com_addref_obj(A(0));  // QueryInterface hands out a new reference; games then Release the old one
         wr32(A(2), A(0));
         ret(c, 3, 0);
     } else {
@@ -163,7 +179,15 @@ static void DSB_GetStatus(KCpu* c) {
 static void DSB_Lock(KCpu* c) {
     DSBuf* b = buf(A(0));
     uint32_t off = A(1), bytes = A(2), flags = A(7);
-    if (!b->size) { ret(c, 8, 0x88780096u); return; }
+    if (!b->size) {
+        // report an empty lock as well as the error, so callers that ignore the HRESULT stay harmless
+        if (A(3)) wr32(A(3), 0);
+        if (A(4)) wr32(A(4), 0);
+        if (A(5)) wr32(A(5), 0);
+        if (A(6)) wr32(A(6), 0);
+        ret(c, 8, 0x88780096u);
+        return;
+    }
     if (flags & 2) { off = 0; bytes = b->size; }
     if (flags & 1) { std::lock_guard<std::mutex> lk(g_mu); off = ((uint32_t)b->pos + 4096) % b->size; }
     off %= b->size;
@@ -208,7 +232,7 @@ static void DSB_Release(KCpu* c) {
 void register_audio_input() {
     reg_import("dsound.dll", "#11", DirectSoundCreate8);
     reg_import("dsound.dll", "DirectSoundCreate8", DirectSoundCreate8);
-    g_ds.methods = {{"QueryInterface", 3, nullptr, 0x80004002u}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
+    g_ds.methods = {{"QueryInterface", 3, DS_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
                     {"CreateSoundBuffer", 4, DS_CreateSoundBuffer}, {"GetCaps", 2, DS_GetCaps},
                     {"DuplicateSoundBuffer", 3, DS_DuplicateSoundBuffer}, {"SetCooperativeLevel", 3, nullptr},
                     {"Compact", 1, nullptr}, {"GetSpeakerConfig", 2, DS_GetSpeakerConfig}, {"SetSpeakerConfig", 2, nullptr},
