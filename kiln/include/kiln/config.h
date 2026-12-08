@@ -16,6 +16,10 @@ struct GameConfig {
     struct CheatWrite { uint32_t addr; uint32_t size; uint32_t value; };
     struct Cheat { std::string name; std::vector<CheatWrite> writes; };
     std::map<std::string, Cheat> cheats;            // id -> memory values held every frame while enabled
+    // Touch controls: the game's mode variable (16-bit) and the mode values that are gameplay. Other values
+    // (title screens, menus, movies) get tap / swipe controls instead of the stick and camera.
+    uint32_t mode_addr = 0;
+    std::vector<uint32_t> play_modes;
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);

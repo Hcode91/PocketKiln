@@ -106,6 +106,11 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     if (const J* e = root.get("extra_entries")) for (auto& x : e->a) out.extra_entries.push_back(num(x));
     if (const J* h = root.get("hle")) for (auto& [k, v] : h->o) out.hle[(uint32_t)strtoul(k.c_str(), nullptr, 0)] = v.s;
     if (const J* t = root.get("tasks")) for (auto& [k, v] : t->o) out.tasks[k] = num(v);
+    // "touch": { "mode_addr": "0x...", "play_modes": [4, 5] }
+    if (const J* t = root.get("touch")) {
+        if (const J* a = t->get("mode_addr")) out.mode_addr = num(*a);
+        if (const J* m = t->get("play_modes")) for (auto& x : m->a) out.play_modes.push_back(num(x));
+    }
     // "cheats": { "id": { "name": "...", "writes": "addr:size:value,addr:size:value" } }
     if (const J* ch = root.get("cheats"))
         for (auto& [id, v] : ch->o) {

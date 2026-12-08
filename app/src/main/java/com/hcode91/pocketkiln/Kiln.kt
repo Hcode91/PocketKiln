@@ -35,4 +35,8 @@ object Kiln {
 
     @JvmStatic
     external fun setPaused(paused: Boolean)
+
+    /** 1 on title screens, menus and movies, 0 in gameplay, -1 if the game's config doesn't say. */
+    @JvmStatic
+    external fun inMenu(): Int
 }

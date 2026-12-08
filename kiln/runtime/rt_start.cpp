@@ -78,6 +78,10 @@ int kiln_start(const KilnStartInfo& si) {
                     log("cheat on: %s", ch.name.c_str());
                 }
         }
+        if (gc.mode_addr) {
+            touch_modes_configure(gc.mode_addr, gc.play_modes);
+            log("touch: mode at %08X, %d gameplay modes", gc.mode_addr, (int)gc.play_modes.size());
+        }
         if (gc.tasks.count("current_task_ptr")) {
             tasks_configure(gc.tasks["current_task_ptr"], gc.tasks.count("sp_offset") ? gc.tasks["sp_offset"] : 0x10,
                             gc.tasks["scheduler"], gc.tasks["exit_handler"], c);

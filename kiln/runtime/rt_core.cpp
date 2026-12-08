@@ -332,6 +332,18 @@ uint32_t resolve_import(const std::string& dll, const std::string& name) {
     return reg_thunk("MISSING " + dll + "!" + name, missing_import);
 }
 
+// ------------------------------------------------------------------ menu detection for touch controls
+static uint32_t g_mode_addr = 0;
+static std::vector<uint32_t> g_play_modes;
+void touch_modes_configure(uint32_t addr, const std::vector<uint32_t>& play) { g_mode_addr = addr; g_play_modes = play; }
+// 1: title screen / menu / movie, 0: gameplay, -1: this game doesn't say
+extern "C" int kiln_in_menu() {
+    if (!g_mode_addr) return -1;
+    uint32_t m = rd16(g_mode_addr);
+    for (uint32_t p : g_play_modes) if (p == m) return 0;
+    return 1;
+}
+
 // ------------------------------------------------------------------ cheats (values held every frame)
 struct CheatW { uint32_t addr, size, value; };
 static std::vector<CheatW> g_cheats;

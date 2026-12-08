@@ -13,6 +13,7 @@
 #include <EGL/egl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -936,7 +937,20 @@ static void use_program(GLuint prog) {
 
 // Sets up program, uniforms, textures and vertex attributes. `up_stride` != 0 for the *UP draws,
 // whose vertices sit in the up_vbo ring (the caller copies them there and draws at the right offset).
+// Scene kind for touch controls: draws that test and write depth are 3D world geometry; title screens,
+// menus and movies are drawn without depth. g_depth_draws counts them in the frame being built.
+static int g_depth_draws = 0;
+static std::atomic<int> g_depth_draws_last{0};
+int kiln_scene_depth_draws() { return g_depth_draws_last.load(); }
+static void scene_frame_end() {
+    g_depth_draws_last = g_depth_draws;
+    static const bool slog = getenv("KILN_SCENELOG") != nullptr;
+    static int f = 0;
+    if (slog && ++f % 30 == 0) krt::log("scene: frame %d depth draws %d menu %d", f, g_depth_draws, kiln_in_menu());
+    g_depth_draws = 0;
+}
 static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
+    if (d->rs[7] && d->rs[14]) g_depth_draws++;
     bind_fbo(d);
     apply_states(d);
     VDecl* decl = d->decl ? d->decl : (d->fvf ? fvf_to_decl(d, d->fvf) : nullptr);
@@ -1455,6 +1469,7 @@ static void present(Device* d) {
     gl_touched();
     ring_next(g_vring);
     ring_next(g_iring);
+    scene_frame_end();
     perf_frame_start();
     cheats_apply();
     debug_camdump(d);

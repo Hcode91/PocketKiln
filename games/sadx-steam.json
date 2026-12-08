@@ -11,6 +11,10 @@
     "0x005A4D70": "task_yield",
     "0x005A4E00": "task_resume"
   },
+  "touch": {
+    "mode_addr": "0x05B3E05C",
+    "play_modes": [4, 5, 6, 9, 10]
+  },
   "cheats": {
     "infinite_lives_rings": {
       "name": "Infinite lives and rings",

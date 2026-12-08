@@ -180,12 +180,43 @@ static void HeapReAlloc(KCpu* c) {
 }
 
 // ------------------------------------------------------------------ files
+// The Steam version fills the space beside its 4:3 picture with system\BackGround\Border.dds (a purple
+// pattern). Hand it a black copy instead: same DDS header, all-zero DXT1 blocks (black, opaque),
+// made once in the save folder. Only that file is affected; the game's own copy is left alone.
+static std::string black_border(const std::string& name, const std::string& hp, bool write) {
+    std::string low;
+    for (char ch : name) low += (char)tolower((unsigned char)(ch == '/' ? '\\' : ch));
+    static const std::string want = "background\\border.dds";
+    if (write || low.size() < want.size() || low.compare(low.size() - want.size(), want.size(), want) != 0) return hp;
+    std::string out = g_proc.save_dir + "/kiln_black_border.dds";
+    struct stat st;
+    if (stat(out.c_str(), &st) == 0) return out;
+    int in = ::open(hp.c_str(), O_RDONLY);
+    if (in < 0) return hp;
+    std::vector<uint8_t> data;
+    uint8_t buf[65536];
+    ssize_t n;
+    while ((n = ::read(in, buf, sizeof buf)) > 0) data.insert(data.end(), buf, buf + n);
+    ::close(in);
+    if (data.size() < 128 || memcmp(data.data(), "DDS ", 4) != 0 || memcmp(data.data() + 84, "DXT1", 4) != 0) return hp;
+    std::fill(data.begin() + 128, data.end(), 0);
+    std::string tmp = out + ".tmp";
+    int o = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (o < 0) return hp;
+    bool ok = ::write(o, data.data(), data.size()) == (ssize_t)data.size();
+    ::close(o);
+    if (!ok || rename(tmp.c_str(), out.c_str()) != 0) return hp;
+    log("border: using a black %s", out.c_str());
+    return out;
+}
+
 static uint32_t open_file(const std::string& name, uint32_t access, uint32_t disp) {
     // disp: 1 CREATE_NEW 2 CREATE_ALWAYS 3 OPEN_EXISTING 4 OPEN_ALWAYS 5 TRUNCATE_EXISTING
     bool write = (access & 0x40000000u) || (access & 0x10000000u);
     bool create = disp == 1 || disp == 2 || disp == 4;
     std::string hp = host_path(name, write || create);
     if (hp.empty()) { set_last_error(2); return 0xFFFFFFFFu; }
+    hp = black_border(name, hp, write || create);
     if (write && hp.rfind(g_proc.save_dir, 0) != 0) {
         // copy-on-write from the game dir into the save dir
         std::string dst = host_path(name, true);

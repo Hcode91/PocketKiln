@@ -89,5 +89,9 @@ Java_com_hcode91_pocketkiln_Kiln_setPad(JNIEnv*, jclass, jint buttons, jint lx, 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setKey(JNIEnv*, jclass, jint vk, jboolean down) { kplat::android_set_key(vk, down); }
 
+extern "C" int kiln_in_menu();
+extern "C" JNIEXPORT jint JNICALL
+Java_com_hcode91_pocketkiln_Kiln_inMenu(JNIEnv*, jclass) { return kiln_in_menu(); }
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setPaused(JNIEnv*, jclass, jboolean p) { kplat::android_pause(p); }
