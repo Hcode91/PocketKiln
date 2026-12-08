@@ -3,8 +3,16 @@ package com.hcode91.pocketkiln
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
+import android.text.Html
+import android.widget.ImageView
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
@@ -15,6 +23,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -44,6 +54,88 @@ object Achievements {
     }
 
     private fun dp(c: Context, v: Float) = v * c.resources.displayMetrics.density
+
+    // ---- pictures: downloaded once from Steam's public achievements page, then kept on the phone ----
+
+    private fun iconDir(c: Context, cfg: GameConfig) = File(c.filesDir, "achievement_icons/${cfg.id}")
+    private fun iconFile(c: Context, cfg: GameConfig, i: Int) = File(iconDir(c, cfg), "$i.jpg")
+
+    fun icon(c: Context, cfg: GameConfig, i: Int): Bitmap? =
+        iconFile(c, cfg, i).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
+
+    private fun haveAllIcons(c: Context, cfg: GameConfig) = cfg.achievements.indices.all { iconFile(c, cfg, it).exists() }
+
+    @Volatile private var fetching = false
+
+    /** Downloads any missing pictures in the background; [done] runs on the main thread if anything new arrived. */
+    fun fetchIcons(c: Context, cfg: GameConfig, done: () -> Unit) {
+        if (cfg.steamApp == 0 || haveAllIcons(c, cfg) || fetching) return
+        fetching = true
+        val app = c.applicationContext
+        Thread {
+            var got = false
+            runCatching {
+                val page = get("https://steamcommunity.com/stats/${cfg.steamApp}/achievements/?l=english").toString(Charsets.UTF_8)
+                // each achievement: its picture, then its name in an <h3>
+                val rx = Regex("""<img[^>]+src="(https://[^"]+/apps/${cfg.steamApp}/[0-9a-fA-F]+\.(?:jpg|png))"[\s\S]*?<h3>([\s\S]*?)</h3>""")
+                val found = rx.findAll(page).map { m ->
+                    Html.fromHtml(m.groupValues[2], Html.FROM_HTML_MODE_LEGACY).toString().trim() to m.groupValues[1]
+                }.toList()
+                fun key(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
+                val byName = found.associate { key(it.first) to it.second }
+                iconDir(app, cfg).mkdirs()
+                cfg.achievements.forEachIndexed { i, a ->
+                    val f = iconFile(app, cfg, i)
+                    if (f.exists()) return@forEachIndexed
+                    // by name; if a name doesn't match, fall back to the page's order
+                    val url = byName[key(a.name)] ?: found.getOrNull(i)?.second ?: return@forEachIndexed
+                    runCatching {
+                        val bytes = get(url)
+                        val tmp = File(f.path + ".tmp")
+                        tmp.writeBytes(bytes)
+                        if (BitmapFactory.decodeFile(tmp.path) != null && tmp.renameTo(f)) got = true else tmp.delete()
+                    }
+                }
+            }
+            fetching = false
+            if (got) Handler(Looper.getMainLooper()).post(done)
+        }.start()
+    }
+
+    private fun get(url: String): ByteArray {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 10000
+        conn.readTimeout = 15000
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) PocketKiln")
+        conn.setRequestProperty("Cookie", "birthtime=0; lastagecheckage=1-0-1990; mature_content=1")
+        try {
+            if (conn.responseCode != 200) error("HTTP ${conn.responseCode}")
+            return conn.inputStream.use { it.readBytes() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** The picture for achievement [i] into [v]: full colour if unlocked, greyed out if not. False if there's none. */
+    private fun setIcon(v: ImageView, cfg: GameConfig, i: Int, lit: Boolean): Boolean {
+        val b = icon(v.context, cfg, i) ?: return false
+        v.setImageBitmap(b)
+        if (lit) { v.colorFilter = null; v.imageAlpha = 255 } else {
+            v.colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+            v.imageAlpha = 110
+        }
+        return true
+    }
+
+    private fun iconView(c: Context, cfg: GameConfig, i: Int, lit: Boolean, sizeDp: Float, fallback: TextView): FrameLayout {
+        val box = FrameLayout(c)
+        val img = ImageView(c).apply { scaleType = ImageView.ScaleType.CENTER_CROP; tag = "icon$i" }
+        box.addView(fallback, FrameLayout.LayoutParams(-1, -1))
+        box.addView(img, FrameLayout.LayoutParams(-1, -1))
+        if (setIcon(img, cfg, i, lit)) fallback.visibility = View.GONE
+        box.layoutParams = LinearLayout.LayoutParams(dp(c, sizeDp).toInt(), dp(c, sizeDp).toInt())
+        return box
+    }
 
     private fun panel(c: Context, lit: Boolean) = GradientDrawable(
         GradientDrawable.Orientation.TOP_BOTTOM,
@@ -85,6 +177,7 @@ object Achievements {
             topMargin = dp(c, 8f).toInt(); bottomMargin = dp(c, 12f).toInt()
         })
         val list = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
+        val icons = ArrayList<Triple<FrameLayout, Int, Boolean>>()
         val fmt = SimpleDateFormat("d MMM yyyy", Locale.UK)
         cfg.achievements.forEachIndexed { i, a ->
             val t = got[i]
@@ -96,12 +189,16 @@ object Achievements {
                 val p = dp(c, 12f).toInt()
                 setPadding(p, p, p, p)
             }
-            row.addView(TextView(c).apply {
+            val fallback = TextView(c).apply {
                 text = if (lit) "★" else "🔒"
                 textSize = 26f
                 setTextColor(if (lit) GOLD else Color.argb(150, 255, 255, 255))
                 gravity = Gravity.CENTER
-            }, LinearLayout.LayoutParams(dp(c, 48f).toInt(), -2))
+            }
+            val ic = iconView(c, cfg, i, lit, 56f, fallback)
+            icons += Triple(ic, i, lit)
+            row.addView(ic)
+            row.addView(View(c), LinearLayout.LayoutParams(dp(c, 12f).toInt(), 1))
             val texts = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
             texts.addView(TextView(c).apply {
                 text = a.name
@@ -123,6 +220,13 @@ object Achievements {
         root.addView(ScrollView(c).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
         dialog.setContentView(root)
         dialog.setOnDismissListener { onClose() }
+        // pictures that arrive while the list is open drop straight in
+        fetchIcons(c, cfg) {
+            for ((box, i, lit) in icons) {
+                val img = box.getChildAt(1) as ImageView
+                if (setIcon(img, cfg, i, lit)) box.getChildAt(0).visibility = View.GONE
+            }
+        }
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         dialog.show()
     }
@@ -131,17 +235,19 @@ object Achievements {
      * Shows "Achievement unlocked" with the achievement's name sliding down from the top of [host] for a
      * few seconds. Pop-ups that arrive together queue up.
      */
-    class Popup(private val host: FrameLayout) {
-        private val queue = ArrayDeque<Achievement>()
+    class Popup(private val host: FrameLayout, private val cfg: GameConfig) {
+        private val queue = ArrayDeque<Int>()
         private var showing = false
 
-        fun show(a: Achievement) {
-            queue.addLast(a)
+        fun show(i: Int) {
+            if (i !in cfg.achievements.indices) return
+            queue.addLast(i)
             if (!showing) next()
         }
 
         private fun next() {
-            val a = queue.removeFirstOrNull() ?: run { showing = false; return }
+            val i = queue.removeFirstOrNull() ?: run { showing = false; return }
+            val a = cfg.achievements[i]
             showing = true
             val c = host.context
             val box = LinearLayout(c).apply {
@@ -152,7 +258,8 @@ object Achievements {
                 setPadding(p, p / 2 + 2, p * 2, p / 2 + 2)
                 elevation = dp(c, 8f)
             }
-            box.addView(TextView(c).apply { text = "★"; textSize = 28f; setTextColor(GOLD); setPadding(0, 0, dp(c, 10f).toInt(), 0) })
+            box.addView(iconView(c, cfg, i, true, 52f, TextView(c).apply { text = "★"; textSize = 28f; setTextColor(GOLD); gravity = Gravity.CENTER }))
+            box.addView(View(c), LinearLayout.LayoutParams(dp(c, 12f).toInt(), 1))
             val texts = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
             texts.addView(TextView(c).apply {
                 text = "Achievement unlocked"

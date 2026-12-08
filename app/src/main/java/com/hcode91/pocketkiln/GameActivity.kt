@@ -46,7 +46,7 @@ class GameActivity : Activity() {
                 while (true) {
                     val i = Kiln.pollAchievement()
                     if (i < 0) break
-                    c.achievements.getOrNull(i)?.let { popup?.show(it) }
+                    popup?.show(i)
                 }
                 trophy?.visibility = if (Kiln.isPaused() && !listOpen) View.VISIBLE else View.GONE
             }
@@ -69,7 +69,10 @@ class GameActivity : Activity() {
         root.addView(controls)
         cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
         saveDir = intent.getStringExtra("saveDir")?.let { File(it) }
-        popup = Achievements.Popup(root)
+        popup = cfg?.let { c ->
+            Achievements.fetchIcons(this, c) {}  // so the first unlock pop-up already has its picture
+            Achievements.Popup(root, c)
+        }
         val d = resources.displayMetrics.density
         trophy = TextView(this).apply {
             text = "★  Achievements"

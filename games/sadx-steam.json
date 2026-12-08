@@ -27,6 +27,7 @@
     "pause_addr": "0x05B3DFF0"
   },
   "achievements": {
+    "steam_app": 71250,
     "table": "0x062994FC",
     "stride": 652,
     "list": [

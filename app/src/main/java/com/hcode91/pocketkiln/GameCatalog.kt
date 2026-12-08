@@ -15,6 +15,8 @@ data class GameConfig(
     val cheats: Map<String, String> = emptyMap(),
     /** The game's achievements, in the game's own order. */
     val achievements: List<Achievement> = emptyList(),
+    /** Steam app id, for the achievement pictures on Steam's public achievements page (0 = none). */
+    val steamApp: Int = 0,
 )
 
 data class Achievement(val name: String, val desc: String)
@@ -40,6 +42,7 @@ object GameCatalog {
                         achievements = j.optJSONObject("achievements")?.optJSONArray("list")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc")) } }
                         } ?: emptyList(),
+                        steamApp = j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
                     )
                 }.getOrNull()
             }
