@@ -77,7 +77,21 @@ static void mixer_thread() {
             }
         }
         out.resize(chunk * 2);
-        for (int k = 0; k < chunk * 2; ++k) out[k] = (int16_t)std::lround(std::clamp(mix[k], -1.0f, 1.0f) * 32767.0f);
+        static int peak = 0, chunks = 0;
+        for (int k = 0; k < chunk * 2; ++k) {
+            out[k] = (int16_t)std::lround(std::clamp(mix[k], -1.0f, 1.0f) * 32767.0f);
+            peak = std::max(peak, std::abs((int)out[k]));
+        }
+        if (++chunks == OUT_RATE * 5 / chunk) {  // every ~5 s: is anything actually playing?
+            int n = 0, playing = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                for (DSBuf* b : g_bufs) { n++; if (b->playing && !b->primary) playing++; }
+            }
+            log("audio: %d buffers, %d playing, peak %d", n, playing, peak);
+            peak = 0;
+            chunks = 0;
+        }
         kplat::audio_write(out.data(), chunk);
     }
 }
@@ -85,6 +99,7 @@ static void mixer_thread() {
 static void DirectSoundCreate8(KCpu* c) {
     wr32(A(1), com_new(g_ds, nullptr));
     if (!g_mixer_on.exchange(true)) {
+        log("audio: DirectSoundCreate8, starting the mixer");
         kplat::audio_init(OUT_RATE);
         std::thread(mixer_thread).detach();
     }

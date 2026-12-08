@@ -132,5 +132,7 @@ class GameActivity : Activity() {
     companion object {
         // the native game runs once per process
         private var started = false
+        /** True once a game has started in this process (it keeps running until the app is closed). */
+        val running get() = started
     }
 }

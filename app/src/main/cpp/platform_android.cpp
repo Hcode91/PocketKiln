@@ -108,24 +108,42 @@ bool quit_requested() { return g_quit; }
 
 // --- audio (AAudio, blocking writes pace the mixer) ---
 static AAudioStream* g_stream = nullptr;
+static int g_audio_rate = 44100;
 void audio_init(int rate) {
+    g_audio_rate = rate;
     AAudioStreamBuilder* b = nullptr;
-    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return;
+    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) { LOGI("audio: couldn't create an AAudio builder"); return; }
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(b, 2);
     AAudioStreamBuilder_setSampleRate(b, rate);
     AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-    if (AAudioStreamBuilder_openStream(b, &g_stream) == AAUDIO_OK) {
+    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &g_stream);
+    if (r == AAUDIO_OK) {
         AAudioStream_setBufferSizeInFrames(g_stream, AAudioStream_getFramesPerBurst(g_stream) * 4);
-        AAudioStream_requestStart(g_stream);
+        aaudio_result_t s = AAudioStream_requestStart(g_stream);
+        LOGI("audio: stream open, %d Hz, burst %d, start %s", AAudioStream_getSampleRate(g_stream),
+             AAudioStream_getFramesPerBurst(g_stream), AAudio_convertResultToText(s));
     } else {
+        LOGI("audio: couldn't open the stream: %s", AAudio_convertResultToText(r));
         g_stream = nullptr;
     }
     AAudioStreamBuilder_delete(b);
 }
 void audio_write(const int16_t* s, int frames) {
     if (!g_stream) { std::this_thread::sleep_for(std::chrono::microseconds(frames * 1000000LL / 44100)); return; }
-    AAudioStream_write(g_stream, s, frames, 200 * 1000000LL);
+    aaudio_result_t r = AAudioStream_write(g_stream, s, frames, 200 * 1000000LL);
+    if (r < 0) {
+        static int errors = 0;
+        if (errors++ < 20) LOGI("audio: write failed: %s", AAudio_convertResultToText(r));
+        if (r == AAUDIO_ERROR_DISCONNECTED || r == AAUDIO_ERROR_INVALID_STATE) {
+            // the output went away (headphones, Bluetooth, another app): open a new stream on the current output
+            AAudioStream_close(g_stream);
+            g_stream = nullptr;
+            audio_init(g_audio_rate);
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(frames * 1000000LL / g_audio_rate));
+        }
+    }
 }
 int audio_queued_frames() { return 0; }
 

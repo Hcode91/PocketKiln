@@ -180,7 +180,8 @@ class MainActivity : Activity() {
             .putExtra("gameDir", path)
             .putExtra("saveDir", File(gameDir(cfg.id), "save").path)
             .putExtra("config", cfgFile.path)
-            .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path)
+            // A game already running keeps writing to its log, so only clear the log for a fresh start
+            .putExtra("logDir", (if (GameActivity.running) File(filesDir, "logs") else LogReport.prepareRun(this, cfg.id)).path)
             .putExtra("cheats", cfg.cheats.keys.filter { prefs.getBoolean("cheat_${cfg.id}_$it", false) }.joinToString(","))
             .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true)))
     }
