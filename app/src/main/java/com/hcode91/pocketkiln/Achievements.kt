@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
 import android.text.Html
+import android.util.Log
 import android.widget.ImageView
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
@@ -76,27 +77,31 @@ object Achievements {
             var got = false
             runCatching {
                 val page = get("https://steamcommunity.com/stats/${cfg.steamApp}/achievements/?l=english").toString(Charsets.UTF_8)
-                // each achievement: its picture, then its name in an <h3>
-                val rx = Regex("""<img[^>]+src="(https://[^"]+/apps/${cfg.steamApp}/[0-9a-fA-F]+\.(?:jpg|png))"[\s\S]*?<h3>([\s\S]*?)</h3>""")
-                val found = rx.findAll(page).map { m ->
-                    Html.fromHtml(m.groupValues[2], Html.FROM_HTML_MODE_LEGACY).toString().trim() to m.groupValues[1]
-                }.toList()
-                fun key(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
-                val byName = found.associate { key(it.first) to it.second }
+                // Every picture on the page is .../apps/<app>/<hash>.jpg; each achievement's name follows its picture.
+                // Match names in the text between one picture and the next, so the exact markup doesn't matter.
+                val urls = Regex("""https://[^"'\s<>]+/apps/${cfg.steamApp}/[0-9a-fA-F]{20,}\.(?:jpg|png)""").findAll(page).toList()
+                fun key(t: String) = t.lowercase().filter { it.isLetterOrDigit() }
+                val segs = urls.mapIndexed { k, m ->
+                    val end = if (k + 1 < urls.size) urls[k + 1].range.first else minOf(page.length, m.range.last + 4000)
+                    m.value to key(Html.fromHtml(page.substring(m.range.last + 1, end), Html.FROM_HTML_MODE_LEGACY).toString())
+                }
+                Log.i("PocketKiln", "achievement pictures: page ${page.length} bytes, ${urls.size} pictures found")
                 iconDir(app, cfg).mkdirs()
                 cfg.achievements.forEachIndexed { i, a ->
                     val f = iconFile(app, cfg, i)
                     if (f.exists()) return@forEachIndexed
-                    // by name; if a name doesn't match, fall back to the page's order
-                    val url = byName[key(a.name)] ?: found.getOrNull(i)?.second ?: return@forEachIndexed
+                    val k = key(a.name)
+                    // a segment that starts with the name is the best match; any that contains it will do
+                    val url = segs.firstOrNull { it.second.startsWith(k) }?.first ?: segs.firstOrNull { it.second.contains(k) }?.first
+                    if (url == null) { Log.i("PocketKiln", "achievement pictures: no match for ${a.name}"); return@forEachIndexed }
                     runCatching {
                         val bytes = get(url)
                         val tmp = File(f.path + ".tmp")
                         tmp.writeBytes(bytes)
                         if (BitmapFactory.decodeFile(tmp.path) != null && tmp.renameTo(f)) got = true else tmp.delete()
-                    }
+                    }.onFailure { Log.i("PocketKiln", "achievement pictures: ${a.name}: $it") }
                 }
-            }
+            }.onFailure { Log.i("PocketKiln", "achievement pictures: couldn't read Steam's page: $it") }
             fetching = false
             if (got) Handler(Looper.getMainLooper()).post(done)
         }.start()
