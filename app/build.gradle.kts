@@ -49,6 +49,11 @@ android {
     // Game configs (identification only, no game data) are bundled as assets.
     sourceSets["main"].assets.srcDir("$rootDir/games")
 
+    // Personal builds only: a recompiled game library placed in app/personal-libs/<abi>/ is packaged
+    // into the APK. This folder is git-ignored and never exists on CI, so public builds contain no game code.
+    val personalLibs = file("personal-libs")
+    if (personalLibs.exists()) sourceSets["main"].jniLibs.srcDir(personalLibs)
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

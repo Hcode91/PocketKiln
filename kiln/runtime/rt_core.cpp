@@ -24,10 +24,13 @@
 #include <android/log.h>
 #endif
 
-extern "C" {
 struct KFuncEntry { uint32_t va; KFunc fn; };
-extern const unsigned kiln_func_count;
-extern const KFuncEntry kiln_funcs[];
+static const KFuncEntry* g_funcs = nullptr;
+static unsigned g_func_count = 0;
+
+extern "C" void kiln_set_function_table(const void* table, unsigned count) {
+    g_funcs = (const KFuncEntry*)table;
+    g_func_count = count;
 }
 
 extern "C" {
@@ -277,13 +280,13 @@ uint32_t resolve_import(const std::string& dll, const std::string& name) {
 
 // ------------------------------------------------------------------ dispatcher
 static KFunc find_func(uint32_t va) {
-    size_t lo = 0, hi = kiln_func_count;
+    size_t lo = 0, hi = g_func_count;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
-        if (kiln_funcs[mid].va < va) lo = mid + 1;
+        if (g_funcs[mid].va < va) lo = mid + 1;
         else hi = mid;
     }
-    if (lo < kiln_func_count && kiln_funcs[lo].va == va) return kiln_funcs[lo].fn;
+    if (lo < g_func_count && g_funcs[lo].va == va) return g_funcs[lo].fn;
     return nullptr;
 }
 

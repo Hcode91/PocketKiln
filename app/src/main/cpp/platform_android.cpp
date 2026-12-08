@@ -1,0 +1,134 @@
+// PocketKiln - Android platform layer: EGL on the game SurfaceView, AAudio output, touch/gamepad input.
+// SPDX-License-Identifier: MIT
+#include "platform.h"
+
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <aaudio/AAudio.h>
+#include <android/log.h>
+#include <android/native_window.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "PocketKiln", __VA_ARGS__)
+
+namespace kplat {
+
+// --- state shared with the JNI side ---
+static std::mutex g_win_mu;
+static std::condition_variable g_win_cv;
+static ANativeWindow* g_window = nullptr;
+static bool g_window_changed = false;
+static std::atomic<uint32_t> g_pad_buttons{0};
+static std::atomic<int32_t> g_lx{0}, g_ly{0}, g_rx{0}, g_ry{0}, g_lt{0}, g_rt{0};
+static std::atomic<bool> g_keys[256];
+static std::atomic<bool> g_quit{false};
+static std::atomic<bool> g_paused{false};
+
+void android_set_window(ANativeWindow* w) {
+    std::lock_guard<std::mutex> lk(g_win_mu);
+    if (g_window) ANativeWindow_release(g_window);
+    g_window = w;
+    g_window_changed = true;
+    g_win_cv.notify_all();
+}
+void android_set_pad(uint32_t buttons, int lx, int ly, int rx, int ry, int lt, int rt) {
+    g_pad_buttons = buttons; g_lx = lx; g_ly = ly; g_rx = rx; g_ry = ry; g_lt = lt; g_rt = rt;
+}
+void android_set_key(int vk, bool down) { if (vk >= 0 && vk < 256) g_keys[vk] = down; }
+void android_quit() { g_quit = true; }
+void android_pause(bool p) { g_paused = p; }
+
+// --- EGL ---
+static EGLDisplay g_dpy = EGL_NO_DISPLAY;
+static EGLConfig g_cfg = nullptr;
+static EGLContext g_ctx = EGL_NO_CONTEXT;
+static EGLSurface g_surf = EGL_NO_SURFACE;
+static int g_w = 0, g_h = 0;
+
+static bool make_surface() {
+    std::unique_lock<std::mutex> lk(g_win_mu);
+    g_win_cv.wait(lk, [] { return g_window != nullptr || g_quit; });
+    if (!g_window) return false;
+    if (g_surf != EGL_NO_SURFACE) {
+        eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroySurface(g_dpy, g_surf);
+    }
+    g_surf = eglCreateWindowSurface(g_dpy, g_cfg, g_window, nullptr);
+    g_window_changed = false;
+    if (g_surf == EGL_NO_SURFACE) { LOGI("eglCreateWindowSurface failed %x", eglGetError()); return false; }
+    eglMakeCurrent(g_dpy, g_surf, g_surf, g_ctx);
+    eglQuerySurface(g_dpy, g_surf, EGL_WIDTH, &g_w);
+    eglQuerySurface(g_dpy, g_surf, EGL_HEIGHT, &g_h);
+    eglSwapInterval(g_dpy, 1);
+    LOGI("surface %dx%d", g_w, g_h);
+    return true;
+}
+
+bool gl_init(int, int) {
+    if (g_ctx != EGL_NO_CONTEXT) return true;
+    g_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    eglInitialize(g_dpy, nullptr, nullptr);
+    EGLint attr[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8,
+                     EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8, EGL_NONE};
+    EGLint n = 0;
+    if (!eglChooseConfig(g_dpy, attr, &g_cfg, 1, &n) || n == 0) { LOGI("no EGL config"); return false; }
+    EGLint cattr[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    g_ctx = eglCreateContext(g_dpy, g_cfg, EGL_NO_CONTEXT, cattr);
+    if (g_ctx == EGL_NO_CONTEXT) { LOGI("eglCreateContext failed"); return false; }
+    return make_surface();
+}
+
+void gl_swap() {
+    eglSwapBuffers(g_dpy, g_surf);
+    while (g_paused && !g_quit) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    bool changed;
+    { std::lock_guard<std::mutex> lk(g_win_mu); changed = g_window_changed; }
+    if (changed) make_surface();
+}
+int surface_width() { return g_w; }
+int surface_height() { return g_h; }
+
+// --- input ---
+void poll() {}
+Pad pad() {
+    Pad p;
+    p.buttons = (uint16_t)g_pad_buttons.load();
+    p.lx = (int16_t)g_lx.load(); p.ly = (int16_t)g_ly.load();
+    p.rx = (int16_t)g_rx.load(); p.ry = (int16_t)g_ry.load();
+    p.lt = (uint8_t)g_lt.load(); p.rt = (uint8_t)g_rt.load();
+    return p;
+}
+bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
+bool quit_requested() { return g_quit; }
+
+// --- audio (AAudio, blocking writes pace the mixer) ---
+static AAudioStream* g_stream = nullptr;
+void audio_init(int rate) {
+    AAudioStreamBuilder* b = nullptr;
+    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return;
+    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setChannelCount(b, 2);
+    AAudioStreamBuilder_setSampleRate(b, rate);
+    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    if (AAudioStreamBuilder_openStream(b, &g_stream) == AAUDIO_OK) {
+        AAudioStream_setBufferSizeInFrames(g_stream, AAudioStream_getFramesPerBurst(g_stream) * 4);
+        AAudioStream_requestStart(g_stream);
+    } else {
+        g_stream = nullptr;
+    }
+    AAudioStreamBuilder_delete(b);
+}
+void audio_write(const int16_t* s, int frames) {
+    if (!g_stream) { std::this_thread::sleep_for(std::chrono::microseconds(frames * 1000000LL / 44100)); return; }
+    AAudioStream_write(g_stream, s, frames, 200 * 1000000LL);
+}
+int audio_queued_frames() { return 0; }
+
+void on_frame(int) {}
+
+} // namespace kplat

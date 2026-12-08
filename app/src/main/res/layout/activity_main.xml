@@ -31,6 +31,12 @@
             android:textSize="13sp" />
 
         <Button
+            android:id="@+id/file_access"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/file_access" />
+
+        <Button
             android:id="@+id/add_game"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

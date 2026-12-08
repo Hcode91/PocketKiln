@@ -12,5 +12,8 @@ struct KilnStartInfo {
     int trace_imports = 0;
 };
 
+// Recompiled function table (symbols kiln_funcs / kiln_func_count of the game library)
+extern "C" void kiln_set_function_table(const void* table, unsigned count);
+
 // Runs the recompiled game on the calling thread. Returns the game's exit code.
 int kiln_start(const KilnStartInfo& si);

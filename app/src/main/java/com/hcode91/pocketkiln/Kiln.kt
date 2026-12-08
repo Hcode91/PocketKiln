@@ -1,6 +1,8 @@
 package com.hcode91.pocketkiln
 
-/** Bridge to the native kiln core (x86 analyser now, recompiler later). */
+import android.view.Surface
+
+/** Bridge to the native kiln core: analyser, recompiler runtime and game runner. */
 object Kiln {
     init {
         System.loadLibrary("pocketkiln")
@@ -13,4 +15,21 @@ object Kiln {
     /** Analyses a Windows x86 executable. Writes report.json and functions.tsv into [outDir]; returns the report. */
     @JvmStatic
     external fun analyse(exePath: String, outDir: String, listener: ProgressListener?): String
+
+    /** Loads the recompiled game library [lib] and runs the game on a native thread. */
+    @JvmStatic
+    external fun startGame(lib: String, exe: String, gameDir: String, saveDir: String, config: String): Boolean
+
+    @JvmStatic
+    external fun setSurface(surface: Surface?)
+
+    /** XInput-style state: button bits, sticks -32768..32767, triggers 0..255. */
+    @JvmStatic
+    external fun setPad(buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int)
+
+    @JvmStatic
+    external fun setKey(vk: Int, down: Boolean)
+
+    @JvmStatic
+    external fun setPaused(paused: Boolean)
 }

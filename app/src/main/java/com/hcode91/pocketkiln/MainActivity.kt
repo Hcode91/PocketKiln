@@ -8,6 +8,9 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.Settings
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
@@ -40,6 +43,16 @@ class MainActivity : Activity() {
         }
         findViewById<TextView>(R.id.supported).text =
             "Supported: " + catalog.joinToString { it.title }
+        findViewById<Button>(R.id.file_access).setOnClickListener {
+            startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+        }
+        refreshLibrary()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        findViewById<Button>(R.id.file_access).visibility =
+            if (Environment.isExternalStorageManager()) View.GONE else View.VISIBLE
         refreshLibrary()
     }
 
@@ -71,7 +84,8 @@ class MainActivity : Activity() {
                     lastHash = hash
                     if (hash == cfg.sha1) {
                         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                            .putString("tree_${cfg.id}", dir.uri.toString()).apply()
+                            .putString("tree_${cfg.id}", dir.uri.toString())
+                            .putString("path_${cfg.id}", treePath(tree, dir) ?: "").apply()
                         matched = cfg
                         break
                     } else {
@@ -95,6 +109,51 @@ class MainActivity : Activity() {
                 runAnalysis(m)
             }
         }
+    }
+
+    /** Filesystem path for a folder picked through the document tree (primary storage only). */
+    private fun treePath(tree: Uri, dir: DocumentFile): String? {
+        val id = runCatching { DocumentsContract.getDocumentId(dir.uri) }.getOrNull()
+            ?: runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return null
+        val parts = id.split(":", limit = 2)
+        if (parts.size != 2) return null
+        val base = if (parts[0] == "primary") Environment.getExternalStorageDirectory().path else "/storage/${parts[0]}"
+        return if (parts[1].isEmpty()) base else "$base/${parts[1]}"
+    }
+
+    /** Recompiled game library: a personal build bundled in the APK, or one compiled on this phone. */
+    private fun gameLibrary(cfg: GameConfig): File? {
+        val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
+        if (bundled.exists()) return bundled
+        val local = File(gameDir(cfg.id), "libkiln_game.so")
+        return if (local.exists()) local else null
+    }
+
+    private fun play(cfg: GameConfig) {
+        val lib = gameLibrary(cfg) ?: return
+        val path = getSharedPreferences(PREFS, MODE_PRIVATE).getString("path_${cfg.id}", "") ?: ""
+        if (!Environment.isExternalStorageManager()) {
+            AlertDialog.Builder(this).setTitle("File access needed")
+                .setMessage("PocketKiln reads the game's files directly from your storage. Tap \"Allow file access\" first.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        if (path.isEmpty() || !File(path, cfg.exe).exists()) {
+            AlertDialog.Builder(this).setTitle("Game folder not found")
+                .setMessage("Couldn't open the game folder at \"$path\". Add the game folder again (it must be on internal storage).")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val cfgFile = File(gameDir(cfg.id), "game.json")
+        assets.open(assets.list("")!!.first { name ->
+            runCatching { JSONObject(assets.open(name).bufferedReader().readText()).getString("id") == cfg.id }.getOrDefault(false)
+        }).use { input -> cfgFile.outputStream().use { input.copyTo(it) } }
+        startActivity(Intent(this, GameActivity::class.java)
+            .putExtra("lib", lib.path)
+            .putExtra("exe", File(path, cfg.exe).path)
+            .putExtra("gameDir", path)
+            .putExtra("saveDir", File(gameDir(cfg.id), "save").path)
+            .putExtra("config", cfgFile.path))
     }
 
     private fun copyAndHash(src: Uri, dest: File): String {
@@ -166,6 +225,10 @@ class MainActivity : Activity() {
             if (report.exists()) row.addView(Button(this).apply {
                 text = "View report"
                 setOnClickListener { showReport(cfg, report.readText()) }
+            })
+            if (gameLibrary(cfg) != null) row.addView(Button(this).apply {
+                text = "Play"
+                setOnClickListener { play(cfg) }
             })
             card.addView(row)
             library.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = 24 })
