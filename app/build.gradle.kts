@@ -21,12 +21,23 @@ android {
     }
 
     signingConfigs {
-        // Fixed, public debug key so each CI build installs as an update.
+        // Fixed, public test key: local and fork builds, so each one installs as an update of the last.
         getByName("debug") {
             storeFile = file("debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+        }
+        // The private release key, when CI has it (see docs/signing.md): set from the repository secrets.
+        val releaseStore = System.getenv("POCKETKILN_KEYSTORE")
+        if (!releaseStore.isNullOrEmpty() && file(releaseStore).exists()) {
+            create("release") {
+                storeFile = file(releaseStore)
+                storeType = "PKCS12"
+                storePassword = System.getenv("POCKETKILN_KEYSTORE_PASSWORD")
+                keyAlias = "pocketkiln"
+                keyPassword = System.getenv("POCKETKILN_KEYSTORE_PASSWORD")
+            }
         }
     }
 
@@ -34,7 +45,7 @@ android {
         getByName("debug") { signingConfig = signingConfigs.getByName("debug") }
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             externalNativeBuild { cmake { arguments += listOf("-DCMAKE_BUILD_TYPE=Release") } }
         }
     }

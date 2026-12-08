@@ -33,8 +33,26 @@ jobs:
           cmake --build build-host --target kiln-analyse -j
           ./build-host/kiln-analyse build-host/kiln-analyse || true   # not a PE: must fail cleanly
 
+      - name: Use the release signing key if set
+        env:
+          KEYSTORE_B64: ${{ secrets.POCKETKILN_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.POCKETKILN_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            echo "POCKETKILN_KEYSTORE=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
+            echo "POCKETKILN_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "Signing with the release key"
+          else
+            echo "::warning::POCKETKILN_KEYSTORE_B64 / POCKETKILN_KEYSTORE_PASSWORD not set: signing with the public test key"
+          fi
+
       - name: Build APK
         run: ./gradlew assembleRelease --no-daemon
+
+      - name: Remove the key file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.p12"
 
       - uses: actions/upload-artifact@v4
         with:
