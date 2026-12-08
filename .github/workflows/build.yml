@@ -13,6 +13,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Guard - no game-derived or binary files
+        run: bash tools/guard/check_no_game_code.sh
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

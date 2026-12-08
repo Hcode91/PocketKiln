@@ -23,3 +23,8 @@ build*/
 
 # personal builds with recompiled game code - never commit
 app/personal-libs/
+kout*/
+*.so
+*.a
+*.o
+*.apk

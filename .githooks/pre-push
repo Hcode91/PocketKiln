@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec tools/guard/check_no_game_code.sh
