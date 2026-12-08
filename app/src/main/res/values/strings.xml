@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PocketKiln</string>
+    <string name="tagline">Recompiles games you own into native Android code.</string>
+    <string name="add_game">Add game folder</string>
+</resources>

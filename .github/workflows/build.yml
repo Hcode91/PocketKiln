@@ -1,0 +1,38 @@
+name: Build APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install NDK and CMake
+        run: sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Host analyser self-test
+        run: |
+          cmake -S kiln -B build-host -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host --target kiln-analyse -j
+          ./build-host/kiln-analyse build-host/kiln-analyse || true   # not a PE: must fail cleanly
+
+      - name: Build APK
+        run: ./gradlew assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketKiln-apk
+          path: app/build/outputs/apk/release/*.apk

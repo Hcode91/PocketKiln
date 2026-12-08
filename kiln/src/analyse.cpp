@@ -1,0 +1,452 @@
+// PocketKiln - x86 (i386) function discovery
+// SPDX-License-Identifier: MIT
+//
+// Recursive-descent disassembly of a PE32 image:
+//   1. start at the entry point (plus any config-listed entries)
+//   2. follow branches inside each function, queue every direct call target
+//   3. resolve MSVC-style switch jump tables (incl. two-level byte tables)
+//   4. scan data sections for pointers into undiscovered code (vtables, callbacks)
+//   5. scan remaining code gaps for functions that start after alignment padding
+// Repeat 4-5 until nothing new turns up.
+#include "kiln/analyse.h"
+
+#include <Zydis/Zydis.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <set>
+#include <sstream>
+#include <unordered_set>
+
+namespace kiln {
+
+namespace {
+
+struct Dec {
+    ZydisDecodedInstruction insn;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    uint32_t va;
+};
+
+ZydisDecoder make_decoder() {
+    ZydisDecoder d;
+    ZydisDecoderInit(&d, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    return d;
+}
+
+bool is_noreturn_import(const std::string& name) {
+    static const char* names[] = {"ExitProcess", "ExitThread", "_exit", "exit", "abort",
+                                  "_CxxThrowException", "FatalAppExitA", "FatalAppExitW", "_invalid_parameter_noinfo_noreturn"};
+    for (auto* n : names)
+        if (name == n) return true;
+    return false;
+}
+
+ZydisRegister big(ZydisRegister r) {
+    if (r == ZYDIS_REGISTER_NONE) return r;
+    return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32, r);
+}
+
+bool is_cond_branch(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_JB: case ZYDIS_MNEMONIC_JBE: case ZYDIS_MNEMONIC_JCXZ: case ZYDIS_MNEMONIC_JECXZ:
+    case ZYDIS_MNEMONIC_JL: case ZYDIS_MNEMONIC_JLE: case ZYDIS_MNEMONIC_JNB: case ZYDIS_MNEMONIC_JNBE:
+    case ZYDIS_MNEMONIC_JNL: case ZYDIS_MNEMONIC_JNLE: case ZYDIS_MNEMONIC_JNO: case ZYDIS_MNEMONIC_JNP:
+    case ZYDIS_MNEMONIC_JNS: case ZYDIS_MNEMONIC_JNZ: case ZYDIS_MNEMONIC_JO: case ZYDIS_MNEMONIC_JP:
+    case ZYDIS_MNEMONIC_JS: case ZYDIS_MNEMONIC_JZ: case ZYDIS_MNEMONIC_LOOP: case ZYDIS_MNEMONIC_LOOPE:
+    case ZYDIS_MNEMONIC_LOOPNE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+const char* origin_name(FuncOrigin o) {
+    switch (o) {
+    case FuncOrigin::Entry: return "entry";
+    case FuncOrigin::Call: return "call";
+    case FuncOrigin::DataPtr: return "dataptr";
+    case FuncOrigin::Gap: return "gap";
+    case FuncOrigin::Config: return "config";
+    }
+    return "?";
+}
+
+} // namespace
+
+void Analyser::queue(uint32_t va, FuncOrigin o) {
+    if (!in_code(va) || funcs_.count(va)) return;
+    Function f;
+    f.start = va;
+    f.end = va;
+    f.origin = o;
+    funcs_.emplace(va, f);
+    pending_.push_back(va);
+}
+
+void Analyser::run(const AnalysisOptions& opt) {
+    opt_ = opt;
+    code_lo_ = 0xFFFFFFFFu;
+    code_hi_ = 0;
+    for (const auto& s : pe_.sections()) {
+        if (!s.executable()) continue;
+        uint32_t lo = pe_.image_base() + s.va;
+        uint32_t hi = lo + std::max(s.vsize, s.raw_size);
+        code_lo_ = std::min(code_lo_, lo);
+        code_hi_ = std::max(code_hi_, hi);
+    }
+    if (code_hi_ <= code_lo_) return;
+    map_.assign(code_hi_ - code_lo_, B_NONE);
+
+    queue(pe_.entry_va(), FuncOrigin::Entry);
+    for (uint32_t va : opt.extra_entries) queue(va, FuncOrigin::Config);
+    drain();
+
+    for (int round = 0; round < 8; ++round) {
+        size_t added = 0;
+        if (opt.scan_data_pointers) { added += scan_data_pointers(); drain(); }
+        if (opt.scan_gaps) { added += scan_gaps(); drain(); }
+        if (opt.progress) opt.progress("rounds", round + 1, 8);
+        if (!added) break;
+    }
+    compute_stats();
+}
+
+void Analyser::drain() {
+    uint64_t done = 0;
+    while (!pending_.empty()) {
+        uint32_t va = pending_.back();
+        pending_.pop_back();
+        auto it = funcs_.find(va);
+        if (it == funcs_.end()) continue;
+        analyse_function(it->second);
+        if (opt_.progress && (++done % 2048) == 0) opt_.progress("functions", funcs_.size() - pending_.size(), funcs_.size());
+    }
+}
+
+void Analyser::analyse_function(Function& f) {
+    static thread_local ZydisDecoder dec = make_decoder();
+    std::unordered_set<uint32_t> seen;
+    std::deque<uint32_t> blocks{f.start};
+    std::set<uint32_t> block_starts;
+
+    while (!blocks.empty()) {
+        uint32_t va = blocks.front();
+        blocks.pop_front();
+        if (seen.count(va)) continue;
+        block_starts.insert(va);
+        std::vector<Dec> hist;
+
+        for (;;) {
+            if (!in_code(va) || seen.count(va)) break;
+            if (mark_at(va) == B_TABLE) break;
+            const uint8_t* p = pe_.ptr_va(va);
+            size_t avail = std::min<size_t>(15, code_hi_ - va);
+            Dec d;
+            d.va = va;
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, p, avail, &d.insn, d.ops))) {
+                stats_.invalid_decodes++;
+                break;
+            }
+            seen.insert(va);
+            bool fresh = mark_at(va) == B_NONE;
+            mark(va) = B_INSN;
+            for (uint32_t i = 1; i < d.insn.length && va + i < code_hi_; ++i)
+                if (mark_at(va + i) == B_NONE) mark(va + i) = B_BODY;
+            if (fresh) {
+                stats_.insns++;
+                switch (d.insn.meta.isa_ext) {
+                case ZYDIS_ISA_EXT_X87: stats_.x87++; break;
+                case ZYDIS_ISA_EXT_MMX: stats_.mmx++; break;
+                case ZYDIS_ISA_EXT_SSE: stats_.sse++; break;
+                case ZYDIS_ISA_EXT_SSE2: stats_.sse2++; break;
+                case ZYDIS_ISA_EXT_SSE3: case ZYDIS_ISA_EXT_SSSE3: case ZYDIS_ISA_EXT_SSE4:
+                    stats_.sse3plus++; break;
+                default: break;
+                }
+            }
+            f.insn_count++;
+            f.end = std::max<uint32_t>(f.end, va + d.insn.length);
+            hist.push_back(d);
+            if (hist.size() > 24) hist.erase(hist.begin());
+
+            const uint32_t next = va + d.insn.length;
+            const auto m = d.insn.mnemonic;
+            const auto& op0 = d.ops[0];
+
+            if (m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_INT3 || m == ZYDIS_MNEMONIC_HLT ||
+                m == ZYDIS_MNEMONIC_UD2 || m == ZYDIS_MNEMONIC_IRETD) {
+                break;
+            }
+
+            if (is_cond_branch(m)) {
+                ZyanU64 tgt;
+                if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&d.insn, &op0, va, &tgt)) && in_code((uint32_t)tgt))
+                    blocks.push_back((uint32_t)tgt);
+                va = next;
+                continue;
+            }
+
+            if (m == ZYDIS_MNEMONIC_CALL) {
+                if (op0.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    ZyanU64 tgt;
+                    if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&d.insn, &op0, va, &tgt))) {
+                        if ((uint32_t)tgt == next) { va = next; continue; } // call $+5 (get EIP)
+                        queue((uint32_t)tgt, FuncOrigin::Call);
+                    }
+                } else if (op0.type == ZYDIS_OPERAND_TYPE_MEMORY && op0.mem.base == ZYDIS_REGISTER_NONE &&
+                           op0.mem.index == ZYDIS_REGISTER_NONE) {
+                    const PeImport* im = pe_.import_for_iat((uint32_t)op0.mem.disp.value);
+                    if (im) {
+                        stats_.import_calls++;
+                        std::string key = im->dll + "!" + (im->name.empty() ? "#" + std::to_string(im->ordinal) : im->name);
+                        stats_.imports_used[key]++;
+                        if (is_noreturn_import(im->name)) break;
+                    } else {
+                        f.indirect_calls.push_back(va);
+                        stats_.indirect_calls++;
+                    }
+                } else {
+                    f.indirect_calls.push_back(va);
+                    stats_.indirect_calls++;
+                }
+                va = next;
+                continue;
+            }
+
+            if (m == ZYDIS_MNEMONIC_JMP) {
+                if (op0.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    ZyanU64 t64;
+                    if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&d.insn, &op0, va, &t64))) {
+                        uint32_t tgt = (uint32_t)t64;
+                        if (tgt != f.start && funcs_.count(tgt)) {
+                            // tail call into a known function
+                        } else if (in_code(tgt)) {
+                            blocks.push_back(tgt);
+                        }
+                    }
+                    break;
+                }
+
+                // --- indirect jump: try to resolve a switch table ---
+                uint32_t table = 0;
+                ZydisRegister idx = ZYDIS_REGISTER_NONE;
+                if (op0.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+                    if (op0.mem.base == ZYDIS_REGISTER_NONE && op0.mem.index == ZYDIS_REGISTER_NONE) {
+                        const PeImport* im = pe_.import_for_iat((uint32_t)op0.mem.disp.value);
+                        if (im) { stats_.import_calls++; break; } // import tail call / thunk
+                    }
+                    if (op0.mem.base == ZYDIS_REGISTER_NONE && op0.mem.index != ZYDIS_REGISTER_NONE && op0.mem.scale == 4) {
+                        table = (uint32_t)op0.mem.disp.value;
+                        idx = big(op0.mem.index);
+                    }
+                } else if (op0.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    // mov reg, [idx*4 + table] ; jmp reg
+                    ZydisRegister r = big(op0.reg.value);
+                    for (int k = (int)hist.size() - 2; k >= 0 && k >= (int)hist.size() - 6; --k) {
+                        const Dec& h = hist[k];
+                        if (h.insn.mnemonic == ZYDIS_MNEMONIC_MOV && h.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                            big(h.ops[0].reg.value) == r && h.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                            h.ops[1].mem.base == ZYDIS_REGISTER_NONE && h.ops[1].mem.scale == 4) {
+                            table = (uint32_t)h.ops[1].mem.disp.value;
+                            idx = big(h.ops[1].mem.index);
+                            break;
+                        }
+                    }
+                }
+
+                std::vector<uint32_t> targets;
+                if (table && pe_.contains_va(table)) {
+                    // bound: cmp idx, imm  (possibly through a movzx byte index table)
+                    int64_t bound = -1;
+                    uint32_t byte_table = 0;
+                    ZydisRegister cmp_reg = idx;
+                    for (int k = (int)hist.size() - 2; k >= 0; --k) {
+                        const Dec& h = hist[k];
+                        if (!byte_table && h.insn.mnemonic == ZYDIS_MNEMONIC_MOVZX &&
+                            h.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && big(h.ops[0].reg.value) == idx &&
+                            h.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY && h.ops[1].size == 8 &&
+                            h.ops[1].mem.index == ZYDIS_REGISTER_NONE && h.ops[1].mem.base != ZYDIS_REGISTER_NONE) {
+                            byte_table = (uint32_t)h.ops[1].mem.disp.value;
+                            cmp_reg = big(h.ops[1].mem.base);
+                            continue;
+                        }
+                        if (h.insn.mnemonic == ZYDIS_MNEMONIC_CMP && h.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                            big(h.ops[0].reg.value) == cmp_reg && h.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                            bound = (int64_t)h.ops[1].imm.value.u + 1;
+                            break;
+                        }
+                    }
+                    uint32_t count = 0;
+                    if (byte_table && bound > 0 && bound <= 4096) {
+                        uint8_t mx = 0;
+                        for (int64_t i = 0; i < bound; ++i) {
+                            const uint8_t* bp = pe_.ptr_va(byte_table + (uint32_t)i);
+                            if (bp) mx = std::max(mx, *bp);
+                        }
+                        count = mx + 1u;
+                        if (in_code(byte_table))
+                            for (int64_t i = 0; i < bound; ++i) mark(byte_table + (uint32_t)i) = B_TABLE;
+                    } else if (!byte_table && bound > 0 && bound <= 4096) {
+                        count = (uint32_t)bound;
+                    } else {
+                        // unbounded: read while entries look like nearby code (cap 256)
+                        for (uint32_t i = 0; i < 256; ++i) {
+                            uint32_t e;
+                            if (!pe_.read_u32(table + i * 4, e) || !in_code(e)) break;
+                            if (e > va + 0x10000 || e + 0x10000 < va) break;
+                            count = i + 1;
+                        }
+                    }
+                    for (uint32_t i = 0; i < count; ++i) {
+                        uint32_t e;
+                        if (pe_.read_u32(table + i * 4, e) && in_code(e)) targets.push_back(e);
+                    }
+                    if (!targets.empty()) {
+                        tables_.push_back({va, table, count, byte_table});
+                        if (in_code(table))
+                            for (uint32_t i = 0; i < count * 4; ++i)
+                                if (in_code(table + i)) mark(table + i) = B_TABLE;
+                    }
+                }
+                if (targets.empty()) {
+                    f.unresolved_jumps.push_back(va);
+                } else {
+                    for (uint32_t t : targets) blocks.push_back(t);
+                }
+                break;
+            }
+
+            va = next;
+        }
+    }
+    f.block_count = (uint32_t)block_starts.size();
+}
+
+size_t Analyser::scan_data_pointers() {
+    size_t added = 0;
+    for (const auto& s : pe_.sections()) {
+        if (s.executable()) continue;
+        uint32_t lo = pe_.image_base() + s.va;
+        uint32_t len = std::min(s.vsize ? s.vsize : s.raw_size, s.raw_size); // only initialised data
+        for (uint32_t off = 0; off + 4 <= len; off += 4) {
+            uint32_t v;
+            if (!pe_.read_u32(lo + off, v) || !in_code(v)) continue;
+            if (mark_at(v) != B_NONE || funcs_.count(v)) continue;
+            // must not start in padding
+            const uint8_t* p = pe_.ptr_va(v);
+            if (*p == 0xCC || *p == 0x00) continue;
+            // previous byte should be padding or end of something already known
+            if (v > code_lo_) {
+                uint8_t prev = *pe_.ptr_va(v - 1);
+                uint8_t pm = mark_at(v - 1);
+                if (!(prev == 0xCC || prev == 0x90 || pm == B_INSN || pm == B_BODY || pm == B_TABLE)) continue;
+            }
+            queue(v, FuncOrigin::DataPtr);
+            ++added;
+        }
+    }
+    return added;
+}
+
+size_t Analyser::scan_gaps() {
+    size_t added = 0;
+    for (uint32_t va = code_lo_; va < code_hi_; ++va) {
+        if (mark_at(va) != B_NONE || !pe_.is_code_va(va)) continue;
+        uint8_t b = *pe_.ptr_va(va);
+        if (b == 0xCC || b == 0x90 || b == 0x00) continue;
+        // start of an undiscovered run: accept if preceded by padding / known code and 16-byte aligned
+        bool prev_ok = va == code_lo_;
+        if (!prev_ok) {
+            uint8_t pb = *pe_.ptr_va(va - 1);
+            uint8_t pm = mark_at(va - 1);
+            prev_ok = pb == 0xCC || pb == 0x90 || pm != B_NONE;
+        }
+        if (prev_ok && (va & 0xF) == 0) {
+            queue(va, FuncOrigin::Gap);
+            ++added;
+        }
+        // skip to end of this run
+        while (va + 1 < code_hi_ && mark_at(va + 1) == B_NONE) {
+            uint8_t nb = *pe_.ptr_va(va + 1);
+            if (nb == 0xCC || nb == 0x90) break;
+            ++va;
+        }
+    }
+    return added;
+}
+
+void Analyser::compute_stats() {
+    stats_.code_bytes = stats_.covered_bytes = stats_.padding_bytes = stats_.jump_table_bytes = 0;
+    for (uint32_t va = code_lo_; va < code_hi_; ++va) {
+        if (!pe_.is_code_va(va)) continue;
+        const PeSection* s = pe_.section_for_va(va);
+        if (va - pe_.image_base() - s->va >= s->raw_size) continue; // uninitialised tail
+        stats_.code_bytes++;
+        uint8_t m = mark_at(va);
+        if (m == B_INSN || m == B_BODY) stats_.covered_bytes++;
+        else if (m == B_TABLE) stats_.jump_table_bytes++;
+        else {
+            uint8_t b = *pe_.ptr_va(va);
+            if (b == 0xCC || b == 0x90 || b == 0x00) stats_.padding_bytes++;
+        }
+    }
+    stats_.unresolved_jumps = 0;
+    for (const auto& [a, f] : funcs_) stats_.unresolved_jumps += f.unresolved_jumps.size();
+}
+
+std::string Analyser::report_json() const {
+    std::ostringstream o;
+    char hex[16];
+    auto H = [&](uint32_t v) { std::snprintf(hex, sizeof hex, "\"0x%08X\"", v); return std::string(hex); };
+    const auto& s = stats_;
+    uint64_t unknown = s.code_bytes - s.covered_bytes - s.padding_bytes - s.jump_table_bytes;
+    std::map<FuncOrigin, size_t> by_origin;
+    for (const auto& [a, f] : funcs_) by_origin[f.origin]++;
+
+    o << "{\n";
+    o << "  \"image_base\": " << H(pe_.image_base()) << ",\n";
+    o << "  \"entry\": " << H(pe_.entry_va()) << ",\n";
+    o << "  \"timestamp\": " << pe_.timestamp() << ",\n";
+    o << "  \"has_relocs\": " << (pe_.has_relocs() ? "true" : "false") << ",\n";
+    o << "  \"functions\": " << funcs_.size() << ",\n";
+    o << "  \"functions_by_origin\": {";
+    bool first = true;
+    for (auto& [k, v] : by_origin) { o << (first ? "" : ", ") << "\"" << origin_name(k) << "\": " << v; first = false; }
+    o << "},\n";
+    o << "  \"jump_tables\": " << tables_.size() << ",\n";
+    o << "  \"code_bytes\": " << s.code_bytes << ",\n";
+    o << "  \"covered_bytes\": " << s.covered_bytes << ",\n";
+    o << "  \"padding_bytes\": " << s.padding_bytes << ",\n";
+    o << "  \"jump_table_bytes\": " << s.jump_table_bytes << ",\n";
+    o << "  \"unknown_bytes\": " << unknown << ",\n";
+    char pct[32];
+    std::snprintf(pct, sizeof pct, "%.2f", s.code_bytes ? 100.0 * (s.code_bytes - unknown) / s.code_bytes : 0.0);
+    o << "  \"coverage_percent\": " << pct << ",\n";
+    o << "  \"instructions\": " << s.insns << ",\n";
+    o << "  \"isa\": {\"x87\": " << s.x87 << ", \"mmx\": " << s.mmx << ", \"sse\": " << s.sse << ", \"sse2\": " << s.sse2
+      << ", \"sse3plus\": " << s.sse3plus << "},\n";
+    o << "  \"invalid_decodes\": " << s.invalid_decodes << ",\n";
+    o << "  \"indirect_calls\": " << s.indirect_calls << ",\n";
+    o << "  \"import_calls\": " << s.import_calls << ",\n";
+    o << "  \"unresolved_jumps\": " << s.unresolved_jumps << ",\n";
+    o << "  \"unresolved_jump_sites\": [";
+    first = true;
+    size_t shown = 0;
+    for (const auto& [a, f] : funcs_)
+        for (uint32_t j : f.unresolved_jumps) {
+            if (shown++ >= 64) break;
+            o << (first ? "" : ", ") << H(j);
+            first = false;
+        }
+    o << "],\n";
+    o << "  \"imports_used\": {";
+    first = true;
+    for (const auto& [k, v] : s.imports_used) { o << (first ? "\n    " : ",\n    ") << "\"" << k << "\": " << v; first = false; }
+    o << "\n  }\n}\n";
+    return o.str();
+}
+
+} // namespace kiln

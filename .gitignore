@@ -1,0 +1,21 @@
+# build output
+build/
+build-host/
+app/build/
+app/.cxx/
+.gradle/
+local.properties
+*.iml
+.idea/
+
+# NEVER commit game files or anything derived from them
+*.exe
+*.dll
+*.iso
+*.zip
+*.7z
+*.00?
+/out/
+/kiln_out/
+report.json
+functions.tsv
