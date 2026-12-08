@@ -18,9 +18,6 @@ class GameActivity : Activity() {
     private var touchButtons = 0
     private var touchLx = 0
     private var touchLy = 0
-    private var touchRx = 0
-    private var touchLt = 0
-    private var touchRt = 0
     private var padButtons = 0
     private var padLx = 0
     private var padLy = 0
@@ -39,9 +36,8 @@ class GameActivity : Activity() {
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) = Kiln.setSurface(h.surface)
             override fun surfaceDestroyed(h: SurfaceHolder) = Kiln.setSurface(null)
         })
-        controls = TouchControls(this) { b, x, y, rx, _, lt, rt ->
-            touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchLt = lt; touchRt = rt; push()
-        }
+        controls = TouchControls(this, { b, x, y -> touchButtons = b; touchLx = x; touchLy = y; push() },
+            { vk, down -> Kiln.setKey(vk, down) })
         root.addView(surface)
         root.addView(controls)
         setContentView(root)
@@ -72,8 +68,7 @@ class GameActivity : Activity() {
     private fun push() {
         val lx = if (padLx != 0 || padLy != 0) padLx else touchLx
         val ly = if (padLx != 0 || padLy != 0) padLy else touchLy
-        val rx = if (padRx != 0 || padRy != 0) padRx else touchRx
-        Kiln.setPad(touchButtons or padButtons, lx, ly, rx, padRy, maxOf(padLt, touchLt), maxOf(padRt, touchRt))
+        Kiln.setPad(touchButtons or padButtons, lx, ly, padRx, padRy, padLt, padRt)
     }
 
     // a controller hides the touch controls; touching the screen brings them back

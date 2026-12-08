@@ -13,22 +13,26 @@ import kotlin.math.min
 /**
  * Touch controls made for phones rather than a drawn controller:
  *  - left half: a movement stick that appears wherever the thumb lands
- *  - right half: drag sideways to turn the camera (sent as the L/R triggers the game rotates the
- *    camera with, plus the right stick)
- *  - Jump (A) and Action (B) buttons bottom right, a small Pause (Start) button top centre
- * Reports XInput-style state: buttons, left stick, right stick, triggers.
+ *  - right half: drag sideways to turn the camera (presses the game's Q / W camera keys; SADX
+ *    ignores the controller triggers for this)
+ *  - Jump (A), Action (B) and Whistle (S key) bottom right, a small Pause (Start) button top centre
+ * Reports XInput-style state (buttons, left stick) through onChange and keyboard keys through onKey.
  */
 class TouchControls(
     context: Context,
-    private val onChange: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) -> Unit,
+    private val onChange: (buttons: Int, lx: Int, ly: Int) -> Unit,
+    private val onKey: (vk: Int, down: Boolean) -> Unit,
 ) : View(context) {
 
-    private data class Btn(val bit: Int, val label: String, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
+    /** A pad button (bit) or, when vk != 0, a keyboard key. */
+    private data class Btn(val bit: Int, val label: String, val vk: Int = 0, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
 
     private val jump = Btn(0x1000, "JUMP")
     private val action = Btn(0x2000, "ACTION")
+    private val whistle = Btn(0x10000, "WHISTLE", vk = 0x53) // S
     private val pause = Btn(0x0010, "II")
-    private val buttons = listOf(jump, action, pause)
+    private val buttons = listOf(jump, action, whistle, pause)
+    private var keysDown = HashSet<Int>()
     private val held = HashMap<Int, Int>() // pointer id -> button bit
 
     // movement stick (floating)
@@ -58,6 +62,7 @@ class TouchControls(
         stickR = unit * 1.5f
         jump.apply { r = unit * 1.05f; cx = w - unit * 1.9f; cy = h - unit * 1.9f }
         action.apply { r = unit * 0.75f; cx = jump.cx - unit * 2.4f; cy = h - unit * 1.3f }
+        whistle.apply { r = unit * 0.6f; cx = jump.cx - unit * 0.3f; cy = jump.cy - unit * 2.3f }
         pause.apply { r = unit * 0.5f; cx = w / 2f; cy = unit * 0.8f }
         text.textSize = unit * 0.38f
     }
@@ -73,6 +78,7 @@ class TouchControls(
         val mask = held.values.fold(0) { a, b -> a or b }
         for (b in buttons) {
             canvas.drawCircle(b.cx, b.cy, b.r, if (mask and b.bit != 0) pressed else fill)
+            text.textSize = unit * (if (b.label.length > 5) 0.3f else 0.38f)
             canvas.drawText(b.label, b.cx, b.cy + text.textSize / 3, text)
         }
     }
@@ -118,7 +124,7 @@ class TouchControls(
             var dx = (x - camOx) / (unit * 1.5f)
             if (dx > 1f) { camOx = x - unit * 1.5f; dx = 1f }
             if (dx < -1f) { camOx = x + unit * 1.5f; dx = -1f }
-            camX = if (abs(dx) < 0.12f) 0f else dx
+            camX = if (abs(dx) < 0.25f) 0f else dx
         }
     }
 
@@ -130,8 +136,13 @@ class TouchControls(
 
     private fun report() {
         val mask = held.values.fold(0) { a, b -> a or b }
-        val lt = if (camX < 0f) (-camX * 255).toInt() else 0
-        val rt = if (camX > 0f) (camX * 255).toInt() else 0
-        onChange(mask, (stickX * 32767).toInt(), (-stickY * 32767).toInt(), (camX * 32767).toInt(), 0, lt, rt)
+        onChange(mask and 0xFFFF, (stickX * 32767).toInt(), (-stickY * 32767).toInt())
+        val want = HashSet<Int>()
+        for (b in buttons) if (b.vk != 0 && mask and b.bit != 0) want.add(b.vk)
+        if (camX < 0f) want.add(0x51) // Q: camera left
+        if (camX > 0f) want.add(0x57) // W: camera right
+        for (k in keysDown) if (k !in want) onKey(k, false)
+        for (k in want) if (k !in keysDown) onKey(k, true)
+        keysDown = want
     }
 }
