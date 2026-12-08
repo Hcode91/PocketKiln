@@ -16,9 +16,9 @@ object Kiln {
     @JvmStatic
     external fun analyse(exePath: String, outDir: String, listener: ProgressListener?): String
 
-    /** Loads the recompiled game library [lib] and runs the game on a native thread. */
+    /** Loads the recompiled game library [lib] and runs the game on a native thread. Logs and crash reports go to [logDir]. */
     @JvmStatic
-    external fun startGame(lib: String, exe: String, gameDir: String, saveDir: String, config: String): Boolean
+    external fun startGame(lib: String, exe: String, gameDir: String, saveDir: String, config: String, logDir: String): Boolean
 
     @JvmStatic
     external fun setSurface(surface: Surface?)

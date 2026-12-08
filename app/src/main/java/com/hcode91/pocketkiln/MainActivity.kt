@@ -43,6 +43,7 @@ class MainActivity : Activity() {
         }
         findViewById<TextView>(R.id.supported).text =
             "Supported: " + catalog.joinToString { it.title }
+        findViewById<Button>(R.id.share_log).setOnClickListener { LogReport.share(this, io) }
         findViewById<Button>(R.id.file_access).setOnClickListener {
             startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
         }
@@ -153,7 +154,8 @@ class MainActivity : Activity() {
             .putExtra("exe", File(path, cfg.exe).path)
             .putExtra("gameDir", path)
             .putExtra("saveDir", File(gameDir(cfg.id), "save").path)
-            .putExtra("config", cfgFile.path))
+            .putExtra("config", cfgFile.path)
+            .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
     }
 
     private fun copyAndHash(src: Uri, dest: File): String {

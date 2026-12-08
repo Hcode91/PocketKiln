@@ -42,6 +42,12 @@
             android:layout_height="wrap_content"
             android:text="@string/add_game" />
 
+        <Button
+            android:id="@+id/share_log"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/share_log" />
+
         <ProgressBar
             android:id="@+id/progress"
             style="?android:attr/progressBarStyleHorizontal"

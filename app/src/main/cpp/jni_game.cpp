@@ -18,7 +18,13 @@ void android_quit();
 void android_pause(bool p);
 }
 
+extern "C" void pocketkiln_install_crash_handler(const char* path);
+extern "C" void pocketkiln_thread_altstack();
+
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "PocketKiln", __VA_ARGS__)
+
+namespace krt { void log(const char* fmt, ...); }
+#define krt_log_c(...) krt::log(__VA_ARGS__)
 
 namespace {
 std::string jstr(JNIEnv* env, jstring s) {
@@ -32,21 +38,27 @@ struct StartArgs { KilnStartInfo si; std::string lib; };
 
 void* game_thread(void* p) {
     StartArgs* a = (StartArgs*)p;
+    pocketkiln_thread_altstack();
     void* h = dlopen(a->lib.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!h) { LOGI("dlopen %s failed: %s", a->lib.c_str(), dlerror()); return nullptr; }
+    if (!h) { krt_log_c("could not load the game library %s: %s", a->lib.c_str(), dlerror()); return nullptr; }
     const void* table = dlsym(h, "kiln_funcs");
     const unsigned* count = (const unsigned*)dlsym(h, "kiln_func_count");
-    if (!table || !count) { LOGI("game library has no function table"); return nullptr; }
+    if (!table || !count) { krt_log_c("game library has no function table"); return nullptr; }
     kiln_set_function_table(table, *count);
-    LOGI("game library loaded: %u functions", *count);
+    krt_log_c("game library loaded: %u functions", *count);
     int rc = kiln_start(a->si);
-    LOGI("game exited with %d", rc);
+    krt_log_c("game exited with %d", rc);
     return nullptr;
 }
 } // namespace
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_hcode91_pocketkiln_Kiln_startGame(JNIEnv* env, jclass, jstring lib, jstring exe, jstring gameDir, jstring saveDir, jstring config) {
+Java_com_hcode91_pocketkiln_Kiln_startGame(JNIEnv* env, jclass, jstring lib, jstring exe, jstring gameDir, jstring saveDir, jstring config, jstring logDir) {
+    std::string logs = jstr(env, logDir);
+    if (!logs.empty()) {
+        kiln_log_set_file((logs + "/game.log").c_str());
+        pocketkiln_install_crash_handler((logs + "/crash.txt").c_str());
+    }
     StartArgs* a = new StartArgs();
     a->lib = jstr(env, lib);
     a->si.exe_path = jstr(env, exe);

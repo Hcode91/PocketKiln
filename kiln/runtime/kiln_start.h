@@ -13,6 +13,9 @@ struct KilnStartInfo {
 };
 
 // Recompiled function table (symbols kiln_funcs / kiln_func_count of the game library)
+// Mirrors every runtime log line into a file (flushed per line). nullptr/"" closes it.
+extern "C" void kiln_log_set_file(const char* path);
+
 extern "C" void kiln_set_function_table(const void* table, unsigned count);
 
 // Runs the recompiled game on the calling thread. Returns the game's exit code.

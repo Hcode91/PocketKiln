@@ -67,6 +67,15 @@ Process g_proc;
 
 // ------------------------------------------------------------------ logging
 static std::mutex g_log_mu;
+static FILE* g_log_file = nullptr;
+static double g_log_t0 = -1;
+} // namespace krt
+extern "C" void kiln_log_set_file(const char* path) {
+    std::lock_guard<std::mutex> lk(krt::g_log_mu);
+    if (krt::g_log_file) { std::fclose(krt::g_log_file); krt::g_log_file = nullptr; }
+    if (path && *path) krt::g_log_file = std::fopen(path, "w");
+}
+namespace krt {
 void log(const char* f, ...) {
     char buf[2048];
     va_list ap;
@@ -78,6 +87,14 @@ void log(const char* f, ...) {
     __android_log_write(ANDROID_LOG_INFO, "PocketKiln", buf);
 #endif
     std::fprintf(stderr, "[kiln] %s\n", buf);
+    if (g_log_file) {
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        double t = ts.tv_sec + ts.tv_nsec * 1e-9;
+        if (g_log_t0 < 0) g_log_t0 = t;
+        std::fprintf(g_log_file, "[%9.3f] %s\n", t - g_log_t0, buf);
+        std::fflush(g_log_file);
+    }
 }
 void fatal(const char* f, ...) {
     char buf[2048];

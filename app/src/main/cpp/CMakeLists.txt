@@ -6,7 +6,7 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../../kiln ${CMAKE_BINARY_DIR}/
 
 # libpocketkiln.so: JNI + analyser + the whole runtime. Recompiled game libraries link against it,
 # so every runtime symbol must be exported (whole-archive).
-add_library(pocketkiln SHARED jni.cpp jni_game.cpp platform_android.cpp)
+add_library(pocketkiln SHARED jni.cpp jni_game.cpp platform_android.cpp crash.cpp)
 target_include_directories(pocketkiln PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtime)
 target_link_libraries(pocketkiln PRIVATE
     kiln_core
