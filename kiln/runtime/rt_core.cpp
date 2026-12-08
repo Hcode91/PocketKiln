@@ -1,0 +1,559 @@
+// PocketKiln runtime - guest memory, dispatcher, thunks, threads, CPU helpers.
+// SPDX-License-Identifier: MIT
+#include "rt_host.h"
+
+#include <sys/mman.h>
+#include <unistd.h>
+#include <signal.h>
+#include <pthread.h>
+#include <time.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
+extern "C" {
+struct KFuncEntry { uint32_t va; KFunc fn; };
+extern const unsigned kiln_func_count;
+extern const KFuncEntry kiln_funcs[];
+}
+
+extern "C" {
+__thread uint32_t kiln_ring[4096];
+__thread uint32_t kiln_ring_i;
+}
+
+namespace krt {
+
+int g_trace_imports = 0;
+
+static void dump_ring() {
+    if (const char* dm = getenv("KILN_DUMP")) {
+        std::string all = dm;
+        size_t i = 0;
+        while (i < all.size()) {
+            size_t j = all.find(',', i);
+            if (j == std::string::npos) j = all.size();
+            uint32_t a = (uint32_t)strtoul(all.substr(i, j - i).c_str(), nullptr, 16);
+            fprintf(stderr, "[kiln] mem %08X:", a);
+            for (int k = 0; k < 8; ++k) fprintf(stderr, " %08X", rd32(a + 4 * k));
+            fprintf(stderr, "\n");
+            i = j + 1;
+        }
+    }
+    if (!kiln_ring_i) return;
+    static char buf[8192];
+    int n = 0;
+    uint32_t cnt = kiln_ring_i < 400 ? kiln_ring_i : 400;
+    for (uint32_t k = 0; k < cnt; ++k) n += snprintf(buf + n, sizeof buf - n, "%08X ", kiln_ring[(kiln_ring_i - cnt + k) & 4095]);
+    fprintf(stderr, "[kiln] last guest functions entered (oldest first): %s\n", buf);
+}
+Process g_proc;
+
+// ------------------------------------------------------------------ logging
+static std::mutex g_log_mu;
+void log(const char* f, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(buf, sizeof buf, f, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lk(g_log_mu);
+#ifdef __ANDROID__
+    __android_log_write(ANDROID_LOG_INFO, "PocketKiln", buf);
+#endif
+    std::fprintf(stderr, "[kiln] %s\n", buf);
+}
+void fatal(const char* f, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(buf, sizeof buf, f, ap);
+    va_end(ap);
+    log("FATAL: %s", buf);
+    dump_ring();
+    std::fflush(stderr);
+    _exit(3);
+}
+
+double now_seconds() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+// ------------------------------------------------------------------ guest memory
+static constexpr uint32_t HEAP_LO = 0x08000000u;
+static constexpr uint32_t HEAP_HI = 0xF0000000u;
+static std::mutex g_heap_mu;
+static uint32_t g_heap_top = HEAP_LO;
+static std::unordered_map<uint32_t, uint32_t> g_blocks;     // ptr -> usable size
+static std::map<uint32_t, std::vector<uint32_t>> g_free;     // size class -> free ptrs
+
+static uint32_t size_class(uint32_t n) {
+    if (n <= 16) return 16;
+    if (n <= 1024) return (n + 15) & ~15u;
+    uint32_t c = 2048;
+    while (c < n && c < 0x80000000u) c <<= 1;
+    return c;
+}
+
+static void on_segv(int sig, siginfo_t* si, void*) {
+    uintptr_t a = (uintptr_t)si->si_addr;
+    uintptr_t base = (uintptr_t)KMEM;
+    if (a >= base && a < base + 0x100000000ull)
+        log("SIGNAL %d: guest memory access at guest address 0x%08X", sig, (uint32_t)(a - base));
+    else
+        log("SIGNAL %d: host fault at %p", sig, si->si_addr);
+    dump_ring();
+    std::fflush(stderr);
+    _exit(4);
+}
+
+bool mem_init() {
+    void* want = KMEM;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+#ifdef MAP_FIXED_NOREPLACE
+    flags |= MAP_FIXED_NOREPLACE;
+#endif
+    void* p = mmap(want, 0x100000000ull, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (p != want) {
+        log("could not reserve guest address space at %p (got %p)", want, p);
+        return false;
+    }
+    mprotect(p, 0x10000, PROT_NONE); // catch null pointer accesses
+    static std::vector<uint8_t> altstack(1 << 16);
+    stack_t ss {};
+    ss.ss_sp = altstack.data();
+    ss.ss_size = altstack.size();
+    sigaltstack(&ss, nullptr);
+    struct sigaction sa {};
+    sa.sa_sigaction = on_segv;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+    return true;
+}
+
+uint32_t galloc(uint32_t size, bool zero) {
+    uint32_t sc = size_class(size ? size : 1);
+    uint32_t p = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_heap_mu);
+        auto it = g_free.find(sc);
+        if (it != g_free.end() && !it->second.empty()) {
+            p = it->second.back();
+            it->second.pop_back();
+        } else {
+            uint32_t align = sc >= 4096 ? 4096 : 16;
+            uint32_t top = (g_heap_top + align - 1) & ~(align - 1);
+            if ((uint64_t)top + sc > HEAP_HI) return 0;
+            p = top;
+            g_heap_top = top + sc;
+        }
+        g_blocks[p] = sc;
+    }
+    if (zero) memset(KMEM + p, 0, sc);
+    return p;
+}
+void gfree(uint32_t p) {
+    if (!p) return;
+    std::lock_guard<std::mutex> lk(g_heap_mu);
+    auto it = g_blocks.find(p);
+    if (it == g_blocks.end()) return;
+    g_free[it->second].push_back(p);
+    g_blocks.erase(it);
+}
+uint32_t gsize(uint32_t p) {
+    std::lock_guard<std::mutex> lk(g_heap_mu);
+    auto it = g_blocks.find(p);
+    return it == g_blocks.end() ? 0 : it->second;
+}
+uint32_t grealloc(uint32_t p, uint32_t size) {
+    if (!p) return galloc(size);
+    uint32_t old = gsize(p);
+    if (size <= old) return p;
+    uint32_t n = galloc(size);
+    if (!n) return 0;
+    memcpy(KMEM + n, KMEM + p, old);
+    gfree(p);
+    return n;
+}
+
+std::string gstr(uint32_t a, size_t max) {
+    std::string s;
+    if (!a) return s;
+    while (s.size() < max) {
+        char ch = (char)KMEM[a + s.size()];
+        if (!ch) break;
+        s.push_back(ch);
+    }
+    return s;
+}
+std::u16string gwstr(uint32_t a, size_t max) {
+    std::u16string s;
+    if (!a) return s;
+    while (s.size() < max) {
+        char16_t ch = (char16_t)rd16(a + 2 * (uint32_t)s.size());
+        if (!ch) break;
+        s.push_back(ch);
+    }
+    return s;
+}
+std::string gwstr_utf8(uint32_t a, size_t max) {
+    std::u16string w = gwstr(a, max);
+    std::string o;
+    for (char16_t ch : w) {
+        if (ch < 0x80) o.push_back((char)ch);
+        else if (ch < 0x800) { o.push_back((char)(0xC0 | (ch >> 6))); o.push_back((char)(0x80 | (ch & 0x3F))); }
+        else { o.push_back((char)(0xE0 | (ch >> 12))); o.push_back((char)(0x80 | ((ch >> 6) & 0x3F))); o.push_back((char)(0x80 | (ch & 0x3F))); }
+    }
+    return o;
+}
+void gputs(uint32_t a, const std::string& s) { memcpy(KMEM + a, s.c_str(), s.size() + 1); }
+void gputws(uint32_t a, const std::u16string& s) {
+    for (size_t k = 0; k <= s.size(); ++k) wr16(a + 2 * (uint32_t)k, k < s.size() ? s[k] : 0);
+}
+uint32_t gstrdup(const std::string& s) {
+    uint32_t p = galloc((uint32_t)s.size() + 1);
+    gputs(p, s);
+    return p;
+}
+
+// ------------------------------------------------------------------ thunks / imports
+struct Thunk { std::string name; HostFn fn; };
+static std::vector<Thunk> g_thunks;
+static std::unordered_map<std::string, HostFn> g_imports; // "dll!name" (lowercase dll)
+static std::mutex g_thunk_mu;
+static thread_local uint32_t t_current_thunk = 0;
+
+static std::string lower(std::string s) {
+    for (auto& ch : s) ch = (char)tolower((unsigned char)ch);
+    return s;
+}
+
+uint32_t reg_thunk(const std::string& name, HostFn fn) {
+    std::lock_guard<std::mutex> lk(g_thunk_mu);
+    g_thunks.push_back({name, fn});
+    return KTHUNK_BASE + 4u * (uint32_t)(g_thunks.size() - 1);
+}
+
+void reg_import(const char* dll, const char* name, HostFn fn) { g_imports[lower(dll) + "!" + name] = fn; }
+
+static void missing_import(KCpu* c) {
+    (void)c;
+    fatal("called an unimplemented Windows function (see thunk name above)");
+}
+
+uint32_t resolve_import_optional(const std::string& dll, const std::string& name) {
+    std::string d = lower(dll);
+    if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
+    auto it = g_imports.find(d + "!" + name);
+    if (it == g_imports.end()) return 0;
+    return reg_thunk(dll + "!" + name, it->second);
+}
+
+uint32_t resolve_import(const std::string& dll, const std::string& name) {
+    std::string d = lower(dll);
+    if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
+    auto it = g_imports.find(d + "!" + name);
+    if (it != g_imports.end()) return reg_thunk(dll + "!" + name, it->second);
+    log("import not implemented: %s!%s", dll.c_str(), name.c_str());
+    return reg_thunk("MISSING " + dll + "!" + name, missing_import);
+}
+
+// ------------------------------------------------------------------ dispatcher
+static KFunc find_func(uint32_t va) {
+    size_t lo = 0, hi = kiln_func_count;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (kiln_funcs[mid].va < va) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < kiln_func_count && kiln_funcs[lo].va == va) return kiln_funcs[lo].fn;
+    return nullptr;
+}
+
+static thread_local uint32_t t_cache_va[256];
+static thread_local KFunc t_cache_fn[256];
+
+static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
+    if (t >= KTHUNK_BASE) {
+        uint32_t idx = (t - KTHUNK_BASE) / 4;
+        if (idx >= g_thunks.size()) fatal("%s to bad thunk 0x%08X", how, t);
+        if (g_trace_imports) log("-> %s (esp=%08X ret=%08X)", g_thunks[idx].name.c_str(), c->esp, rd32(c->esp));
+        if (g_thunks[idx].fn == missing_import) log("missing: %s", g_thunks[idx].name.c_str());
+        t_current_thunk = t;
+        g_thunks[idx].fn(c);
+        return;
+    }
+    uint32_t slot = (t >> 2) & 255;
+    KFunc f;
+    if (t_cache_va[slot] == t && t_cache_fn[slot]) f = t_cache_fn[slot];
+    else {
+        f = find_func(t);
+        if (!f) fatal("%s to unknown guest address 0x%08X (add it to the game config's extra_entries)", how, t);
+        t_cache_va[slot] = t;
+        t_cache_fn[slot] = f;
+    }
+    f(c);
+}
+
+} // namespace krt
+
+using namespace krt;
+
+extern "C" void kiln_call(KCpu* c, uint32_t t) { dispatch(c, t, "call"); }
+extern "C" void kiln_jump(KCpu* c, uint32_t t) { dispatch(c, t, "jump"); }
+extern "C" void kiln_unimpl(KCpu* c, uint32_t va, const char* what) {
+    fatal("unimplemented instruction '%s' at 0x%08X (esp=%08X)", what, va, c->esp);
+}
+extern "C" void kiln_fault(KCpu* c, uint32_t va, const char* what) {
+    fatal("guest fault '%s' at 0x%08X (eax=%08X ecx=%08X edx=%08X esp=%08X)", what, va, c->eax, c->ecx, c->edx, c->esp);
+}
+
+namespace krt {
+
+// ------------------------------------------------------------------ COM objects
+static std::mutex g_com_mu;
+static std::unordered_map<uint32_t, void*> g_com_host;
+static std::unordered_map<uint32_t, uint32_t> g_com_refs;
+
+uint32_t make_stub(const std::string& name, int nargs, uint32_t def);
+
+uint32_t com_new(ComClass& cls, void* host, uint32_t extra) {
+    if (!cls.vtbl) {
+        uint32_t n = (uint32_t)cls.methods.size();
+        cls.vtbl = galloc(4 * n, true);
+        for (uint32_t k = 0; k < n; ++k) {
+            auto& m = cls.methods[k];
+            uint32_t t;
+            if (m.fn) {
+                t = reg_thunk(cls.name + "::" + m.name, m.fn);
+            } else {
+                t = make_stub(cls.name + "::" + m.name, m.nargs, m.def);
+            }
+            wr32(cls.vtbl + 4 * k, t);
+        }
+    }
+    uint32_t obj = galloc(8 + extra, true);
+    wr32(obj, cls.vtbl);
+    std::lock_guard<std::mutex> lk(g_com_mu);
+    g_com_host[obj] = host;
+    g_com_refs[obj] = 1;
+    return obj;
+}
+void* com_host(uint32_t obj) {
+    std::lock_guard<std::mutex> lk(g_com_mu);
+    auto it = g_com_host.find(obj);
+    return it == g_com_host.end() ? nullptr : it->second;
+}
+void com_set_host(uint32_t obj, void* host) {
+    std::lock_guard<std::mutex> lk(g_com_mu);
+    g_com_host[obj] = host;
+}
+uint32_t com_refcount(uint32_t obj) {
+    std::lock_guard<std::mutex> lk(g_com_mu);
+    return g_com_refs[obj];
+}
+void com_addref(KCpu* c) {
+    uint32_t obj = arg(c, 0);
+    uint32_t r;
+    { std::lock_guard<std::mutex> lk(g_com_mu); r = ++g_com_refs[obj]; }
+    ret(c, 1, r);
+}
+void com_release(KCpu* c) {
+    uint32_t obj = arg(c, 0);
+    uint32_t r;
+    { std::lock_guard<std::mutex> lk(g_com_mu); r = g_com_refs[obj] ? --g_com_refs[obj] : 0; }
+    ret(c, 1, r);
+}
+
+// Stubs: one thunk per (name, nargs, default). The thunk index identifies the stub.
+struct StubInfo { std::string name; int nargs; uint32_t def; };
+static std::unordered_map<uint32_t, StubInfo> g_stubs; // thunk addr -> info
+static void stub_entry(KCpu* c);
+
+uint32_t make_stub(const std::string& name, int nargs, uint32_t def) {
+    uint32_t t = reg_thunk(name, stub_entry);
+    std::lock_guard<std::mutex> lk(g_thunk_mu);
+    g_stubs[t] = {name, nargs, def};
+    return t;
+}
+
+} // namespace krt
+
+namespace krt {
+static void stub_entry(KCpu* c) {
+    auto it = g_stubs.find(t_current_thunk);
+    if (it == g_stubs.end()) fatal("stub without info");
+    static std::mutex mu;
+    static std::unordered_map<std::string, int> seen;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (seen[it->second.name]++ < 3) log("stub: %s -> 0x%X", it->second.name.c_str(), it->second.def);
+    }
+    ret(c, it->second.nargs, it->second.def);
+}
+} // namespace krt
+
+// ------------------------------------------------------------------ handles
+namespace krt {
+static std::mutex g_h_mu;
+static std::unordered_map<uint32_t, KObject*> g_handles;
+static uint32_t g_next_handle = 0x1000;
+
+uint32_t handle_new(KObject* o) {
+    std::lock_guard<std::mutex> lk(g_h_mu);
+    uint32_t h = g_next_handle;
+    g_next_handle += 4;
+    g_handles[h] = o;
+    return h;
+}
+KObject* handle_get(uint32_t h) {
+    std::lock_guard<std::mutex> lk(g_h_mu);
+    auto it = g_handles.find(h);
+    return it == g_handles.end() ? nullptr : it->second;
+}
+void handle_close(uint32_t h) {
+    KObject* o = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_h_mu);
+        auto it = g_handles.find(h);
+        if (it == g_handles.end()) return;
+        o = it->second;
+        g_handles.erase(it);
+    }
+    delete o;
+}
+
+// ------------------------------------------------------------------ threads
+static thread_local KCpu* t_cpu = nullptr;
+static thread_local uint32_t t_last_error = 0;
+static std::atomic<uint32_t> g_next_tid{0x100};
+
+void set_last_error(uint32_t e) {
+    t_last_error = e;
+    if (t_cpu && t_cpu->fs_base) wr32(t_cpu->fs_base + 0x34, e);
+}
+uint32_t get_last_error() { return t_cpu && t_cpu->fs_base ? rd32(t_cpu->fs_base + 0x34) : t_last_error; }
+
+KCpu* cpu_current() { return t_cpu; }
+
+KCpu* cpu_new(uint32_t stack_size) {
+    KCpu* c = new KCpu();
+    memset(c, 0, sizeof *c);
+    c->fcw = 0x27F;
+    c->mxcsr = 0x1F80;
+    uint32_t stack = galloc(stack_size, true);
+    c->esp = stack + stack_size - 64;
+    // TEB
+    uint32_t teb = galloc(0x1000, true);
+    wr32(teb + 0x00, 0xFFFFFFFFu);          // SEH chain end
+    wr32(teb + 0x04, stack + stack_size);   // stack base
+    wr32(teb + 0x08, stack);                // stack limit
+    wr32(teb + 0x18, teb);                  // self
+    wr32(teb + 0x20, 1);                    // process id
+    c->thread_id = g_next_tid.fetch_add(4);
+    wr32(teb + 0x24, c->thread_id);
+    wr32(teb + 0x2C, galloc(64 * 4, true)); // TLS pointer array
+    wr32(teb + 0x30, g_proc.peb);
+    c->fs_base = teb;
+    return c;
+}
+
+static void bind_thread(KCpu* c) { t_cpu = c; }
+
+uint32_t call_guest(KCpu* c, uint32_t fn, std::initializer_list<uint32_t> args, bool cdecl_) {
+    uint32_t saved_esp = c->esp;
+    std::vector<uint32_t> v(args);
+    for (auto it = v.rbegin(); it != v.rend(); ++it) kpush(c, *it);
+    kpush(c, KRET_MAGIC);
+    kiln_call(c, fn);
+    if (cdecl_) c->esp += 4u * (uint32_t)v.size();
+    if (c->esp != saved_esp) {
+        // stdcall callee popped a different amount; restore to be safe
+        c->esp = saved_esp;
+    }
+    return c->eax;
+}
+
+struct ThreadObj : KObject {
+    pthread_t th{};
+    KCpu* cpu = nullptr;
+    uint32_t start = 0, param = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool started = false, done = false, suspended = false;
+    uint32_t exit_code = 0;
+    bool wait(uint32_t ms) override {
+        std::unique_lock<std::mutex> lk(mu);
+        if (ms == 0xFFFFFFFFu) { cv.wait(lk, [&] { return done; }); return true; }
+        return cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return done; });
+    }
+};
+
+static void* thread_main(void* p) {
+    ThreadObj* t = (ThreadObj*)p;
+    {
+        std::unique_lock<std::mutex> lk(t->mu);
+        t->cv.wait(lk, [&] { return !t->suspended; });
+    }
+    bind_thread(t->cpu);
+    uint32_t r = call_guest(t->cpu, t->start, {t->param});
+    {
+        std::lock_guard<std::mutex> lk(t->mu);
+        t->exit_code = r;
+        t->done = true;
+    }
+    t->cv.notify_all();
+    return nullptr;
+}
+
+uint32_t create_thread(uint32_t start, uint32_t param, bool suspended, uint32_t* tid) {
+    ThreadObj* t = new ThreadObj();
+    t->cpu = cpu_new(1u << 20);
+    t->start = start;
+    t->param = param;
+    t->suspended = suspended;
+    if (tid) *tid = t->cpu->thread_id;
+    uint32_t h = handle_new(t);
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 8u << 20);
+    pthread_create(&t->th, &at, thread_main, t);
+    pthread_detach(t->th);
+    log("CreateThread start=%08X param=%08X handle=%X%s", start, param, h, suspended ? " (suspended)" : "");
+    return h;
+}
+
+void resume_thread(uint32_t h) {
+    ThreadObj* t = dynamic_cast<ThreadObj*>(handle_get(h));
+    if (!t) return;
+    { std::lock_guard<std::mutex> lk(t->mu); t->suspended = false; }
+    t->cv.notify_all();
+}
+
+void bind_main_thread(KCpu* c) { bind_thread(c); }
+
+} // namespace krt
+
+namespace krt {
+void com_addref_obj(uint32_t obj) {
+    std::lock_guard<std::mutex> lk(g_com_mu);
+    ++g_com_refs[obj];
+}
+} // namespace krt

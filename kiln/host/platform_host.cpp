@@ -1,0 +1,139 @@
+// PocketKiln - desktop test harness platform layer (headless EGL pbuffer, scripted input, PNG frame dumps).
+// SPDX-License-Identifier: MIT
+//
+// Environment:
+//   KILN_SHOT_DIR     folder for screenshots (default ./shots)
+//   KILN_SHOT_EVERY   screenshot every N frames (default 60, 0 = off)
+//   KILN_MAX_FRAMES   exit after N frames (default 0 = never)
+//   KILN_INPUT        "frame:BUTTON:1,frame:BUTTON:0,..."  BUTTON = A B X Y START BACK UP DOWN LEFT RIGHT LB RB or vk<num>
+#include "../runtime/platform.h"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "../../third_party/stb/stb_image_write.h"
+
+#include <sys/stat.h>
+#include <unistd.h>
+#include <time.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace kplat {
+
+static EGLDisplay g_dpy = EGL_NO_DISPLAY;
+static EGLSurface g_surf = EGL_NO_SURFACE;
+static EGLContext g_ctx = EGL_NO_CONTEXT;
+static int g_w = 640, g_h = 480;
+static Pad g_pad;
+static bool g_keys[256];
+static int g_frame = 0;
+static double g_audio_t0 = 0;
+static std::atomic<long long> g_audio_written{0};
+
+struct Ev { int frame; std::string what; int down; };
+static std::vector<Ev> g_events;
+
+static double now() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void parse_input() {
+    const char* s = getenv("KILN_INPUT");
+    if (!s) return;
+    std::string all = s;
+    size_t i = 0;
+    while (i < all.size()) {
+        size_t j = all.find(',', i);
+        if (j == std::string::npos) j = all.size();
+        std::string e = all.substr(i, j - i);
+        size_t a = e.find(':'), b = e.rfind(':');
+        if (a != std::string::npos && b != a) g_events.push_back({atoi(e.c_str()), e.substr(a + 1, b - a - 1), atoi(e.c_str() + b + 1)});
+        i = j + 1;
+    }
+}
+
+bool gl_init(int want_w, int want_h) {
+    if (g_ctx != EGL_NO_CONTEXT) return true;
+    g_w = want_w; g_h = want_h;
+    auto getPlatformDisplay = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    if (getPlatformDisplay) g_dpy = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
+    if (g_dpy == EGL_NO_DISPLAY) g_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    EGLint maj, min;
+    if (!eglInitialize(g_dpy, &maj, &min)) { fprintf(stderr, "eglInitialize failed\n"); return false; }
+    eglBindAPI(EGL_OPENGL_ES_API);
+    EGLint cfg_attr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_RED_SIZE, 8,
+                         EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8, EGL_NONE};
+    EGLConfig cfg;
+    EGLint n = 0;
+    if (!eglChooseConfig(g_dpy, cfg_attr, &cfg, 1, &n) || n == 0) { fprintf(stderr, "no EGL config\n"); return false; }
+    EGLint pb[] = {EGL_WIDTH, g_w, EGL_HEIGHT, g_h, EGL_NONE};
+    g_surf = eglCreatePbufferSurface(g_dpy, cfg, pb);
+    EGLint ctx_attr[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
+    g_ctx = eglCreateContext(g_dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
+    if (g_ctx == EGL_NO_CONTEXT) { fprintf(stderr, "eglCreateContext failed %x\n", eglGetError()); return false; }
+    eglMakeCurrent(g_dpy, g_surf, g_surf, g_ctx);
+    parse_input();
+    return true;
+}
+
+void gl_swap() { eglSwapBuffers(g_dpy, g_surf); }
+int surface_width() { return g_w; }
+int surface_height() { return g_h; }
+
+void poll() {
+    for (auto& e : g_events) {
+        if (e.frame != g_frame) continue;
+        static const struct { const char* n; uint16_t bit; } map[] = {
+            {"UP", 0x0001}, {"DOWN", 0x0002}, {"LEFT", 0x0004}, {"RIGHT", 0x0008}, {"START", 0x0010}, {"BACK", 0x0020},
+            {"LB", 0x0100}, {"RB", 0x0200}, {"A", 0x1000}, {"B", 0x2000}, {"X", 0x4000}, {"Y", 0x8000}};
+        bool done = false;
+        for (auto& m : map)
+            if (e.what == m.n) {
+                if (e.down) g_pad.buttons |= m.bit; else g_pad.buttons &= (uint16_t)~m.bit;
+                done = true;
+            }
+        if (!done && e.what.rfind("vk", 0) == 0) g_keys[atoi(e.what.c_str() + 2) & 255] = e.down != 0;
+        if (e.what == "LX") g_pad.lx = (int16_t)(e.down * 327);
+        if (e.what == "LY") g_pad.ly = (int16_t)(e.down * 327);
+    }
+}
+Pad pad() { return g_pad; }
+bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
+bool quit_requested() { return false; }
+
+void audio_init(int) { g_audio_t0 = now(); }
+void audio_write(const int16_t*, int frames) { g_audio_written += frames; }
+int audio_queued_frames() { return (int)(g_audio_written - (long long)((now() - g_audio_t0) * 44100.0)); }
+
+void on_frame(int idx) {
+    g_frame = idx + 1;
+    static int every = getenv("KILN_SHOT_EVERY") ? atoi(getenv("KILN_SHOT_EVERY")) : 60;
+    static int maxf = getenv("KILN_MAX_FRAMES") ? atoi(getenv("KILN_MAX_FRAMES")) : 0;
+    static std::string dir = getenv("KILN_SHOT_DIR") ? getenv("KILN_SHOT_DIR") : "shots";
+    static double t0 = now();
+    if (idx % 60 == 0) fprintf(stderr, "[host] frame %d (%.1f fps avg)\n", idx, idx / std::max(1e-3, now() - t0));
+    if (every > 0 && idx % every == 0) {
+        mkdir(dir.c_str(), 0755);
+        std::vector<uint8_t> px((size_t)g_w * g_h * 4), flip(px.size());
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glReadPixels(0, 0, g_w, g_h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        for (int y = 0; y < g_h; ++y) memcpy(&flip[(size_t)y * g_w * 4], &px[(size_t)(g_h - 1 - y) * g_w * 4], (size_t)g_w * 4);
+        char name[512];
+        snprintf(name, sizeof name, "%s/frame_%05d.png", dir.c_str(), idx);
+        stbi_write_png(name, g_w, g_h, 4, flip.data(), g_w * 4);
+    }
+    if (maxf && idx >= maxf) { fprintf(stderr, "[host] reached %d frames, exiting\n", maxf); fflush(stderr); _exit(0); }
+}
+
+} // namespace kplat

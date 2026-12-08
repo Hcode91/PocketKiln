@@ -1,0 +1,37 @@
+// PocketKiln runtime - platform layer (window/GL context, input, audio, frame pacing).
+// Implemented once for Android and once for the desktop test harness.
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <cstdint>
+
+namespace kplat {
+
+struct Pad {
+    uint16_t buttons = 0;   // XInput button bits
+    uint8_t lt = 0, rt = 0;
+    int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+    bool connected = true;
+};
+
+// Creates the GL ES 3 context + surface and makes it current on the calling thread.
+bool gl_init(int want_w, int want_h);
+void gl_swap();
+int surface_width();
+int surface_height();
+
+// Input
+void poll();                  // pump OS events (called from PeekMessage)
+Pad pad();
+bool key_down(int vk);        // Windows virtual key
+bool quit_requested();
+
+// Audio: interleaved stereo int16
+void audio_init(int rate);
+void audio_write(const int16_t* samples, int frames);
+int audio_queued_frames();
+
+// Frame hook (screenshots / test harness); called after each Present
+void on_frame(int frame_index);
+
+} // namespace kplat

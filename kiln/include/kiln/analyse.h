@@ -25,6 +25,7 @@ struct JumpTable {
     uint32_t table_va = 0;
     uint32_t count = 0;
     uint32_t index_table_va = 0; // two-level (byte index) tables, 0 if none
+    std::vector<uint32_t> targets;
 };
 
 struct Function {

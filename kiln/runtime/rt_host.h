@@ -1,0 +1,115 @@
+// PocketKiln runtime - internal host-side API shared by the Win32 replacement modules.
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "kiln_rt.h"
+
+#include <cstdarg>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace krt {
+
+// ---------- logging ----------
+void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void fatal(const char* fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
+extern int g_trace_imports; // 1 = log every import call
+
+// ---------- guest memory ----------
+bool mem_init();
+uint32_t galloc(uint32_t size, bool zero = false);   // 16-byte aligned, 0 on failure
+void gfree(uint32_t p);
+uint32_t grealloc(uint32_t p, uint32_t size);
+uint32_t gsize(uint32_t p);
+inline uint8_t* hptr(uint32_t a) { return KMEM + a; }
+std::string gstr(uint32_t a, size_t max = 4096);          // read guest char*
+std::u16string gwstr(uint32_t a, size_t max = 4096);      // read guest wchar_t*
+std::string gwstr_utf8(uint32_t a, size_t max = 4096);
+void gputs(uint32_t a, const std::string& s);              // write NUL-terminated
+void gputws(uint32_t a, const std::u16string& s);
+uint32_t gstrdup(const std::string& s);
+
+// ---------- host functions callable from the guest ----------
+using HostFn = void (*)(KCpu*);
+uint32_t reg_thunk(const std::string& name, HostFn fn); // returns guest thunk address
+void reg_import(const char* dll, const char* name, HostFn fn);
+uint32_t resolve_import(const std::string& dll, const std::string& name);   // thunk address (stub if missing)
+uint32_t resolve_import_optional(const std::string& dll, const std::string& name); // 0 if missing
+
+// stdcall argument access / return
+inline uint32_t arg(KCpu* c, int n) { return rd32(c->esp + 4 + 4 * n); }
+inline void ret(KCpu* c, int nargs, uint32_t v) { c->eax = v; c->esp += 4 + 4 * nargs; }
+inline void ret_cdecl(KCpu* c, uint32_t v) { c->eax = v; c->esp += 4; }
+inline float argf(KCpu* c, int n) { float f; uint32_t v = arg(c, n); memcpy(&f, &v, 4); return f; }
+
+// call a guest function from the host (stdcall/cdecl args pushed right to left)
+uint32_t call_guest(KCpu* c, uint32_t fn, std::initializer_list<uint32_t> args, bool cdecl_ = false);
+
+// ---------- COM-style objects living in guest memory ----------
+struct ComMethod {
+    const char* name;
+    int nargs;      // including `this`
+    HostFn fn;      // nullptr = log + return default
+    uint32_t def = 0;
+};
+struct ComClass {
+    std::string name;
+    std::vector<ComMethod> methods;
+    uint32_t vtbl = 0; // guest address, built lazily
+};
+uint32_t com_new(ComClass& cls, void* host, uint32_t extra_bytes = 0);
+void* com_host(uint32_t obj);           // host object registered for a guest object
+void com_set_host(uint32_t obj, void* host);
+// generic IUnknown handlers usable in method tables
+void com_addref(KCpu* c);
+void com_release(KCpu* c);
+uint32_t com_refcount(uint32_t obj);
+
+// ---------- threads / CPU ----------
+KCpu* cpu_new(uint32_t stack_size);
+KCpu* cpu_current();
+uint32_t create_thread(uint32_t start, uint32_t param, bool suspended, uint32_t* tid);
+void resume_thread(uint32_t handle);
+
+// ---------- handles ----------
+struct KObject {
+    virtual ~KObject() = default;
+    virtual bool wait(uint32_t ms) { (void)ms; return true; } // true = signalled
+};
+uint32_t handle_new(KObject* o);
+KObject* handle_get(uint32_t h);
+void handle_close(uint32_t h);
+
+// ---------- process info ----------
+struct Process {
+    std::string exe_path;     // host path of the game exe
+    std::string game_dir;     // host directory (current directory at start)
+    std::string save_dir;     // host directory for user data
+    std::string exe_name;     // e.g. "Sonic Adventure DX.exe"
+    uint32_t image_base = 0;
+    uint32_t cmdline_a = 0, cmdline_w = 0;
+    uint32_t peb = 0;
+    uint32_t main_hwnd = 0;
+};
+extern Process g_proc;
+
+// last error (per thread)
+void set_last_error(uint32_t e);
+uint32_t get_last_error();
+
+// filesystem: map a Windows path to a host path (case-insensitive lookup)
+std::string host_path(const std::string& winpath, bool for_create = false);
+
+// module registration (called from rt_start)
+void register_kernel32();
+void register_user32();
+void register_misc();
+void register_d3d9();
+void register_audio_input();
+
+// time
+double now_seconds();
+
+} // namespace krt

@@ -261,6 +261,7 @@ void Analyser::analyse_function(Function& f) {
                 if (table && pe_.contains_va(table)) {
                     // bound: cmp idx, imm  (possibly through a movzx byte index table)
                     int64_t bound = -1;
+                    bool and_bound = false;
                     uint32_t byte_table = 0;
                     ZydisRegister cmp_reg = idx;
                     for (int k = (int)hist.size() - 2; k >= 0; --k) {
@@ -273,11 +274,25 @@ void Analyser::analyse_function(Function& f) {
                             cmp_reg = big(h.ops[1].mem.base);
                             continue;
                         }
+                        // "and idx, imm" bounds the index directly
+                        if (h.insn.mnemonic == ZYDIS_MNEMONIC_AND && h.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                            big(h.ops[0].reg.value) == cmp_reg && h.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                            bound = (int64_t)(h.ops[1].imm.value.u & 0xFFFFFFFFu) + 1;
+                            and_bound = true;
+                            break;
+                        }
                         if (h.insn.mnemonic == ZYDIS_MNEMONIC_CMP && h.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                             big(h.ops[0].reg.value) == cmp_reg && h.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                             bound = (int64_t)h.ops[1].imm.value.u + 1;
                             break;
                         }
+                    }
+                    uint32_t scanned = 0;
+                    for (uint32_t i = 0; i < 256; ++i) {
+                        uint32_t e;
+                        if (!pe_.read_u32(table + i * 4, e) || !in_code(e)) break;
+                        if (e > va + 0x10000 || e + 0x10000 < va) break;
+                        scanned = i + 1;
                     }
                     uint32_t count = 0;
                     if (byte_table && bound > 0 && bound <= 4096) {
@@ -289,23 +304,30 @@ void Analyser::analyse_function(Function& f) {
                         count = mx + 1u;
                         if (in_code(byte_table))
                             for (int64_t i = 0; i < bound; ++i) mark(byte_table + (uint32_t)i) = B_TABLE;
-                    } else if (!byte_table && bound > 0 && bound <= 4096) {
-                        count = (uint32_t)bound;
+                    } else if (and_bound) {
+                        // small masks are exact; big ones (e.g. 0xFF) are clipped by the scan
+                        count = bound <= 64 ? (uint32_t)bound : (uint32_t)std::min<int64_t>(bound, scanned);
+                    } else if (bound > 0 && bound <= 4096) {
+                        count = std::max<uint32_t>((uint32_t)bound, scanned);
                     } else {
-                        // unbounded: read while entries look like nearby code (cap 256)
-                        for (uint32_t i = 0; i < 256; ++i) {
-                            uint32_t e;
-                            if (!pe_.read_u32(table + i * 4, e) || !in_code(e)) break;
-                            if (e > va + 0x10000 || e + 0x10000 < va) break;
-                            count = i + 1;
-                        }
+                        count = scanned;
                     }
                     for (uint32_t i = 0; i < count; ++i) {
                         uint32_t e;
                         if (pe_.read_u32(table + i * 4, e) && in_code(e)) targets.push_back(e);
                     }
+                    if (targets.empty() && !byte_table) {
+                        // negative index into the end of a table (MSVC memcpy: jmp [ecx*4 + TableEnd], ecx < 0)
+                        for (uint32_t k = 1; k <= 64; ++k) {
+                            uint32_t e;
+                            if (!pe_.read_u32(table - 4 * k, e) || !in_code(e) || e > va + 0x10000 || e + 0x10000 < va) break;
+                            targets.push_back(e);
+                        }
+                    }
                     if (!targets.empty()) {
-                        tables_.push_back({va, table, count, byte_table});
+                        JumpTable jt{va, table, count, byte_table, {}};
+                        jt.targets = targets;
+                        tables_.push_back(jt);
                         if (in_code(table))
                             for (uint32_t i = 0; i < count * 4; ++i)
                                 if (in_code(table + i)) mark(table + i) = B_TABLE;
@@ -342,7 +364,9 @@ size_t Analyser::scan_data_pointers() {
             if (v > code_lo_) {
                 uint8_t prev = *pe_.ptr_va(v - 1);
                 uint8_t pm = mark_at(v - 1);
-                if (!(prev == 0xCC || prev == 0x90 || pm == B_INSN || pm == B_BODY || pm == B_TABLE)) continue;
+                bool prologue = (p[0] == 0x8B && p[1] == 0xFF) || (p[0] == 0x55 && p[1] == 0x8B && p[2] == 0xEC) ||
+                                (p[0] == 0x83 && p[1] == 0xEC) || (p[0] == 0x81 && p[1] == 0xEC);
+                if (!(prev == 0xCC || prev == 0x90 || prev == 0xC3 || pm == B_INSN || pm == B_BODY || pm == B_TABLE || prologue)) continue;
             }
             queue(v, FuncOrigin::DataPtr);
             ++added;
@@ -364,7 +388,10 @@ size_t Analyser::scan_gaps() {
             uint8_t pm = mark_at(va - 1);
             prev_ok = pb == 0xCC || pb == 0x90 || pm != B_NONE;
         }
-        if (prev_ok && (va & 0xF) == 0) {
+        const uint8_t* q = pe_.ptr_va(va);
+        bool hotpatch = va + 2 < code_hi_ && q[0] == 0x8B && q[1] == 0xFF;           // MSVC "mov edi,edi" entry
+        bool after_ret = va > code_lo_ && (*pe_.ptr_va(va - 1) == 0xC3 || (va > code_lo_ + 2 && *pe_.ptr_va(va - 3) == 0xC2));
+        if ((prev_ok && (va & 0xF) == 0) || hotpatch || (after_ret && q[0] == 0x55 && q[1] == 0x8B && q[2] == 0xEC)) {
             queue(va, FuncOrigin::Gap);
             ++added;
         }
