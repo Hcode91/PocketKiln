@@ -13,9 +13,9 @@ import kotlin.math.min
 /**
  * Touch controls made for phones rather than a drawn controller:
  *  - left half: a movement stick that appears wherever the thumb lands
- *  - right half: drag sideways to turn the camera (presses the game's Q / W camera keys; SADX
- *    ignores the controller triggers for this)
- *  - Jump (A), Action (B) and Whistle (S key) bottom right, a small Pause (Start) button top centre
+ *  - right half: drag sideways to turn the camera (holds LB / RB, the Steam version's camera
+ *    buttons; it ignores the triggers)
+ *  - Jump (A), Action (B) and Whistle (Y) bottom right, a small Pause (Start) button top centre
  * Reports XInput-style state (buttons, left stick) through onChange and keyboard keys through onKey.
  */
 class TouchControls(
@@ -29,7 +29,7 @@ class TouchControls(
 
     private val jump = Btn(0x1000, "JUMP")
     private val action = Btn(0x2000, "ACTION")
-    private val whistle = Btn(0x10000, "WHISTLE", vk = 0x53) // S
+    private val whistle = Btn(0x8000, "WHISTLE")
     private val pause = Btn(0x0010, "II")
     private val buttons = listOf(jump, action, whistle, pause)
     private var keysDown = HashSet<Int>()
@@ -136,11 +136,10 @@ class TouchControls(
 
     private fun report() {
         val mask = held.values.fold(0) { a, b -> a or b }
-        onChange(mask and 0xFFFF, (stickX * 32767).toInt(), (-stickY * 32767).toInt())
+        val cam = (if (camX < 0f) 0x0100 else 0) or (if (camX > 0f) 0x0200 else 0) // LB left, RB right
+        onChange((mask and 0xFFFF) or cam, (stickX * 32767).toInt(), (-stickY * 32767).toInt())
         val want = HashSet<Int>()
         for (b in buttons) if (b.vk != 0 && mask and b.bit != 0) want.add(b.vk)
-        if (camX < 0f) want.add(0x51) // Q: camera left
-        if (camX > 0f) want.add(0x57) // W: camera right
         for (k in keysDown) if (k !in want) onKey(k, false)
         for (k in want) if (k !in keysDown) onKey(k, true)
         keysDown = want
