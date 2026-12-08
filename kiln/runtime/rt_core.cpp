@@ -28,7 +28,9 @@ struct KFuncEntry { uint32_t va; KFunc fn; };
 static const KFuncEntry* g_funcs = nullptr;
 static unsigned g_func_count = 0;
 
+static void watch_init();
 extern "C" void kiln_set_function_table(const void* table, unsigned count) {
+    watch_init();
     g_funcs = (const KFuncEntry*)table;
     g_func_count = count;
 }
@@ -119,6 +121,30 @@ static constexpr uint32_t HEAP_LO = 0x08000000u;
 static constexpr uint32_t HEAP_HI = 0xF0000000u;
 static std::mutex g_heap_mu;
 static uint32_t g_heap_top = HEAP_LO;
+} // namespace krt
+extern "C" { uint32_t kiln_watch_addr = 0; }
+static uint32_t g_watch_last = 0;
+static int g_watch_hits = 0;
+static void watch_init() {
+    if (const char* w = getenv("KILN_WATCH")) { kiln_watch_addr = (uint32_t)strtoul(w, nullptr, 16); g_watch_last = 0xDEADBEEFu; }
+}
+extern "C" void kiln_watch_check(uint32_t va) {
+    uint32_t v;
+    memcpy(&v, KMEM + kiln_watch_addr, 4);
+    if (v == g_watch_last) return;
+    uint32_t old = g_watch_last;
+    g_watch_last = v;
+    if (++g_watch_hits > 400) return;
+    static int depth = getenv("KILN_WATCH_DEPTH") ? atoi(getenv("KILN_WATCH_DEPTH")) : 8;
+    char buf[4096];
+    int n = 0;
+    for (uint32_t k = (uint32_t)depth; k >= 1; --k) n += snprintf(buf + n, sizeof buf - n, "%08X ", kiln_ring[(kiln_ring_i - 1 - k) & 4095]);
+    float f;
+    memcpy(&f, &v, 4);
+    krt::log("watch %08X: %08X -> %08X (%g) before entering %08X; previous entries: %s", kiln_watch_addr, old, v, f, va, buf);
+}
+extern "C" uint32_t kiln_heap_top() { return krt::g_heap_top; }
+namespace krt {
 static std::unordered_map<uint32_t, uint32_t> g_blocks;     // ptr -> usable size
 static std::map<uint32_t, std::vector<uint32_t>> g_free;     // size class -> free ptrs
 

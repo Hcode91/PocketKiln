@@ -4,6 +4,7 @@
 // Environment:
 //   KILN_SHOT_DIR     folder for screenshots (default ./shots)
 //   KILN_SHOT_EVERY   screenshot every N frames (default 60, 0 = off)
+//   KILN_SKIP_DRAW    1 = only draw the frames that get screenshotted (runs much faster)
 //   KILN_MAX_FRAMES   exit after N frames (default 0 = never)
 //   KILN_INPUT        "frame:BUTTON:1,frame:BUTTON:0,..."  BUTTON = A B X Y START BACK UP DOWN LEFT RIGHT LB RB or vk<num>
 #include "../runtime/platform.h"
@@ -115,6 +116,12 @@ bool quit_requested() { return false; }
 void audio_init(int) { g_audio_t0 = now(); }
 void audio_write(const int16_t*, int frames) { g_audio_written += frames; }
 int audio_queued_frames() { return (int)(g_audio_written - (long long)((now() - g_audio_t0) * 44100.0)); }
+
+bool draw_enabled() {
+    static bool skip = getenv("KILN_SKIP_DRAW") && atoi(getenv("KILN_SKIP_DRAW"));
+    static int every = getenv("KILN_SHOT_EVERY") ? atoi(getenv("KILN_SHOT_EVERY")) : 60;
+    return !skip || (every > 0 && g_frame % every == 0);
+}
 
 void on_frame(int idx) {
     g_frame = idx + 1;

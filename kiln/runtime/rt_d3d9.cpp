@@ -975,7 +975,10 @@ static void D3D9_CreateDevice(KCpu* c) {
     Device* d = new Device();
     for (int k = 0; k < 14; ++k) d->pp[k] = rd32(pp + 4 * k);
     uint32_t w = d->pp[0] ? d->pp[0] : 640, h = d->pp[1] ? d->pp[1] : 480;
-    log("CreateDevice backbuffer %ux%u fmt %u windowed %u autodepth %u (%u)", w, h, d->pp[2], d->pp[8], d->pp[9], d->pp[10]);
+    log("CreateDevice backbuffer %ux%u fmt %u windowed %u autodepth %u (%u) flags %X", w, h, d->pp[2], d->pp[8], d->pp[9], d->pp[10], A(4));
+    // Without D3DCREATE_FPU_PRESERVE, Direct3D 9 switches the calling thread's x87 FPU to single precision,
+    // round to nearest. The game's float maths was written (and tuned) under that mode.
+    if (!(A(4) & 0x2u)) c->fcw = (uint16_t)(c->fcw & ~0xF00u);
     if (!kplat::gl_init((int)w, (int)h)) { ret(c, 7, D3DERR_NOTAVAILABLE); return; }
     log("GL: %s / %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
     d->pp[0] = w; d->pp[1] = h;
@@ -1055,7 +1058,45 @@ static void Dev_Reset(KCpu* c) {
     ret(c, 2, 0);
 }
 
+// Debug: KILN_CAMDUMP=f1,f2,... logs the view/projection matrices and snapshots guest memory
+// (image + heap) to camdump_<f>.bin at those presented frames.
+extern "C" uint32_t kiln_heap_top();
+// KILN_LOGFRAME=n: log every transform / vertex shader constant upload during presented frame n, with the caller.
+static int g_dbg_frame = 0;
+static bool dbg_log_now() {
+    static int want = getenv("KILN_LOGFRAME") ? atoi(getenv("KILN_LOGFRAME")) : -1;
+    return g_dbg_frame + 1 == want;
+}
+static void debug_camdump(Device* d) {
+    static const char* spec = getenv("KILN_CAMDUMP");
+    int frame = ++g_dbg_frame;
+    if (!spec) return;
+    char key[16];
+    snprintf(key, sizeof key, "%d", frame);
+    std::string s = std::string(",") + spec + ",";
+    if (s.find(std::string(",") + key + ",") == std::string::npos) return;
+    const float* v = d->transforms[2];
+    const float* p = d->transforms[3];
+    krt::log("camdump frame %d view: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", frame, v[0], v[1], v[2], v[3], v[4], v[5],
+             v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    krt::log("camdump frame %d proj: %g %g %g %g", frame, p[0], p[5], p[10], p[14]);
+    for (int r = 0; r < 24; ++r)
+        krt::log("camdump frame %d vsc%d: %g %g %g %g", frame, r, d->vsc[r][0], d->vsc[r][1], d->vsc[r][2], d->vsc[r][3]);
+    char name[64];
+    snprintf(name, sizeof name, "camdump_%d.bin", frame);
+    if (FILE* f = fopen(name, "wb")) {
+        uint32_t regions[2][2] = {{0x00400000u, 0x06600000u}, {0x08000000u, kiln_heap_top()}};
+        for (auto& r : regions) {
+            fwrite(&r[0], 4, 1, f);
+            fwrite(&r[1], 4, 1, f);
+            fwrite(KMEM + r[0], 1, r[1] - r[0], f);
+        }
+        fclose(f);
+    }
+}
+
 static void present(Device* d) {
+    debug_camdump(d);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     int sw = kplat::surface_width(), sh = kplat::surface_height();
     glViewport(0, 0, sw, sh);
@@ -1211,6 +1252,11 @@ static void Dev_SetTransform(KCpu* c) {
     DEV;
     uint32_t st = A(1);
     if (st < 512) memcpy(d->transforms[st], KMEM + A(2), 64);
+    if (dbg_log_now()) {
+        const float* f = (const float*)(KMEM + A(2));
+        krt::log("XFORM %u from %08X src %08X: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", st, rd32(c->esp), A(2), f[0], f[1], f[2], f[3],
+                 f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+    }
     ret(c, 3, 0);
 }
 static void Dev_GetTransform(KCpu* c) {
@@ -1262,6 +1308,7 @@ static void Dev_GetScissorRect(KCpu* c) { DEV; memcpy(KMEM + A(1), d->scissor, 1
 
 static void Dev_DrawPrimitive(KCpu* c) {
     DEV;
+    if (!kplat::draw_enabled()) { ret(c, 4, 0); return; }
     uint32_t type = A(1), start = A(2), count = A(3);
     if (count && setup_draw(d, 0, nullptr, 0, 0))
         glDrawArrays(prim_mode(type), (GLint)start, (GLsizei)prim_verts(type, count));
@@ -1269,6 +1316,7 @@ static void Dev_DrawPrimitive(KCpu* c) {
 }
 static void Dev_DrawIndexedPrimitive(KCpu* c) {
     DEV;
+    if (!kplat::draw_enabled()) { ret(c, 7, 0); return; }
     uint32_t type = A(1), start_index = A(5), count = A(6);
     int32_t base = (int32_t)A(2);
     if (count && d->ib && setup_draw(d, base, nullptr, 0, 0)) {
@@ -1281,6 +1329,7 @@ static void Dev_DrawIndexedPrimitive(KCpu* c) {
 }
 static void Dev_DrawPrimitiveUP(KCpu* c) {
     DEV;
+    if (!kplat::draw_enabled()) { d->streams[0].buf = nullptr; ret(c, 5, 0); return; }
     uint32_t type = A(1), count = A(2), data = A(3), stride = A(4);
     uint32_t nv = prim_verts(type, count);
     if (count && setup_draw(d, 0, KMEM + data, stride, nv * stride))
@@ -1290,6 +1339,7 @@ static void Dev_DrawPrimitiveUP(KCpu* c) {
 }
 static void Dev_DrawIndexedPrimitiveUP(KCpu* c) {
     DEV;
+    if (!kplat::draw_enabled()) { d->streams[0].buf = nullptr; d->ib = nullptr; ret(c, 9, 0); return; }
     uint32_t type = A(1), minv = A(2), numv = A(3), count = A(4), idx = A(5), ifmt = A(6), data = A(7), stride = A(8);
     uint32_t ni = prim_verts(type, count);
     bool i32 = ifmt == F_INDEX32;
@@ -1333,6 +1383,12 @@ static void Dev_SetVertexShaderConstantF(KCpu* c) {
     DEV;
     uint32_t r = A(1), n = A(3);
     if (r + n <= 256) memcpy(d->vsc[r], KMEM + A(2), 16 * n);
+    if (dbg_log_now()) {
+        const float* f = (const float*)(KMEM + A(2));
+        krt::log("VSC c%u n%u from %08X src %08X: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", r, n, rd32(c->esp), A(2), f[0], f[1], f[2],
+                 f[3], n > 1 ? f[4] : 0, n > 1 ? f[5] : 0, n > 1 ? f[6] : 0, n > 1 ? f[7] : 0, n > 2 ? f[8] : 0, n > 2 ? f[9] : 0,
+                 n > 2 ? f[10] : 0, n > 2 ? f[11] : 0, n > 3 ? f[12] : 0, n > 3 ? f[13] : 0, n > 3 ? f[14] : 0, n > 3 ? f[15] : 0);
+    }
     ret(c, 4, 0);
 }
 static void Dev_GetVertexShaderConstantF(KCpu* c) { DEV; uint32_t r = A(1), n = A(3); if (r + n <= 256) memcpy(KMEM + A(2), d->vsc[r], 16 * n); ret(c, 4, 0); }

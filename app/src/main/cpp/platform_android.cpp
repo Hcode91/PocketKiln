@@ -129,6 +129,7 @@ void audio_write(const int16_t* s, int frames) {
 }
 int audio_queued_frames() { return 0; }
 
+bool draw_enabled() { return true; }
 void on_frame(int) {}
 
 } // namespace kplat

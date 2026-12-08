@@ -35,8 +35,34 @@ static int snippets(const char* in, const char* out) {
     return 0;
 }
 
+// --funcs <game.exe> <list.txt> <out.c>: recompile the listed function addresses (one hex VA per line)
+static int funcs(const char* exe, const char* list, const char* out) {
+    kiln::PeImage pe;
+    if (!pe.load(exe)) return 1;
+    kiln::Analyser a(pe);
+    a.run(kiln::AnalysisOptions{});
+    FILE* f = std::fopen(list, "r");
+    FILE* o = std::fopen(out, "w");
+    if (!f || !o) return 1;
+    std::fprintf(o, "#include \"kiln_rt.h\"\n");
+    char line[64];
+    int n = 0;
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned va;
+        if (std::sscanf(line, "%x", &va) != 1) continue;
+        std::fprintf(o, "void f_%08X(KCpu*);\n", va);
+        std::fputs(kiln::recompile_function(pe, a, va).c_str(), o);
+        n++;
+    }
+    std::fclose(f);
+    std::fclose(o);
+    std::fprintf(stderr, "%d functions\n", n);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--snippets") return snippets(argv[2], argv[3]);
+    if (argc == 5 && std::string(argv[1]) == "--funcs") return funcs(argv[2], argv[3], argv[4]);
     if (argc < 3) { std::fprintf(stderr, "usage: %s <game.exe> <out_dir> [game.json]\n", argv[0]); return 2; }
     kiln::PeImage pe;
     if (!pe.load(argv[1])) { std::fprintf(stderr, "load failed: %s\n", pe.error().c_str()); return 1; }
@@ -62,6 +88,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "\n%llu functions, %llu instructions, %llu files, %.1f MB of C in %.1fs\n",
                  (unsigned long long)st.functions, (unsigned long long)st.instructions, (unsigned long long)st.files,
                  st.c_bytes / 1048576.0, secs);
+    std::fprintf(stderr, "flags across calls: %llu functions read caller flags, %llu return flags to callers\n",
+                 (unsigned long long)st.flag_entry_funcs, (unsigned long long)st.flag_ret_funcs);
     std::vector<std::pair<uint64_t, std::string>> un;
     for (auto& [k, v] : st.unimplemented) un.push_back({v, k});
     std::sort(un.rbegin(), un.rend());

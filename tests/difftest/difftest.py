@@ -204,6 +204,8 @@ def main():
     ap.add_argument("--filter", default="")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--x87", action="store_true")
+    ap.add_argument("--arm64", action="store_true")
+    ap.add_argument("--zydis-arm64", default="/tmp/zy-arm64")
     a = ap.parse_args()
     os.makedirs(a.work, exist_ok=True)
     rng = random.Random(a.seed)
@@ -231,11 +233,15 @@ def main():
     rt = os.path.join(ROOT, "kiln", "runtime")
     zy = os.path.join(ROOT, "third_party", "zydis")
     exe = os.path.join(a.work, "harness")
-    cmd = ["clang++", "-O1", "-w", "-I" + rt, "-I" + os.path.join(zy, "include"), "-I" + os.path.join(zy, "dependencies", "zycore", "include"),
-           "-I" + os.path.join(ROOT, "build-host", "zydis"), "-I" + os.path.join(ROOT, "build-host", "zydis", "zycore"),
+    # --arm64: build the harness as ARM64 code (same compiler flags as the Android game library) and run it
+    # under qemu-aarch64, to catch translations that only go wrong on ARM. Needs --zydis-arm64 <build dir>.
+    zylib = a.zydis_arm64 if a.arm64 else os.path.join(ROOT, "build-host", "zydis")
+    target = ["--target=aarch64-linux-gnu", "-static"] if a.arm64 else []
+    cmd = ["clang++"] + target + ["-O2" if a.arm64 else "-O1", "-w", "-I" + rt, "-I" + os.path.join(zy, "include"), "-I" + os.path.join(zy, "dependencies", "zycore", "include"),
+           "-I" + zylib, "-I" + os.path.join(zylib, "zycore"),
            "-x", "c", os.path.join(a.work, "snippets.c"), os.path.join(a.work, "table.c"), os.path.join(HERE, "harness.c"),
            "-x", "c++", os.path.join(rt, "rt_cpu.cpp"), os.path.join(rt, "rt_vec.cpp"),
-           "-x", "none", os.path.join(ROOT, "build-host", "zydis", "libZydis.a"), os.path.join(ROOT, "build-host", "zydis", "zycore", "libZycore.a"),
+           "-x", "none", os.path.join(zylib, "libZydis.a"), os.path.join(zylib, "zycore", "libZycore.a"),
            "-o", exe]
     subprocess.run(cmd, check=True)
 
@@ -249,7 +255,7 @@ def main():
             f.write(struct.pack("<I", len(pages)))
             for addr, d in pages.items():
                 f.write(struct.pack("<I", addr) + d)
-    subprocess.run([exe, os.path.join(a.work, "in.bin"), os.path.join(a.work, "out.bin")], check=True)
+    subprocess.run((["qemu-aarch64"] if a.arm64 else []) + [exe, os.path.join(a.work, "in.bin"), os.path.join(a.work, "out.bin")], check=True)
 
     # 3. compare
     fails = defaultdict(list)

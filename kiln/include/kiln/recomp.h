@@ -25,6 +25,8 @@ struct RecompStats {
     uint64_t files = 0;
     uint64_t c_bytes = 0;
     std::map<std::string, uint64_t> unimplemented; // mnemonic -> count
+    uint64_t flag_entry_funcs = 0; // functions that read caller flags at entry
+    uint64_t flag_ret_funcs = 0;   // functions whose returned flags a caller reads
 };
 
 // Translates every function found by the analyser into C. Writes:
@@ -34,6 +36,8 @@ struct RecompStats {
 // Test helper: C function `name` that runs the given instructions linearly. Flags come in from
 // kiln_test_eflags_in and are written to kiln_test_eflags_out.
 std::string recompile_snippet(const uint8_t* code, size_t len, uint32_t va, const std::string& name, int* ninsns);
+// Recompiles one function exactly as the full build would (for the function-level difftest).
+std::string recompile_function(const PeImage& pe, const Analyser& an, uint32_t va);
 
 bool recompile(const PeImage& pe, const Analyser& an, const RecompOptions& opt, RecompStats& st, std::string& err);
 

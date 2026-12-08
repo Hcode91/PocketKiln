@@ -47,7 +47,14 @@ typedef struct KCpu {
     /* runtime bookkeeping */
     uint32_t thread_id;
     void* host;
+    /* lazy flags handed across calls/returns: functions keep flags in C locals, and only where the
+     * recompiler's whole-program analysis finds flags live across a call or return are they passed here
+     * (e.g. MSVC's _CIsqrt reads ZF set by a helper it called earlier) */
+    uint32_t lfa, lfb, lfr, lfx;
+    int32_t lfk;
 } KCpu;
+#define KFSAVE() (c->lfa = fa, c->lfb = fb, c->lfr = fr, c->lfx = fx, c->lfk = fk)
+#define KFLOAD() (fa = c->lfa, fb = c->lfb, fr = c->lfr, fx = c->lfx, fk = c->lfk)
 
 typedef void (*KFunc)(KCpu*);
 
@@ -55,7 +62,10 @@ typedef void (*KFunc)(KCpu*);
 extern __thread uint32_t kiln_ring[4096];
 extern __thread uint32_t kiln_ring_i;
 #ifdef KILN_TRACE_FUNCS
-#define KFENTRY(a) (kiln_ring[(kiln_ring_i++) & 4095] = (a))
+/* debug watchpoint at function granularity: KILN_WATCH=addr logs which functions ran before the dword changed */
+extern uint32_t kiln_watch_addr;
+void kiln_watch_check(uint32_t entry_va);
+#define KFENTRY(a) do { kiln_ring[(kiln_ring_i++) & 4095] = (a); if (kiln_watch_addr) kiln_watch_check(a); } while (0)
 #else
 #define KFENTRY(a) ((void)0)
 #endif
@@ -230,6 +240,9 @@ static inline uint32_t keflags(int fk, uint32_t a, uint32_t b, uint32_t r, uint3
 
 /* ---------- x87 ---------- */
 static inline double* kst(KCpu* c, int i) { return &c->st[(c->top + i) & 7]; }
+/* x87 precision control: PC=00 (single) rounds arithmetic results to 24-bit mantissa.
+ * Direct3D 9 puts the FPU in this mode unless the game asks for D3DCREATE_FPU_PRESERVE. */
+static inline double kpc(const KCpu* c, double v) { return (c->fcw & 0x300) ? v : (double)(float)v; }
 static inline void kfpush(KCpu* c, double v) {
     c->top = (c->top - 1) & 7;
     c->st[c->top] = v;

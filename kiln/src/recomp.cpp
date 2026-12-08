@@ -78,6 +78,82 @@ bool is_loopish(ZydisMnemonic m) {
 int szc(int bits) { return bits == 8 ? 0 : bits == 16 ? 1 : 2; }
 const char* utype(int bits) { return bits == 8 ? "uint8_t" : bits == 16 ? "uint16_t" : "uint32_t"; }
 
+// ------------------------------------------------------------------ flag liveness across calls
+// Each recompiled function keeps the lazy flags in C locals. x86 code can read flags that a callee set
+// (or that the caller set before a call), so a whole-program liveness analysis decides where the flags
+// must go through KCpu: before calls whose target reads them, after calls whose result flags are read,
+// and at returns whose flags some caller reads.
+constexpr uint16_t KFL_ALL = 0x8D5; // CF PF AF ZF SF OF
+
+struct FlagInfo {
+    std::unordered_map<uint32_t, uint16_t> live_entry; // flags a function reads before writing them
+    std::unordered_map<uint32_t, uint16_t> ret_live;   // flags some caller reads after the function returns
+    uint16_t entry(uint32_t f) const { auto it = live_entry.find(f); return it == live_entry.end() ? 0 : it->second; }
+    uint16_t ret(uint32_t f) const { auto it = ret_live.find(f); return it == ret_live.end() ? 0 : it->second; }
+};
+
+enum : uint8_t { NK_NORM, NK_RET, NK_TERM, NK_CALLF, NK_CALLX, NK_JMPF, NK_JMPX, NK_JCC, NK_JTAB };
+struct FNode {
+    uint32_t va;
+    uint16_t r, w;
+    uint8_t kind;
+    uint8_t ext;          // JCC/loop: 0 = target internal, 1 = tail call to function tgt, 2 = unknown jump
+    uint32_t tgt;         // CALLF / JMPF / JCC-tail target
+    int s0 = -1, s1 = -1; // successors (fallthrough / branch)
+    std::vector<int> tab; // JTAB successors
+    bool tab_unresolved = false;
+};
+struct FGraph {
+    uint32_t start;
+    int entry = -1;
+    std::vector<FNode> n;
+};
+
+uint16_t flags_read(const ZydisDecodedInstruction& d) { return d.cpu_flags ? (uint16_t)(d.cpu_flags->tested & KFL_ALL) : 0; }
+uint16_t flags_written(const ZydisDecodedInstruction& d) {
+    if (!d.cpu_flags) return 0;
+    const auto* f = d.cpu_flags;
+    return (uint16_t)((f->modified | f->set_0 | f->set_1 | f->undefined) & KFL_ALL);
+}
+
+// live-in per node; live_out of CALL nodes in out_call (indexed like n)
+void local_liveness(const FGraph& g, const FlagInfo& fi, std::vector<uint16_t>& in, std::vector<uint16_t>& call_out) {
+    size_t N = g.n.size();
+    in.assign(N, 0);
+    call_out.assign(N, 0);
+    uint16_t retl = fi.ret(g.start);
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t k = N; k-- > 0;) {
+            const FNode& x = g.n[k];
+            auto li = [&](int j) -> uint16_t { return j >= 0 ? in[(size_t)j] : 0; };
+            uint16_t v = 0;
+            switch (x.kind) {
+            case NK_NORM: v = (uint16_t)(x.r | ((li(x.s0) | li(x.s1)) & ~x.w)); break;
+            case NK_RET: v = retl; break;
+            case NK_TERM: v = 0; break;
+            case NK_CALLF: v = fi.entry(x.tgt); call_out[k] = li(x.s0); break;
+            case NK_CALLX: v = KFL_ALL; call_out[k] = li(x.s0); break;
+            case NK_JMPF: v = fi.entry(x.tgt); break;
+            case NK_JMPX: v = KFL_ALL; break;
+            case NK_JCC: {
+                uint16_t br = x.ext == 0 ? li(x.s1) : x.ext == 1 ? fi.entry(x.tgt) : KFL_ALL;
+                v = (uint16_t)(x.r | ((li(x.s0) | br) & ~x.w));
+                break;
+            }
+            case NK_JTAB: {
+                uint16_t o = x.tab_unresolved ? KFL_ALL : 0;
+                for (int j : x.tab) o |= li(j);
+                v = (uint16_t)(x.r | o);
+                break;
+            }
+            }
+            if (v != in[k]) { in[k] = v; changed = true; }
+        }
+    }
+}
+
 class FuncEmitter {
 public:
     FuncEmitter(const PeImage& pe, const std::set<uint32_t>& fstarts,
@@ -86,8 +162,20 @@ public:
 
     std::string emit(uint32_t start);
     std::string emit_snippet(const uint8_t* code, size_t len, uint32_t va, const std::string& name, int* ninsns);
+    void set_flag_info(const FlagInfo* fi) { fi_ = fi; }
+    // decodes the function body (insns_) and returns its control-flow graph for the flag analysis
+    FGraph graph(uint32_t start);
 
 private:
+    void discover(uint32_t start, std::set<uint32_t>& bad);
+    FGraph build_graph() const;
+    std::string fsave_before_call(uint32_t target) const {
+        return fi_ && fi_->entry(target) ? "KFSAVE();" : "";
+    }
+    const char* fload_after_call(uint32_t va) const { return call_out_.count(va) ? "KFLOAD();" : ""; }
+    const FlagInfo* fi_ = nullptr;
+    std::unordered_map<uint32_t, uint16_t> call_out_; // va of call -> flags live after it returns
+
     // operand helpers
     std::string reg_rd(ZydisRegister r);
     std::string reg_wr(ZydisRegister r, const std::string& v);
@@ -241,8 +329,8 @@ std::string FuncEmitter::goto_or_call(uint32_t t) {
         labels_.insert(t);
         return fmt("goto L_%08X;", t);
     }
-    if (fstarts_.count(t)) return fmt("{f_%08X(c);return;}", t);
-    return fmt("{kiln_jump(c,0x%08Xu);return;}", t);
+    if (fstarts_.count(t)) return fmt("{%sf_%08X(c);return;}", fsave_before_call(t).c_str(), t);
+    return fmt("{%skiln_jump(c,0x%08Xu);return;}", fi_ ? "KFSAVE();" : "", t);
 }
 
 // ------------------------------------------------------------------ x87
@@ -268,14 +356,15 @@ std::string FuncEmitter::emit_x87(const Insn& i) {
     };
     for (const auto& a : ars) {
         if (a.m != m) continue;
+        // kpc() applies the x87 precision control (Direct3D 9 runs the FPU in single precision)
         if (mk >= 0) {
             std::string v = fmem_rd(i, mk, a.integer);
-            if (a.rev) s = fmt("%s=%s%s%s;", st(0).c_str(), v.c_str(), a.op, st(0).c_str());
-            else s = fmt("%s=%s%s%s;", st(0).c_str(), st(0).c_str(), a.op, v.c_str());
+            if (a.rev) s = fmt("%s=kpc(c,%s%s%s);", st(0).c_str(), v.c_str(), a.op, st(0).c_str());
+            else s = fmt("%s=kpc(c,%s%s%s);", st(0).c_str(), st(0).c_str(), a.op, v.c_str());
         } else {
             int d = nv >= 2 ? reg(0) : 1, src = nv >= 2 ? reg(1) : 0;
-            if (a.rev) s = fmt("%s=%s%s%s;", st(d).c_str(), st(src).c_str(), a.op, st(d).c_str());
-            else s = fmt("%s=%s%s%s;", st(d).c_str(), st(d).c_str(), a.op, st(src).c_str());
+            if (a.rev) s = fmt("%s=kpc(c,%s%s%s);", st(d).c_str(), st(src).c_str(), a.op, st(d).c_str());
+            else s = fmt("%s=kpc(c,%s%s%s);", st(d).c_str(), st(d).c_str(), a.op, st(src).c_str());
         }
         if (a.pop) s += "kfpop(c);";
         return s;
@@ -325,7 +414,7 @@ std::string FuncEmitter::emit_x87(const Insn& i) {
     case ZYDIS_MNEMONIC_FLDLN2: return "kfpush(c,0.69314718055994530942);";
     case ZYDIS_MNEMONIC_FCHS: return fmt("%s=-%s;", st(0).c_str(), st(0).c_str());
     case ZYDIS_MNEMONIC_FABS: return fmt("%s=fabs(%s);", st(0).c_str(), st(0).c_str());
-    case ZYDIS_MNEMONIC_FSQRT: return fmt("%s=sqrt(%s);", st(0).c_str(), st(0).c_str());
+    case ZYDIS_MNEMONIC_FSQRT: return fmt("%s=kpc(c,sqrt(%s));", st(0).c_str(), st(0).c_str());
     case ZYDIS_MNEMONIC_FSIN: return fmt("%s=sin(%s);c->fsw&=~0x400;", st(0).c_str(), st(0).c_str());
     case ZYDIS_MNEMONIC_FCOS: return fmt("%s=cos(%s);c->fsw&=~0x400;", st(0).c_str(), st(0).c_str());
     case ZYDIS_MNEMONIC_FSINCOS: return fmt("{double v=%s;%s=sin(v);kfpush(c,cos(v));c->fsw&=~0x400;}", st(0).c_str(), st(0).c_str());
@@ -549,7 +638,7 @@ std::string FuncEmitter::emit_insn(const Insn& i, bool& term) {
             ZyanU64 t;
             ZydisCalcAbsoluteAddress(&i.d, &i.o[0], i.va, &t);
             uint32_t tg = (uint32_t)t;
-            if (tg != start_ && fstarts_.count(tg)) return fmt("{f_%08X(c);return;}", tg);
+            if (tg != start_ && fstarts_.count(tg)) return fmt("{%sf_%08X(c);return;}", fsave_before_call(tg).c_str(), tg);
             return goto_or_call(tg);
         }
         b = "{" + pre + "uint32_t t=" + R(0) + ";";
@@ -563,7 +652,7 @@ std::string FuncEmitter::emit_insn(const Insn& i, bool& term) {
             }
             b += "default:break;}";
         }
-        b += "kiln_jump(c,t);return;}";
+        b += fi_ ? "KFSAVE();kiln_jump(c,t);return;}" : "kiln_jump(c,t);return;}";
         return b;
     }
     if (m == ZYDIS_MNEMONIC_CALL) {
@@ -572,15 +661,15 @@ std::string FuncEmitter::emit_insn(const Insn& i, bool& term) {
             ZydisCalcAbsoluteAddress(&i.d, &i.o[0], i.va, &t);
             uint32_t tg = (uint32_t)t;
             if (tg == next) return fmt("kpush(c,0x%08Xu);", next);
-            if (fstarts_.count(tg)) return fmt("kpush(c,0x%08Xu);f_%08X(c);", next, tg);
-            return fmt("kpush(c,0x%08Xu);kiln_call(c,0x%08Xu);", next, tg);
+            if (fstarts_.count(tg)) return fmt("kpush(c,0x%08Xu);%sf_%08X(c);%s", next, fsave_before_call(tg).c_str(), tg, fload_after_call(i.va));
+            return fmt("kpush(c,0x%08Xu);%skiln_call(c,0x%08Xu);%s", next, fi_ ? "KFSAVE();" : "", tg, fload_after_call(i.va));
         }
-        return "{" + pre + "uint32_t t=" + R(0) + fmt(";kpush(c,0x%08Xu);kiln_call(c,t);}", next);
+        return "{" + pre + "uint32_t t=" + R(0) + fmt(";kpush(c,0x%08Xu);%skiln_call(c,t);%s}", next, fi_ ? "KFSAVE();" : "", fload_after_call(i.va));
     }
     if (m == ZYDIS_MNEMONIC_RET) {
         term = true;
         uint32_t n = nv >= 1 ? (uint32_t)i.o[0].imm.value.u : 0;
-        return fmt("c->esp+=%uu;return;", 4 + n);
+        return fmt("%sc->esp+=%uu;return;", fi_ && fi_->ret(start_) ? "KFSAVE();" : "", 4 + n);
     }
     if (m == ZYDIS_MNEMONIC_INT3 || m == ZYDIS_MNEMONIC_HLT || m == ZYDIS_MNEMONIC_UD2 || m == ZYDIS_MNEMONIC_INT ||
         m == ZYDIS_MNEMONIC_INTO || m == ZYDIS_MNEMONIC_IRETD) {
@@ -842,19 +931,13 @@ std::string FuncEmitter::emit_insn(const Insn& i, bool& term) {
     return "{" + pre + b + "}";
 }
 
-std::string FuncEmitter::emit(uint32_t start) {
+void FuncEmitter::discover(uint32_t start, std::set<uint32_t>& bad) {
     static thread_local ZydisDecoder dec = [] {
         ZydisDecoder d;
         ZydisDecoderInit(&d, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
         return d;
     }();
-    start_ = start;
-    insns_.clear();
-    labels_.clear();
-
-    // 1. discover the function body (same rules as the analyser)
     std::deque<uint32_t> work{start};
-    std::set<uint32_t> bad;
     while (!work.empty()) {
         uint32_t va = work.front();
         work.pop_front();
@@ -897,6 +980,100 @@ std::string FuncEmitter::emit(uint32_t start) {
         }
     }
 
+}
+
+FGraph FuncEmitter::graph(uint32_t start) {
+    start_ = start;
+    insns_.clear();
+    std::set<uint32_t> bad;
+    discover(start, bad);
+    return build_graph();
+}
+
+FGraph FuncEmitter::build_graph() const {
+    FGraph g;
+    g.start = start_;
+    std::unordered_map<uint32_t, int> idx;
+    for (auto& [va, in] : insns_) { idx[va] = (int)g.n.size(); g.n.push_back(FNode{va}); }
+    auto at = [&](uint32_t va) { auto it = idx.find(va); return it == idx.end() ? -1 : it->second; };
+    g.entry = at(start_);
+    for (auto& [va, in] : insns_) {
+        FNode& x = g.n[(size_t)at(va)];
+        const auto m = in.d.mnemonic;
+        uint32_t next = va + in.d.length;
+        x.r = flags_read(in.d);
+        x.w = flags_written(in.d);
+        x.kind = NK_NORM;
+        x.s0 = at(next);
+        if (m == ZYDIS_MNEMONIC_RET) { x.kind = NK_RET; x.s0 = -1; continue; }
+        if (m == ZYDIS_MNEMONIC_INT3 || m == ZYDIS_MNEMONIC_HLT || m == ZYDIS_MNEMONIC_UD2 || m == ZYDIS_MNEMONIC_INT ||
+            m == ZYDIS_MNEMONIC_INTO || m == ZYDIS_MNEMONIC_IRETD) { x.kind = NK_TERM; x.s0 = -1; continue; }
+        if (m == ZYDIS_MNEMONIC_CALL) {
+            x.r = x.w = 0;
+            if (in.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                ZyanU64 t;
+                ZydisCalcAbsoluteAddress(&in.d, &in.o[0], va, &t);
+                uint32_t tg = (uint32_t)t;
+                if (tg == next) continue; // call $+5
+                if (fstarts_.count(tg)) { x.kind = NK_CALLF; x.tgt = tg; continue; }
+            }
+            x.kind = NK_CALLX;
+            continue;
+        }
+        if (m == ZYDIS_MNEMONIC_JMP) {
+            x.s0 = -1;
+            if (in.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                ZyanU64 t;
+                ZydisCalcAbsoluteAddress(&in.d, &in.o[0], va, &t);
+                uint32_t tg = (uint32_t)t;
+                if (tg != start_ && fstarts_.count(tg)) { x.kind = NK_JMPF; x.tgt = tg; }
+                else if (at(tg) >= 0) { x.kind = NK_NORM; x.s0 = at(tg); }
+                else if (fstarts_.count(tg)) { x.kind = NK_JMPF; x.tgt = tg; }
+                else x.kind = NK_JMPX;
+                continue;
+            }
+            x.kind = NK_JTAB;
+            auto it = tables_.find(va);
+            if (it == tables_.end()) { x.tab_unresolved = true; continue; }
+            for (uint32_t tg : it->second) { int j = at(tg); if (j >= 0) x.tab.push_back(j); else x.tab_unresolved = true; }
+            continue;
+        }
+        if (is_jcc(m) || is_loopish(m)) {
+            x.kind = NK_JCC;
+            ZyanU64 t;
+            ZydisCalcAbsoluteAddress(&in.d, &in.o[0], va, &t);
+            uint32_t tg = (uint32_t)t;
+            if (at(tg) >= 0) { x.ext = 0; x.s1 = at(tg); }
+            else if (fstarts_.count(tg)) { x.ext = 1; x.tgt = tg; }
+            else x.ext = 2;
+            continue;
+        }
+    }
+    return g;
+}
+
+std::string FuncEmitter::emit(uint32_t start) {
+    static thread_local ZydisDecoder dec = [] {
+        ZydisDecoder d;
+        ZydisDecoderInit(&d, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+        return d;
+    }();
+    start_ = start;
+    insns_.clear();
+    labels_.clear();
+    call_out_.clear();
+
+    // 1. discover the function body (same rules as the analyser)
+    std::set<uint32_t> bad;
+    discover(start, bad);
+    if (fi_) {
+        FGraph g = build_graph();
+        std::vector<uint16_t> in, cout_;
+        local_liveness(g, *fi_, in, cout_);
+        for (size_t k = 0; k < g.n.size(); ++k)
+            if (cout_[k]) call_out_[g.n[k].va] = cout_[k];
+    }
+
     // 2. emit
     std::vector<std::pair<uint32_t, std::string>> body;
     body.reserve(insns_.size());
@@ -924,7 +1101,8 @@ std::string FuncEmitter::emit(uint32_t start) {
     if (!entry_first) labels_.insert(start);
     std::string out;
     out.reserve(body.size() * 80);
-    out += fmt("void f_%08X(KCpu*__restrict c){\nuint32_t fa=0,fb=0,fr=0,fx=0;int fk=KF(KF_LOGIC,2);KFENTRY(0x%08Xu);\n", start, start);
+    out += fmt("void f_%08X(KCpu*__restrict c){\nuint32_t fa=0,fb=0,fr=0,fx=0;int fk=KF(KF_LOGIC,2);KFENTRY(0x%08Xu);%s\n", start, start,
+               fi_ && fi_->entry(start) ? "KFLOAD();" : "");
     if (body.empty()) {
         out += fmt("kiln_fault(c,0x%08Xu,\"function could not be decoded\");\n}\n", start);
         return out;
@@ -974,6 +1152,54 @@ std::string recompile_snippet(const uint8_t* code, size_t len, uint32_t va, cons
     return em.emit_snippet(code, len, va, name, ninsns);
 }
 
+
+// Whole-program fixed point for flag liveness across calls / returns (see FlagInfo).
+template <class Hle>
+FlagInfo analyse_flags(const PeImage& pe, const std::set<uint32_t>& fstarts,
+                       const std::unordered_map<uint32_t, std::vector<uint32_t>>& tables, const Hle& hle) {
+    FlagInfo fi;
+    RecompStats st;
+    FuncEmitter em(pe, fstarts, tables, st);
+    std::vector<FGraph> gs;
+    gs.reserve(fstarts.size());
+    for (uint32_t va : fstarts)
+        if (!hle.count(va)) gs.push_back(em.graph(va));
+    bool changed = true;
+    for (int iter = 0; changed && iter < 64; ++iter) {
+        changed = false;
+        for (auto& g : gs) {
+            std::vector<uint16_t> in, co;
+            local_liveness(g, fi, in, co);
+            uint16_t e = g.entry >= 0 ? in[(size_t)g.entry] : 0;
+            if (e & ~fi.entry(g.start)) { fi.live_entry[g.start] |= e; changed = true; }
+            uint16_t rl = fi.ret(g.start);
+            for (size_t k = 0; k < g.n.size(); ++k) {
+                const FNode& x = g.n[k];
+                if (x.kind == NK_CALLF && co[k] && (co[k] & ~fi.ret(x.tgt))) { fi.ret_live[x.tgt] |= co[k]; changed = true; }
+                if ((x.kind == NK_JMPF || (x.kind == NK_JCC && x.ext == 1)) && rl && (rl & ~fi.ret(x.tgt))) {
+                    fi.ret_live[x.tgt] |= rl;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return fi;
+}
+
+std::string recompile_function(const PeImage& pe, const Analyser& an, uint32_t va) {
+    std::set<uint32_t> fstarts;
+    for (const auto& [v, f] : an.functions()) fstarts.insert(v);
+    std::unordered_map<uint32_t, std::vector<uint32_t>> tables;
+    for (const auto& jt : an.jump_tables()) tables[jt.jump_va].insert(tables[jt.jump_va].end(), jt.targets.begin(), jt.targets.end());
+    static FlagInfo fi;
+    static bool have = false;
+    if (!have) { fi = analyse_flags(pe, fstarts, tables, std::set<uint32_t>{}); have = true; }
+    RecompStats st;
+    FuncEmitter em(pe, fstarts, tables, st);
+    em.set_flag_info(&fi);
+    return em.emit(va);
+}
+
 bool recompile(const PeImage& pe, const Analyser& an, const RecompOptions& opt, RecompStats& st, std::string& err) {
     std::set<uint32_t> fstarts;
     for (const auto& [va, f] : an.functions()) fstarts.insert(va);
@@ -1005,7 +1231,15 @@ bool recompile(const PeImage& pe, const Analyser& an, const RecompOptions& opt, 
     std::fprintf(t, "};\n");
     std::fclose(t);
 
+    if (opt.progress) opt.progress("flag analysis", 0, 1);
+    FlagInfo fi = analyse_flags(pe, fstarts, tables, opt.hle);
+    size_t ne = 0, nr = 0;
+    for (auto& [k, v] : fi.live_entry) ne += v != 0;
+    for (auto& [k, v] : fi.ret_live) nr += v != 0;
+    st.flag_entry_funcs = ne;
+    st.flag_ret_funcs = nr;
     FuncEmitter em(pe, fstarts, tables, st);
+    em.set_flag_info(&fi);
     FILE* cur = nullptr;
     uint32_t in_file = 0;
     uint64_t done = 0;

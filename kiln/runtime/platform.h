@@ -31,6 +31,9 @@ void audio_init(int rate);
 void audio_write(const int16_t* samples, int frames);
 int audio_queued_frames();
 
+// False when the frame being built won't be looked at (desktop harness KILN_SKIP_DRAW=1, except screenshot frames)
+bool draw_enabled();
+
 // Frame hook (screenshots / test harness); called after each Present
 void on_frame(int frame_index);
 
