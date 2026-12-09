@@ -186,6 +186,33 @@ object GameBuilder {
         return "Built in ${secs / 60} min ${secs % 60} s."
     }
 
+    @Volatile private var diagnosed = false
+
+    /** A compiler that dies with no output: run it a few simpler ways and log what each does (once per app run). */
+    private fun diagnose(args: List<String>, env: Map<String, String>, dir: File) {
+        synchronized(this) { if (diagnosed) return; diagnosed = true }
+        val exe = args[0]
+        val tiny = File(dir, "kiln_probe.c").apply { writeText("int kiln_probe(int x) { return x * 2; }\n") }
+        val src = args.indexOf("-c").let { if (it >= 0) args[it + 1] else "" }
+        val probes = listOf(
+            "version" to listOf(exe, "--version"),
+            "driver only" to (args + "-###"),
+            "tiny file" to listOf(exe, "--target=aarch64-linux-android26", "-O2", "-fPIC", "-c", tiny.path, "-o", File(dir, "kiln_probe.o").path),
+            "same file at -O0" to args.map { if (it == "-O2") "-O0" else it },
+        )
+        for ((name, cmd) in probes) {
+            val r = runCatching {
+                val pb = ProcessBuilder(cmd).directory(dir).redirectErrorStream(true)
+                pb.environment().putAll(env)
+                val p = pb.start()
+                val out = p.inputStream.bufferedReader().readText()
+                "exit ${p.waitFor()}: ${out.takeLast(1500)}"
+            }.getOrElse { "couldn't run: $it" }
+            Log.e(TAG, "build: diagnose [$name] $r")
+        }
+        Log.e(TAG, "build: diagnose source ${File(src).length()} bytes; env ${env}; free memory ${Runtime.getRuntime().freeMemory() shr 20} MB")
+    }
+
     private fun run(args: List<String>, env: Map<String, String>, dir: File, what: String) {
         val pb = ProcessBuilder(args).directory(dir).redirectErrorStream(true)
         pb.environment().putAll(env)
@@ -198,7 +225,10 @@ object GameBuilder {
         checkCancelled()
         if (code != 0) {
             Log.e(TAG, "build: $what failed ($code): ${output.takeLast(3000)}")
-            if (output.isBlank()) Log.e(TAG, "build: command was: ${args.joinToString(" ")}")
+            if (output.isBlank()) {
+                Log.e(TAG, "build: command was: ${args.joinToString(" ")}")
+                diagnose(args, env, dir)
+            }
             throw Failed("$what failed:\n${output.takeLast(1500).ifBlank { "exit code $code" }}")
         }
     }
