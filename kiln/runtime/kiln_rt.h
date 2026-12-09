@@ -104,9 +104,17 @@ typedef void (*KFunc)(KCpu*);
  * in "mov eax, offset continuation; ret") registers a host jump buffer at entry. When the guest's exception
  * handler jumps to that continuation, the runtime unwinds the host stack back to the function with siglongjmp and
  * the function resumes at the continuation label. Records form a list through the host stack. */
+#ifdef KILN_FREESTANDING
+/* On the phone game code is compiled without system headers: Android's (bionic's) arm64 sigjmp_buf is
+ * long[_JBLEN + 1] with _JBLEN 32, and sigsetjmp is a plain function there. The runtime checks the size matches. */
+typedef long kiln_sigjmp_buf[33];
+int sigsetjmp(long* env, int savemask) __attribute__((returns_twice));
+#else
 #include <setjmp.h>
+typedef sigjmp_buf kiln_sigjmp_buf;
+#endif
 typedef struct KSehRec {
-    sigjmp_buf jb;
+    kiln_sigjmp_buf jb;
     struct KSehRec* prev;
     const uint32_t* conts; /* continuation addresses inside this function */
     uint32_t n, entry_esp, target;

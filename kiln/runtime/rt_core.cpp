@@ -519,6 +519,10 @@ using namespace krt;
 extern "C" void kiln_call(KCpu* c, uint32_t t) { dispatch(c, t, "call"); }
 // ------------------------------------------------------------------ exception continuations
 extern "C" { __thread KSehRec* kiln_seh_head = nullptr; }
+#if defined(__ANDROID__) && defined(__aarch64__)
+// game code built on the phone declares the jump buffer itself (kiln_rt.h, KILN_FREESTANDING)
+static_assert(sizeof(long[33]) == sizeof(sigjmp_buf), "bionic's sigjmp_buf changed size; update kiln_rt.h");
+#endif
 static thread_local int t_seh_depth = 0;       // > 0 while RaiseException is running the guest's handlers
 static thread_local int t_seh_perf_depth = 0;  // profiling depth to restore when a continuation is taken
 namespace krt {
