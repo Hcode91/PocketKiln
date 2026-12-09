@@ -90,6 +90,17 @@ object Kiln {
     @JvmStatic
     external fun setAchievements64(apiNames: Array<String>)
 
+    /**
+     * A 64-bit GameMaker game's touch prompts: its button prompt sprites, the sprite of its controls screen, and the
+     * touch controls to list there as "what you do\twhat it does".
+     */
+    @JvmStatic
+    external fun setTouchUi64(prompts: Array<String>, controlsSprite: String, lines: Array<String>)
+
+    /** Whether the player is on touch (button prompts replaced) or a controller. */
+    @JvmStatic
+    external fun setTouchMode64(on: Boolean)
+
     /** Index of the next achievement unlocked since the last call, or -1. */
     @JvmStatic
     external fun pollAchievement(): Int

@@ -106,6 +106,10 @@ class GameActivity : Activity() {
             cfg?.achievements?.takeIf { win64 && it.isNotEmpty() && it.all { a -> a.api.isNotEmpty() } }?.let { list ->
                 Kiln.setAchievements64(list.map { it.api }.toTypedArray())
             }
+            cfg?.takeIf { win64 && it.touchLayout == "native" && (it.touchPrompts.isNotEmpty() || it.controlsScreen.isNotEmpty()) }?.let { c ->
+                Kiln.setTouchUi64(c.touchPrompts.toTypedArray(), c.controlsScreen, c.controls.map { "${it.first}\t${it.second}" }.toTypedArray())
+                setTouchMode(true)
+            }
             if (win64) Kiln.startGame64(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "",
@@ -143,7 +147,16 @@ class GameActivity : Activity() {
     // a controller hides the touch controls; touching the screen brings them back
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked == MotionEvent.ACTION_DOWN && controls.visibility != View.VISIBLE) controls.visibility = View.VISIBLE
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) setTouchMode(true)
         return super.dispatchTouchEvent(ev)
+    }
+
+    // 64-bit games: the game's button prompts show as touch while the player is on touch, as buttons on a controller
+    private var touchMode: Boolean? = null
+    private fun setTouchMode(on: Boolean) {
+        if (touchMode == on || intent?.getBooleanExtra("win64", false) != true) return
+        touchMode = on
+        Kiln.setTouchMode64(on)
     }
 
     // ---- physical controllers ----
@@ -167,7 +180,7 @@ class GameActivity : Activity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         val b = bitFor(keyCode)
-        if (b != 0) { padButtons = padButtons or b; push(); return true }
+        if (b != 0) { padButtons = padButtons or b; push(); setTouchMode(false); return true }
         return super.onKeyDown(keyCode, event)
     }
 
@@ -193,6 +206,7 @@ class GameActivity : Activity() {
                 (if (hx < -0.5f) 0x0004 else 0) or (if (hx > 0.5f) 0x0008 else 0)
             controls.visibility = View.GONE // a controller is in use: hide the touch overlay
             push()
+            setTouchMode(false)
             return true
         }
         return super.onGenericMotionEvent(e)

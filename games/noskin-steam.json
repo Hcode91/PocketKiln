@@ -16,6 +16,12 @@
     }
   ],
   "touch_layout": "native",
+  "touch_ui": {
+    "prompts": [
+      "spr_button"
+    ],
+    "controls_screen": "spr_controls"
+  },
   "notes": "Steam build 1.2.4.0 (runner built May 2026, uses BMI2 shifts); 1.0.2.0 is still accepted. GameMaker game: a 64-bit runner (Direct3D 11, WASAPI, XInput) and data.win (bytecode 17). The runner is recompiled and data.win translated to C; achievements go through GameMaker's Steamworks extension. Controls are Confirm (A), Cancel/Back (B), d-pad or stick, Pause (Start).",
   "controls": [
     {
@@ -36,7 +42,7 @@
     },
     {
       "do": "Hold",
-      "does": "Hold Confirm, for \"(Hold): Confirm and go on\""
+      "does": "Hold Confirm, for (Hold) prompts"
     },
     {
       "do": "Two-finger tap",

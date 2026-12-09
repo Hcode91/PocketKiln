@@ -26,6 +26,9 @@ void log_set_file(const char* path);
 int run_game(const std::string& exe, const std::string& game_dir, const std::string& save_dir);
 std::string gm_touch_tap(float x, float y);
 void set_achievement_names(const std::vector<std::string>& names);
+void gm_touch_ui(const std::vector<std::string>& prompts, const std::string& controls_sprite,
+                 const std::vector<std::pair<std::string, std::string>>& lines);
+void gm_touch_mode(bool on);
 }
 
 // Bumped when the recompiler's output changes in a way that needs games rebuilt, beyond changes to k64_rt.h
@@ -129,6 +132,29 @@ Java_com_hcode91_pocketkiln_Kiln_setAchievements64(JNIEnv* env, jclass, jobjectA
     }
     k64::set_achievement_names(v);
 }
+
+// Touch prompts (k64_d3d11.cpp): the prompt sprites, the controls screen's sprite, and the controls as "do\tdoes"
+static std::vector<std::string> strings(JNIEnv* env, jobjectArray a) {
+    std::vector<std::string> v;
+    jsize n = a ? env->GetArrayLength(a) : 0;
+    for (jsize i = 0; i < n; i++) {
+        auto s = (jstring)env->GetObjectArrayElement(a, i);
+        v.push_back(jstr(env, s));
+        env->DeleteLocalRef(s);
+    }
+    return v;
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_setTouchUi64(JNIEnv* env, jclass, jobjectArray prompts, jstring controls, jobjectArray lines) {
+    std::vector<std::pair<std::string, std::string>> l;
+    for (auto& s : strings(env, lines)) {
+        size_t t = s.find('\t');
+        l.push_back({s.substr(0, t), t == std::string::npos ? "" : s.substr(t + 1)});
+    }
+    k64::gm_touch_ui(strings(env, prompts), jstr(env, controls), l);
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_setTouchMode64(JNIEnv*, jclass, jboolean on) { k64::gm_touch_mode(on); }
 
 // Loads the recompiled game library and runs the game on a native thread; logs and crash reports go to [logDir].
 extern "C" JNIEXPORT jboolean JNICALL

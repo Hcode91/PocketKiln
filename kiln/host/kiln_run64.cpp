@@ -1,6 +1,7 @@
 // PocketKiln - desktop test runner for a recompiled 64-bit game.
 // Usage: kiln-run64 <game.exe> <game_dir> <save_dir>
 // KILN_ACHIEVEMENTS=ACH_A,ACH_B: the game's Steam achievement API names, in list order
+// KILN_TOUCH_UI="prompt_sprite,...|controls_sprite|do=does;do=does": touch prompts; KILN_TOUCH_MODE=1 turns them on
 // SPDX-License-Identifier: MIT
 #include "../runtime64/k64_host.h"
 
@@ -30,5 +31,23 @@ int main(int argc, char** argv) {
         for (std::string n; std::getline(ss, n, ',');) if (!n.empty()) names.push_back(n);
         k64::set_achievement_names(names);
     }
+    if (const char* u = std::getenv("KILN_TOUCH_UI")) {
+        std::string s = u;
+        auto split = [](const std::string& v, char sep) {
+            std::vector<std::string> out;
+            std::stringstream ss(v);
+            for (std::string x; std::getline(ss, x, sep);) if (!x.empty()) out.push_back(x);
+            return out;
+        };
+        auto parts = split(s, '|');
+        std::vector<std::pair<std::string, std::string>> lines;
+        if (parts.size() > 2)
+            for (auto& l : split(parts[2], ';')) {
+                size_t e = l.find('=');
+                lines.push_back({l.substr(0, e), e == std::string::npos ? "" : l.substr(e + 1)});
+            }
+        k64::gm_touch_ui(parts.size() > 0 ? split(parts[0], ',') : std::vector<std::string>{}, parts.size() > 1 ? parts[1] : "", lines);
+    }
+    if (const char* m = std::getenv("KILN_TOUCH_MODE")) k64::gm_touch_mode(*m == '1');
     return k64::run_game(argv[1], argv[2], argv[3]);
 }

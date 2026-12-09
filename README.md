@@ -39,6 +39,8 @@ shader-model-4 → GLSL ES translator, WASAPI, XInput). The game's own code (`da
 GameMaker's interpreter at first; from 0.9.0 it's translated to C as well (see below). From 0.10.2 its
 Steam achievements unlock on the phone too: a stand-in for GameMaker's Steamworks extension records them.
 From 0.11.0 the current Steam version, 1.2.4.0, is supported (with all four achievements); 1.0.2.0 still is too.
+From 0.11.1, while you play by touch, the game's controller button prompts show a finger instead, and its
+controls screen lists the touch controls (a controller brings the game's own back).
 
 ## Getting started
 

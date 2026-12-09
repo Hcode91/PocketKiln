@@ -120,6 +120,11 @@ struct GmTouchHit { std::string sprite; int frame; bool flipped; };
 std::vector<GmTouchHit> gm_touch_hits(float x, float y);
 // what a tap at screen (x, y) presses: L R U D, A to confirm (in order), or "" for nothing
 std::string gm_touch_tap(float x, float y);
+// Touch prompts: the game's button prompt sprites, its controls screen sprite and the touch controls listed there
+// (what you do, what it does); and whether the player is on touch (prompts replaced) or a controller.
+void gm_touch_ui(const std::vector<std::string>& prompts, const std::string& controls_sprite,
+                 const std::vector<std::pair<std::string, std::string>>& lines);
+void gm_touch_mode(bool on);
 }
 namespace kiln::gm { struct SpriteFrame; }
 namespace k64 {

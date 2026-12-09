@@ -6,11 +6,14 @@
 // SPDX-License-Identifier: MIT
 #include "k64_host.h"
 #include "k64_dxbc.h"
+#include "k64_pixfont.h"
 #include "kiln/gm.h"
 #include "platform.h"
 
 #include <GLES3/gl3.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -644,7 +647,15 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
 static GLenum topology() {
     switch (g_st.topology) { case 1: return GL_POINTS; case 2: return GL_LINES; case 3: return GL_LINE_STRIP; case 5: return GL_TRIANGLE_STRIP; default: return GL_TRIANGLES; }
 }
-static void track_draw(uint32_t first, uint32_t count, const uint8_t* indices = nullptr, size_t isz = 0, int32_t ibase = 0);
+static void track_draw(uint32_t first, uint32_t count, const uint8_t* indices = nullptr, size_t isz = 0, int32_t ibase = 0,
+                       std::vector<uint32_t>* skip = nullptr);
+// Draws [first, first + count) except the quads starting at the positions in [skip] (ascending), as runs of what's left.
+template <typename F> static void draw_runs(uint32_t first, uint32_t count, const std::vector<uint32_t>& skip, F draw) {
+    if (skip.empty()) { draw(first, count); return; }
+    uint32_t per = g_st.topology == 5 ? count : 6, cur = first;
+    for (uint32_t q : skip) { if (q > cur) draw(cur, q - cur); cur = q + per; }
+    if (cur < first + count) draw(cur, first + count - cur);
+}
 static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t instances) {
     Buffer* ib = host<Buffer>(g_st.ib);
     if (!ib) return;
@@ -660,12 +671,14 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     }
     if (!count) return;
     if (!prepare(lo, hi - lo + 1, base, instances)) return;
-    if (instances <= 1) track_draw(0, count, ix, isz, base);
+    static std::vector<uint32_t> skip;
+    skip.clear();
+    if (instances <= 1) track_draw(0, count, ix, isz, base, &skip);
     ib->ensure(off, off + count * isz);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl);
     GLenum t = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
     if (instances > 1) glDrawElementsInstanced(topology(), (GLsizei)count, t, (const void*)off, (GLsizei)instances);
-    else glDrawElements(topology(), (GLsizei)count, t, (const void*)off);
+    else draw_runs(0, count, skip, [&](uint32_t a, uint32_t k) { glDrawElements(topology(), (GLsizei)k, t, (const void*)(off + a * isz)); });
     ++g_draws;
     gl_check("DrawIndexed");
 }
@@ -680,7 +693,10 @@ struct DrawnTarget { uint64_t src = 0; float x0, y0, x1, y1, u0, v0, u1, v1; }; 
 struct DrawnText { float x0, y0, x1, y1; uint32_t color; int glyphs; uint32_t draw; };   // a line of text
 struct DrawnItem { bool target = false, text = false; DrawnSprite s; DrawnTarget t; DrawnText x; };
 struct FrameItems { std::map<uint64_t, std::vector<DrawnItem>> by_target; uint64_t backbuffer = 0; int bb_w = 0, bb_h = 0;
-                    float dx = 0, dy = 0, dw = 1, dh = 1; };
+                    float dx = 0, dy = 0, dw = 1, dh = 1;
+                    // touch mode: button prompts left out of this frame (target, where), and the target showing the
+                    // controls screen (0 if none)
+                    std::vector<std::pair<uint64_t, DrawnSprite>> prompts; uint64_t controls_target = 0; };
 static FrameItems g_building, g_shown;
 static std::mutex g_shown_mu;
 static std::vector<std::string> g_sprite_names;
@@ -689,6 +705,36 @@ static std::vector<std::pair<uint32_t, uint32_t>> g_page_sizes;                 
 static bool g_track = false;
 static uint32_t g_draw_serial = 0;
 static std::vector<char> g_is_font;   // per sprite id: a font's glyphs
+
+// ---------------------------------------------------------------- touch prompts and the controls screen
+// While the player uses touch (the app says which: gm_touch_mode), a game's controller button prompts (sprites its
+// config names) are left out of the frame with the letter drawn on them, and a finger is drawn in their place; on its
+// controls screen (recognised by a sprite) a panel listing the touch controls covers the controller diagram.
+static std::atomic<bool> g_touch_mode{false};
+static std::mutex g_touch_ui_mu;
+static std::vector<std::string> g_prompt_names;
+static std::string g_controls_name;
+static std::vector<std::pair<std::string, std::string>> g_panel_lines;
+static std::vector<char> g_sprite_role;            // per sprite id: 1 a button prompt, 2 the controls screen
+static std::atomic<bool> g_roles_dirty{true};
+void gm_touch_ui(const std::vector<std::string>& prompts, const std::string& controls_sprite,
+                 const std::vector<std::pair<std::string, std::string>>& lines) {
+    std::lock_guard<std::mutex> lk(g_touch_ui_mu);
+    g_prompt_names = prompts;
+    g_controls_name = controls_sprite;
+    g_panel_lines = lines;
+    g_roles_dirty = true;
+}
+void gm_touch_mode(bool on) { g_touch_mode = on; }
+static void update_roles() {
+    if (!g_roles_dirty.exchange(false)) return;
+    std::lock_guard<std::mutex> lk(g_touch_ui_mu);
+    g_sprite_role.assign(g_sprite_names.size(), 0);
+    for (size_t k = 0; k < g_sprite_names.size(); ++k) {
+        for (auto& n : g_prompt_names) if (g_sprite_names[k] == n) g_sprite_role[k] = 1;
+        if (!g_controls_name.empty() && g_sprite_names[k] == g_controls_name) g_sprite_role[k] = 2;
+    }
+}
 
 // a frame's key: its rectangle (12 bits each, as pages are at most 4096 pixels) and its page size's index; ~0 if it can't
 // be one (a size never seen, or out of range)
@@ -717,12 +763,13 @@ void gm_touch_load(const std::vector<kiln::gm::SpriteFrame>& frames) {
         else if (e->second.first != id) e->second.first = -2;   // shared by two sprites: not recognisable
     }
     g_track = !g_frame_key.empty();
+    g_roles_dirty = true;
     log("touch: %zu sprites, %zu frames recognisable", g_sprite_names.size(), g_frame_key.size());
 }
 
 // called for list-of-triangles draws: finds GameMaker's sprite vertex layout and records each quad (with an index buffer,
 // vertex k of the draw is indices[k] + base)
-static void track_draw(uint32_t first, uint32_t count, const uint8_t* indices, size_t isz, int32_t ibase) {
+static void track_draw(uint32_t first, uint32_t count, const uint8_t* indices, size_t isz, int32_t ibase, std::vector<uint32_t>* skip) {
     // quads: six vertices each in a triangle list, or one four-vertex strip (how a screen gets scaled onto another)
     bool strip = g_st.topology == 5 && count == 4;
     if (!g_track || (!strip && (g_st.topology != 4 || count < 6))) return;
@@ -753,6 +800,8 @@ static void track_draw(uint32_t first, uint32_t count, const uint8_t* indices, s
     Texture* tex = srv->tex();
     Texture* rt = rtv->tex();
     auto& list = g_building.by_target[rt->serial];
+    update_roles();
+    const bool touch = g_touch_mode.load(std::memory_order_relaxed) && skip;
     for (uint32_t q = first; q + per <= first + count; q += per) {
         float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
         float ux_at_minx = 0, ux_at_maxx = 0;
@@ -789,6 +838,14 @@ static void track_draw(uint32_t first, uint32_t count, const uint8_t* indices, s
         auto f = g_frame_key.find((uint64_t)px | (uint64_t)py << 12 | (uint64_t)pw << 24 | (uint64_t)ph << 36 | (uint64_t)tex->page_size << 48);
         if (f == g_frame_key.end() || f->second.first < 0) continue;
         if (g_is_font[f->second.first]) {
+            // touch mode: a letter on a button prompt goes with it
+            if (touch) {
+                float gx = (x0 + x1) / 2, gy = (y0 + y1) / 2;
+                bool on_prompt = false;
+                for (auto& [t, b] : g_building.prompts)
+                    if (t == rt->serial && gx >= b.x0 && gx <= b.x1 && gy >= b.y0 && gy <= b.y1) { on_prompt = true; break; }
+                if (on_prompt) { skip->push_back(q); continue; }
+            }
             // a letter: joins the line being drawn if it's next to it, in the same colour
             if (!list.empty() && list.back().text) {
                 DrawnText& l = list.back().x;
@@ -804,7 +861,13 @@ static void track_draw(uint32_t first, uint32_t count, const uint8_t* indices, s
             continue;
         }
         it.s = {f->second.first, f->second.second, ux_at_minx > ux_at_maxx, x0, y0, x1, y1};
-        list.push_back(it);
+        list.push_back(it);   // (a hidden prompt is still recorded: tapping where it was confirms)
+        int role = (size_t)f->second.first < g_sprite_role.size() ? g_sprite_role[f->second.first] : 0;
+        if (role == 2) g_building.controls_target = rt->serial;
+        if (role == 1 && touch) {
+            g_building.prompts.push_back({rt->serial, it.s});
+            skip->push_back(q);
+        }
     }
 }
 
@@ -975,7 +1038,14 @@ static void dump_shown(int frame) {
 
 FN(Ctx_Draw) {
     uint32_t n = (uint32_t)A(1), s = (uint32_t)A(2);
-    if (n && prepare(s, n, 0, 1)) { track_draw(s, n); glDrawArrays(topology(), (GLint)s, (GLsizei)n); ++g_draws; gl_check("Draw"); }
+    if (n && prepare(s, n, 0, 1)) {
+        static std::vector<uint32_t> skip;
+        skip.clear();
+        track_draw(s, n, nullptr, 0, 0, &skip);
+        draw_runs(s, n, skip, [](uint32_t a, uint32_t k) { glDrawArrays(topology(), (GLint)a, (GLsizei)k); });
+        ++g_draws;
+        gl_check("Draw");
+    }
 }
 FN(Ctx_DrawIndexed) { draw_indexed((uint32_t)A(1), (uint32_t)A(2), (int32_t)A(3), 1); }
 FN(Ctx_DrawInstanced) {
@@ -1435,10 +1505,202 @@ FN(Fac_EnumAdapters) {
 }
 FN(Fac_IsCurrent) { ret(c, 1); }
 
+
+// ---------------------------------------------------------------- touch overlay (drawn at Present)
+// Where a rectangle of render target [t] landed on the back buffer, following the targets drawn into each other (the
+// first time each is drawn: a shaking screen draws it again at small offsets).
+static bool to_backbuffer(const FrameItems& fr, uint64_t t, float& x0, float& y0, float& x1, float& y1) {
+    for (int depth = 0; depth < 5; ++depth) {
+        if (t == fr.backbuffer) return true;
+        auto sz = g_target_size.find(t);
+        if (sz == g_target_size.end()) return false;
+        const DrawnTarget* d = nullptr;
+        uint64_t parent = 0;
+        for (auto& [p, items] : fr.by_target) {
+            for (auto& i : items) if (i.target && i.t.src == t) { d = &i.t; break; }
+            if (d) { parent = p; break; }
+        }
+        if (!d || d->u1 == d->u0 || d->v1 == d->v0) return false;
+        auto map = [&](float v, float size, float u0, float u1, float a0, float a1) { return a0 + (v / size - u0) / (u1 - u0) * (a1 - a0); };
+        x0 = map(x0, (float)sz->second.first, d->u0, d->u1, d->x0, d->x1);
+        x1 = map(x1, (float)sz->second.first, d->u0, d->u1, d->x0, d->x1);
+        y0 = map(y0, (float)sz->second.second, d->v0, d->v1, d->y0, d->y1);
+        y1 = map(y1, (float)sz->second.second, d->v0, d->v1, d->y0, d->y1);
+        t = parent;
+    }
+    return false;
+}
+
+// an RGBA picture drawn into
+struct Pixels {
+    int w, h;
+    std::vector<uint8_t> px;
+    Pixels(int w_, int h_) : w(w_), h(h_), px((size_t)w_ * h_ * 4, 0) {}
+    void put(int x, int y, uint32_t rgb, uint8_t a = 255) {
+        if (x < 0 || y < 0 || x >= w || y >= h) return;
+        uint8_t* p = &px[((size_t)y * w + x) * 4];
+        p[0] = rgb >> 16; p[1] = rgb >> 8; p[2] = (uint8_t)rgb; p[3] = a;
+    }
+    void fill(int x0, int y0, int x1, int y1, uint32_t rgb, uint8_t a) {
+        for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) put(x, y, rgb, a);
+    }
+    // the finger at (x, y), [scale] pixels per pixel
+    void finger(int x, int y, int scale) {
+        for (int r = 0; r < 11; ++r)
+            for (int c = 0; c < 11; ++c) {
+                char k = kFingerIcon[r][c];
+                if (k == '.') continue;
+                fill(x + c * scale, y + r * scale, x + (c + 1) * scale, y + (r + 1) * scale, k == 'W' ? 0xFFFFFF : 0x0C0A0A, 255);
+            }
+    }
+    // text in the pixel font with a dark shadow down and right, as the game draws its own
+    void text(int x, int y, const std::string& s, uint32_t rgb) {
+        for (int pass = 0; pass < 2; ++pass) {
+            int cx = x;
+            for (unsigned char ch : s) {
+                const uint8_t* gl = kPixFont[(ch >= 32 && ch < 127 ? ch : '?') - 32];
+                for (int r = 0; r < 9; ++r)
+                    for (int c = 0; c < 5; ++c)
+                        if (gl[r] >> (4 - c) & 1) put(cx + c + (pass ? 0 : 1), y + r + (pass ? 0 : 1), pass ? rgb : 0x0C0A0A);
+                cx += kCharW;
+            }
+        }
+    }
+    static constexpr int kCharW = 6;
+};
+static constexpr int kCharW = Pixels::kCharW;
+
+// The panel over the controls screen: [w] x [h] target pixels, the finger, a title and each control
+static Pixels controls_panel(int w, int h, const std::vector<std::pair<std::string, std::string>>& lines) {
+    Pixels p(w, h);
+    p.fill(0, 0, w, h, 0x0B0A0C, 255);
+    size_t widest = 0;
+    for (auto& [d, e] : lines) widest = std::max(widest, d.size() + 2 + e.size());
+    int line_h = 12, n = (int)lines.size();
+    // the finger and the title above the list when there's room
+    bool icon = h >= 10 + 33 + 6 + 12 + 6 + n * line_h;
+    int y = icon ? 10 : 8;
+    if (icon) { p.finger((w - 33) / 2, y, 3); y += 33 + 6; }
+    const std::string title = "Touch controls";
+    p.text((w - (int)title.size() * kCharW) / 2, y, title, 0xF84612);
+    y += 12 + 6;
+    if (y + n * line_h > h) line_h = std::max(9, (h - y) / std::max(1, n));
+    int x = std::max(4, (w - (int)widest * kCharW) / 2);
+    for (auto& [d, e] : lines) {
+        p.text(x, y, d, 0xFF00FF);
+        p.text(x + (int)d.size() * kCharW, y, ": " + e, 0xFFFFFF);
+        y += line_h;
+    }
+    return p;
+}
+
+static GLuint g_ov_prog = 0, g_ov_vao = 0, g_ov_vbo = 0, g_ov_icon = 0, g_ov_panel = 0;
+static uint64_t g_ov_panel_key = 0;
+static GLuint ov_upload(GLuint tex, const Pixels& p) {
+    if (!tex) glGenTextures(1, &tex);
+    GLint row = 0, align = 4, pbo = 0;
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p.w, p.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, p.px.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)pbo);
+    return tex;
+}
+
+// Draws the touch overlay onto the back buffer [bb] for the frame in g_building (before it goes to the screen).
+static void draw_touch_overlay(Texture* bb) {
+    if (!g_touch_mode || (g_building.prompts.empty() && !g_building.controls_target)) return;
+    if (!g_ov_prog) {
+        GLuint vs = compile(GL_VERTEX_SHADER, "#version 300 es\nin vec2 p;\nin vec2 t;\nout vec2 v;\nvoid main() { v = t; gl_Position = vec4(p, 0.0, 1.0); }\n");
+        GLuint fs = compile(GL_FRAGMENT_SHADER, "#version 300 es\nprecision mediump float;\nuniform sampler2D s;\nin vec2 v;\nout vec4 o;\nvoid main() { o = texture(s, v); }\n");
+        g_ov_prog = glCreateProgram();
+        glAttachShader(g_ov_prog, vs); glAttachShader(g_ov_prog, fs);
+        glBindAttribLocation(g_ov_prog, 0, "p"); glBindAttribLocation(g_ov_prog, 1, "t");
+        glLinkProgram(g_ov_prog);
+        GLint ok = 0;
+        glGetProgramiv(g_ov_prog, GL_LINK_STATUS, &ok);
+        if (!ok) { log("touch overlay: shader didn't link"); g_touch_mode = false; return; }
+        glUseProgram(g_ov_prog);
+        glUniform1i(glGetUniformLocation(g_ov_prog, "s"), 0);
+        glGenVertexArrays(1, &g_ov_vao);
+        glGenBuffers(1, &g_ov_vbo);
+        glBindVertexArray(g_ov_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, g_ov_vbo);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (const void*)0);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (const void*)8);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        Pixels icon(11, 11);
+        icon.finger(0, 0, 1);
+        g_ov_icon = ov_upload(0, icon);
+    }
+    // quads in back buffer pixels (y down), each with its texture
+    std::vector<std::pair<GLuint, std::array<float, 4>>> quads;
+    if (uint64_t ct = g_building.controls_target) {
+        auto sz = g_target_size.find(ct);
+        if (sz != g_target_size.end()) {
+            int w = (int)sz->second.first, h = (int)sz->second.second;
+            // down to just above the screen's lowest prompts, which stay (with the finger)
+            float cut = (float)h;
+            for (auto& [t, b] : g_building.prompts) if (t == ct && b.y0 > h / 2) cut = std::min(cut, b.y0 - 3);
+            int ph = std::max(1, (int)cut);
+            uint64_t key = (uint64_t)w << 32 | (uint64_t)ph;
+            if (key != g_ov_panel_key) {
+                std::vector<std::pair<std::string, std::string>> lines;
+                { std::lock_guard<std::mutex> lk(g_touch_ui_mu); lines = g_panel_lines; }
+                g_ov_panel = ov_upload(g_ov_panel, controls_panel(w, ph, lines));
+                g_ov_panel_key = key;
+            }
+            float x0 = 0, y0 = 0, x1 = (float)w, y1 = (float)ph;
+            if (to_backbuffer(g_building, ct, x0, y0, x1, y1)) quads.push_back({g_ov_panel, {x0, y0, x1, y1}});
+        }
+    }
+    for (auto& [t, b] : g_building.prompts) {
+        float x0 = b.x0, y0 = b.y0, x1 = b.x1, y1 = b.y1;
+        if (to_backbuffer(g_building, t, x0, y0, x1, y1)) quads.push_back({g_ov_icon, {x0, y0, x1, y1}});
+    }
+    if (quads.empty()) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(bb, nullptr));
+    glViewport(0, 0, (GLsizei)bb->w, (GLsizei)bb->h);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glColorMask(1, 1, 1, 1);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendEquation(GL_FUNC_ADD);
+    glUseProgram(g_ov_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, 0);
+    glBindVertexArray(g_ov_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, g_ov_vbo);
+    // back buffer rows run top-down (row 0 is the top of the picture), as do the pictures
+    float bw = (float)bb->w, bh = (float)bb->h;
+    for (auto& [tex, r] : quads) {
+        float X0 = r[0] / bw * 2 - 1, X1 = r[2] / bw * 2 - 1, Y0 = r[1] / bh * 2 - 1, Y1 = r[3] / bh * 2 - 1;
+        float v[24] = {X0, Y0, 0, 0, X1, Y0, 1, 0, X1, Y1, 1, 1, X0, Y0, 0, 0, X1, Y1, 1, 1, X0, Y1, 0, 1};
+        glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STREAM_DRAW);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    glBindVertexArray(g_vao);
+    gl_check("touch overlay");
+}
+
 FN(Sc_Present) {
     SwapChain* sc = host<SwapChain>(A(0));
     Texture* bb = sc ? host<Texture>(sc->buffer) : nullptr;
     if (bb) {
+        draw_touch_overlay(bb);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(bb, nullptr));
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
@@ -1468,6 +1730,8 @@ FN(Sc_Present) {
             g_building.dx = (float)dx; g_building.dy = (float)(sh - dy - dh); g_building.dw = (float)dw; g_building.dh = (float)dh;
             { std::lock_guard<std::mutex> lk(g_shown_mu); std::swap(g_shown, g_building); }
             g_building.by_target.clear();
+            g_building.prompts.clear();
+            g_building.controls_target = 0;
             // KILN_TOUCH_DUMP="frame,frame,...": what's on screen at those frames
             static std::vector<int> dump_at = [] {
                 std::vector<int> v;

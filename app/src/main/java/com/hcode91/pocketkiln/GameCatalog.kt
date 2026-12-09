@@ -25,6 +25,10 @@ data class GameConfig(
     val requires: List<String> = emptyList(),
     /** How the game is played on the phone, for its page: (what you do, what it does). */
     val controls: List<Pair<String, String>> = emptyList(),
+    /** Touch prompts: the game's controller button prompt sprites, replaced while on touch. */
+    val touchPrompts: List<String> = emptyList(),
+    /** The sprite that shows the game's controls screen, covered by the touch controls while on touch. */
+    val controlsScreen: String = "",
     /** SHA-1s of older versions of the exe that are still supported. */
     val otherSha1: List<String> = emptyList(),
 ) {
@@ -67,6 +71,9 @@ object GameCatalog {
                         controls = j.optJSONArray("controls")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("do") to it.getString("does") } }
                         } ?: emptyList(),
+                        touchPrompts = j.optJSONObject("touch_ui")?.optJSONArray("prompts")?.let { a -> (0 until a.length()).map { a.getString(it) } }
+                            ?: emptyList(),
+                        controlsScreen = j.optJSONObject("touch_ui")?.optString("controls_screen") ?: "",
                         otherSha1 = j.optJSONArray("other_versions")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).getString("sha1").lowercase() }
                         } ?: emptyList(),
