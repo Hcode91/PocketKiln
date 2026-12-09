@@ -20,6 +20,7 @@ add_library(kiln_core STATIC
     src/ios_recomp.cpp
     src/pe64.cpp
     src/gm.cpp
+    src/gm_native.cpp
     src/recomp64.cpp
 )
 # Testing switches (KILN_* environment variables, see include/kiln/debug_switches.h): desktop builds only.

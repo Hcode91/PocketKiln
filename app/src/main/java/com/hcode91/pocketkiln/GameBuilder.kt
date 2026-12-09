@@ -72,17 +72,24 @@ object GameBuilder {
     }
 
     /** Builds a 64-bit Windows game: the same steps, with the x86-64 recompiler and the 64-bit runtime (also in libpocketkiln.so). */
-    fun build64(ctx: Context, cfg: GameConfig, gameDir: File, exe: File, progress: (String, Int) -> Unit): String {
+    fun build64(ctx: Context, cfg: GameConfig, gameDir: File, exe: File, dataWin: File?, progress: (String, Int) -> Unit): String {
         if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
+        if (dataWin != null && !dataWin.exists()) throw Failed("The game's ${dataWin.name} is missing. Add the game folder again.")
         return buildWith(ctx, cfg, gameDir, progress,
             recompile = { gen ->
-                Kiln.recompile64(exe.path, gen.path) { phase, done, total ->
+                Kiln.recompile64(exe.path, dataWin?.path ?: "", gen.path) { phase, done, total ->
                     val pct = if (total > 0) (done * 100 / total).toInt() else 0
-                    progress(if (phase.startsWith("writ", true)) "Writing it as C" else "Reading the game's code", 1 + pct / 12)
+                    progress(when {
+                        phase == "bytecode" -> "Writing the game's scripts as C"
+                        phase.startsWith("writ", true) -> "Writing it as C"
+                        else -> "Reading the game's code"
+                    }, 1 + pct / 12)
                 }
             },
             flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING"),
-            hidden = { it.startsWith("k64_funcs_") },
+            hidden = { it.startsWith("k64_funcs_") || it.startsWith("gm_native_") },
+            // the game's scripts as C: long chains of calls and branches, very slow to optimise for little gain
+            optimise = { name -> if (name.startsWith("gm_native_") && name != "gm_native_table.c") "-O0" else "-O2" },
             linkWith = listOf("libpocketkiln.so"), system = true,
             runtime = Kiln.runtime64Id())
     }
@@ -117,6 +124,7 @@ object GameBuilder {
         ctx: Context, cfg: GameConfig, gameDir: File, progress: (String, Int) -> Unit,
         recompile: (File) -> String, flags: List<String>, hidden: (String) -> Boolean,
         linkWith: List<String>, system: Boolean, runtime: String,
+        optimise: (String) -> String = { "-O2" },
     ): String {
         cancelled = false
         val t0 = System.currentTimeMillis()
@@ -151,13 +159,13 @@ object GameBuilder {
         progress("Compiling (0 of ${sources.size})", 10)
         val jobs: List<Future<File>> = sources.map { src ->
             pool.submit<File> {
-                val need = (src.length() * 60 / (1024 * 1024)).toInt().coerceIn(150, budgetMb)
+                val need = (src.length() * (if (optimise(src.name) == "-O0") 10 else 60) / (1024 * 1024)).toInt().coerceIn(150, budgetMb)
                 checkCancelled()
                 memory.acquire(need)
                 try {
                     checkCancelled()
                     val obj = File(objDir, src.name.removeSuffix(".c") + ".o")
-                    val args = mutableListOf(clang.path, "--target=aarch64-linux-android26", "-O2", "-fPIC")
+                    val args = mutableListOf(clang.path, "--target=aarch64-linux-android26", optimise(src.name), "-fPIC")
                     if (hidden(src.name)) args += "-fvisibility=hidden"
                     args += flags
                     args += listOf("-w", "-I", gen.path, "-c", src.path, "-o", obj.path)

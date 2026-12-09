@@ -500,7 +500,7 @@ class MainActivity : Activity() {
             val result = runCatching {
                 val progress = { text: String, pct: Int -> ui.post { screen.update(text, pct) }; Unit }
                 if (cfg.isIphone) GameBuilder.buildIos(this, cfg, gameDir(cfg.id), iosExe(cfg), progress)
-                else if (cfg.isWin64) GameBuilder.build64(this, cfg, gameDir(cfg.id), File(gameDir(cfg.id), cfg.exe), progress)
+                else if (cfg.isWin64) GameBuilder.build64(this, cfg, gameDir(cfg.id), File(gameDir(cfg.id), cfg.exe), gameMakerData(cfg), progress)
                 else GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg), progress)
             }
             ui.post {
@@ -712,6 +712,13 @@ class MainActivity : Activity() {
         val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
         if (bundled.exists()) return bundled
         return GameBuilder.builtFor(gameDir(cfg.id), cfg)
+    }
+
+    /** A GameMaker game's data.win, read from the game folder when the game is built (its scripts become C too). */
+    private fun gameMakerData(cfg: GameConfig): File? {
+        if ("data.win" !in cfg.requires) return null
+        val path = getSharedPreferences(PREFS, MODE_PRIVATE).getString("path_${cfg.id}", "") ?: ""
+        return File(path, "data.win")
     }
 
     /** The game's config, copied out of the app's assets for the native side. */

@@ -16,6 +16,10 @@ struct Recomp64Options {
     // splits output files at about this many instructions, so each file compiles in modest memory
     uint64_t insns_per_file = 24000;
     std::function<void(const char* phase, uint64_t done, uint64_t total)> progress;
+    // C statements run before the instruction at an address (it gets a label; the code may goto other labels of
+    // the same function, written L_<hex address>), and declarations added to k64_decls.h for them
+    std::map<uint64_t, std::string> hooks;
+    std::string extra_decls;
 };
 
 struct Recomp64Stats {

@@ -12,6 +12,7 @@
 
 #include "kiln/pe64.h"
 #include "kiln/recomp64.h"
+#include "kiln/gm_native.h"
 
 extern "C" const char kiln_k64_header[];
 extern "C" void k64_set_function_table(const void* table, uint64_t count);
@@ -25,7 +26,7 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
 }
 
 // Bumped when the recompiler's output changes in a way that needs games rebuilt, beyond changes to k64_rt.h
-static const char RECOMP64_VERSION[] = "recomp64-1";
+static const char RECOMP64_VERSION[] = "recomp64-2 gm_native-1";
 
 namespace {
 std::string jstr(JNIEnv* env, jstring s) {
@@ -54,9 +55,10 @@ void* game_thread(void* p) {
 } // namespace
 
 // Recompiles a 64-bit Windows executable to C in [outDir] (k64_decls.h, k64_funcs_NNN.c, k64_table.c and
-// k64_rt.h). Returns "" on success or an error message.
+// k64_rt.h). With [dataWin] (a GameMaker game) the game's bytecode becomes C too (gm_native_*.c), run by the
+// recompiled runner's interpreter loop. Returns "" on success or an error message.
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_hcode91_pocketkiln_Kiln_recompile64(JNIEnv* env, jclass, jstring exePath, jstring outDir, jobject listener) {
+Java_com_hcode91_pocketkiln_Kiln_recompile64(JNIEnv* env, jclass, jstring exePath, jstring dataWin, jstring outDir, jobject listener) {
     jmethodID onProgress = nullptr;
     if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;JJ)V");
     kiln::Pe64Image pe;
@@ -71,6 +73,25 @@ Java_com_hcode91_pocketkiln_Kiln_recompile64(JNIEnv* env, jclass, jstring exePat
     };
     kiln::Recomp64Stats st;
     std::string err;
+    std::string dw_path = jstr(env, dataWin);
+    if (!dw_path.empty()) {
+        kiln::gm::DataWin dw;
+        kiln::gm::GmVm vm;
+        std::string why;
+        if (!dw.load(dw_path)) return env->NewStringUTF(("Reading data.win: " + dw.error()).c_str());
+        if (!kiln::gm::gm_find_vm(pe, vm, why)) {
+            // an unfamiliar runner: the game still runs, with its bytecode interpreted
+            __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "GameMaker interpreter not recognised (%s): bytecode stays interpreted", why.c_str());
+        } else {
+            if (opt.progress) opt.progress("bytecode", 0, 0);
+            kiln::gm::GmNativeStats gs;
+            if (!kiln::gm::gm_native(dw, vm, opt.out_dir, gs, err)) return env->NewStringUTF(("Translating data.win: " + err).c_str());
+            for (auto& [va, code] : kiln::gm::gm_hooks(vm)) opt.hooks[va] = code;
+            opt.extra_decls += kiln::gm::gm_hook_decls();
+            __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "data.win: %llu blobs (%llu distinct), %llu instructions as C",
+                                (unsigned long long)gs.blobs, (unsigned long long)gs.unique, (unsigned long long)gs.instructions);
+        }
+    }
     if (!kiln::recompile64(pe, opt, st, err)) return env->NewStringUTF(("Recompiling: " + err).c_str());
     FILE* f = std::fopen((opt.out_dir + "/k64_rt.h").c_str(), "wb");
     if (!f) return env->NewStringUTF("Couldn't write k64_rt.h");

@@ -36,7 +36,7 @@ player PocketKiln now includes (the recompiler ported to C++, writing exactly th
 **64-bit Windows games** (new in 0.8.0, first test): NO-SKIN (Steam), a GameMaker game. Its 64-bit
 runner is recompiled from x86-64 and runs on a new 64-bit runtime (Win32, Direct3D 11 on GLES 3 with a
 shader-model-4 → GLSL ES translator, WASAPI, XInput). The game's own code (`data.win`) still runs in
-GameMaker's interpreter for now; translating it to native code is the next step.
+GameMaker's interpreter at first; from 0.9.0 it's translated to C as well (see below).
 
 ## Getting started
 
@@ -90,6 +90,13 @@ identity-mapped at its own address so guest pointers are host pointers) and `run
 differential tester `kiln-fuzz64` runs instructions taken from the game on the real CPU and compares
 them with the generated C.
 
+For GameMaker games, `src/gm_native.cpp` also turns the bytecode in `data.win` into C. It finds the
+runner's interpreter loop by its code patterns (handler table, VM state layout), then writes one C
+function per bytecode blob: instructions in order, branches as gotos, no decoding or dispatch, each
+instruction calling the runner's own handler so behaviour is unchanged. A recompiler hook at the
+loop's top runs that code and hands back to the interpreter for anything unusual (stack growth,
+an unknown blob, a runner it doesn't recognise). Next, common instructions get compiled inline.
+
 `tests/difftest` checks the recompiler against the Unicorn x86 emulator on real instructions taken
 from the game, with random register and memory states.
 
@@ -105,6 +112,7 @@ kiln/              native core (C++17), shared by the app and the host tools
   src/recomp64.cpp x86-64 (PE32+) -> C translator
   runtime64/       64-bit Win32 / D3D11 / WASAPI / XInput replacement, DXBC -> GLSL ES
   src/gm.cpp       GameMaker data.win reader and bytecode decoder
+  src/gm_native.cpp  GameMaker bytecode -> C, run by the recompiled runner
   src/ios_recomp.cpp  iPhone (ARMv6 Mach-O) -> C translator
   tools/           kiln-analyse, kiln-recomp, kiln-ios-recomp
 ios/runtime/       the iPhone player (C): guest memory, Objective-C, Foundation, UIKit, GLES 1, OpenAL

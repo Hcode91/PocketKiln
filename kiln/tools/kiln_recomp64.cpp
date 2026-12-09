@@ -1,22 +1,51 @@
 // PocketKiln - host command-line recompiler for 64-bit Windows games
-// Usage: kiln-recomp64 <game.exe> <out_dir>
+// Usage: kiln-recomp64 <game.exe> <out_dir> [--gm <data.win>] [--hook <hex va> <C code>]... [--decl <C declaration>]...
+// --gm: a GameMaker game: its bytecode is translated to C too (gm_native_*.c) and the runner's interpreter runs it
 // SPDX-License-Identifier: MIT
 #include "kiln/pe64.h"
 #include "kiln/recomp64.h"
+#include "kiln/gm_native.h"
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include <algorithm>
 
 int main(int argc, char** argv) {
-    if (argc != 3) { std::fprintf(stderr, "usage: %s <game.exe> <out_dir>\n", argv[0]); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: %s <game.exe> <out_dir> [--hook <hex va> <C code>]... [--decl <C>]...\n", argv[0]); return 2; }
     kiln::Pe64Image pe;
     if (!pe.load(argv[1])) { std::fprintf(stderr, "error: %s\n", pe.error().c_str()); return 1; }
     kiln::Recomp64Options opt;
     opt.out_dir = argv[2];
+    std::string gm_path;
+    for (int a = 3; a < argc; ++a) {
+        std::string k = argv[a];
+        if (k == "--hook" && a + 2 < argc) { opt.hooks[std::strtoull(argv[a + 1], nullptr, 16)] = argv[a + 2]; a += 2; }
+        else if (k == "--gm" && a + 1 < argc) { gm_path = argv[a + 1]; a += 1; }
+        else if (k == "--decl" && a + 1 < argc) { opt.extra_decls += std::string(argv[a + 1]) + "\n"; a += 1; }
+        else { std::fprintf(stderr, "unknown option %s\n", argv[a]); return 2; }
+    }
     kiln::Recomp64Stats st;
     std::string err;
+    if (!gm_path.empty()) {
+        kiln::gm::DataWin dw;
+        if (!dw.load(gm_path)) { std::fprintf(stderr, "error: %s\n", dw.error().c_str()); return 1; }
+        kiln::gm::GmVm vm;
+        std::string why;
+        if (!kiln::gm::gm_find_vm(pe, vm, why)) { std::fprintf(stderr, "GameMaker interpreter not recognised (%s): bytecode stays interpreted\n", why.c_str()); }
+        else {
+            std::printf("interpreter loop at %#llx: vm=r%d sp=r%d handler=r%d, pc+%d end+%d code+%d idx+%d handlers+%d, exception flag %#llx\n",
+                        (unsigned long long)vm.loop_top, vm.vm_reg, vm.sp_reg, vm.h_reg, vm.pc_off, vm.end_off, vm.code_off, vm.idx_off,
+                        vm.handlers_off, (unsigned long long)vm.exc_flag);
+            kiln::gm::GmNativeStats gs;
+            if (!kiln::gm::gm_native(dw, vm, opt.out_dir, gs, err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
+            std::printf("bytecode: %llu blobs (%llu distinct), %llu instructions, %llu files, %llu skipped\n", (unsigned long long)gs.blobs,
+                        (unsigned long long)gs.unique, (unsigned long long)gs.instructions, (unsigned long long)gs.files, (unsigned long long)gs.skipped);
+            for (auto& [va, code] : kiln::gm::gm_hooks(vm)) opt.hooks[va] = code;
+            opt.extra_decls += kiln::gm::gm_hook_decls();
+        }
+    }
     auto t0 = std::chrono::steady_clock::now();
     if (!kiln::recompile64(pe, opt, st, err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
