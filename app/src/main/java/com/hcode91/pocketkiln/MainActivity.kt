@@ -404,6 +404,18 @@ class MainActivity : Activity() {
             if (row.childCount > 0) p.addView(row, gap())
         }
 
+        // how it's played on the phone
+        if (cfg.controls.isNotEmpty()) {
+            p.addView(Ui.text(this, "CONTROLS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            for ((what, does) in cfg.controls) p.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(dp(4f), dp(6f), dp(4f), dp(6f))
+                addView(Ui.text(this@MainActivity, what, 14f, Ui.TEXT, bold = true), LinearLayout.LayoutParams(0, -2, 0.42f))
+                addView(Ui.text(this@MainActivity, does, 14f, Ui.TEXT_DIM).apply { setPadding(dp(12f), 0, 0, 0) },
+                    LinearLayout.LayoutParams(0, -2, 0.58f))
+            })
+        }
+
         if (s == State.READY && !cfg.isIphone && !cfg.isWin64) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })

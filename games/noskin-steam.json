@@ -4,8 +4,48 @@
   "platform": "win64-x64",
   "exe": "NO-SKIN_Ver1.exe",
   "sha1": "7b444c4058681afef5a87e66caa335e5dfd91c83",
-  "requires": ["data.win"],
+  "requires": [
+    "data.win"
+  ],
   "data_sha1": "d3118622a66a5adf814d2be7f474e3dce9d10208",
   "touch_layout": "native",
-  "notes": "Steam build 1.0.2.0. GameMaker game: a 64-bit runner (Direct3D 11, WASAPI, XInput) and data.win (bytecode 17). The runner is recompiled; controls are Confirm (A), Cancel/Back (B), d-pad or stick, Pause (Start)."
+  "notes": "Steam build 1.0.2.0. GameMaker game: a 64-bit runner (Direct3D 11, WASAPI, XInput) and data.win (bytecode 17). The runner is recompiled; controls are Confirm (A), Cancel/Back (B), d-pad or stick, Pause (Start).",
+  "controls": [
+    {
+      "do": "Tap an arrow",
+      "does": "Change weapon or action in a fight"
+    },
+    {
+      "do": "Tap the weapon or action",
+      "does": "Use it"
+    },
+    {
+      "do": "Tap a menu entry",
+      "does": "Pick it"
+    },
+    {
+      "do": "Tap anywhere else",
+      "does": "Carry on through text"
+    },
+    {
+      "do": "Hold",
+      "does": "Hold Confirm, for \"(Hold): Confirm and go on\""
+    },
+    {
+      "do": "Two-finger tap",
+      "does": "Back"
+    },
+    {
+      "do": "Swipe",
+      "does": "Move in that direction"
+    },
+    {
+      "do": "Back gesture",
+      "does": "Pause menu"
+    },
+    {
+      "do": "Controller",
+      "does": "Works as well"
+    }
+  ]
 }

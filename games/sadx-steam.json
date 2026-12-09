@@ -104,5 +104,39 @@
     "sp_offset": "0x10",
     "scheduler": "0x005A4D10",
     "exit_handler": "0x005A4D90"
-  }
+  },
+  "controls": [
+    {
+      "do": "Left side of the screen",
+      "does": "Move: a stick appears where your thumb lands"
+    },
+    {
+      "do": "Drag on the right side",
+      "does": "Turn the camera left or right"
+    },
+    {
+      "do": "Jump (blue, up arrow)",
+      "does": "Jump"
+    },
+    {
+      "do": "Action (orange, spin)",
+      "does": "Spin dash, attack, pick things up"
+    },
+    {
+      "do": "Whistle (red)",
+      "does": "Whistle"
+    },
+    {
+      "do": "Pause (gold, top)",
+      "does": "Pause"
+    },
+    {
+      "do": "In menus",
+      "does": "Tap an item to pick it, swipe to move, two-finger tap to go back"
+    },
+    {
+      "do": "Controller",
+      "does": "Works as well; the touch controls hide while you use it"
+    }
+  ]
 }

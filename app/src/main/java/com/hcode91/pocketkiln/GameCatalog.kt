@@ -23,6 +23,8 @@ data class GameConfig(
     val touchLayout: String = "sadx",
     /** Other files the game folder must have (besides the exe), e.g. a GameMaker game's data.win. */
     val requires: List<String> = emptyList(),
+    /** How the game is played on the phone, for its page: (what you do, what it does). */
+    val controls: List<Pair<String, String>> = emptyList(),
 ) {
     val isIphone get() = platform.startsWith("iphone")
     /** A 64-bit Windows game, run on the 64-bit runtime. */
@@ -57,6 +59,9 @@ object GameCatalog {
                         bundleId = j.optString("bundle_id"),
                         touchLayout = j.optString("touch_layout", "sadx"),
                         requires = j.optJSONArray("requires")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+                        controls = j.optJSONArray("controls")?.let { a ->
+                            (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("do") to it.getString("does") } }
+                        } ?: emptyList(),
                         steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
                     )
                 }.getOrNull()
