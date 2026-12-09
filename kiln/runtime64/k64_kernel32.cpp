@@ -383,6 +383,8 @@ FN(FlsGetValue) { uint32_t i = (uint32_t)A32(0); ret(c, i >= 64 && i < 128 ? t_t
 
 // ================================================================ synchronisation
 // CRITICAL_SECTION, SRWLOCK and CONDITION_VARIABLE live in game memory; each address maps to a host object.
+// Memory gets reused: initialising one gives a fresh object (the old one is left alone, in case something still holds
+// it), so a lock made where an old one was never inherits that one's state.
 template <typename T> struct AddrMap {
     std::mutex mu;
     std::unordered_map<uint64_t, T*> m;
@@ -392,24 +394,25 @@ template <typename T> struct AddrMap {
         if (!p) p = new T;
         return p;
     }
+    void fresh(uint64_t a) { std::lock_guard<std::mutex> lk(mu); m[a] = new T; }
+    void forget(uint64_t a) { std::lock_guard<std::mutex> lk(mu); m.erase(a); }
 };
 static AddrMap<std::recursive_mutex> g_cs;
 static AddrMap<std::shared_mutex> g_srw;
 static AddrMap<std::condition_variable_any> g_cv;
-static AddrMap<std::once_flag> g_once;
 
-static void cs_init(uint64_t a) { std::memset((void*)(uintptr_t)a, 0, 40); w32(a + 4, 0xFFFFFFFFu); g_cs.get(a); }
+static void cs_init(uint64_t a) { std::memset((void*)(uintptr_t)a, 0, 40); w32(a + 4, 0xFFFFFFFFu); g_cs.fresh(a); }
 FN(InitializeCriticalSection) { cs_init(A(0)); ret(c, 0); }
 FN(InitializeCriticalSectionAndSpinCount) { cs_init(A(0)); ret(c, 1); }
 FN(InitializeCriticalSectionEx) { cs_init(A(0)); ret(c, 1); }
 FN(EnterCriticalSection) { g_cs.get(A(0))->lock(); ret(c, 0); }
 FN(TryEnterCriticalSection) { ret(c, g_cs.get(A(0))->try_lock() ? 1 : 0); }
 FN(LeaveCriticalSection) { g_cs.get(A(0))->unlock(); ret(c, 0); }
-FN(DeleteCriticalSection) { ret(c, 0); }
-FN(InitializeSRWLock) { w64(A(0), 0); g_srw.get(A(0)); ret(c, 0); }
+FN(DeleteCriticalSection) { g_cs.forget(A(0)); ret(c, 0); }
+FN(InitializeSRWLock) { w64(A(0), 0); g_srw.fresh(A(0)); ret(c, 0); }
 FN(AcquireSRWLockExclusive) { g_srw.get(A(0))->lock(); ret(c, 0); }
 FN(ReleaseSRWLockExclusive) { g_srw.get(A(0))->unlock(); ret(c, 0); }
-FN(InitializeConditionVariable) { w64(A(0), 0); g_cv.get(A(0)); ret(c, 0); }
+FN(InitializeConditionVariable) { w64(A(0), 0); g_cv.fresh(A(0)); ret(c, 0); }
 FN(WakeConditionVariable) { g_cv.get(A(0))->notify_one(); ret(c, 0); }
 FN(WakeAllConditionVariable) { g_cv.get(A(0))->notify_all(); ret(c, 0); }
 template <typename L> static bool cv_wait(std::condition_variable_any* cv, L& lk, uint32_t ms) {
@@ -433,11 +436,24 @@ FN(SleepConditionVariableCS) {
     if (!ok) set_last_error(1460);
     ret(c, ok);
 }
+// INIT_ONCE keeps its state in game memory, as on Windows: 0 not done yet, low bits 2 done (the rest is the context the
+// function returned). Fresh memory is therefore always "not done", and a function that fails can be tried again.
+static std::recursive_mutex g_once_mu;
 FN(InitOnceExecuteOnce) {
     uint64_t once = A(0), fn = A(1), param = A(2), ctx = A(3);
-    uint64_t result = 1;
-    std::call_once(*g_once.get(once), [&] { result = call_guest(fn, {once, param, ctx}) & 0xFFFFFFFF; });
-    ret(c, result ? 1 : 0);
+    std::lock_guard<std::recursive_mutex> lk(g_once_mu);
+    uint64_t st = m64(once);
+    if ((st & 3) == 2) { if (ctx) w64(ctx, st & ~3ull); ret(c, 1); return; }
+    uint64_t got = 0;
+    // the function's context comes back through its third argument: give it a slot of our own
+    uint64_t slot = vmalloc(8);
+    w64(slot, 0);
+    uint64_t ok = call_guest(fn, {once, param, slot}) & 0xFFFFFFFF;
+    got = m64(slot);
+    if (!ok) { ret(c, 0); return; }
+    w64(once, (got & ~3ull) | 2);
+    if (ctx) w64(ctx, got & ~3ull);
+    ret(c, 1);
 }
 // interlocked singly linked lists: SLIST_HEADER is 16 bytes; first qword: the next pointer (low bits = depth)
 static std::mutex g_slist_mu;
