@@ -100,6 +100,29 @@ typedef struct KCpu {
 
 typedef void (*KFunc)(KCpu*);
 
+/* C++/SEH exception landing points. A function whose catch block returns a continuation (MSVC catch funclets end
+ * in "mov eax, offset continuation; ret") registers a host jump buffer at entry. When the guest's exception
+ * handler jumps to that continuation, the runtime unwinds the host stack back to the function with siglongjmp and
+ * the function resumes at the continuation label. Records form a list through the host stack. */
+#include <setjmp.h>
+typedef struct KSehRec {
+    sigjmp_buf jb;
+    struct KSehRec* prev;
+    const uint32_t* conts; /* continuation addresses inside this function */
+    uint32_t n, entry_esp, target;
+} KSehRec;
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern __thread KSehRec* kiln_seh_head;
+#ifdef __cplusplus
+}
+#endif
+static inline void kiln_seh_push(KCpu* c, KSehRec* r, const uint32_t* k, uint32_t n) {
+    r->prev = kiln_seh_head; r->conts = k; r->n = n; r->entry_esp = c->esp; r->target = 0; kiln_seh_head = r;
+}
+static inline void kiln_seh_pop(KSehRec* r) { kiln_seh_head = r->prev; }
+
 /* Optional function-entry ring buffer for debugging (define KILN_TRACE_FUNCS when compiling game code) */
 extern __thread uint32_t kiln_ring[4096];
 extern __thread uint32_t kiln_ring_i;

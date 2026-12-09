@@ -11,6 +11,9 @@ namespace kiln {
 struct GameConfig {
     std::string id, title, platform, exe, sha1;
     std::vector<uint32_t> extra_entries;
+    // A game split over DLLs: the ones recompiled with the exe, in the order they're placed (file names in the
+    // exe's folder). Empty for a single-exe game.
+    std::vector<std::string> modules;
     std::map<uint32_t, std::string> hle;            // guest function -> runtime replacement name
     std::map<std::string, uint32_t> tasks;          // task-system parameters (see rt_fiber.cpp)
     struct CheatWrite { uint32_t addr; uint32_t size; uint32_t value; };

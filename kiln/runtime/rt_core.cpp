@@ -26,14 +26,18 @@
 #endif
 
 struct KFuncEntry { uint32_t va; KFunc fn; };
-static const KFuncEntry* g_funcs = nullptr;
-static unsigned g_func_count = 0;
+// the recompiled functions: the exe's table, then one per DLL of a game split over modules (each sorted by address)
+struct KFuncTable { const KFuncEntry* funcs; unsigned count; };
+static std::vector<KFuncTable> g_tables;
 
 static void watch_init();
 extern "C" void kiln_set_function_table(const void* table, unsigned count) {
     watch_init();
-    g_funcs = (const KFuncEntry*)table;
-    g_func_count = count;
+    g_tables.clear();
+    g_tables.push_back({(const KFuncEntry*)table, count});
+}
+extern "C" void kiln_add_function_table(const void* table, unsigned count) {
+    if (count) g_tables.push_back({(const KFuncEntry*)table, count});
 }
 
 extern "C" {
@@ -195,6 +199,11 @@ bool mem_init() {
     return true;
 }
 
+static std::vector<std::pair<uint32_t, uint32_t>> g_reserved;   // ranges the heap stays out of
+void mem_reserve(uint32_t lo, uint32_t hi) {
+    std::lock_guard<std::mutex> lk(g_heap_mu);
+    g_reserved.push_back({lo, hi});
+}
 uint32_t galloc(uint32_t size, bool zero) {
     uint32_t sc = size_class(size ? size : 1);
     uint32_t p = 0;
@@ -207,6 +216,11 @@ uint32_t galloc(uint32_t size, bool zero) {
         } else {
             uint32_t align = sc >= 4096 ? 4096 : 16;
             uint32_t top = (g_heap_top + align - 1) & ~(align - 1);
+            for (bool moved = true; moved;) {   // step over the game's modules
+                moved = false;
+                for (auto& [lo, hi] : g_reserved)
+                    if ((uint64_t)top < hi && (uint64_t)top + sc > lo) { top = (hi + align - 1) & ~(align - 1); moved = true; }
+            }
             if ((uint64_t)top + sc > HEAP_HI) return 0;
             p = top;
             g_heap_top = top + sc;
@@ -310,6 +324,11 @@ uint32_t reg_thunk(const std::string& name, HostFn fn) {
 }
 
 void reg_import(const char* dll, const char* name, HostFn fn) { g_imports[lower(dll) + "!" + name] = fn; }
+uint32_t make_stub(const std::string& name, int nargs, uint32_t def);
+static std::unordered_map<std::string, std::pair<int, uint32_t>> g_import_stubs;   // "dll!name" -> (args, value)
+void reg_import_stub(const char* dll, const char* name, int nargs, uint32_t value) {
+    g_import_stubs[lower(dll) + "!" + name] = {nargs, value};
+}
 
 static void missing_import(KCpu* c) {
     (void)c;
@@ -320,7 +339,10 @@ uint32_t resolve_import_optional(const std::string& dll, const std::string& name
     std::string d = lower(dll);
     if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
     auto it = g_imports.find(d + "!" + name);
-    if (it == g_imports.end()) return 0;
+    if (it == g_imports.end()) {
+        auto s = g_import_stubs.find(d + "!" + name);
+        return s == g_import_stubs.end() ? 0 : make_stub(dll + "!" + name, s->second.first, s->second.second);
+    }
     return reg_thunk(dll + "!" + name, it->second);
 }
 
@@ -329,6 +351,8 @@ uint32_t resolve_import(const std::string& dll, const std::string& name) {
     if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
     auto it = g_imports.find(d + "!" + name);
     if (it != g_imports.end()) return reg_thunk(dll + "!" + name, it->second);
+    auto s = g_import_stubs.find(d + "!" + name);
+    if (s != g_import_stubs.end()) return make_stub(dll + "!" + name, s->second.first, s->second.second);
     log("import not implemented: %s!%s", dll.c_str(), name.c_str());
     return reg_thunk("MISSING " + dll + "!" + name, missing_import);
 }
@@ -363,13 +387,16 @@ void cheats_apply() {
 
 // ------------------------------------------------------------------ dispatcher
 static KFunc find_func(uint32_t va) {
-    size_t lo = 0, hi = g_func_count;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (g_funcs[mid].va < va) lo = mid + 1;
-        else hi = mid;
+    for (const auto& t : g_tables) {
+        if (!t.count || va < t.funcs[0].va || va > t.funcs[t.count - 1].va) continue;
+        size_t lo = 0, hi = t.count;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (t.funcs[mid].va < va) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < t.count && t.funcs[lo].va == va) return t.funcs[lo].fn;
     }
-    if (lo < g_func_count && g_funcs[lo].va == va) return g_funcs[lo].fn;
     return nullptr;
 }
 
@@ -454,6 +481,11 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
         --t_perf_depth;
         return;
     }
+    // KILN_DBG_WSTR=<addr>: log the wide string in the first (or, for methods, second) stack argument whenever that
+    // function is called indirectly (an error device's Serialize, say)
+    static const uint32_t dbg_wstr = kiln_switch("KILN_DBG_WSTR") ? (uint32_t)strtoul(kiln_switch("KILN_DBG_WSTR"), nullptr, 16) : 0;
+    if (dbg_wstr && t == dbg_wstr)
+        log("%08X(\"%s\" / \"%s\")", t, gwstr_utf8(rd32(c->esp + 4), 400).c_str(), gwstr_utf8(rd32(c->esp + 8), 400).c_str());
     uint32_t slot = (t >> 2) & 255;
     KFunc f;
     if (t_cache_va[slot] == t && t_cache_fn[slot]) f = t_cache_fn[slot];
@@ -476,7 +508,35 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
 using namespace krt;
 
 extern "C" void kiln_call(KCpu* c, uint32_t t) { dispatch(c, t, "call"); }
-extern "C" void kiln_jump(KCpu* c, uint32_t t) { dispatch(c, t, "jump"); }
+// ------------------------------------------------------------------ exception continuations
+extern "C" { __thread KSehRec* kiln_seh_head = nullptr; }
+static thread_local int t_seh_depth = 0;       // > 0 while RaiseException is running the guest's handlers
+static thread_local int t_seh_perf_depth = 0;  // profiling depth to restore when a continuation is taken
+namespace krt {
+void seh_dispatch_begin() { if (t_seh_depth++ == 0) t_seh_perf_depth = t_perf_depth > 0 ? t_perf_depth - 1 : 0; }
+void seh_dispatch_end() { if (t_seh_depth > 0) --t_seh_depth; }
+}
+// The guest's exception handler has finished a catch block and jumps to the continuation with esp/ebp set to the
+// catching function's frame. Find that function's landing point on the host stack (innermost one owning the
+// address whose frame lies above the new esp) and unwind the host stack to it.
+static void seh_try_resume(KCpu* c, uint32_t t) {
+    for (KSehRec* r = kiln_seh_head; r; r = r->prev) {
+        if (r->entry_esp <= c->esp) continue;
+        for (uint32_t k = 0; k < r->n; ++k) {
+            if (r->conts[k] != t) continue;
+            if (g_trace_imports) log("exception continues at %08X (esp=%08X)", t, c->esp);
+            r->target = t;
+            kiln_seh_head = r;
+            t_seh_depth = 0;
+            t_perf_depth = t_seh_perf_depth;
+            siglongjmp(r->jb, 1);
+        }
+    }
+}
+extern "C" void kiln_jump(KCpu* c, uint32_t t) {
+    if (__builtin_expect(t_seh_depth != 0, 0)) seh_try_resume(c, t);
+    dispatch(c, t, "jump");
+}
 extern "C" void kiln_unimpl(KCpu* c, uint32_t va, const char* what) {
     fatal("unimplemented instruction '%s' at 0x%08X (esp=%08X)", what, va, c->esp);
 }

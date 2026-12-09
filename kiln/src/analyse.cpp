@@ -373,6 +373,17 @@ void Analyser::analyse_function(Function& f) {
 
 size_t Analyser::scan_data_pointers() {
     size_t added = 0;
+    // An image with relocations lists every place holding an absolute address: one that points at code nothing has
+    // reached yet is a function (C++ static constructors, callbacks, thread entries pushed as constants). Addresses
+    // inside known functions (jump tables, exception handlers' labels) are left to the rules below.
+    for (uint32_t rva : pe_.reloc_rvas()) {
+        uint32_t v;
+        if (!pe_.read_u32(pe_.image_base() + rva, v) || !in_code(v) || funcs_.count(v) || mark_at(v) != B_NONE) continue;
+        const uint8_t* p = pe_.ptr_va(v);
+        if (*p == 0xCC || *p == 0x00) continue;
+        queue(v, FuncOrigin::DataPtr);
+        ++added;
+    }
     for (const auto& s : pe_.sections()) {
         if (s.executable()) continue;
         uint32_t lo = pe_.image_base() + s.va;

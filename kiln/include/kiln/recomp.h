@@ -16,6 +16,9 @@ struct RecompOptions {
     std::string out_dir;
     uint32_t funcs_per_file = 300;
     std::map<uint32_t, std::string> hle; // functions replaced by runtime implementations (kiln_hle_<name>)
+    // A DLL of a game split over modules: its files are named <module>_k_*.c and its table kiln_funcs_<module>
+    // (the exe keeps the plain names)
+    std::string module;
     std::function<void(const char*, uint64_t, uint64_t)> progress;
 };
 
@@ -27,6 +30,7 @@ struct RecompStats {
     std::map<std::string, uint64_t> unimplemented; // mnemonic -> count
     uint64_t flag_entry_funcs = 0; // functions that read caller flags at entry
     uint64_t flag_ret_funcs = 0;   // functions whose returned flags a caller reads
+    uint64_t seh_funcs = 0;        // functions with an exception landing point
 };
 
 // Translates every function found by the analyser into C. Writes:

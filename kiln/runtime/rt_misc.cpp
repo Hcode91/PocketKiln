@@ -219,6 +219,144 @@ static void ImmDisableIME(KCpu* c) { ret(c, 1, 1); }
 
 #undef A
 
+
+// ------------------------------------------------------------------ the smaller DLLs, for Unreal Engine 2 games
+#define A(n) arg(c, n)
+// registry: empty (keys don't exist; writes are accepted and forgotten)
+static void RegOpenKeyAny(KCpu* c, int n) { set_last_error(2); ret(c, n, 2); }   // ERROR_FILE_NOT_FOUND
+static void RegOpenKeyExA(KCpu* c) { if (A(4)) wr32(A(4), 0); RegOpenKeyAny(c, 5); }
+static void RegOpenKeyA(KCpu* c) { if (A(2)) wr32(A(2), 0); RegOpenKeyAny(c, 3); }
+static void RegCreateKeyExA(KCpu* c) { if (A(7)) wr32(A(7), 0x70002); if (A(8)) wr32(A(8), 1); ret(c, 9, 0); }
+static void GetUserNameAny(KCpu* c, bool wide) {
+    std::string n = "Player";
+    if (A(1) && rd32(A(1)) <= n.size()) { wr32(A(1), (uint32_t)n.size() + 1); set_last_error(122); ret(c, 2, 0); return; }
+    if (wide) { for (size_t k = 0; k <= n.size(); ++k) wr16(A(0) + 2 * (uint32_t)k, k < n.size() ? (uint16_t)n[k] : 0); }
+    else gputs(A(0), n);
+    if (A(1)) wr32(A(1), (uint32_t)n.size() + 1);
+    ret(c, 2, 1);
+}
+static void GetUserNameA(KCpu* c) { GetUserNameAny(c, false); }
+static void GetUserNameW(KCpu* c) { GetUserNameAny(c, true); }
+static void CryptGenRandom(KCpu* c) {
+    static uint64_t s = 0x9E3779B97F4A7C15ull ^ (uint64_t)time(nullptr);
+    for (uint32_t k = 0; k < A(1); ++k) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; wr8(A(2) + k, (uint8_t)s); }
+    ret(c, 3, 1);
+}
+static void CryptAcquireContextA(KCpu* c) { if (A(0)) wr32(A(0), 0x70003); ret(c, 5, 1); }
+// winsock: present but offline (every socket fails)
+static void WSAStartup(KCpu* c) {
+    uint32_t p = A(1);
+    if (p) { memset(KMEM + p, 0, 400); wr16(p, 0x0202); wr16(p + 2, 0x0202); gputs(p + 4, "PocketKiln (offline)"); }
+    ret(c, 2, 0);
+}
+static void sock_fail(KCpu* c, int n, uint32_t v) { ret(c, n, v); }
+static void htonl_(KCpu* c) { ret(c, 1, __builtin_bswap32(A(0))); }
+static void htons_(KCpu* c) { ret(c, 1, __builtin_bswap16((uint16_t)A(0))); }
+static void inet_addr_(KCpu* c) {
+    unsigned a, b, d, e;
+    std::string s = gstr(A(0));
+    if (sscanf(s.c_str(), "%u.%u.%u.%u", &a, &b, &d, &e) == 4) ret(c, 1, a | b << 8 | d << 16 | e << 24);
+    else ret(c, 1, 0xFFFFFFFFu);
+}
+static void inet_ntoa_(KCpu* c) {
+    static uint32_t buf = 0;
+    if (!buf) buf = galloc(32, true);
+    uint32_t a = A(0);
+    char s[32];
+    snprintf(s, sizeof s, "%u.%u.%u.%u", a & 255, a >> 8 & 255, a >> 16 & 255, a >> 24);
+    gputs(buf, s);
+    ret(c, 1, buf);
+}
+static void gethostname_(KCpu* c) { if (A(1) >= 10) gputs(A(0), "localhost"); ret(c, 2, A(1) >= 10 ? 0 : 0xFFFFFFFFu); }
+// winmm timers: periods accepted; timer events and wave output aren't available
+static void timeGetDevCaps(KCpu* c) { if (A(0)) { wr32(A(0), 1); wr32(A(0) + 4, 1000000); } ret(c, 2, 0); }
+// COM bits
+static void CoCreateGuid(KCpu* c) {
+    static uint64_t s = 0x2545F4914F6CDD1Dull ^ (uint64_t)time(nullptr);
+    for (int k = 0; k < 16; ++k) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; wr8(A(0) + k, (uint8_t)s); }
+    ret(c, 1, 0);
+}
+static void GetDeviceCaps(KCpu* c) {
+    switch (A(1)) {
+    case 8: ret(c, 2, 1920); return;    // HORZRES
+    case 10: ret(c, 2, 1080); return;   // VERTRES
+    case 12: ret(c, 2, 32); return;     // BITSPIXEL
+    case 14: ret(c, 2, 1); return;      // PLANES
+    case 24: ret(c, 2, 0xFFFFFFFFu); return;   // NUMCOLORS
+    case 88: case 90: ret(c, 2, 96); return;   // LOGPIXELSX / Y
+    case 116: ret(c, 2, 60); return;    // VREFRESH
+    default: ret(c, 2, 0);
+    }
+}
+static void VariantInit(KCpu* c) { memset(KMEM + A(0), 0, 16); ret(c, 1, 0); }
+static void VariantClear(KCpu* c) { memset(KMEM + A(0), 0, 16); ret(c, 1, 0); }
+#undef A
+
+void register_misc_more() {
+    reg_import("advapi32.dll", "RegOpenKeyExA", RegOpenKeyExA);
+    reg_import("advapi32.dll", "RegOpenKeyA", RegOpenKeyA);
+    reg_import("advapi32.dll", "RegCreateKeyExA", RegCreateKeyExA);
+    reg_import("advapi32.dll", "GetUserNameA", GetUserNameA);
+    reg_import("advapi32.dll", "GetUserNameW", GetUserNameW);
+    reg_import("advapi32.dll", "CryptGenRandom", CryptGenRandom);
+    reg_import("advapi32.dll", "CryptAcquireContextA", CryptAcquireContextA);
+    reg_import("winmm.dll", "timeGetDevCaps", timeGetDevCaps);
+    reg_import("ole32.dll", "CoCreateGuid", CoCreateGuid);
+    reg_import("gdi32.dll", "GetDeviceCaps", GetDeviceCaps);
+    reg_import("oleaut32.dll", "#8", VariantInit);
+    reg_import("oleaut32.dll", "#9", VariantClear);
+    for (const char* d : {"wsock32.dll", "ws2_32.dll"}) {
+        reg_import(d, "#115", WSAStartup);
+        reg_import(d, "#8", htonl_); reg_import(d, "#14", htonl_);
+        reg_import(d, "#9", htons_); reg_import(d, "#15", htons_);
+        reg_import(d, "#10", inet_addr_); reg_import(d, "#11", inet_ntoa_);
+        reg_import(d, "#57", gethostname_);
+        // ordinal, arguments, value (sockets fail; lookups find nothing)
+        static const struct { const char* n; int a; uint32_t v; } socks[] = {
+            {"#1", 3, 0xFFFFFFFFu}, {"#2", 3, 0xFFFFFFFFu}, {"#3", 1, 0}, {"#4", 3, 0xFFFFFFFFu}, {"#5", 3, 0xFFFFFFFFu},
+            {"#6", 3, 0xFFFFFFFFu}, {"#7", 5, 0xFFFFFFFFu}, {"#12", 3, 0xFFFFFFFFu}, {"#13", 2, 0xFFFFFFFFu},
+            {"#16", 4, 0xFFFFFFFFu}, {"#17", 6, 0xFFFFFFFFu}, {"#18", 5, 0xFFFFFFFFu}, {"#19", 4, 0xFFFFFFFFu},
+            {"#20", 6, 0xFFFFFFFFu}, {"#21", 5, 0xFFFFFFFFu}, {"#22", 2, 0xFFFFFFFFu}, {"#23", 3, 0xFFFFFFFFu},
+            {"#51", 3, 0}, {"#52", 1, 0}, {"#55", 2, 0}, {"#111", 0, 10050}, {"#116", 0, 0}, {"#151", 2, 0},
+        };
+        for (auto& s : socks) reg_import_stub(d, s.n, s.a, s.v);
+    }
+    static const struct { const char* d; const char* n; int a; uint32_t v; } stubs[] = {
+        // registry writes and the rest of ADVAPI32
+        {"advapi32.dll", "RegCloseKey", 1, 0}, {"advapi32.dll", "RegQueryValueExA", 6, 2}, {"advapi32.dll", "RegSetValueExA", 6, 0},
+        {"advapi32.dll", "RegDeleteKeyA", 2, 2}, {"advapi32.dll", "RegDeleteValueA", 2, 2}, {"advapi32.dll", "CryptReleaseContext", 2, 1},
+        // WINMM
+        {"winmm.dll", "timeBeginPeriod", 1, 0}, {"winmm.dll", "timeEndPeriod", 1, 0}, {"winmm.dll", "timeSetEvent", 5, 0},
+        {"winmm.dll", "timeKillEvent", 1, 0}, {"winmm.dll", "waveOutOpen", 6, 6}, {"winmm.dll", "waveOutClose", 1, 0},
+        {"winmm.dll", "waveOutPause", 1, 0}, {"winmm.dll", "waveOutRestart", 1, 0}, {"winmm.dll", "waveOutReset", 1, 0},
+        {"winmm.dll", "waveOutPrepareHeader", 3, 0}, {"winmm.dll", "waveOutUnprepareHeader", 3, 0},
+        {"winmm.dll", "waveOutWrite", 3, 0}, {"winmm.dll", "waveOutSetVolume", 2, 0},
+        // GDI: drawing on window DCs does nothing (the game draws with Direct3D)
+        {"gdi32.dll", "BitBlt", 9, 1}, {"gdi32.dll", "CreateBitmap", 5, 0x50010}, {"gdi32.dll", "CreateCompatibleBitmap", 3, 0x50011},
+        {"gdi32.dll", "CreateCompatibleDC", 1, 0x40002}, {"gdi32.dll", "CreateDCA", 4, 0x40003}, {"gdi32.dll", "CreateDIBSection", 6, 0},
+        {"gdi32.dll", "CreateDIBitmap", 6, 0x50012}, {"gdi32.dll", "CreateFontA", 14, 0x50013}, {"gdi32.dll", "CreateFontW", 14, 0x50013},
+        {"gdi32.dll", "CreatePen", 3, 0x50014}, {"gdi32.dll", "CreateSolidBrush", 1, 0x50015}, {"gdi32.dll", "DeleteDC", 1, 1},
+        {"gdi32.dll", "DeleteObject", 1, 1}, {"gdi32.dll", "ExtTextOutA", 8, 1}, {"gdi32.dll", "GetDIBits", 7, 0},
+        {"gdi32.dll", "GetObjectA", 3, 0}, {"gdi32.dll", "GetPixel", 3, 0}, {"gdi32.dll", "GetTextExtentPoint32A", 4, 0},
+        {"gdi32.dll", "GetTextExtentPoint32W", 4, 0}, {"gdi32.dll", "LineTo", 3, 1}, {"gdi32.dll", "MoveToEx", 4, 1},
+        {"gdi32.dll", "PatBlt", 6, 1}, {"gdi32.dll", "Polygon", 3, 1}, {"gdi32.dll", "Rectangle", 5, 1},
+        {"gdi32.dll", "SelectObject", 2, 0x50001}, {"gdi32.dll", "SetBkColor", 2, 0}, {"gdi32.dll", "SetBkMode", 2, 1},
+        {"gdi32.dll", "SetDeviceGammaRamp", 2, 1}, {"gdi32.dll", "SetPixel", 4, 0}, {"gdi32.dll", "SetROP2", 2, 13},
+        {"gdi32.dll", "SetStretchBltMode", 2, 1}, {"gdi32.dll", "SetTextColor", 2, 0}, {"gdi32.dll", "StretchBlt", 11, 1},
+        {"gdi32.dll", "TextOutW", 5, 1},
+        // COM and the shell
+        {"ole32.dll", "CoInitializeEx", 2, 0}, {"ole32.dll", "StringFromCLSID", 2, 0x80004005u}, {"ole32.dll", "CLSIDFromString", 2, 0x80004005u},
+        {"shell32.dll", "ShellExecuteA", 6, 2}, {"shell32.dll", "ShellExecuteW", 6, 2}, {"shell32.dll", "Shell_NotifyIconA", 2, 1},
+        {"version.dll", "GetFileVersionInfoSizeA", 2, 0}, {"version.dll", "GetFileVersionInfoA", 4, 0}, {"version.dll", "VerQueryValueA", 4, 0},
+        {"imm32.dll", "ImmGetContext", 1, 0}, {"imm32.dll", "ImmReleaseContext", 2, 1}, {"imm32.dll", "ImmAssociateContext", 2, 0},
+        {"imm32.dll", "ImmCreateContext", 0, 1}, {"imm32.dll", "ImmDestroyContext", 1, 1}, {"imm32.dll", "ImmGetCompositionStringW", 4, 0},
+        {"comctl32.dll", "#17", 0, 0}, {"comctl32.dll", "_TrackMouseEvent", 1, 1}, {"msimg32.dll", "TransparentBlt", 11, 1},
+        {"comdlg32.dll", "GetSaveFileNameA", 1, 0}, {"comdlg32.dll", "ChooseColorA", 1, 0},
+        {"ddraw.dll", "DirectDrawCreate", 3, 0x80004005u},
+    };
+    for (auto& s : stubs) reg_import_stub(s.d, s.n, s.a, s.v);
+}
+
 void register_misc() {
     reg_import("imm32.dll", "ImmDisableIME", ImmDisableIME);
     reg_import("advapi32.dll", "RegQueryValueExW", RegQueryValueExW);
@@ -275,6 +413,15 @@ void register_misc() {
                        {"Escape", 2, nullptr}, {"Poll", 1, nullptr}, {"SendDeviceData", 5, nullptr},
                        {"EnumEffectsInFile", 5, nullptr}, {"WriteEffectToFile", 5, nullptr}, {"BuildActionMap", 4, nullptr},
                        {"SetActionMap", 4, nullptr}, {"GetImageInfo", 2, nullptr}};
+    register_misc_more();
 }
 
 } // namespace krt
+
+// ------------------------------------------------------------------ replacements for game functions (config "hle")
+// A game's own memcpy(dst, src, n), cdecl: for hand-optimised copies that jump into unrolled code by computed address
+extern "C" void kiln_hle_memcpy(KCpu* c) {
+    uint32_t dst = krt::arg(c, 0), src = krt::arg(c, 1), n = krt::arg(c, 2);
+    memmove(KMEM + dst, KMEM + src, n);
+    krt::ret_cdecl(c, dst);
+}

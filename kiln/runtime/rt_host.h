@@ -36,6 +36,7 @@ extern int g_trace_imports; // 1 = log every import call
 // ---------- guest memory ----------
 bool mem_init();
 uint32_t galloc(uint32_t size, bool zero = false);   // 16-byte aligned, 0 on failure
+void mem_reserve(uint32_t lo, uint32_t hi);          // keeps the heap out of [lo, hi) (where the game's modules are)
 void gfree(uint32_t p);
 uint32_t grealloc(uint32_t p, uint32_t size);
 uint32_t gsize(uint32_t p);
@@ -51,6 +52,8 @@ uint32_t gstrdup(const std::string& s);
 using HostFn = void (*)(KCpu*);
 uint32_t reg_thunk(const std::string& name, HostFn fn); // returns guest thunk address
 void reg_import(const char* dll, const char* name, HostFn fn);
+// A Windows function that only needs an answer: pops [nargs] arguments (stdcall) and returns [value]
+void reg_import_stub(const char* dll, const char* name, int nargs, uint32_t value);
 uint32_t resolve_import(const std::string& dll, const std::string& name);   // thunk address (stub if missing)
 uint32_t resolve_import_optional(const std::string& dll, const std::string& name); // 0 if missing
 
@@ -62,6 +65,9 @@ inline float argf(KCpu* c, int n) { float f; uint32_t v = arg(c, n); memcpy(&f, 
 
 // call a guest function from the host (stdcall/cdecl args pushed right to left)
 uint32_t call_guest(KCpu* c, uint32_t fn, std::initializer_list<uint32_t> args, bool cdecl_ = false);
+// RaiseException brackets its handler calls with these so a jump to a catch continuation can unwind the host stack
+void seh_dispatch_begin();
+void seh_dispatch_end();
 
 // ---------- COM-style objects living in guest memory ----------
 struct ComMethod {
@@ -105,6 +111,7 @@ struct Process {
     std::string game_dir;     // host directory (current directory at start)
     std::string save_dir;     // host directory for user data
     std::string exe_name;     // e.g. "Sonic Adventure DX.exe"
+    std::string exe_rel;      // the exe's path under the game folder, Windows style (e.g. Content\System\Swat4.exe)
     uint32_t image_base = 0;
     uint32_t cmdline_a = 0, cmdline_w = 0;
     uint32_t peb = 0;
@@ -118,6 +125,19 @@ uint32_t get_last_error();
 
 // filesystem: map a Windows path to a host path (case-insensitive lookup)
 std::string host_path(const std::string& winpath, bool for_create = false);
+
+// The game's own modules (a game split over an exe and DLLs, recompiled together; rt_start.cpp)
+struct GameModuleInfo {
+    std::string file;      // e.g. Core.dll
+    std::string win_path;  // e.g. C:\Game\Content\System\Core.dll
+    uint32_t base = 0, size = 0;
+};
+const GameModuleInfo* game_module_named(const std::string& name);   // by file name, any case, ".dll" optional
+const GameModuleInfo* game_module_at(uint32_t base);
+uint32_t game_module_export(const GameModuleInfo& m, const std::string& name);   // "#n" for an ordinal; 0 if none
+// Starts a game DLL (DllMain, DLL_PROCESS_ATTACH) the first time it's loaded, after the game DLLs it imports from
+void game_module_attach(const GameModuleInfo& m, KCpu* c);
+void set_current_dir(const std::string& win);
 
 // module registration (called from rt_start)
 void register_kernel32();

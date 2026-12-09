@@ -9,6 +9,8 @@
 
 extern "C" const unsigned kiln_func_count;
 extern "C" const char kiln_funcs[];
+// the game's DLLs' function tables (k_modules.c), when the game is split over DLLs
+extern "C" void kiln_register_modules(void (*add)(const void*, unsigned)) __attribute__((weak));
 
 // KILN_PROF=<file>: sample the main thread's program counter 1000 times a second (CPU time) and
 // write the raw addresses to <file> at exit, for offline symbolisation with nm.
@@ -119,5 +121,6 @@ int main(int argc, char** argv) {
     if (getenv("KILN_CHEATS")) si.cheats = getenv("KILN_CHEATS");
     if (getenv("KILN_PERF")) si.perf_overlay = atoi(getenv("KILN_PERF"));
     kiln_set_function_table(kiln_funcs, kiln_func_count);
+    if (kiln_register_modules) kiln_register_modules(kiln_add_function_table);   // a game split over DLLs
     return kiln_start(si);
 }

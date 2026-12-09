@@ -6,6 +6,9 @@
 
 #include "kiln/pe.h"
 #include "kiln/config.h"
+#include "kiln/modules.h"
+#include <functional>
+#include <unordered_map>
 
 #include <sys/stat.h>
 
@@ -20,6 +23,59 @@ void tasks_configure(uint32_t current_ptr, uint32_t sp_offset, uint32_t schedule
 void register_d3dx9();
 }
 
+namespace krt {
+// The game's own modules: the exe and, for a game split over DLLs, each DLL (recompiled together)
+struct GameMod {
+    GameModuleInfo info;
+    bool attached = false;
+    std::shared_ptr<kiln::PeImage> pe;
+    std::unordered_map<std::string, uint32_t> exports;   // name or "#ordinal" -> address
+    std::unordered_map<std::string, std::string> forwards;   // name or "#ordinal" -> "DLL.Name"
+};
+static std::vector<GameMod> g_game_mods;
+static std::string lower_s(std::string s) { for (auto& ch : s) ch = (char)tolower((unsigned char)ch); return s; }
+const GameModuleInfo* game_module_named(const std::string& name) {
+    std::string n = lower_s(name);
+    size_t sl = n.find_last_of("\\/");
+    if (sl != std::string::npos) n = n.substr(sl + 1);
+    if (n.find('.') == std::string::npos) n += ".dll";
+    for (auto& m : g_game_mods) if (lower_s(m.info.file) == n) return &m.info;
+    return nullptr;
+}
+const GameModuleInfo* game_module_at(uint32_t base) {
+    for (auto& m : g_game_mods) if (m.info.base == base) return &m.info;
+    return nullptr;
+}
+uint32_t game_module_export(const GameModuleInfo& mi, const std::string& name) {
+    for (auto& m : g_game_mods) {
+        if (&m.info != &mi) continue;
+        auto f = m.forwards.find(name);
+        if (f != m.forwards.end()) {   // "DLL.Name": the other module's export, or a host function
+            size_t dot = f->second.find('.');
+            std::string dll = f->second.substr(0, dot), fn = f->second.substr(dot + 1);
+            if (const GameModuleInfo* o = game_module_named(dll)) return o == &mi ? 0 : game_module_export(*o, fn);
+            return resolve_import_optional(dll + ".dll", fn);
+        }
+        auto e = m.exports.find(name);
+        return e == m.exports.end() ? 0 : e->second;
+    }
+    return 0;
+}
+void game_module_attach(const GameModuleInfo& mi, KCpu* c) {
+    GameMod* gm = nullptr;
+    for (auto& m : g_game_mods) if (&m.info == &mi) gm = &m;
+    if (!gm || gm->attached) return;
+    gm->attached = true;
+    // the DLLs it imports from start first
+    for (const auto& im : gm->pe->imports())
+        if (const GameModuleInfo* d = game_module_named(im.dll)) game_module_attach(*d, c);
+    const kiln::PeImage& pe = *gm->pe;
+    if (&g_game_mods[0] == gm || pe.entry_va() == pe.image_base()) return;   // the exe, or no entry point
+    uint32_t r = call_guest(c, pe.entry_va(), {pe.image_base(), 1, 0});
+    log("%s started%s", mi.file.c_str(), r ? "" : " (DllMain returned FALSE)");
+}
+} // namespace krt
+
 using namespace krt;
 
 int kiln_start(const KilnStartInfo& si) {
@@ -27,8 +83,23 @@ int kiln_start(const KilnStartInfo& si) {
     g_perf_overlay = si.perf_overlay != 0;
     if (!mem_init()) return 10;
 
-    kiln::PeImage pe;
-    if (!pe.load(si.exe_path)) { log("cannot load %s: %s", si.exe_path.c_str(), pe.error().c_str()); return 11; }
+    kiln::GameConfig gc;
+    bool have_config = false;
+    if (!si.config_path.empty()) {
+        std::string err;
+        if (!kiln::load_game_config(si.config_path, gc, err)) log("config: %s", err.c_str());
+        else have_config = true;
+    }
+    // the exe, and for a game split over DLLs those too, placed where the recompiler put them
+    std::vector<kiln::GameModule> mods;
+    {
+        std::string err;
+        if (!kiln::load_game_modules(si.exe_path, have_config ? gc.modules : std::vector<std::string>{}, mods, err)) {
+            log("cannot load the game: %s", err.c_str());
+            return 11;
+        }
+    }
+    const kiln::PeImage& pe = *mods[0].pe;
 
     g_proc.exe_path = si.exe_path;
     g_proc.game_dir = si.game_dir;
@@ -38,9 +109,41 @@ int kiln_start(const KilnStartInfo& si) {
     g_proc.exe_name = slash == std::string::npos ? si.exe_path : si.exe_path.substr(slash + 1);
     g_proc.image_base = pe.image_base();
 
-    // map image
-    memcpy(KMEM + pe.image_base(), pe.mapped(), pe.size_of_image());
-    log("mapped %s at %08X (%u bytes), entry %08X", g_proc.exe_name.c_str(), pe.image_base(), pe.size_of_image(), pe.entry_va());
+    // the exe's place in the game folder (C:\Game), which is where the game starts
+    std::string exe_dir_win = "C:\\Game";
+    if (si.exe_path.compare(0, si.game_dir.size() + 1, si.game_dir + "/") == 0) {
+        std::string rel = si.exe_path.substr(si.game_dir.size() + 1);
+        for (auto& ch : rel) if (ch == '/') ch = '\\';
+        g_proc.exe_rel = rel;
+        size_t b = rel.find_last_of('\\');
+        if (b != std::string::npos) exe_dir_win += "\\" + rel.substr(0, b);
+    }
+    set_current_dir(exe_dir_win);
+
+    // map the images
+    for (auto& m : mods) {
+        const kiln::PeImage& im = *m.pe;
+        memcpy(KMEM + im.image_base(), im.mapped(), im.size_of_image());
+        mem_reserve(im.image_base(), im.image_base() + ((im.size_of_image() + 0xFFFFu) & ~0xFFFFu));
+        GameMod gm;
+        gm.info.file = m.file;
+        gm.info.win_path = exe_dir_win + "\\" + m.file;
+        gm.info.base = im.image_base();
+        gm.info.size = im.size_of_image();
+        gm.pe = m.pe;
+        for (const auto& e : im.exports()) {
+            std::string ord = "#" + std::to_string(e.ordinal);
+            if (!e.forward.empty()) {
+                gm.forwards[ord] = e.forward;
+                if (!e.name.empty()) gm.forwards[e.name] = e.forward;
+                continue;
+            }
+            gm.exports[ord] = im.image_base() + e.rva;
+            if (!e.name.empty()) gm.exports[e.name] = im.image_base() + e.rva;
+        }
+        g_game_mods.push_back(std::move(gm));
+        log("mapped %s at %08X (%u bytes), entry %08X", m.file.c_str(), im.image_base(), im.size_of_image(), im.entry_va());
+    }
 
     // host modules
     register_kernel32();
@@ -50,28 +153,31 @@ int kiln_start(const KilnStartInfo& si) {
     register_d3dx9();
     register_audio_input();
 
-    // imports
-    int missing = 0;
-    for (const auto& im : pe.imports()) {
-        std::string name = im.name.empty() ? "#" + std::to_string(im.ordinal) : im.name;
-        uint32_t t = resolve_import(im.dll, name);
-        wr32(im.iat_va, t);
-        (void)missing;
-    }
+    // imports: another of the game's modules' exports, or host functions
+    for (auto& m : mods)
+        for (const auto& im : m.pe->imports()) {
+            std::string name = im.name.empty() ? "#" + std::to_string(im.ordinal) : im.name;
+            uint32_t t = 0;
+            if (const GameModuleInfo* g = game_module_named(im.dll)) {
+                t = game_module_export(*g, name);
+                if (!t) {
+                    log("%s imports %s!%s, which isn't exported", m.file.c_str(), im.dll.c_str(), name.c_str());
+                    t = resolve_import(im.dll, name);
+                }
+            } else t = resolve_import(im.dll, name);
+            wr32(im.iat_va, t);
+        }
 
     // PEB + command line
     g_proc.peb = galloc(0x1000, true);
     wr32(g_proc.peb + 0x08, pe.image_base());
-    std::string cmd = "\"C:\\Game\\" + g_proc.exe_name + "\"" + (si.args.empty() ? "" : " " + si.args);
+    std::string cmd = "\"C:\\Game\\" + (g_proc.exe_rel.empty() ? g_proc.exe_name : g_proc.exe_rel) + "\"" + (si.args.empty() ? "" : " " + si.args);
     g_proc.cmdline_a = gstrdup(cmd);
 
     KCpu* c = cpu_new(8u << 20);
     bind_main_thread(c);
-    if (!si.config_path.empty()) {
-        kiln::GameConfig gc;
-        std::string err;
-        if (!kiln::load_game_config(si.config_path, gc, err)) log("config: %s", err.c_str());
-        else {
+    if (have_config) {
+        {
             std::string want = "," + si.cheats + ",";
             for (auto& [id, ch] : gc.cheats)
                 if (want.find("," + id + ",") != std::string::npos) {
@@ -124,6 +230,9 @@ int kiln_start(const KilnStartInfo& si) {
             if (parts[k + 1][0] == '\'') log("  arg%zu now \"%s\"", k, gstr(args[k], 64).c_str());
         return 0;
     }
+    // the DLLs the exe imports from start now (DllMain, each after the DLLs it imports from); the rest start
+    // when the game loads them, as on Windows (Unreal loads most of its DLLs by name, after setting itself up)
+    if (mods.size() > 1) game_module_attach(g_game_mods[0].info, c);
     log("starting game");
     kpush(c, KRET_MAGIC);
     kiln_call(c, pe.entry_va());

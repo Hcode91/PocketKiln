@@ -104,6 +104,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     auto s = [&](const char* k) { const J* v = root.get(k); return v && v->t == J::STR ? v->s : std::string(); };
     out.id = s("id"); out.title = s("title"); out.platform = s("platform"); out.exe = s("exe"); out.sha1 = s("sha1");
     if (const J* e = root.get("extra_entries")) for (auto& x : e->a) out.extra_entries.push_back(num(x));
+    if (const J* m = root.get("modules")) for (auto& x : m->a) if (x.t == J::STR) out.modules.push_back(x.s);
     if (const J* h = root.get("hle")) for (auto& [k, v] : h->o) out.hle[(uint32_t)strtoul(k.c_str(), nullptr, 0)] = v.s;
     if (const J* t = root.get("tasks")) for (auto& [k, v] : t->o) out.tasks[k] = num(v);
     // "touch": { "mode_addr": "0x...", "play_modes": [4, 5] }

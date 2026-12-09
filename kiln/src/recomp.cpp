@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <set>
 #include <string>
@@ -163,6 +164,8 @@ public:
     std::string emit(uint32_t start);
     std::string emit_snippet(const uint8_t* code, size_t len, uint32_t va, const std::string& name, int* ninsns);
     void set_flag_info(const FlagInfo* fi) { fi_ = fi; }
+    // catch-block continuations: "mov eax, imm32; ret" in a code section with imm32 pointing at code
+    void find_continuations();
     // decodes the function body (insns_) and returns its control-flow graph for the flag analysis
     FGraph graph(uint32_t start);
 
@@ -202,7 +205,24 @@ private:
     uint32_t start_ = 0;
     std::map<uint32_t, Insn> insns_;
     std::set<uint32_t> labels_;
+    std::set<uint32_t> conts_;
 };
+
+void FuncEmitter::find_continuations() {
+    conts_.clear();
+    for (const auto& sec : pe_.sections()) {
+        if (!sec.executable()) continue;
+        const uint8_t* p = pe_.ptr_va(pe_.image_base() + sec.va);
+        if (!p) continue;
+        uint32_t n = std::min(sec.vsize, pe_.size_of_image() - sec.va);
+        for (uint32_t k = 0; k + 6 <= n; ++k) {
+            if (p[k] != 0xB8 || p[k + 5] != 0xC3) continue;
+            uint32_t t;
+            std::memcpy(&t, p + k + 1, 4);
+            if (pe_.is_code_va(t)) conts_.insert(t);
+        }
+    }
+}
 
 std::string FuncEmitter::reg_rd(ZydisRegister r) {
     static const char* n32[] = {"c->eax", "c->ecx", "c->edx", "c->ebx", "c->esp", "c->ebp", "c->esi", "c->edi"};
@@ -1105,6 +1125,23 @@ std::string FuncEmitter::emit(uint32_t start) {
     out.reserve(body.size() * 80);
     out += fmt("void f_%08X(KCpu*__restrict c){\nuint32_t fa=0,fb=0,fr=0,fx=0;int fk=KF(KF_LOGIC,2);KFENTRY(0x%08Xu);%s\n", start, start,
                fi_ && fi_->entry(start) ? "KFLOAD();" : "");
+    // exception landing point for catch continuations inside this function
+    std::vector<uint32_t> conts;
+    for (uint32_t t : conts_)
+        if (insns_.count(t)) conts.push_back(t);
+    if (!conts.empty()) {
+        std::string list, cases;
+        for (uint32_t t : conts) {
+            labels_.insert(t);
+            list += fmt("0x%08Xu,", t);
+            cases += fmt("case 0x%08Xu:goto L_%08X;", t, t);
+        }
+        out += fmt("static const uint32_t ksc[]={%s};KSehRec ksr __attribute__((cleanup(kiln_seh_pop)));kiln_seh_push(c,&ksr,ksc,%zu);\n"
+                   "if(__builtin_expect(sigsetjmp(ksr.jb,0),0)){fa=fb=fr=fx=0;fk=KF(KF_LOGIC,2);switch(ksr.target){%sdefault:break;}"
+                   "kiln_fault(c,ksr.target,\"bad exception continuation\");return;}\n",
+                   list.c_str(), conts.size(), cases.c_str());
+        st_.seh_funcs++;
+    }
     if (body.empty()) {
         out += fmt("kiln_fault(c,0x%08Xu,\"function could not be decoded\");\n}\n", start);
         return out;
@@ -1199,6 +1236,7 @@ std::string recompile_function(const PeImage& pe, const Analyser& an, uint32_t v
     RecompStats st;
     FuncEmitter em(pe, fstarts, tables, st);
     em.set_flag_info(&fi);
+    em.find_continuations();
     return em.emit(va);
 }
 
@@ -1211,8 +1249,11 @@ bool recompile(const PeImage& pe, const Analyser& an, const RecompOptions& opt, 
         v.insert(v.end(), jt.targets.begin(), jt.targets.end());
     }
 
+    const std::string pre = opt.module.empty() ? "" : opt.module + "_";
+    const std::string decls = pre + "k_decls.h";
+    const std::string sfx = opt.module.empty() ? "" : "_" + opt.module;
     auto open = [&](const std::string& name) -> FILE* {
-        FILE* f = std::fopen((opt.out_dir + "/" + name).c_str(), "wb");
+        FILE* f = std::fopen((opt.out_dir + "/" + pre + name).c_str(), "wb");
         if (!f) err = "cannot write " + opt.out_dir + "/" + name;
         return f;
     };
@@ -1228,7 +1269,8 @@ bool recompile(const PeImage& pe, const Analyser& an, const RecompOptions& opt, 
     // table
     FILE* t = open("k_table.c");
     if (!t) return false;
-    std::fprintf(t, "#include \"k_decls.h\"\nconst unsigned kiln_func_count=%zu;\nconst struct {uint32_t va;KFunc fn;} kiln_funcs[]={\n", fstarts.size());
+    std::fprintf(t, "#include \"%s\"\nconst unsigned kiln_func_count%s=%zu;\nconst struct {uint32_t va;KFunc fn;} kiln_funcs%s[]={\n",
+                 decls.c_str(), sfx.c_str(), fstarts.size(), sfx.c_str());
     for (uint32_t va : fstarts) std::fprintf(t, "{0x%08Xu,f_%08X},\n", va, va);
     std::fprintf(t, "};\n");
     std::fclose(t);
@@ -1242,6 +1284,7 @@ bool recompile(const PeImage& pe, const Analyser& an, const RecompOptions& opt, 
     st.flag_ret_funcs = nr;
     FuncEmitter em(pe, fstarts, tables, st);
     em.set_flag_info(&fi);
+    em.find_continuations();
     FILE* cur = nullptr;
     uint32_t in_file = 0;
     uint64_t done = 0;
@@ -1250,7 +1293,7 @@ bool recompile(const PeImage& pe, const Analyser& an, const RecompOptions& opt, 
             if (cur) std::fclose(cur);
             cur = open(fmt("k_funcs_%03llu.c", (unsigned long long)st.files));
             if (!cur) return false;
-            std::fprintf(cur, "/* Generated by PocketKiln. Do not distribute: derived from a game binary. */\n#include \"k_decls.h\"\n");
+            std::fprintf(cur, "/* Generated by PocketKiln. Do not distribute: derived from a game binary. */\n#include \"%s\"\n", decls.c_str());
             st.files++;
             in_file = 0;
         }

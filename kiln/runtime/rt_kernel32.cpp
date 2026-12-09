@@ -34,6 +34,19 @@ static std::string to_lower(std::string s) {
     for (auto& ch : s) ch = (char)tolower((unsigned char)ch);
     return s;
 }
+static std::u16string utf8_to_utf16(const std::string& s) {
+    std::u16string w;
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = (unsigned char)s[i];
+        int n = cp < 0x80 ? 0 : cp < 0xE0 ? 1 : cp < 0xF0 ? 2 : 3;
+        cp = n == 0 ? cp : n == 1 ? cp & 0x1F : n == 2 ? cp & 0x0F : cp & 0x07;
+        ++i;
+        for (int k = 0; k < n && i < s.size(); ++k, ++i) cp = (cp << 6) | ((unsigned char)s[i] & 0x3F);
+        if (cp >= 0x10000) { cp -= 0x10000; w += (char16_t)(0xD800 + (cp >> 10)); w += (char16_t)(0xDC00 + (cp & 0x3FF)); }
+        else w += (char16_t)cp;
+    }
+    return w;
+}
 
 // Normalise a Windows path to a game-relative path with '/' separators (no leading slash).
 static std::string win_rel(const std::string& in) {
@@ -215,6 +228,19 @@ static uint32_t open_file(const std::string& name, uint32_t access, uint32_t dis
     // disp: 1 CREATE_NEW 2 CREATE_ALWAYS 3 OPEN_EXISTING 4 OPEN_ALWAYS 5 TRUNCATE_EXISTING
     bool write = (access & 0x40000000u) || (access & 0x10000000u);
     bool create = disp == 1 || disp == 2 || disp == 4;
+    {
+        // an existing folder (FILE_FLAG_BACKUP_SEMANTICS): a handle to it, writable or not, as everything here is
+        std::string dir = host_path(name, false);
+        struct stat ds;
+        if (!dir.empty() && stat(dir.c_str(), &ds) == 0 && S_ISDIR(ds.st_mode)) {
+            if (disp != 3 && disp != 4) { set_last_error(5); return 0xFFFFFFFFu; }
+            FileObj* f = new FileObj();
+            f->fd = ::open(dir.c_str(), O_RDONLY);
+            f->path = dir;
+            set_last_error(0);
+            return handle_new(f);
+        }
+    }
     std::string hp = host_path(name, write || create);
     if (hp.empty()) { set_last_error(2); return 0xFFFFFFFFu; }
     hp = black_border(name, hp, write || create);
@@ -261,6 +287,8 @@ static void CreateFileA(KCpu* c) {
 static void CreateFileW(KCpu* c) {
     std::string n = gwstr_utf8(A(0));
     uint32_t h = open_file(n, A(1), A(4));
+    static const char* trace_after = kiln_switch("KILN_TRACE_AFTER");
+    if (trace_after && n.find(trace_after) != std::string::npos) g_trace_imports = 1;
     if (g_trace_imports || h == 0xFFFFFFFFu) log("CreateFileW(\"%s\") -> %X", n.c_str(), h);
     ret(c, 7, h);
 }
@@ -357,8 +385,7 @@ static bool wild_match(const char* p, const char* s) {
     if (*p == '?') return *s && wild_match(p + 1, s + 1);
     return tolower((unsigned char)*p) == tolower((unsigned char)*s) && wild_match(p + 1, s + 1);
 }
-static void FindFirstFileA(KCpu* c) {
-    std::string pat = gstr(A(0));
+static FindObj* find_first(std::string pat) {
     for (auto& ch : pat) if (ch == '/') ch = '\\';
     size_t slash = pat.rfind('\\');
     std::string dir = slash == std::string::npos ? "." : pat.substr(0, slash);
@@ -380,7 +407,12 @@ static void FindFirstFileA(KCpu* c) {
         }
     }
     for (auto& [n, v] : seen) { f->names.push_back(n); f->dirs.push_back(v.first); f->sizes.push_back(v.second); }
-    if (f->names.empty()) { delete f; set_last_error(2); ret(c, 2, 0xFFFFFFFFu); return; }
+    if (f->names.empty()) { delete f; set_last_error(2); return nullptr; }
+    return f;
+}
+static void FindFirstFileA(KCpu* c) {
+    FindObj* f = find_first(gstr(A(0)));
+    if (!f) { ret(c, 2, 0xFFFFFFFFu); return; }
     fill_find(A(1), f);
     ret(c, 2, handle_new(f));
 }
@@ -414,15 +446,21 @@ static void SetCurrentDirectoryA(KCpu* c) {
     g_cwd_win = full;
     ret(c, 1, 1);
 }
+void set_current_dir(const std::string& win) { g_cwd_win = win; }
+// a module's Windows path: the exe's, a game DLL's, or a system DLL's
+static std::string module_win_path(uint32_t h) {
+    if (const GameModuleInfo* m = h ? game_module_at(h) : nullptr) return m->win_path;
+    return "C:\\Game\\" + (g_proc.exe_rel.empty() ? g_proc.exe_name : g_proc.exe_rel);
+}
 static void GetModuleFileNameA(KCpu* c) {
-    std::string p = "C:\\Game\\" + g_proc.exe_name;
+    std::string p = module_win_path(A(0));
     uint32_t buf = A(1), n = A(2);
     std::string s = p.substr(0, n ? n - 1 : 0);
     gputs(buf, s);
     ret(c, 3, (uint32_t)s.size());
 }
 static void GetModuleFileNameW(KCpu* c) {
-    std::string p = "C:\\Game\\" + g_proc.exe_name;
+    std::string p = module_win_path(A(0));
     uint32_t buf = A(1), n = A(2);
     std::u16string w(p.begin(), p.end());
     if (n) w = w.substr(0, n - 1);
@@ -518,8 +556,8 @@ static void TlsGetValue(KCpu* c) { uint32_t i = A(0); set_last_error(0); ret(c, 
 static void TlsSetValue(KCpu* c) { uint32_t i = A(0); if (i < 64) wr32(tls_slot(i), A(1)); ret(c, 2, i < 64); }
 
 // ------------------------------------------------------------------ process / modules
-static std::unordered_map<uint32_t, std::string> g_modules; // handle -> dll name
-static uint32_t g_next_module = 0x10000000u;
+static std::unordered_map<uint32_t, std::string> g_modules; // handle -> dll name (system DLLs; host functions)
+static uint32_t g_next_module = 0xF8000000u;   // stand-in handles, clear of the heap and the game's modules
 static std::mutex g_mod_mu;
 static uint32_t load_module(const std::string& n) {
     std::string l;
@@ -527,6 +565,10 @@ static uint32_t load_module(const std::string& n) {
     size_t s = l.find_last_of("\\/");
     if (s != std::string::npos) l = l.substr(s + 1);
     if (l.size() < 4 || l.substr(l.size() - 4) != ".dll") l += ".dll";
+    if (const GameModuleInfo* m = game_module_named(l)) {   // one of the game's own DLLs: started the first time
+        game_module_attach(*m, cpu_current());
+        return m->base;
+    }
     std::lock_guard<std::mutex> lk(g_mod_mu);
     for (auto& [h, m] : g_modules) if (m == l) return h;
     uint32_t h = g_next_module;
@@ -543,12 +585,24 @@ static void GetModuleHandleW(KCpu* c) {
     std::string n = gwstr_utf8(A(0));
     ret(c, 1, load_module(n));
 }
+static void GetModuleHandleA(KCpu* c) {
+    if (!A(0)) { ret(c, 1, g_proc.image_base); return; }
+    ret(c, 1, load_module(gstr(A(0))));
+}
+static void LoadLibraryExA(KCpu* c) { ret(c, 3, load_module(gstr(A(0)))); }
+static void LoadLibraryExW(KCpu* c) { ret(c, 3, load_module(gwstr_utf8(A(0)))); }
 static void GetProcAddress(KCpu* c) {
     uint32_t h = A(0), name = A(1);
     std::string dll;
     { std::lock_guard<std::mutex> lk(g_mod_mu); auto it = g_modules.find(h); if (it != g_modules.end()) dll = it->second; }
     if (h == g_proc.image_base) dll = "game.exe";
     std::string fn = name < 0x10000 ? "#" + std::to_string(name) : gstr(name);
+    if (const GameModuleInfo* m = game_module_at(h)) {   // one of the game's own DLLs: its export
+        uint32_t t = game_module_export(*m, fn);
+        if (!t) { log("GetProcAddress(%s, %s): not exported", m->file.c_str(), fn.c_str()); set_last_error(127); }
+        ret(c, 2, t);
+        return;
+    }
     if (dll.empty()) { ret(c, 2, 0); return; }
     uint32_t t = resolve_import_optional(dll, fn);
     log("GetProcAddress(%s, %s) -> %08X", dll.c_str(), fn.c_str(), t);
@@ -584,8 +638,44 @@ static void IsProcessorFeaturePresent(KCpu* c) { uint32_t f = A(0); ret(c, 1, f 
 static void IsDebuggerPresent(KCpu* c) { ret(c, 0, 0); }
 static void SetUnhandledExceptionFilter(KCpu* c) { ret(c, 1, 0); }
 static void UnhandledExceptionFilter(KCpu* c) { ret(c, 1, 0); }
+// Win32 structured exceptions: records for the guest's handlers are built below the stack, then the fs:[0]
+// registration chain is walked. MSVC's C++ handler finds the catch, calls RtlUnwind, runs the catch block and jumps to
+// the continuation (see seh_try_resume); a handler that returns ExceptionContinueExecution resumes after the raise.
+static uint32_t seh_records(KCpu* c, uint32_t eip, uint32_t esp_after, uint32_t& ctx, uint32_t& dc) {
+    uint32_t sp = (c->esp - 0x800u) & ~15u;
+    for (uint32_t k = 0; k < 0x400; k += 4) wr32(sp + k, 0);
+    ctx = sp + 0x60;
+    dc = sp + 0x360;
+    wr32(ctx + 0x00, 0x10007u);
+    wr32(ctx + 0x9C, c->edi); wr32(ctx + 0xA0, c->esi); wr32(ctx + 0xA4, c->ebx); wr32(ctx + 0xA8, c->edx);
+    wr32(ctx + 0xAC, c->ecx); wr32(ctx + 0xB0, c->eax); wr32(ctx + 0xB4, c->ebp); wr32(ctx + 0xB8, eip);
+    wr32(ctx + 0xBC, 0x1B); wr32(ctx + 0xC0, 0x202); wr32(ctx + 0xC4, esp_after); wr32(ctx + 0xC8, 0x23);
+    return sp;
+}
 static void RaiseException(KCpu* c) {
-    uint32_t code = A(0), nargs = A(2), args = A(3);
+    uint32_t code = A(0), flags = A(1), nargs = A(2), args = A(3);
+    uint32_t esp0 = c->esp, eip = rd32(esp0);
+    uint32_t ebx = c->ebx, esi = c->esi, edi = c->edi, ebp = c->ebp;
+    uint32_t ctx, dc, rec = seh_records(c, eip, esp0 + 20, ctx, dc);
+    uint32_t n = nargs > 15 ? 15 : nargs;
+    wr32(rec + 0, code); wr32(rec + 4, flags & 1); wr32(rec + 12, eip); wr32(rec + 16, n);
+    for (uint32_t k = 0; k < n; ++k) wr32(rec + 20 + 4 * k, rd32(args + 4 * k));
+    if (g_trace_imports) log("RaiseException %08X at %08X", code, eip);
+    c->esp = rec - 16;
+    seh_dispatch_begin();
+    for (uint32_t reg = rd32(c->fs_base); reg && reg != 0xFFFFFFFFu; reg = rd32(reg)) {
+        uint32_t r = call_guest(c, rd32(reg + 4), {rec, reg, ctx, dc}, true);
+        if (r == 0) {  // ExceptionContinueExecution
+            seh_dispatch_end();
+            if (flags & 1) fatal("handler tried to continue a non-continuable exception %08X", code);
+            c->esp = esp0; c->ebx = ebx; c->esi = esi; c->edi = edi; c->ebp = ebp;
+            ret(c, 4, 0);
+            return;
+        }
+        if (r != 1) log("exception handler at %08X returned %u", rd32(reg + 4), r);
+    }
+    seh_dispatch_end();
+    c->esp = esp0;
     if (code == 0xE06D7363u && nargs >= 3) {
         uint32_t obj = rd32(args + 4), ti = rd32(args + 8);
         std::string type = "?";
@@ -598,9 +688,14 @@ static void RaiseException(KCpu* c) {
             }
         }
         std::string what = obj && rd32(obj + 4) ? gstr(rd32(obj + 4), 256) : "";
-        fatal("C++ exception thrown: type %s, message \"%s\" (object %08X)", type.c_str(), what.c_str(), obj);
+        if (obj && rd32(obj)) {  // UE2 throws a TCHAR* (wide string pointer)
+            std::string w; uint32_t sp = rd32(obj);
+            for (int k = 0; k < 300; ++k) { uint16_t ch = rd16(sp + 2 * k); if (!ch) break; w += ch < 128 ? (char)ch : '?'; }
+            fprintf(stderr, "[kiln] C++ throw wide message: \"%s\"\n", w.c_str());
+        }
+        fatal("unhandled C++ exception: type %s, message \"%s\" (object %08X)", type.c_str(), what.c_str(), obj);
     }
-    fatal("RaiseException code=%08X flags=%X", code, A(1));
+    fatal("unhandled exception code=%08X flags=%X", code, A(1));
 }
 static void EncodePointer(KCpu* c) { ret(c, 1, A(0)); }
 static void DecodePointer(KCpu* c) { ret(c, 1, A(0)); }
@@ -752,13 +847,501 @@ static void LCMapStringW(KCpu* c) {
 }
 static void SuspendThread(KCpu* c) { ret(c, 1, suspend_thread(A(0))); }
 static void GetExitCodeThread(KCpu* c) { wr32(A(1), 0); ret(c, 2, 1); }
-static void RtlUnwind(KCpu* c) { fatal("RtlUnwind (C++ exception unwinding) not supported"); }
+// RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue): call each registration's handler with the
+// unwinding flag, unlinking it, until TargetFrame is reached; then return normally (TargetIp is the return address
+// in MSVC's callers).
+static void RtlUnwind(KCpu* c) {
+    uint32_t target = A(0), rec = A(2), rv = A(3);
+    uint32_t esp0 = c->esp;
+    uint32_t ebx = c->ebx, esi = c->esi, edi = c->edi, ebp = c->ebp;
+    uint32_t ctx, dc, own = seh_records(c, rd32(esp0), esp0 + 20, ctx, dc);
+    if (!rec) { rec = own; wr32(rec, 0xC0000027u); }
+    wr32(rec + 4, rd32(rec + 4) | 2u | (target ? 0u : 4u));
+    c->esp = own - 16;
+    uint32_t reg = rd32(c->fs_base);
+    while (reg && reg != 0xFFFFFFFFu && reg != target) {
+        call_guest(c, rd32(reg + 4), {rec, reg, ctx, dc}, true);
+        uint32_t next = rd32(reg);
+        wr32(c->fs_base, next);
+        reg = next;
+    }
+    c->esp = esp0; c->ebx = ebx; c->esi = esi; c->edi = edi; c->ebp = ebp;
+    ret(c, 4, rv);
+}
 static void ExitThread(KCpu* c) { log("ExitThread(%u)", A(0)); pthread_exit(nullptr); }
 // fiber-local storage maps onto TLS
 static void FlsAlloc(KCpu* c) { uint32_t s = g_tls_next.fetch_add(1); ret(c, 1, s < 64 ? s : 0xFFFFFFFFu); }
 static void FlsGetValue(KCpu* c) { uint32_t i = A(0); ret(c, 1, i < 64 ? rd32(tls_slot(i)) : 0); }
 static void FlsSetValue(KCpu* c) { uint32_t i = A(0); if (i < 64) wr32(tls_slot(i), A(1)); ret(c, 2, i < 64); }
 static void FlsFree(KCpu* c) { ret(c, 1, 1); }
+
+// ------------------------------------------------------------------ more of KERNEL32 (Unreal Engine 2 games)
+// strings
+static void lstrlenA(KCpu* c) { ret(c, 1, A(0) ? (uint32_t)gstr(A(0)).size() : 0); }
+static int ci_cmp(const std::string& a, const std::string& b) {
+    for (size_t k = 0;; ++k) {
+        int x = k < a.size() ? tolower((unsigned char)a[k]) : 0, y = k < b.size() ? tolower((unsigned char)b[k]) : 0;
+        if (x != y || !x) return x - y;
+    }
+}
+static void lstrcmpiA(KCpu* c) { int r = ci_cmp(gstr(A(0)), gstr(A(1))); ret(c, 2, (uint32_t)(r < 0 ? -1 : r > 0)); }
+static void lstrcmpiW(KCpu* c) { int r = ci_cmp(gwstr_utf8(A(0)), gwstr_utf8(A(1))); ret(c, 2, (uint32_t)(r < 0 ? -1 : r > 0)); }
+static void CompareStringA(KCpu* c) {   // (lcid, flags, s1, n1, s2, n2): 1 less, 2 equal, 3 greater
+    int32_t n1 = (int32_t)A(3), n2 = (int32_t)A(5);
+    std::string a = n1 < 0 ? gstr(A(2)) : std::string((const char*)KMEM + A(2), (size_t)n1);
+    std::string b = n2 < 0 ? gstr(A(4)) : std::string((const char*)KMEM + A(4), (size_t)n2);
+    int r = (A(1) & 1) ? ci_cmp(a, b) : a.compare(b);
+    ret(c, 6, r < 0 ? 1 : r == 0 ? 2 : 3);
+}
+static void GetStringTypeA(KCpu* c) {   // (lcid, CT_CTYPE1, src, n, out)
+    int32_t n = (int32_t)A(3);
+    std::string s = n < 0 ? gstr(A(2)) + std::string(1, '\0') : std::string((const char*)KMEM + A(2), (size_t)n);
+    for (size_t k = 0; k < s.size(); ++k) {
+        unsigned char ch = (unsigned char)s[k];
+        uint16_t t = 0;
+        if (isupper(ch)) t |= 0x001; if (islower(ch)) t |= 0x002; if (isdigit(ch)) t |= 0x004; if (isspace(ch)) t |= 0x008;
+        if (ispunct(ch)) t |= 0x010; if (iscntrl(ch)) t |= 0x020; if (ch == ' ') t |= 0x040; if (isxdigit(ch)) t |= 0x080;
+        if (isalpha(ch)) t |= 0x100;
+        wr16(A(4) + 2 * (uint32_t)k, t);
+    }
+    ret(c, 5, 1);
+}
+static void LCMapStringA(KCpu* c) {   // (lcid, flags, src, n, dst, dn)
+    int32_t n = (int32_t)A(3);
+    std::string s = n < 0 ? gstr(A(2)) + std::string(1, '\0') : std::string((const char*)KMEM + A(2), (size_t)n);
+    for (auto& ch : s) {
+        if (A(1) & 0x100) ch = (char)tolower((unsigned char)ch);
+        if (A(1) & 0x200) ch = (char)toupper((unsigned char)ch);
+    }
+    if (!A(5)) { ret(c, 6, (uint32_t)s.size()); return; }
+    uint32_t m = std::min<uint32_t>((uint32_t)s.size(), A(5));
+    memcpy(KMEM + A(4), s.data(), m);
+    ret(c, 6, m);
+}
+static void IsDBCSLeadByteEx(KCpu* c) { ret(c, 2, 0); }
+static void MulDiv(KCpu* c) {
+    int32_t d = (int32_t)A(2);
+    ret(c, 3, d ? (uint32_t)(int32_t)(((int64_t)(int32_t)A(0) * (int32_t)A(1) + (d / 2)) / d) : 0xFFFFFFFFu);
+}
+static void GetCommandLineW(KCpu* c) {
+    if (!g_proc.cmdline_w) {
+        std::string a = gstr(g_proc.cmdline_a);
+        g_proc.cmdline_w = galloc(2 * (uint32_t)a.size() + 2, true);
+        gputws(g_proc.cmdline_w, std::u16string(a.begin(), a.end()));
+    }
+    ret(c, 0, g_proc.cmdline_w);
+}
+// environment: empty
+static void GetEnvironmentVariableA(KCpu* c) { set_last_error(203); ret(c, 3, 0); }
+static void GetEnvironmentStrings(KCpu* c) { static uint32_t e = 0; if (!e) e = galloc(4, true); ret(c, 0, e); }
+static void FreeEnvironmentStringsA(KCpu* c) { ret(c, 1, 1); }
+static void SetEnvironmentVariableW(KCpu* c) { ret(c, 2, 1); }
+
+// sync
+static void CreateEventW(KCpu* c) { CreateEventA(c); }
+static void OpenEventW(KCpu* c) { set_last_error(2); ret(c, 3, 0); }
+static void CreateMutexW(KCpu* c) { CreateMutexA(c); }
+static void ReleaseMutex(KCpu* c) {
+    auto* m = dynamic_cast<MutexObj*>(handle_get(A(0)));
+    if (m) m->mu.unlock();
+    ret(c, 1, m != nullptr);
+}
+static void WaitForSingleObjectEx(KCpu* c) {
+    KObject* o = handle_get(A(0));
+    if (!o) { ret(c, 3, 0xFFFFFFFFu); return; }
+    ret(c, 3, o->wait(A(1)) ? 0 : 0x102);
+}
+static void WaitForMultipleObjects(KCpu* c) {   // (count, handles, wait all, ms): polled
+    uint32_t n = A(0), hs = A(1), all = A(2), ms = A(3);
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<bool> done(n, false);
+    for (;;) {
+        uint32_t got = 0;
+        for (uint32_t k = 0; k < n; ++k) {
+            if (done[k]) { ++got; continue; }
+            KObject* o = handle_get(rd32(hs + 4 * k));
+            if (o && o->wait(0)) {
+                if (!all) { ret(c, 4, k); return; }
+                done[k] = true;
+                ++got;
+            }
+        }
+        if (all && got == n) { ret(c, 4, 0); return; }
+        if (ms != 0xFFFFFFFFu && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(ms)) { ret(c, 4, 0x102); return; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+static void InterlockedCompareExchange(KCpu* c) {
+    uint32_t want = A(2);
+    __atomic_compare_exchange_n((uint32_t*)(KMEM + A(0)), &want, A(1), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    ret(c, 3, want);
+}
+static void DuplicateHandle(KCpu* c) { if (A(3)) wr32(A(3), A(1)); ret(c, 7, 1); }
+static void GetCurrentThread(KCpu* c) { ret(c, 0, 0xFFFFFFFEu); }
+static void TerminateThread(KCpu* c) { log("TerminateThread(%X) isn't supported", A(0)); ret(c, 2, 0); }
+static void GetThreadContext(KCpu* c) { ret(c, 2, 0); }
+static void DisableThreadLibraryCalls(KCpu* c) { ret(c, 1, 1); }
+static void SetErrorMode(KCpu* c) { ret(c, 1, 0); }
+
+// files, wide forms and the rest
+static std::string win_dir_of(uint32_t w) { return gwstr_utf8(w); }
+static void put_ft(uint32_t p, time_t t) { wr64(p, (uint64_t)t * 10000000ull + 116444736000000000ull); }
+static bool stat_win(const std::string& n, struct stat& st) {
+    std::string hp = host_path(n);
+    return !hp.empty() && stat(hp.c_str(), &st) == 0;
+}
+static void GetFileAttributesW(KCpu* c) {
+    struct stat st;
+    if (g_trace_imports) log("GetFileAttributesW(\"%s\") -> %s", gwstr_utf8(A(0)).c_str(), stat_win(gwstr_utf8(A(0)), st) ? "found" : "missing");
+    if (!stat_win(gwstr_utf8(A(0)), st)) { set_last_error(2); ret(c, 1, 0xFFFFFFFFu); return; }
+    ret(c, 1, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
+}
+static void file_attr_data(KCpu* c, const std::string& n) {   // WIN32_FILE_ATTRIBUTE_DATA
+    struct stat st;
+    if (!stat_win(n, st)) { set_last_error(2); ret(c, 3, 0); return; }
+    uint32_t p = A(2);
+    wr32(p, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
+    put_ft(p + 4, st.st_mtime); put_ft(p + 12, st.st_mtime); put_ft(p + 20, st.st_mtime);
+    wr32(p + 28, (uint32_t)((uint64_t)st.st_size >> 32)); wr32(p + 32, (uint32_t)st.st_size);
+    ret(c, 3, 1);
+}
+static void GetFileAttributesExA(KCpu* c) { file_attr_data(c, gstr(A(0))); }
+static void GetFileAttributesExW(KCpu* c) { file_attr_data(c, gwstr_utf8(A(0))); }
+static void SetFileAttributesA(KCpu* c) { ret(c, 2, 1); }
+static void SetFileAttributesW(KCpu* c) { ret(c, 2, 1); }
+static void GetFileInformationByHandle(KCpu* c) {
+    FileObj* f = fobj(A(0));
+    struct stat st{};
+    if (!f || f->std_kind || fstat(f->fd, &st) != 0) { ret(c, 2, 0); return; }
+    uint32_t p = A(1);
+    memset(KMEM + p, 0, 52);
+    wr32(p, 0x80);
+    put_ft(p + 4, st.st_mtime); put_ft(p + 12, st.st_mtime); put_ft(p + 20, st.st_mtime);
+    wr32(p + 28, 0x4B494C4E);
+    wr32(p + 32, (uint32_t)((uint64_t)st.st_size >> 32)); wr32(p + 36, (uint32_t)st.st_size);
+    wr32(p + 40, 1);
+    wr32(p + 44, (uint32_t)((uint64_t)st.st_ino >> 32)); wr32(p + 48, (uint32_t)st.st_ino);
+    ret(c, 2, 1);
+}
+static void DeleteFileW(KCpu* c) {
+    std::string hp = host_path(gwstr_utf8(A(0)));
+    ret(c, 1, !hp.empty() && hp.rfind(g_proc.save_dir, 0) == 0 && ::unlink(hp.c_str()) == 0);
+}
+static void MoveFileW(KCpu* c) {
+    std::string a = host_path(gwstr_utf8(A(0))), b = host_path(gwstr_utf8(A(1)), true);
+    ret(c, 2, !a.empty() && ::rename(a.c_str(), b.c_str()) == 0);
+}
+static bool copy_file(const std::string& from, const std::string& to, bool fail_if_exists) {
+    std::string a = host_path(from);
+    if (a.empty()) return false;
+    std::string existing = host_path(to);
+    if (fail_if_exists && !existing.empty()) return false;
+    std::string b = host_path(to, true);
+    int in = ::open(a.c_str(), O_RDONLY), out = ::open(b.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    bool ok = in >= 0 && out >= 0;
+    char buf[65536];
+    for (ssize_t n; ok && (n = ::read(in, buf, sizeof buf)) > 0;) ok = ::write(out, buf, (size_t)n) == n;
+    if (in >= 0) ::close(in);
+    if (out >= 0) ::close(out);
+    return ok;
+}
+static void CopyFileA(KCpu* c) { ret(c, 3, copy_file(gstr(A(0)), gstr(A(1)), A(2) != 0)); }
+static void CopyFileW(KCpu* c) { ret(c, 3, copy_file(gwstr_utf8(A(0)), gwstr_utf8(A(1)), A(2) != 0)); }
+static void make_dirs(const std::string& win) {
+    std::string rel = win_rel(win), full = g_proc.save_dir;
+    size_t i = 0;
+    while (i <= rel.size()) {
+        size_t j = rel.find('/', i);
+        if (j == std::string::npos) j = rel.size();
+        full += "/" + rel.substr(i, j - i);
+        mkdir(full.c_str(), 0755);
+        i = j + 1;
+    }
+}
+static void CreateDirectoryW(KCpu* c) { make_dirs(gwstr_utf8(A(0))); ret(c, 2, 1); }
+static void remove_dir(KCpu* c, const std::string& n) {
+    std::string hp = host_path(n);
+    ret(c, 1, !hp.empty() && hp.rfind(g_proc.save_dir, 0) == 0 && ::rmdir(hp.c_str()) == 0);
+}
+static void RemoveDirectoryA(KCpu* c) { remove_dir(c, gstr(A(0))); }
+static void RemoveDirectoryW(KCpu* c) { remove_dir(c, gwstr_utf8(A(0))); }
+static void fill_findw(uint32_t fd, FindObj* f) {   // WIN32_FIND_DATAW
+    memset(KMEM + fd, 0, 592);
+    wr32(fd, f->dirs[f->pos] ? 0x10 : 0x80);
+    wr32(fd + 28, (uint32_t)(f->sizes[f->pos] >> 32));
+    wr32(fd + 32, (uint32_t)f->sizes[f->pos]);
+    std::string n = f->names[f->pos].substr(0, 259);
+    gputws(fd + 44, utf8_to_utf16(n));
+}
+static void FindFirstFileW(KCpu* c) {
+    FindObj* f = find_first(gwstr_utf8(A(0)));
+    if (!f) { ret(c, 2, 0xFFFFFFFFu); return; }
+    fill_findw(A(1), f);
+    ret(c, 2, handle_new(f));
+}
+static void FindNextFileW(KCpu* c) {
+    FindObj* f = dynamic_cast<FindObj*>(handle_get(A(0)));
+    if (!f || ++f->pos >= f->names.size()) { set_last_error(18); ret(c, 2, 0); return; }
+    fill_findw(A(1), f);
+    ret(c, 2, 1);
+}
+static std::string full_win(const std::string& n) {
+    std::string rel = win_rel(n), full = "C:\\Game";
+    if (!rel.empty()) { full += "\\"; for (char ch : rel) full += ch == '/' ? '\\' : ch; }
+    return full;
+}
+static void GetFullPathNameW(KCpu* c) {
+    std::u16string w = utf8_to_utf16(full_win(gwstr_utf8(A(0))));
+    uint32_t n = A(1), buf = A(2), part = A(3);
+    if (w.size() + 1 > n) { ret(c, 4, (uint32_t)w.size() + 1); return; }
+    gputws(buf, w);
+    if (part) wr32(part, buf + 2 * (uint32_t)(w.rfind(u'\\') + 1));
+    ret(c, 4, (uint32_t)w.size());
+}
+static void GetCurrentDirectoryW(KCpu* c) {
+    std::u16string w = utf8_to_utf16(g_cwd_win);
+    if (w.size() + 1 > A(0)) { ret(c, 2, (uint32_t)w.size() + 1); return; }
+    gputws(A(1), w);
+    ret(c, 2, (uint32_t)w.size());
+}
+static void SetCurrentDirectoryW(KCpu* c) { g_cwd_win = full_win(gwstr_utf8(A(0))); ret(c, 1, 1); }
+static void LockFile(KCpu* c) { ret(c, 5, 1); }
+static void UnlockFile(KCpu* c) { ret(c, 5, 1); }
+static void LockFileEx(KCpu* c) { ret(c, 6, 1); }
+static void UnlockFileEx(KCpu* c) { ret(c, 5, 1); }
+static void GetTempPathA(KCpu* c) {
+    make_dirs("C:\\Game\\Temp");
+    std::string t = "C:\\Game\\Temp\\";
+    if (t.size() + 1 > A(0)) { ret(c, 2, (uint32_t)t.size() + 1); return; }
+    gputs(A(1), t);
+    ret(c, 2, (uint32_t)t.size());
+}
+static void GetTempFileNameA(KCpu* c) {   // (dir, prefix, unique, out)
+    static std::atomic<uint32_t> n{1};
+    char b[32];
+    uint32_t u = A(2) ? A(2) : n++;
+    snprintf(b, sizeof b, "%.3s%04X.tmp", gstr(A(1)).c_str(), u & 0xFFFF);
+    std::string d = gstr(A(0));
+    if (!d.empty() && d.back() != '\\') d += "\\";
+    gputs(A(3), d + b);
+    ret(c, 4, u);
+}
+static void GetDiskFreeSpaceA(KCpu* c) {
+    if (A(1)) wr32(A(1), 8); if (A(2)) wr32(A(2), 512); if (A(3)) wr32(A(3), 0x100000); if (A(4)) wr32(A(4), 0x200000);
+    ret(c, 5, 1);
+}
+static void GetDiskFreeSpaceExW(KCpu* c) {
+    uint64_t v = 8ull << 30;
+    if (A(1)) wr64(A(1), v); if (A(2)) wr64(A(2), v * 2); if (A(3)) wr64(A(3), v);
+    ret(c, 4, 1);
+}
+static void GetDriveTypeA(KCpu* c) { ret(c, 1, 3); }   // DRIVE_FIXED
+static void GetDriveTypeW(KCpu* c) { ret(c, 1, 3); }
+static void GetLogicalDrives(KCpu* c) { ret(c, 0, 4); }   // C:
+static void GetVolumeInformationA(KCpu* c) {
+    if (A(1) && A(2)) gputs(A(1), "GAME");
+    if (A(3)) wr32(A(3), 0x4B494C4E);
+    if (A(4)) wr32(A(4), 255);
+    if (A(5)) wr32(A(5), 0x3);
+    if (A(6) && A(7)) gputs(A(6), "NTFS");
+    ret(c, 8, 1);
+}
+static void put_dir(KCpu* c, const std::string& d, bool wide) {
+    if (d.size() + 1 > A(1)) { ret(c, 2, (uint32_t)d.size() + 1); return; }
+    if (wide) gputws(A(0), utf8_to_utf16(d)); else gputs(A(0), d);
+    ret(c, 2, (uint32_t)d.size());
+}
+static void GetSystemDirectoryA(KCpu* c) { put_dir(c, "C:\\Windows\\System32", false); }
+static void GetSystemDirectoryW(KCpu* c) { put_dir(c, "C:\\Windows\\System32", true); }
+static void GetWindowsDirectoryA(KCpu* c) { put_dir(c, "C:\\Windows", false); }
+static void GetWindowsDirectoryW(KCpu* c) { put_dir(c, "C:\\Windows", true); }
+
+// memory: everything is readable and writable; reserving and committing both allocate. Blocks start on 64 KB
+// boundaries, Windows' allocation granularity (allocators such as Unreal's find a block's records from its top bits).
+static std::mutex g_va_mu;
+static std::unordered_map<uint32_t, uint32_t> g_va_blocks;   // aligned address -> heap block
+static void VirtualAlloc(KCpu* c) {   // (addr, size, type, protect)
+    uint32_t want = A(0), size = A(1);
+    if (want) { ret(c, 4, want); return; }   // committing part of a reservation made earlier
+    uint32_t raw = galloc(((size + 0xFFFFu) & ~0xFFFFu) + 0x10000, true);
+    if (!raw) { set_last_error(8); ret(c, 4, 0); return; }
+    uint32_t p = (raw + 0xFFFFu) & ~0xFFFFu;
+    { std::lock_guard<std::mutex> lk(g_va_mu); g_va_blocks[p] = raw; }
+    ret(c, 4, p);
+}
+static void VirtualFree(KCpu* c) {
+    if (A(2) & 0x8000) {   // MEM_RELEASE
+        std::lock_guard<std::mutex> lk(g_va_mu);
+        auto it = g_va_blocks.find(A(0));
+        if (it != g_va_blocks.end()) { gfree(it->second); g_va_blocks.erase(it); }
+    }
+    ret(c, 3, 1);
+}
+static void VirtualProtect(KCpu* c) { if (A(3)) wr32(A(3), 0x04); ret(c, 4, 1); }
+static void VirtualQuery(KCpu* c) {   // MEMORY_BASIC_INFORMATION
+    uint32_t a = A(0) & ~0xFFFu, p = A(1);
+    if (!p || A(2) < 28) { ret(c, 3, 0); return; }
+    wr32(p, a); wr32(p + 4, a); wr32(p + 8, 0x04); wr32(p + 12, 0x1000);
+    wr32(p + 16, 0x1000); wr32(p + 20, 0x04); wr32(p + 24, 0x20000);
+    ret(c, 3, 28);
+}
+static void GlobalAlloc(KCpu* c) { ret(c, 2, galloc(A(1) ? A(1) : 1, (A(0) & 0x40) != 0)); }
+static void GlobalLock(KCpu* c) { ret(c, 1, A(0)); }
+static void GlobalUnlock(KCpu* c) { ret(c, 1, 1); }
+static void LocalFree(KCpu* c) { gfree(A(0)); ret(c, 1, 0); }
+static void GlobalMemoryStatus(KCpu* c) {   // MEMORYSTATUS
+    uint32_t p = A(0);
+    wr32(p, 32); wr32(p + 4, 30);
+    wr32(p + 8, 1024u << 20); wr32(p + 12, 768u << 20);
+    wr32(p + 16, 2047u << 20); wr32(p + 20, 1536u << 20);
+    wr32(p + 24, 2047u << 20); wr32(p + 28, 1536u << 20);
+    ret(c, 1, 0);
+}
+static void GetProcessWorkingSetSize(KCpu* c) { if (A(1)) wr32(A(1), 64u << 20); if (A(2)) wr32(A(2), 512u << 20); ret(c, 3, 1); }
+static void HeapCompact(KCpu* c) { ret(c, 2, 0x100000); }
+static void HeapValidate(KCpu* c) { ret(c, 3, 1); }
+static void HeapWalk(KCpu* c) { set_last_error(259); ret(c, 2, 0); }
+static void IsBadReadPtr(KCpu* c) { ret(c, 2, A(0) < 0x10000); }
+static void IsBadWritePtr(KCpu* c) { ret(c, 2, A(0) < 0x10000); }
+static void IsBadCodePtr(KCpu* c) { ret(c, 1, A(0) < 0x10000); }
+// file mappings: memory backed by the page file (a file's own mapping is read once)
+struct MappingObj : KObject { uint32_t mem = 0, size = 0; };
+static void CreateFileMappingA(KCpu* c) {   // (file, sa, protect, size high, size low, name)
+    MappingObj* m = new MappingObj();
+    m->size = A(4);
+    FileObj* f = A(0) != 0xFFFFFFFFu ? fobj(A(0)) : nullptr;
+    struct stat st{};
+    if (f && !f->std_kind && fstat(f->fd, &st) == 0 && !m->size) m->size = (uint32_t)st.st_size;
+    m->mem = galloc(m->size ? m->size : 1, true);
+    if (f && !f->std_kind) { off_t at = lseek(f->fd, 0, SEEK_CUR); (void)!pread(f->fd, KMEM + m->mem, m->size, 0); lseek(f->fd, at, SEEK_SET); }
+    ret(c, 6, handle_new(m));
+}
+static void MapViewOfFile(KCpu* c) {   // (mapping, access, offset high, offset low, size)
+    auto* m = dynamic_cast<MappingObj*>(handle_get(A(0)));
+    ret(c, 5, m ? m->mem + A(3) : 0);
+}
+static void UnmapViewOfFile(KCpu* c) { ret(c, 1, 1); }
+
+// time
+static void put_systemtime(uint32_t p, const struct tm& t, int ms) {
+    wr16(p, (uint16_t)(t.tm_year + 1900)); wr16(p + 2, (uint16_t)(t.tm_mon + 1)); wr16(p + 4, (uint16_t)t.tm_wday);
+    wr16(p + 6, (uint16_t)t.tm_mday); wr16(p + 8, (uint16_t)t.tm_hour); wr16(p + 10, (uint16_t)t.tm_min);
+    wr16(p + 12, (uint16_t)t.tm_sec); wr16(p + 14, (uint16_t)ms);
+}
+static void get_time(KCpu* c, bool local) {
+    auto now = std::chrono::system_clock::now();
+    time_t t = std::chrono::system_clock::to_time_t(now);
+    int ms = (int)(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+    struct tm v;
+    if (local) localtime_r(&t, &v); else gmtime_r(&t, &v);
+    put_systemtime(A(0), v, ms);
+    ret(c, 1, 0);
+}
+static void GetLocalTime(KCpu* c) { get_time(c, true); }
+static void GetSystemTime(KCpu* c) { get_time(c, false); }
+static void SetLocalTime(KCpu* c) { ret(c, 1, 0); }
+static void SystemTimeToFileTime(KCpu* c) {
+    uint32_t p = A(0);
+    struct tm v{};
+    v.tm_year = rd16(p) - 1900; v.tm_mon = rd16(p + 2) - 1; v.tm_mday = rd16(p + 6);
+    v.tm_hour = rd16(p + 8); v.tm_min = rd16(p + 10); v.tm_sec = rd16(p + 12);
+    time_t t = timegm(&v);
+    wr64(A(1), (uint64_t)t * 10000000ull + 116444736000000000ull + (uint64_t)rd16(p + 14) * 10000ull);
+    ret(c, 2, 1);
+}
+static void LocalFileTimeToFileTime(KCpu* c) { wr64(A(1), rd64(A(0))); ret(c, 2, 1); }
+static void date_time_format(KCpu* c, bool date) {   // (lcid, flags, systemtime or null, format, out, n)
+    struct tm v{};
+    if (A(2)) {
+        uint32_t p = A(2);
+        v.tm_year = rd16(p) - 1900; v.tm_mon = rd16(p + 2) - 1; v.tm_mday = rd16(p + 6);
+        v.tm_hour = rd16(p + 8); v.tm_min = rd16(p + 10); v.tm_sec = rd16(p + 12);
+    } else { time_t t = time(nullptr); localtime_r(&t, &v); }
+    char b[64];
+    strftime(b, sizeof b, date ? "%d/%m/%Y" : "%H:%M:%S", &v);
+    std::string s = b;
+    if (!A(5)) { ret(c, 6, (uint32_t)s.size() + 1); return; }
+    if (s.size() + 1 > A(5)) { ret(c, 6, 0); return; }
+    gputs(A(4), s);
+    ret(c, 6, (uint32_t)s.size() + 1);
+}
+static void GetDateFormatA(KCpu* c) { date_time_format(c, true); }
+static void GetTimeFormatA(KCpu* c) { date_time_format(c, false); }
+
+// process and system
+static void CreateProcessA(KCpu* c) { log("CreateProcessA(%s) isn't supported", A(1) ? gstr(A(1)).c_str() : ""); set_last_error(2); ret(c, 10, 0); }
+static void CreateProcessW(KCpu* c) { log("CreateProcessW(%s) isn't supported", A(1) ? gwstr_utf8(A(1)).c_str() : ""); set_last_error(2); ret(c, 10, 0); }
+static void GetExitCodeProcess(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, 1); }
+static void GetStartupInfoA(KCpu* c) { memset(KMEM + A(0), 0, 68); wr32(A(0), 68); ret(c, 1, 0); }
+static void GetVersion(KCpu* c) { ret(c, 0, 0x1DB10106); }   // 6.1 build 7601
+static void GetVersionExW(KCpu* c) {
+    uint32_t p = A(0);
+    wr32(p + 4, 6); wr32(p + 8, 1); wr32(p + 12, 7601); wr32(p + 16, 2);
+    gputws(p + 20, u"Service Pack 1");
+    ret(c, 1, 1);
+}
+static void computer_name(KCpu* c, bool wide) {
+    std::string n = "POCKETKILN";
+    if (A(1) && rd32(A(1)) <= n.size()) { wr32(A(1), (uint32_t)n.size() + 1); set_last_error(111); ret(c, 2, 0); return; }
+    if (wide) gputws(A(0), utf8_to_utf16(n)); else gputs(A(0), n);
+    if (A(1)) wr32(A(1), (uint32_t)n.size());
+    ret(c, 2, 1);
+}
+static void GetComputerNameA(KCpu* c) { computer_name(c, false); }
+static void GetComputerNameW(KCpu* c) { computer_name(c, true); }
+static void GetSystemDefaultLangID(KCpu* c) { ret(c, 0, 0x0409); }
+static void FormatMessageA(KCpu* c) { ret(c, 7, 0); }
+static void FormatMessageW(KCpu* c) { ret(c, 7, 0); }
+static void Beep(KCpu* c) { ret(c, 2, 1); }
+static void DebugBreak(KCpu* c) { log("DebugBreak"); ret(c, 0, 0); }
+static void FindResourceA(KCpu* c) { ret(c, 3, 0); }
+static void LoadResource(KCpu* c) { ret(c, 2, 0); }
+static void LockResource(KCpu* c) { ret(c, 1, 0); }
+static std::atomic<uint32_t> g_atoms{0xC000};
+static void GlobalAddAtomW(KCpu* c) { ret(c, 1, g_atoms++); }
+static void GlobalDeleteAtom(KCpu* c) { ret(c, 1, 0); }
+static void CreatePipe(KCpu* c) { ret(c, 4, 0); }
+static void PeekNamedPipe(KCpu* c) { ret(c, 6, 0); }
+static void SetHandleInformation(KCpu* c) { ret(c, 3, 1); }
+// console (the dedicated server's; the game has none)
+static void GetConsoleOutputCP(KCpu* c) { ret(c, 0, 437); }
+static void GetNumberOfConsoleInputEvents(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, 1); }
+static void PeekConsoleInputA(KCpu* c) { if (A(3)) wr32(A(3), 0); ret(c, 4, 1); }
+static void ReadConsoleA(KCpu* c) { if (A(3)) wr32(A(3), 0); ret(c, 5, 0); }
+static void ReadConsoleW(KCpu* c) { if (A(3)) wr32(A(3), 0); ret(c, 5, 0); }
+static void ReadConsoleInputA(KCpu* c) { if (A(3)) wr32(A(3), 0); ret(c, 4, 0); }
+static void ReadConsoleInputW(KCpu* c) { if (A(3)) wr32(A(3), 0); ret(c, 4, 0); }
+static void SetConsoleCtrlHandler(KCpu* c) { ret(c, 2, 1); }
+static void SetConsoleMode(KCpu* c) { ret(c, 2, 1); }
+static void WriteConsoleA(KCpu* c) { log("console: %.*s", (int)A(2), (const char*)(KMEM + A(1))); if (A(3)) wr32(A(3), A(2)); ret(c, 5, 1); }
+
+void register_kernel32_more() {
+#define R(n) reg_import("kernel32.dll", #n, n)
+    R(lstrlenA); R(lstrcmpiA); R(lstrcmpiW); R(CompareStringA); R(GetStringTypeA); R(LCMapStringA); R(IsDBCSLeadByteEx); R(MulDiv);
+    R(GetCommandLineW); R(GetEnvironmentVariableA); R(GetEnvironmentStrings); R(FreeEnvironmentStringsA); R(SetEnvironmentVariableW);
+    R(CreateEventW); R(OpenEventW); R(CreateMutexW); R(ReleaseMutex); R(WaitForSingleObjectEx); R(WaitForMultipleObjects);
+    R(InterlockedCompareExchange); R(DuplicateHandle); R(GetCurrentThread); R(TerminateThread); R(GetThreadContext);
+    R(DisableThreadLibraryCalls); R(SetErrorMode);
+    R(GetFileAttributesW); R(GetFileAttributesExA); R(GetFileAttributesExW); R(SetFileAttributesA); R(SetFileAttributesW);
+    R(GetFileInformationByHandle); R(DeleteFileW); R(MoveFileW); R(CopyFileA); R(CopyFileW); R(CreateDirectoryW);
+    R(RemoveDirectoryA); R(RemoveDirectoryW); R(FindFirstFileW); R(FindNextFileW); R(GetFullPathNameW);
+    R(GetCurrentDirectoryW); R(SetCurrentDirectoryW); R(LockFile); R(UnlockFile); R(LockFileEx); R(UnlockFileEx);
+    R(GetTempPathA); R(GetTempFileNameA); R(GetDiskFreeSpaceA); R(GetDiskFreeSpaceExW); R(GetDriveTypeA); R(GetDriveTypeW);
+    R(GetLogicalDrives); R(GetVolumeInformationA); R(GetSystemDirectoryA); R(GetSystemDirectoryW); R(GetWindowsDirectoryA);
+    R(GetWindowsDirectoryW);
+    R(VirtualAlloc); R(VirtualFree); R(VirtualProtect); R(VirtualQuery); R(GlobalAlloc); R(GlobalLock); R(GlobalUnlock);
+    R(LocalFree); R(GlobalMemoryStatus); R(GetProcessWorkingSetSize); R(HeapCompact); R(HeapValidate); R(HeapWalk);
+    R(IsBadReadPtr); R(IsBadWritePtr); R(IsBadCodePtr); R(CreateFileMappingA); R(MapViewOfFile); R(UnmapViewOfFile);
+    R(GetLocalTime); R(GetSystemTime); R(SetLocalTime); R(SystemTimeToFileTime); R(LocalFileTimeToFileTime);
+    R(GetDateFormatA); R(GetTimeFormatA);
+    R(CreateProcessA); R(CreateProcessW); R(GetExitCodeProcess); R(GetStartupInfoA); R(GetVersion); R(GetVersionExW);
+    R(GetComputerNameA); R(GetComputerNameW); R(GetSystemDefaultLangID); R(FormatMessageA); R(FormatMessageW);
+    R(Beep); R(DebugBreak); R(FindResourceA); R(LoadResource); R(LockResource); R(GlobalAddAtomW); R(GlobalDeleteAtom);
+    R(CreatePipe); R(PeekNamedPipe); R(SetHandleInformation);
+    R(GetConsoleOutputCP); R(GetNumberOfConsoleInputEvents); R(PeekConsoleInputA); R(ReadConsoleA); R(ReadConsoleW);
+    R(ReadConsoleInputA); R(ReadConsoleInputW); R(SetConsoleCtrlHandler); R(SetConsoleMode); R(WriteConsoleA);
+#undef R
+}
 
 #undef A
 
@@ -781,7 +1364,8 @@ void register_kernel32() {
     R(CreateThread); R(ResumeThread); R(GetCurrentThreadId); R(GetThreadPriority); R(SetThreadPriority);
     R(SetThreadAffinityMask); R(SetThreadIdealProcessor); R(GetProcessAffinityMask); R(Sleep); R(SetThreadExecutionState);
     R(TlsAlloc); R(TlsFree); R(TlsGetValue); R(TlsSetValue);
-    R(LoadLibraryA); R(LoadLibraryW); R(FreeLibrary); R(GetModuleHandleW); R(GetProcAddress); R(GetCurrentProcess);
+    R(LoadLibraryA); R(LoadLibraryW); R(LoadLibraryExA); R(LoadLibraryExW); R(FreeLibrary); R(GetModuleHandleW); R(GetModuleHandleA);
+    R(GetProcAddress); R(GetCurrentProcess);
     R(GetCurrentProcessId); R(ExitProcess); R(TerminateProcess); R(GetCommandLineA); R(GetStartupInfoW); R(GetVersionExA);
     R(GetSystemInfo); R(IsProcessorFeaturePresent); R(IsDebuggerPresent); R(SetUnhandledExceptionFilter);
     R(UnhandledExceptionFilter); R(RaiseException); R(EncodePointer); R(DecodePointer); R(OutputDebugStringA);
@@ -794,6 +1378,7 @@ void register_kernel32() {
     R(GetLocaleInfoA); R(LCMapStringW); R(SuspendThread); R(GetExitCodeThread); R(RtlUnwind); R(ExitThread);
     R(FlsAlloc); R(FlsGetValue); R(FlsSetValue); R(FlsFree);
 #undef R
+    register_kernel32_more();
 }
 
 } // namespace krt

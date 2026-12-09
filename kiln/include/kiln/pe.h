@@ -26,6 +26,13 @@ struct PeImport {
     uint32_t iat_va = 0;   // absolute VA of the IAT slot
 };
 
+struct PeExport {
+    std::string name;      // empty if exported by ordinal only
+    uint16_t ordinal = 0;  // (biased by the export directory's base, as callers use it)
+    uint32_t rva = 0;      // 0 for a forwarder
+    std::string forward;   // "DLL.Name" for a forwarder
+};
+
 class PeImage {
 public:
     // Loads and maps a PE32 (i386) image. Returns false and sets error on failure.
@@ -39,6 +46,15 @@ public:
     uint32_t size_of_image() const { return size_of_image_; }
     uint32_t timestamp() const { return timestamp_; }
     bool has_relocs() const { return has_relocs_; }
+    bool is_dll() const { return (characteristics_ & 0x2000) != 0; }
+
+    // Moves the image to [new_base], applying its base relocations (only possible when it has them).
+    bool rebase(uint32_t new_base);
+    // RVAs of the 32-bit absolute addresses the relocation table fixes up
+    const std::vector<uint32_t>& reloc_rvas() const { return relocs_; }
+    const std::vector<PeExport>& exports() const { return exports_; }
+    // An export's absolute address by name ("#n" for ordinal n), 0 if absent or forwarded
+    uint32_t export_va(const std::string& name) const;
 
     const std::vector<PeSection>& sections() const { return sections_; }
     const std::vector<PeImport>& imports() const { return imports_; }
@@ -58,7 +74,10 @@ private:
     std::vector<uint8_t> image_;
     std::vector<PeSection> sections_;
     std::vector<PeImport> imports_;
+    std::vector<PeExport> exports_;
+    std::vector<uint32_t> relocs_;
     uint32_t base_ = 0, entry_rva_ = 0, size_of_image_ = 0, timestamp_ = 0;
+    uint16_t characteristics_ = 0;
     bool has_relocs_ = false;
 };
 

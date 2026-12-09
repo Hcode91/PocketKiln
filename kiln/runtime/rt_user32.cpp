@@ -6,6 +6,9 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <thread>
+#include <atomic>
+#include <chrono>
 
 namespace krt {
 
@@ -204,6 +207,339 @@ static void GetSystemMetrics(KCpu* c) {
     ret(c, 1, v);
 }
 
+// ------------------------------------------------------------------ windows of the Unicode / Ex kind (Unreal Engine 2)
+// Each window has its own procedure, size, longs and properties. The main window (the one input goes to) is the
+// game's last-shown top-level window.
+struct ClassInfo { uint32_t proc = 0, style = 0, extra = 0, inst = 0, atom = 0; };
+static std::map<std::string, ClassInfo> g_wclasses;   // lower name or "#atom"
+static uint32_t g_next_atom = 0xC100;
+struct Win {
+    uint32_t proc = 0, parent = 0, style = 0, exstyle = 0, id = 0, user = 0, inst = 0;
+    int x = 0, y = 0, w = 0, h = 0;
+    std::map<std::string, uint32_t> props;
+    std::map<int32_t, uint32_t> longs;
+};
+static std::map<uint32_t, Win> g_wins;
+static uint32_t g_next_hwnd = 0x00010100;
+
+static Win* win(uint32_t h) { auto it = g_wins.find(h); return it == g_wins.end() ? nullptr : &it->second; }
+static uint32_t proc_of(uint32_t h) { if (Win* w = win(h)) return w->proc; return g_wndproc; }
+static void make_main(uint32_t h) {
+    Win* w = win(h);
+    if (!w || w->parent || (w->style & 0x40000000)) return;   // not a child
+    g_hwnd = h;
+    g_wndproc = w->proc;
+    g_proc.main_hwnd = h;
+    if (w->w > 0 && w->h > 0) { g_win_w = w->w; g_win_h = w->h; }
+}
+static std::string class_key(uint32_t name, bool wide) {
+    if (name < 0x10000) return "#" + std::to_string(name);
+    return lower(wide ? gwstr_utf8(name) : gstr(name));
+}
+static void register_class_ex(KCpu* c, bool wide) {   // WNDCLASSEX
+    uint32_t wc = A(0);
+    ClassInfo ci;
+    ci.style = rd32(wc + 4); ci.proc = rd32(wc + 8); ci.extra = rd32(wc + 16); ci.inst = rd32(wc + 20);
+    ci.atom = g_next_atom++;
+    std::string key = class_key(rd32(wc + 40), wide);
+    g_wclasses[key] = ci;
+    g_wclasses["#" + std::to_string(ci.atom)] = ci;
+    g_classes[key] = ci.proc;   // for CreateWindowExA too
+    log("RegisterClassEx(%s) wndproc=%08X", key.c_str(), ci.proc);
+    ret(c, 1, ci.atom);
+}
+static void RegisterClassExA(KCpu* c) { register_class_ex(c, false); }
+static void RegisterClassExW(KCpu* c) { register_class_ex(c, true); }
+static void class_info_ex(KCpu* c, bool wide) {
+    std::string key = class_key(A(1), wide);
+    auto it = g_wclasses.find(key);
+    if (it == g_wclasses.end()) {
+        // Windows' own classes (BUTTON, EDIT, STATIC, ...): windows that only do what DefWindowProc does
+        static const char* const builtin[] = {"button", "edit", "static", "listbox", "combobox", "scrollbar", "mdiclient",
+            "richedit", "richedit20a", "richedit20w", "systreeview32", "syslistview32", "msctls_trackbar32", "msctls_progress32",
+            "systabcontrol32", "toolbarwindow32", "msctls_statusbar32", "comboboxex32", "tooltips_class32", "msctls_updown32"};
+        bool known = false;
+        for (const char* b : builtin) if (key == b) known = true;
+        if (!known) { set_last_error(1411); ret(c, 3, 0); return; }
+        ClassInfo ci;
+        ci.proc = resolve_import("user32.dll", "DefWindowProcW");
+        ci.atom = g_next_atom++;
+        it = g_wclasses.emplace(key, ci).first;
+        g_classes[key] = ci.proc;
+    }
+    uint32_t wc = A(2);
+    wr32(wc + 4, it->second.style); wr32(wc + 8, it->second.proc); wr32(wc + 16, it->second.extra); wr32(wc + 20, it->second.inst);
+    ret(c, 3, it->second.atom);
+}
+static void GetClassInfoExA(KCpu* c) { class_info_ex(c, false); }
+static void GetClassInfoExW(KCpu* c) { class_info_ex(c, true); }
+
+static void send_size(uint32_t h, Win& w) {
+    call_wndproc(w.proc, h, 0x0005, 0, ((uint32_t)(uint16_t)w.h << 16) | (uint16_t)w.w);   // WM_SIZE
+}
+static void create_window(KCpu* c, bool wide) {
+    uint32_t exstyle = A(0), cls = A(1), name = A(2), style = A(3);
+    std::string key = class_key(cls, wide);
+    auto it = g_wclasses.find(key);
+    uint32_t proc = it != g_wclasses.end() ? it->second.proc : g_classes[key];
+    uint32_t h = g_next_hwnd;
+    g_next_hwnd += 4;
+    Win w;
+    w.proc = proc; w.style = style; w.exstyle = exstyle; w.parent = A(8); w.id = A(9); w.inst = A(10);
+    int32_t x = (int32_t)A(4), y = (int32_t)A(5), cx = (int32_t)A(6), cy = (int32_t)A(7);
+    w.x = x == (int32_t)0x80000000 ? 0 : x; w.y = y == (int32_t)0x80000000 ? 0 : y;
+    w.w = cx == (int32_t)0x80000000 || cx <= 0 ? 640 : cx; w.h = cy == (int32_t)0x80000000 || cy <= 0 ? 480 : cy;
+    g_wins[h] = w;
+    std::string title = name ? (wide ? gwstr_utf8(name) : gstr(name)) : "";
+    log("CreateWindowEx%s(class=%s, \"%s\", style %08X, %dx%d, parent %X) -> %08X", wide ? "W" : "A", key.c_str(), title.c_str(), style, w.w, w.h, w.parent, h);
+    // CREATESTRUCT
+    uint32_t cs = galloc(48, true);
+    wr32(cs + 0, A(11)); wr32(cs + 4, w.inst); wr32(cs + 8, w.id); wr32(cs + 12, w.parent);
+    wr32(cs + 16, (uint32_t)w.h); wr32(cs + 20, (uint32_t)w.w); wr32(cs + 24, (uint32_t)w.y); wr32(cs + 28, (uint32_t)w.x);
+    wr32(cs + 32, style); wr32(cs + 36, name); wr32(cs + 40, cls); wr32(cs + 44, exstyle);
+    if (!call_wndproc(proc, h, 0x0081, 0, cs)) {   // WM_NCCREATE
+        log("  WM_NCCREATE refused");
+        g_wins.erase(h);
+        ret(c, 12, 0);
+        return;
+    }
+    if (call_wndproc(proc, h, 0x0001, 0, cs) == 0xFFFFFFFFu) {   // WM_CREATE
+        log("  WM_CREATE refused");
+        g_wins.erase(h);
+        ret(c, 12, 0);
+        return;
+    }
+    if (Win* p = win(h)) send_size(h, *p);
+    if (style & 0x10000000) make_main(h);   // WS_VISIBLE
+    ret(c, 12, h);
+}
+static void CreateWindowExW(KCpu* c) { create_window(c, true); }
+static void DestroyWindow(KCpu* c) {
+    uint32_t h = A(0);
+    if (Win* w = win(h)) {
+        uint32_t p = w->proc;
+        call_wndproc(p, h, 0x0002, 0, 0);   // WM_DESTROY
+        call_wndproc(p, h, 0x0082, 0, 0);   // WM_NCDESTROY
+        g_wins.erase(h);
+        if (g_hwnd == h) for (auto& [k, v] : g_wins) if (!v.parent && !(v.style & 0x40000000)) { make_main(k); break; }
+    }
+    ret(c, 1, 1);
+}
+static void DefWindowProcW(KCpu* c) {
+    uint32_t msg = A(1);
+    uint32_t r = 0;
+    if (msg == 0x0081) r = 1;   // WM_NCCREATE
+    else if (msg == 0x0010) {   // WM_CLOSE: destroy
+        std::lock_guard<std::mutex> lk(g_msg_mu);
+        g_msgs.push_back({A(0), 0x0002, 0, 0});
+    }
+    ret(c, 4, r);
+}
+static void ShowWindowW(KCpu* c) {   // registered as ShowWindow: SW_HIDE (0) hides, anything else shows
+    uint32_t h = A(0);
+    if (Win* w = win(h)) {
+        bool was = (w->style & 0x10000000) != 0;
+        if (A(1)) { w->style |= 0x10000000; make_main(h); } else w->style &= ~0x10000000u;
+        ret(c, 2, was);
+        return;
+    }
+    ret(c, 2, 0);
+}
+static void IsWindowVisible(KCpu* c) { Win* w = win(A(0)); ret(c, 1, w ? (w->style & 0x10000000) != 0 : A(0) == g_hwnd); }
+static void IsWindow(KCpu* c) { ret(c, 1, win(A(0)) != nullptr || (A(0) && A(0) == g_hwnd)); }
+static uint32_t get_long(uint32_t h, int32_t idx) {
+    Win* w = win(h);
+    if (!w) return idx == -4 ? g_wndproc : 0;
+    switch (idx) {
+    case -4: return w->proc;         // GWL_WNDPROC
+    case -6: return w->inst;         // GWL_HINSTANCE
+    case -8: return w->parent;       // GWL_HWNDPARENT
+    case -12: return w->id;          // GWL_ID
+    case -16: return w->style;       // GWL_STYLE
+    case -20: return w->exstyle;     // GWL_EXSTYLE
+    case -21: return w->user;        // GWL_USERDATA
+    default: return w->longs[idx];
+    }
+}
+static uint32_t set_long(uint32_t h, int32_t idx, uint32_t v) {
+    Win* w = win(h);
+    if (!w) {   // a window made by CreateWindowExA (one-window games)
+        uint32_t old = 0;
+        if (idx == -4) { old = g_wndproc; g_wndproc = v; }
+        return old;
+    }
+    uint32_t old = get_long(h, idx);
+    switch (idx) {
+    case -4: w->proc = v; if (h == g_hwnd) g_wndproc = v; break;
+    case -6: w->inst = v; break;
+    case -8: w->parent = v; break;
+    case -12: w->id = v; break;
+    case -16: w->style = v; break;
+    case -20: w->exstyle = v; break;
+    case -21: w->user = v; break;
+    default: w->longs[idx] = v;
+    }
+    return old;
+}
+static void GetWindowLongA(KCpu* c) { ret(c, 2, get_long(A(0), (int32_t)A(1))); }
+static void GetWindowLongW(KCpu* c) { ret(c, 2, get_long(A(0), (int32_t)A(1))); }
+static void SetWindowLongAny(KCpu* c) { ret(c, 3, set_long(A(0), (int32_t)A(1), A(2))); }
+static std::string prop_key(uint32_t n, bool wide) { return n < 0x10000 ? "#" + std::to_string(n) : wide ? gwstr_utf8(n) : gstr(n); }
+static void GetPropA(KCpu* c) { Win* w = win(A(0)); ret(c, 2, w ? w->props[prop_key(A(1), false)] : 0); }
+static void GetPropW(KCpu* c) { Win* w = win(A(0)); ret(c, 2, w ? w->props[prop_key(A(1), true)] : 0); }
+static void SetPropA(KCpu* c) { Win* w = win(A(0)); if (w) w->props[prop_key(A(1), false)] = A(2); ret(c, 3, w != nullptr); }
+static void SetPropW(KCpu* c) { Win* w = win(A(0)); if (w) w->props[prop_key(A(1), true)] = A(2); ret(c, 3, w != nullptr); }
+static void remove_prop(KCpu* c, bool wide) {
+    Win* w = win(A(0));
+    uint32_t v = 0;
+    if (w) { auto it = w->props.find(prop_key(A(1), wide)); if (it != w->props.end()) { v = it->second; w->props.erase(it); } }
+    ret(c, 2, v);
+}
+static void RemovePropA(KCpu* c) { remove_prop(c, false); }
+static void RemovePropW(KCpu* c) { remove_prop(c, true); }
+static void SendMessageAny(KCpu* c) { ret(c, 4, call_wndproc(proc_of(A(0)), A(0), A(1), A(2), A(3))); }
+static void PostMessageAny(KCpu* c) {
+    std::lock_guard<std::mutex> lk(g_msg_mu);
+    g_msgs.push_back({A(0), A(1), A(2), A(3)});
+    ret(c, 4, 1);
+}
+static void PostThreadMessageA(KCpu* c) {
+    std::lock_guard<std::mutex> lk(g_msg_mu);
+    g_msgs.push_back({0, A(1), A(2), A(3)});
+    ret(c, 4, 1);
+}
+static void DispatchMessageAny(KCpu* c) {
+    uint32_t p = A(0);
+    uint32_t h = rd32(p);
+    uint32_t r = h || !g_wins.empty() ? call_wndproc(proc_of(h), h, rd32(p + 4), rd32(p + 8), rd32(p + 12)) : 0;
+    ret(c, 1, r);
+}
+static void GetMessageA(KCpu* c) {   // (msg, hwnd, min, max): waits for one
+    uint32_t pmsg = A(0);
+    for (;;) {
+        pump_input();
+        Msg m{};
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lk(g_msg_mu);
+            if (!g_msgs.empty()) { m = g_msgs.front(); g_msgs.pop_front(); have = true; }
+        }
+        if (have) {
+            wr32(pmsg, m.hwnd); wr32(pmsg + 4, m.msg); wr32(pmsg + 8, m.wp); wr32(pmsg + 12, m.lp);
+            ret(c, 4, m.msg != 0x0012);   // WM_QUIT ends the loop
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+static void GetClientRect(KCpu* c) {
+    Win* w = win(A(0));
+    uint32_t r = A(1);
+    wr32(r, 0); wr32(r + 4, 0); wr32(r + 8, (uint32_t)(w ? w->w : g_win_w)); wr32(r + 12, (uint32_t)(w ? w->h : g_win_h));
+    ret(c, 2, 1);
+}
+static void GetWindowRectAny(KCpu* c) {
+    Win* w = win(A(0));
+    uint32_t r = A(1);
+    int x = w ? w->x : 0, y = w ? w->y : 0, cw = w ? w->w : g_win_w, ch = w ? w->h : g_win_h;
+    wr32(r, (uint32_t)x); wr32(r + 4, (uint32_t)y); wr32(r + 8, (uint32_t)(x + cw)); wr32(r + 12, (uint32_t)(y + ch));
+    ret(c, 2, 1);
+}
+static void resize(uint32_t h, int x, int y, int cx, int cy, bool move, bool size) {
+    Win* w = win(h);
+    if (!w) return;
+    if (move) { w->x = x; w->y = y; }
+    if (size && cx > 0 && cy > 0 && (cx != w->w || cy != w->h)) {
+        w->w = cx; w->h = cy;
+        if (h == g_hwnd) { g_win_w = cx; g_win_h = cy; }
+        send_size(h, *w);
+    }
+}
+static void SetWindowPosAny(KCpu* c) {
+    uint32_t f = A(6);
+    resize(A(0), (int32_t)A(2), (int32_t)A(3), (int32_t)A(4), (int32_t)A(5), !(f & 2), !(f & 1));   // SWP_NOMOVE, SWP_NOSIZE
+    if (f & 0x40) if (Win* w = win(A(0))) { w->style |= 0x10000000; make_main(A(0)); }   // SWP_SHOWWINDOW
+    ret(c, 7, 1);
+}
+static void MoveWindow(KCpu* c) { resize(A(0), (int32_t)A(1), (int32_t)A(2), (int32_t)A(3), (int32_t)A(4), true, true); ret(c, 6, 1); }
+static void AdjustWindowRect(KCpu* c) { ret(c, 3, 1); }     // no borders
+static void AdjustWindowRectEx(KCpu* c) { ret(c, 4, 1); }
+static void ClientToScreen(KCpu* c) { ret(c, 2, 1); }       // windows sit at the screen's corner
+static void ScreenToClient(KCpu* c) { ret(c, 2, 1); }
+static void MapWindowPoints(KCpu* c) { ret(c, 4, 0); }
+static void GetParent(KCpu* c) { Win* w = win(A(0)); ret(c, 1, w ? w->parent : 0); }
+static void main_window(KCpu* c) { ret(c, 0, g_hwnd); }
+static void focus_window(KCpu* c) { ret(c, 1, g_hwnd); }
+static void GetWindowThreadProcessId(KCpu* c) { if (A(1)) wr32(A(1), 1); ret(c, 2, 1); }
+static void GetAsyncKeyState(KCpu* c) { ret(c, 1, kplat::key_down((int)(A(0) & 255)) ? 0x8000u : 0u); }
+static void GetMessageTime(KCpu* c) { ret(c, 0, (uint32_t)(now_seconds() * 1000)); }
+static void MessageBoxW(KCpu* c) {
+    log("MessageBox: [%s] %s", A(2) ? gwstr_utf8(A(2)).c_str() : "", A(1) ? gwstr_utf8(A(1)).c_str() : "");
+    ret(c, 4, 1);
+}
+static std::atomic<uint32_t> g_wmsg{0xC200};
+static void RegisterWindowMessageAny(KCpu* c) { ret(c, 1, g_wmsg++); }
+static void BeginPaint(KCpu* c) { memset(KMEM + A(1), 0, 64); wr32(A(1), 0x40001); ret(c, 2, 0x40001); }
+static void GetWindowTextA(KCpu* c) { if (A(2)) wr8(A(1), 0); ret(c, 3, 0); }
+static void keybd_event(KCpu* c) { ret(c, 4, 0); }
+static void DefMDIChildProc(KCpu* c) { ret(c, 4, A(1) == 0x0081 ? 1 : 0); }
+
+void register_user32_more() {
+#define R(n) reg_import("user32.dll", #n, n)
+    R(RegisterClassExA); R(RegisterClassExW); R(GetClassInfoExA); R(GetClassInfoExW); R(CreateWindowExW); R(DestroyWindow);
+    R(DefWindowProcW); R(IsWindowVisible); R(IsWindow); R(GetWindowLongA); R(GetWindowLongW);
+    R(GetPropA); R(GetPropW); R(SetPropA); R(SetPropW); R(RemovePropA); R(RemovePropW); R(PostThreadMessageA);
+    R(GetMessageA); R(GetClientRect); R(MoveWindow); R(AdjustWindowRect); R(AdjustWindowRectEx); R(ClientToScreen);
+    R(ScreenToClient); R(MapWindowPoints); R(GetParent); R(GetWindowThreadProcessId); R(GetAsyncKeyState); R(GetMessageTime);
+    R(MessageBoxW); R(BeginPaint); R(GetWindowTextA); R(keybd_event);
+#undef R
+    reg_import("user32.dll", "ShowWindow", ShowWindowW);
+    reg_import("user32.dll", "SetWindowLongA", SetWindowLongAny);
+    reg_import("user32.dll", "SetWindowLongW", SetWindowLongAny);
+    reg_import("user32.dll", "SendMessageA", SendMessageAny);
+    reg_import("user32.dll", "SendMessageW", SendMessageAny);
+    reg_import("user32.dll", "PostMessageA", PostMessageAny);
+    reg_import("user32.dll", "PostMessageW", PostMessageAny);
+    reg_import("user32.dll", "DispatchMessageA", DispatchMessageAny);
+    reg_import("user32.dll", "DispatchMessageW", DispatchMessageAny);
+    reg_import("user32.dll", "PeekMessageW", PeekMessageA);
+    reg_import("user32.dll", "CallWindowProcW", CallWindowProcA);
+    reg_import("user32.dll", "GetWindowRect", GetWindowRectAny);
+    reg_import("user32.dll", "SetWindowPos", SetWindowPosAny);
+    reg_import("user32.dll", "SystemParametersInfoW", SystemParametersInfoA);
+    reg_import("user32.dll", "LoadCursorW", LoadCursorA);
+    reg_import("user32.dll", "LoadIconW", LoadIconA);
+    reg_import("user32.dll", "RegisterWindowMessageA", RegisterWindowMessageAny);
+    reg_import("user32.dll", "RegisterWindowMessageW", RegisterWindowMessageAny);
+    reg_import("user32.dll", "DefMDIChildProcA", DefMDIChildProc);
+    reg_import("user32.dll", "DefMDIChildProcW", DefMDIChildProc);
+    for (const char* n : {"GetActiveWindow", "GetForegroundWindow", "GetFocus"}) reg_import("user32.dll", n, main_window);
+    for (const char* n : {"SetActiveWindow", "SetFocus"}) reg_import("user32.dll", n, focus_window);
+    // the rest only need an answer: (name, arguments, value)
+    static const struct { const char* n; int a; uint32_t v; } stubs[] = {
+        {"IsWindowEnabled", 1, 1}, {"IsIconic", 1, 0}, {"IsZoomed", 1, 0}, {"EnableWindow", 2, 0}, {"GetWindow", 2, 0},
+        {"GetTopWindow", 1, 0}, {"GetDesktopWindow", 0, 0x10014}, {"GetCapture", 0, 0}, {"SetCapture", 1, 0},
+        {"ReleaseCapture", 0, 1}, {"ClipCursor", 1, 1}, {"SetCursorPos", 2, 1}, {"GetCursor", 0, 0}, {"SetCursor", 1, 0},
+        {"LoadImageA", 6, 0x20003}, {"GetDC", 1, 0x40001}, {"ReleaseDC", 2, 1}, {"EndPaint", 2, 1}, {"InvalidateRect", 3, 1},
+        {"ValidateRect", 2, 1}, {"GetUpdateRect", 3, 0}, {"WindowFromPoint", 2, 0}, {"AttachThreadInput", 3, 1},
+        {"FindWindowExA", 4, 0}, {"FindWindowExW", 4, 0}, {"EnumChildWindows", 3, 0}, {"SetParent", 2, 0},
+        {"GetDlgItem", 2, 0}, {"GetDlgCtrlID", 1, 0}, {"SetTimer", 4, 1}, {"KillTimer", 2, 1}, {"SetKeyboardState", 1, 1},
+        {"MapVirtualKeyW", 2, 0}, {"MessageBeep", 1, 1}, {"ChangeDisplaySettingsA", 2, 0}, {"GetSysColor", 1, 0x808080},
+        {"GetSysColorBrush", 1, 0x50001}, {"UnregisterHotKey", 2, 1}, {"UnregisterClassA", 2, 1}, {"GetClassLongA", 2, 0},
+        {"DrawTextA", 5, 16}, {"DrawTextW", 5, 16}, {"DrawTextExA", 6, 16}, {"DrawTextExW", 6, 16}, {"FillRect", 3, 1},
+        {"FrameRect", 3, 1}, {"DrawEdge", 4, 1}, {"DrawFocusRect", 2, 1},
+        {"CreatePopupMenu", 0, 0x60001}, {"AppendMenuW", 4, 1}, {"DestroyMenu", 1, 1}, {"GetMenu", 1, 0}, {"SetMenu", 2, 1},
+        {"GetSubMenu", 2, 0}, {"GetMenuItemCount", 1, 0}, {"GetMenuItemInfoA", 4, 0}, {"GetMenuItemInfoW", 4, 0},
+        {"SetMenuItemInfoA", 4, 1}, {"SetMenuItemInfoW", 4, 1}, {"InsertMenuItemA", 4, 1}, {"GetMenuState", 3, 0xFFFFFFFFu},
+        {"LoadMenuA", 2, 0}, {"LoadMenuW", 2, 0}, {"TrackPopupMenu", 7, 0},
+        {"CreateDialogParamA", 5, 0}, {"CreateDialogParamW", 5, 0}, {"CreateDialogIndirectParamA", 5, 0},
+        {"DialogBoxParamA", 5, 0xFFFFFFFFu}, {"DialogBoxParamW", 5, 0xFFFFFFFFu}, {"EndDialog", 2, 1},
+        {"OpenClipboard", 1, 0}, {"CloseClipboard", 0, 1}, {"EmptyClipboard", 0, 1}, {"GetClipboardData", 1, 0},
+        {"SetClipboardData", 2, 0}, {"BeginDeferWindowPos", 1, 0x70001}, {"EndDeferWindowPos", 1, 1}, {"BringWindowToTop", 1, 1},
+    };
+    for (auto& s : stubs) reg_import_stub("user32.dll", s.n, s.a, s.v);
+}
+
 #undef A
 
 void register_user32() {
@@ -215,6 +551,7 @@ void register_user32() {
     R(SetWindowPos); R(SystemParametersInfoA); R(GetKeyboardState); R(GetKeyboardLayout); R(GetKeyNameTextW);
     R(MapVirtualKeyExW); R(SetRect); R(wsprintfA); R(GetKeyState); R(GetSystemMetrics);
 #undef R
+    register_user32_more();   // after the one-window functions: these replace some of them
 }
 
 } // namespace krt

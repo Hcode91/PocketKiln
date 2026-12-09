@@ -19,6 +19,8 @@ struct KilnStartInfo {
 extern "C" void kiln_log_set_file(const char* path);
 
 extern "C" void kiln_set_function_table(const void* table, unsigned count);
+// A game split over DLLs: each DLL's table, added after the exe's (k_modules.c's kiln_register_modules calls it)
+extern "C" void kiln_add_function_table(const void* table, unsigned count);
 
 // Runs the recompiled game on the calling thread. Returns the game's exit code.
 int kiln_start(const KilnStartInfo& si);

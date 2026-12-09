@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace kiln {
@@ -44,6 +45,7 @@ bool PeImage::load_from_memory(const uint8_t* d, size_t n) {
     rd(d, n, fh + 2, nsec);
     rd(d, n, fh + 4, timestamp_);
     rd(d, n, fh + 16, opt_size);
+    rd(d, n, fh + 18, characteristics_);
     if (machine != 0x14C) { error_ = "not an i386 image"; return false; }
     size_t oh = fh + 20;
     uint16_t magic = 0;
@@ -93,6 +95,19 @@ bool PeImage::load_from_memory(const uint8_t* d, size_t n) {
     uint32_t rel_rva, rel_size;
     dir(5, rel_rva, rel_size);
     has_relocs_ = rel_rva != 0 && rel_size != 0;
+    relocs_.clear();
+    for (uint32_t blk = rel_rva; has_relocs_ && blk + 8 <= rel_rva + rel_size && blk + 8 <= image_.size();) {
+        uint32_t page = 0, bsize = 0;
+        rd(image_.data(), image_.size(), blk, page);
+        rd(image_.data(), image_.size(), blk + 4, bsize);
+        if (bsize < 8) break;
+        for (uint32_t e = blk + 8; e + 2 <= blk + bsize && e + 2 <= image_.size(); e += 2) {
+            uint16_t ent = 0;
+            rd(image_.data(), image_.size(), e, ent);
+            if ((ent >> 12) == 3) relocs_.push_back(page + (ent & 0xFFF));   // IMAGE_REL_BASED_HIGHLOW
+        }
+        blk += bsize;
+    }
 
     // Imports
     imports_.clear();
@@ -123,7 +138,61 @@ bool PeImage::load_from_memory(const uint8_t* d, size_t n) {
             imports_.push_back(im);
         }
     }
+    // Exports
+    exports_.clear();
+    uint32_t exp_rva, exp_size;
+    dir(0, exp_rva, exp_size);
+    if (exp_rva && exp_rva + 40 <= image_.size()) {
+        uint32_t ord_base = 0, nfuncs = 0, nnames = 0, funcs = 0, names = 0, ords = 0;
+        img_u32(exp_rva + 16, ord_base);
+        img_u32(exp_rva + 20, nfuncs);
+        img_u32(exp_rva + 24, nnames);
+        img_u32(exp_rva + 28, funcs);
+        img_u32(exp_rva + 32, names);
+        img_u32(exp_rva + 36, ords);
+        std::vector<std::string> by_index(nfuncs);
+        for (uint32_t k = 0; k < nnames && k < 0x100000; ++k) {
+            uint32_t nr = 0;
+            uint16_t ix = 0;
+            img_u32(names + k * 4, nr);
+            if (!rd(image_.data(), image_.size(), ords + k * 2, ix)) break;
+            if (ix < nfuncs) by_index[ix] = img_str(nr);
+        }
+        for (uint32_t k = 0; k < nfuncs && k < 0x100000; ++k) {
+            uint32_t r = 0;
+            if (!img_u32(funcs + k * 4, r) || !r) continue;
+            PeExport e;
+            e.name = by_index[k];
+            e.ordinal = static_cast<uint16_t>(ord_base + k);
+            if (r >= exp_rva && r < exp_rva + exp_size) e.forward = img_str(r);
+            else e.rva = r;
+            exports_.push_back(e);
+        }
+    }
     return true;
+}
+
+bool PeImage::rebase(uint32_t new_base) {
+    if (new_base == base_) return true;
+    if (!has_relocs_) { error_ = "no relocations: can't move the image"; return false; }
+    uint32_t delta = new_base - base_;
+    for (uint32_t r : relocs_) {
+        uint32_t v = 0;
+        if (!rd(image_.data(), image_.size(), r, v)) continue;
+        v += delta;
+        std::memcpy(image_.data() + r, &v, 4);
+    }
+    for (auto& im : imports_) im.iat_va += delta;
+    base_ = new_base;
+    return true;
+}
+
+uint32_t PeImage::export_va(const std::string& name) const {
+    bool ord = !name.empty() && name[0] == '#';
+    uint32_t want = ord ? static_cast<uint32_t>(std::strtoul(name.c_str() + 1, nullptr, 10)) : 0;
+    for (const auto& e : exports_)
+        if (ord ? e.ordinal == want : e.name == name) return e.rva ? base_ + e.rva : 0;
+    return 0;
 }
 
 bool PeImage::read_u32(uint32_t va, uint32_t& out) const {

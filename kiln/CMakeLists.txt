@@ -14,6 +14,7 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../third_party/zydis ${CMAKE_BINARY_D
 
 add_library(kiln_core STATIC
     src/pe.cpp
+    src/modules.cpp
     src/analyse.cpp
     src/recomp.cpp
     src/config.cpp
@@ -112,5 +113,7 @@ if(KILN_BUILD_RUNTIME)
         find_library(GLES_LIB NAMES GLESv2 libGLESv2.so.2 PATHS /usr/lib/x86_64-linux-gnu)
         add_executable(kiln-run host/kiln_run.cpp host/platform_host.cpp)
         target_link_libraries(kiln-run PRIVATE -Wl,--start-group kiln_runtime kiln_core Zydis Zycore ${KILN_GAME_LIB} -Wl,--end-group ${EGL_LIB} ${GLES_LIB} pthread m)
+        # a game split over DLLs: pull in k_modules.c (its DLLs' tables); a single-exe game has none
+        target_link_options(kiln-run PRIVATE -Wl,--undefined=kiln_register_modules)
     endif()
 endif()
