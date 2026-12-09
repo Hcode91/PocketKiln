@@ -102,7 +102,11 @@ class GameActivity : Activity() {
         if (savedInstanceState == null && !started) {
             started = true
             val i = intent
-            if (i.getBooleanExtra("win64", false)) Kiln.startGame64(
+            val win64 = i.getBooleanExtra("win64", false)
+            cfg?.achievements?.takeIf { win64 && it.isNotEmpty() && it.all { a -> a.api.isNotEmpty() } }?.let { list ->
+                Kiln.setAchievements64(list.map { it.api }.toTypedArray())
+            }
+            if (win64) Kiln.startGame64(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "",
             ) else Kiln.startGame(

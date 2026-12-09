@@ -47,5 +47,15 @@
       "do": "Controller",
       "does": "Works as well"
     }
-  ]
+  ],
+  "achievements": {
+    "steam_app": 3011030,
+    "list": [
+      {
+        "name": "NO-SKIN",
+        "desc": "Find the skin of the No-Skin Man",
+        "api": "ACH_FIND_SKIN"
+      }
+    ]
+  }
 }

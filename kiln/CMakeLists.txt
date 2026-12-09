@@ -90,6 +90,7 @@ if(KILN_BUILD_RUNTIME)
         runtime64/k64_d3d11.cpp
         runtime64/k64_dxbc.cpp
         runtime64/k64_audio.cpp
+        runtime64/k64_steam.cpp
     )
     target_include_directories(kiln_runtime64 PUBLIC runtime64 runtime include)
     if(KILN_GL_INCLUDE)

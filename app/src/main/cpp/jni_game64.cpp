@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "kiln/pe64.h"
 #include "kiln/recomp64.h"
@@ -24,6 +25,7 @@ void log(const char* fmt, ...);
 void log_set_file(const char* path);
 int run_game(const std::string& exe, const std::string& game_dir, const std::string& save_dir);
 std::string gm_touch_tap(float x, float y);
+void set_achievement_names(const std::vector<std::string>& names);
 }
 
 // Bumped when the recompiler's output changes in a way that needs games rebuilt, beyond changes to k64_rt.h
@@ -113,6 +115,19 @@ Java_com_hcode91_pocketkiln_Kiln_runtime64Id(JNIEnv* env, jclass) {
     char buf[24];
     std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)h);
     return env->NewStringUTF(buf);
+}
+
+// The game's Steam achievement API names, in list order (k64_steam.cpp)
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_setAchievements64(JNIEnv* env, jclass, jobjectArray names) {
+    std::vector<std::string> v;
+    jsize n = names ? env->GetArrayLength(names) : 0;
+    for (jsize i = 0; i < n; i++) {
+        auto s = (jstring)env->GetObjectArrayElement(names, i);
+        v.push_back(jstr(env, s));
+        env->DeleteLocalRef(s);
+    }
+    k64::set_achievement_names(v);
 }
 
 // Loads the recompiled game library and runs the game on a native thread; logs and crash reports go to [logDir].

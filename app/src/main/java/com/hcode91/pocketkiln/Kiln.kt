@@ -86,6 +86,10 @@ object Kiln {
     @JvmStatic
     external fun isPaused(): Boolean
 
+    /** A 64-bit game's Steam achievement API names, in the order of its list; call before [startGame64]. */
+    @JvmStatic
+    external fun setAchievements64(apiNames: Array<String>)
+
     /** Index of the next achievement unlocked since the last call, or -1. */
     @JvmStatic
     external fun pollAchievement(): Int

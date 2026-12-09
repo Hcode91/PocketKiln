@@ -33,7 +33,8 @@ data class GameConfig(
     val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; else -> "pc" }
 }
 
-data class Achievement(val name: String, val desc: String)
+/** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position. */
+data class Achievement(val name: String, val desc: String, val api: String = "")
 
 object GameCatalog {
     fun load(context: Context): List<GameConfig> {
@@ -54,7 +55,7 @@ object GameCatalog {
                             o.keys().asSequence().associateWith { k -> o.getJSONObject(k).optString("name", k) }
                         } ?: emptyMap(),
                         achievements = j.optJSONObject("achievements")?.optJSONArray("list")?.let { a ->
-                            (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc")) } }
+                            (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc"), it.optString("api")) } }
                         } ?: emptyList(),
                         bundleId = j.optString("bundle_id"),
                         touchLayout = j.optString("touch_layout", "sadx"),

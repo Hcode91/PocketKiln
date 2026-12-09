@@ -402,6 +402,7 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     register_user32();
     register_misc();
     register_d3d11();
+    register_steam(save_dir);
     // a GameMaker game: its sprites, so taps can be matched to what's drawn under them
     {
         std::vector<kiln::gm::SpriteFrame> frames;

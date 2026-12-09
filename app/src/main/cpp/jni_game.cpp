@@ -93,10 +93,14 @@ extern "C" int kiln_in_menu();
 extern "C" int kiln_menu_tap(float, float);
 extern "C" int kiln_is_paused();
 extern "C" int kiln_poll_achievement();
+extern "C" int kiln_poll_achievement64();
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_hcode91_pocketkiln_Kiln_isPaused(JNIEnv*, jclass) { return kiln_is_paused() != 0; }
 extern "C" JNIEXPORT jint JNICALL
-Java_com_hcode91_pocketkiln_Kiln_pollAchievement(JNIEnv*, jclass) { return kiln_poll_achievement(); }
+Java_com_hcode91_pocketkiln_Kiln_pollAchievement(JNIEnv*, jclass) {
+    int i = kiln_poll_achievement();   // only one of the two runtimes runs a game
+    return i >= 0 ? i : kiln_poll_achievement64();
+}
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_hcode91_pocketkiln_Kiln_menuTap(JNIEnv*, jclass, jfloat x, jfloat y) { return kiln_menu_tap(x, y) != 0; }
 extern "C" JNIEXPORT jint JNICALL
