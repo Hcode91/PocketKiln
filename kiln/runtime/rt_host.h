@@ -137,7 +137,8 @@ struct GameModuleInfo {
 const GameModuleInfo* game_module_named(const std::string& name);   // by file name, any case, ".dll" optional
 const GameModuleInfo* game_module_at(uint32_t base);
 bool game_has_modules();                       // the game is split over its own DLLs
-bool runtime_has_dll(const std::string& dll);  // the runtime provides functions for this system DLL
+bool runtime_has_dll(const std::string& dll);
+bool import_is_failing_stub(const std::string& dll, const std::string& name);   // a stand-in that only returns an error HRESULT  // the runtime provides functions for this system DLL
 uint32_t game_module_export(const GameModuleInfo& m, const std::string& name);   // "#n" for an ordinal; 0 if none
 // Starts a game DLL (DllMain, DLL_PROCESS_ATTACH) the first time it's loaded, after the game DLLs it imports from
 void game_module_attach(const GameModuleInfo& m, KCpu* c);

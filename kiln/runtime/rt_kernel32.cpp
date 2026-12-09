@@ -612,7 +612,9 @@ static void GetProcAddress(KCpu* c) {
         return;
     }
     if (dll.empty()) { ret(c, 2, 0); return; }
-    uint32_t t = resolve_import_optional(dll, fn);
+    // A stand-in that only fails (e.g. DirectDrawCreate, there for games that import it) is reported as missing to
+    // a game that looks it up: such games often call it without checking the result (Sonic Adventure DX did).
+    uint32_t t = import_is_failing_stub(dll, fn) ? 0 : resolve_import_optional(dll, fn);
     log("GetProcAddress(%s, %s) -> %08X", dll.c_str(), fn.c_str(), t);
     if (!t) set_last_error(127);
     ret(c, 2, t);

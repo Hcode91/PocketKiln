@@ -344,6 +344,14 @@ bool runtime_has_dll(const std::string& dll) {
     return false;
 }
 
+bool import_is_failing_stub(const std::string& dll, const std::string& name) {
+    std::string d = lower(dll);
+    if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
+    if (g_imports.count(d + "!" + name)) return false;
+    auto s = g_import_stubs.find(d + "!" + name);
+    return s != g_import_stubs.end() && (s->second.second & 0x80000000u);
+}
+
 uint32_t resolve_import_optional(const std::string& dll, const std::string& name) {
     std::string d = lower(dll);
     if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";

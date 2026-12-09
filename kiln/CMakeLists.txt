@@ -112,8 +112,9 @@ if(KILN_BUILD_RUNTIME)
         find_library(EGL_LIB NAMES EGL libEGL.so.1 PATHS /usr/lib/x86_64-linux-gnu)
         find_library(GLES_LIB NAMES GLESv2 libGLESv2.so.2 PATHS /usr/lib/x86_64-linux-gnu)
         add_executable(kiln-run host/kiln_run.cpp host/platform_host.cpp)
-        target_link_libraries(kiln-run PRIVATE -Wl,--start-group kiln_runtime kiln_core Zydis Zycore ${KILN_GAME_LIB} -Wl,--end-group ${EGL_LIB} ${GLES_LIB} pthread m)
-        # a game split over DLLs: pull in k_modules.c (its DLLs' tables); a single-exe game has none
-        target_link_options(kiln-run PRIVATE -Wl,--undefined=kiln_register_modules)
+        # the whole game library: a game split over DLLs has k_modules.c (its DLLs' tables), which nothing references
+        # directly; a single-exe game has none (kiln_run.cpp's reference is weak)
+        target_link_libraries(kiln-run PRIVATE -Wl,--start-group kiln_runtime kiln_core Zydis Zycore
+                              -Wl,--whole-archive ${KILN_GAME_LIB} -Wl,--no-whole-archive -Wl,--end-group ${EGL_LIB} ${GLES_LIB} pthread m)
     endif()
 endif()
