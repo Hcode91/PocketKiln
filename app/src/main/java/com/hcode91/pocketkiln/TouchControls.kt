@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
@@ -27,12 +29,17 @@ class TouchControls(
 ) : View(context) {
 
     /** A pad button (bit) or, when vk != 0, a keyboard key. */
-    private data class Btn(val bit: Int, val label: String, val vk: Int = 0, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
+    private data class Btn(
+        val bit: Int, val icon: Icon, val rgb: Int, val vk: Int = 0,
+        var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f,
+    )
+    private enum class Icon { JUMP, ACTION, WHISTLE, PAUSE }
 
-    private val jump = Btn(0x1000, "JUMP")
-    private val action = Btn(0x2000, "ACTION")
-    private val whistle = Btn(0x8000, "WHISTLE")
-    private val pause = Btn(0x0010, "II")
+    // Colours of the three playable leads: Sonic blue, Tails orange, Knuckles red, plus ring gold
+    private val jump = Btn(0x1000, Icon.JUMP, 0x1E5FE0)
+    private val action = Btn(0x2000, Icon.ACTION, 0xF39A1E)
+    private val whistle = Btn(0x8000, Icon.WHISTLE, 0xD9262B)
+    private val pause = Btn(0x0010, Icon.PAUSE, 0xF2C41C)
     private val buttons = listOf(jump, action, whistle, pause)
     private var keysDown = HashSet<Int>()
     private val held = HashMap<Int, Int>() // pointer id -> button bit
@@ -72,12 +79,21 @@ class TouchControls(
         postDelayed(endPulse, PULSE_MS)
     }
 
-    private val ghost = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(35, 255, 255, 255) }
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(70, 255, 255, 255) }
-    private val pressed = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(140, 255, 255, 255) }
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(210, 255, 255, 255); textAlign = Paint.Align.CENTER; isFakeBoldText = true
+    private val stickRgb = 0x1E5FE0
+    private val ghost = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tint(stickRgb, 45) }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tint(stickRgb, 80) }
+    private val pressed = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 255, 255, 255) }
+    private val btnFill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.argb(170, 255, 255, 255) }
+    private val glyph = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 255, 255) }
+    private val glyphLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; color = Color.argb(235, 255, 255, 255)
+        strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
     }
+    private val path = Path()
+    private val oval = RectF()
+
+    private fun tint(rgb: Int, alpha: Int) = Color.argb(alpha, (rgb shr 16) and 255, (rgb shr 8) and 255, rgb and 255)
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         unit = min(w, h) / 10f
@@ -86,7 +102,6 @@ class TouchControls(
         action.apply { r = unit * 0.75f; cx = jump.cx - unit * 2.4f; cy = h - unit * 1.3f }
         whistle.apply { r = unit * 0.6f; cx = jump.cx - unit * 0.3f; cy = jump.cy - unit * 2.3f }
         pause.apply { r = unit * 0.5f; cx = w / 2f; cy = unit * 0.8f }
-        text.textSize = unit * 0.38f
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -101,9 +116,70 @@ class TouchControls(
         }
         val mask = held.values.fold(0) { a, b -> a or b }
         for (b in buttons) {
-            canvas.drawCircle(b.cx, b.cy, b.r, if (mask and b.bit != 0) pressed else fill)
-            text.textSize = unit * (if (b.label.length > 5) 0.3f else 0.38f)
-            canvas.drawText(b.label, b.cx, b.cy + text.textSize / 3, text)
+            val down = mask and b.bit != 0
+            btnFill.color = tint(b.rgb, if (down) 230 else 140)
+            canvas.drawCircle(b.cx, b.cy, b.r, btnFill)
+            rim.strokeWidth = b.r * 0.07f
+            canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
+            drawIcon(canvas, b)
+        }
+    }
+
+    /** Simple white symbols: an up arrow to jump, a curling spin arrow for action, a whistle, pause bars. */
+    private fun drawIcon(canvas: Canvas, b: Btn) {
+        val s = b.r * 0.5f   // icon half-size
+        val x = b.cx
+        val y = b.cy
+        path.reset()
+        when (b.icon) {
+            Icon.JUMP -> {
+                path.moveTo(x, y - s)
+                path.lineTo(x + s * 0.85f, y - s * 0.05f)
+                path.lineTo(x + s * 0.32f, y - s * 0.05f)
+                path.lineTo(x + s * 0.32f, y + s * 0.9f)
+                path.lineTo(x - s * 0.32f, y + s * 0.9f)
+                path.lineTo(x - s * 0.32f, y - s * 0.05f)
+                path.lineTo(x - s * 0.85f, y - s * 0.05f)
+                path.close()
+                canvas.drawPath(path, glyph)
+            }
+            Icon.ACTION -> {
+                // three-quarter circle with an arrowhead: a spin
+                glyphLine.strokeWidth = s * 0.28f
+                val rr = s * 0.78f
+                oval.set(x - rr, y - rr, x + rr, y + rr)
+                canvas.drawArc(oval, -60f, 280f, false, glyphLine)
+                val a = Math.toRadians(-60.0)
+                val ex = x + rr * Math.cos(a).toFloat()
+                val ey = y + rr * Math.sin(a).toFloat()
+                val h = s * 0.45f
+                path.moveTo(ex + h * 0.9f, ey + h * 0.15f)
+                path.lineTo(ex - h * 0.35f, ey - h * 0.85f)
+                path.lineTo(ex - h * 0.55f, ey + h * 0.75f)
+                path.close()
+                canvas.drawPath(path, glyph)
+            }
+            Icon.WHISTLE -> {
+                // round body with a mouthpiece to the left and sound lines to the upper right
+                val br = s * 0.52f
+                val bx = x + s * 0.1f
+                val by = y + s * 0.25f
+                canvas.drawCircle(bx, by, br, glyph)
+                oval.set(x - s * 0.95f, by - br, bx, by - br * 0.25f)
+                canvas.drawRoundRect(oval, br * 0.2f, br * 0.2f, glyph)
+                glyphLine.strokeWidth = s * 0.14f
+                canvas.drawLine(x + s * 0.55f, y - s * 0.45f, x + s * 0.8f, y - s * 0.75f, glyphLine)
+                canvas.drawLine(x + s * 0.72f, y - s * 0.15f, x + s * 1.0f, y - s * 0.28f, glyphLine)
+                canvas.drawLine(x + s * 0.25f, y - s * 0.6f, x + s * 0.32f, y - s * 0.95f, glyphLine)
+            }
+            Icon.PAUSE -> {
+                val bw = s * 0.28f
+                val bh = s * 0.75f
+                oval.set(x - s * 0.5f, y - bh, x - s * 0.5f + bw, y + bh)
+                canvas.drawRoundRect(oval, bw * 0.3f, bw * 0.3f, glyph)
+                oval.set(x + s * 0.5f - bw, y - bh, x + s * 0.5f, y + bh)
+                canvas.drawRoundRect(oval, bw * 0.3f, bw * 0.3f, glyph)
+            }
         }
     }
 
