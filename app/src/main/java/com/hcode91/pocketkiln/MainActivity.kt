@@ -474,8 +474,33 @@ class MainActivity : Activity() {
                 "No game files or game code come with the app: games are built from your own copy and stay on this phone.\n\n" +
                 "Not affiliated with SEGA, Valve, Apple or any game publisher.\n\n" +
                 "Open source (MIT): github.com/Hcode91/PocketKiln\n" +
-                "Includes clang and lld (LLVM, Apache-2.0 with LLVM exception), Zydis (MIT) and OpenAL Soft (LGPL).")
+                "Includes clang and lld (LLVM, Apache-2.0 with LLVM exception), Zydis (MIT), OpenAL Soft (LGPL) and " +
+                "other open-source components: see Licences.")
+            .setNeutralButton("Licences") { _, _ -> showLicences() }
             .setPositiveButton("OK", null).show()
+    }
+
+    // The notices and full licence texts packaged in assets/licenses/ (see app/build.gradle.kts)
+    private fun showLicences() {
+        val files = (assets.list("licenses") ?: emptyArray()).sortedWith(compareBy<String>({ it != "NOTICES.md" }, { it.lowercase() }))
+        if (files.isEmpty()) { AlertDialog.Builder(this).setMessage("No licence files in this build.").setPositiveButton("OK", null).show(); return }
+        AlertDialog.Builder(this).setTitle("Licences")
+            .setItems(files.map { it.removeSuffix(".txt").removeSuffix(".md") }.toTypedArray()) { _, i -> showLicenceText(files[i]) }
+            .setPositiveButton("Close", null).show()
+    }
+
+    private fun showLicenceText(name: String) {
+        val body = runCatching { assets.open("licenses/$name").bufferedReader().use { it.readText() } }.getOrElse { "Couldn't open $name" }
+        val tv = TextView(this).apply {
+            text = body
+            textSize = 12f
+            setTextIsSelectable(true)
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
+        }
+        AlertDialog.Builder(this).setTitle(name).setView(android.widget.ScrollView(this).apply { addView(tv) })
+            .setNegativeButton("Back") { _, _ -> showLicences() }
+            .setPositiveButton("Close", null).show()
     }
 
     private fun showPlatforms() {

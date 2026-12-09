@@ -60,6 +60,10 @@ android {
     // Game configs (identification only, no game data) are bundled as assets.
     sourceSets["main"].assets.srcDir("$rootDir/games")
 
+    // Licences: NOTICES.md, PocketKiln's own licence, the third-party licence texts in licenses/ and the exact
+    // Termux package versions (written by termux_toolchain.py) go into assets/licenses/, shown from About.
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/notices"))
+
     // Personal builds only: a recompiled game library placed in app/personal-libs/<abi>/ is packaged
     // into the APK. This folder is git-ignored and never exists on CI, so public builds contain no game code.
     val personalLibs = file("personal-libs")
@@ -78,6 +82,15 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
+
+val copyNotices by tasks.registering(Sync::class) {
+    from("$rootDir/NOTICES.md") { into("licenses") }
+    from("$rootDir/LICENSE") { into("licenses"); rename { "PocketKiln-MIT.txt" } }
+    from("$rootDir/licenses") { into("licenses") }
+    from(file("toolchain-notices")) { into("licenses") }
+    into(layout.buildDirectory.dir("generated/notices"))
+}
+tasks.named("preBuild") { dependsOn(copyNotices) }
 
 dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
