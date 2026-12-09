@@ -4,10 +4,16 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  # Publishing a release on GitHub (Releases > Draft a new release) builds the APK with the release key
+  # and attaches it to that release as PocketKiln-<version>.apk.
+  release:
+    types: [published]
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to attach the APK to a release
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,6 +60,10 @@ jobs:
             echo "POCKETKILN_KEYSTORE=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
             echo "POCKETKILN_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
             echo "Signing with the release key"
+          elif [ "${{ github.event_name }}" = "release" ]; then
+            # a release must never go out signed with the public test key
+            echo "::error::A release needs the POCKETKILN_KEYSTORE_B64 and POCKETKILN_KEYSTORE_PASSWORD secrets"
+            exit 1
           else
             echo "::warning::POCKETKILN_KEYSTORE_B64 / POCKETKILN_KEYSTORE_PASSWORD not set: signing with the public test key"
           fi
@@ -69,3 +79,13 @@ jobs:
         with:
           name: PocketKiln-apk
           path: app/build/outputs/apk/release/*.apk
+
+      - name: Attach the APK to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="${TAG#v}"
+          cp app/build/outputs/apk/release/app-release.apk "PocketKiln-$version.apk"
+          gh release upload "$TAG" "PocketKiln-$version.apk" --clobber --repo "$GITHUB_REPOSITORY"
