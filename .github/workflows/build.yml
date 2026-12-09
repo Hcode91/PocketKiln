@@ -27,6 +27,17 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" > /dev/null
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
+      - name: Phone compiler downloads (cached)
+        uses: actions/cache@v4
+        with:
+          path: build-toolchain/debs
+          key: termux-toolchain-1
+
+      - name: clang and lld for the phone (Termux's Android builds)
+        run: |
+          sudo apt-get install -y -q patchelf > /dev/null
+          python3 tools/android/termux_toolchain.py build-toolchain app/toolchain-libs/arm64-v8a
+
       - name: Host analyser self-test
         run: |
           cmake -S kiln -B build-host -DCMAKE_BUILD_TYPE=Release

@@ -23,6 +23,7 @@ build*/
 
 # personal builds with recompiled game code - never commit
 app/personal-libs/
+app/toolchain-libs/
 kout*/
 *.so
 *.a

@@ -7,9 +7,51 @@
 #ifndef KILN_RT_H
 #define KILN_RT_H
 
+#ifdef KILN_FREESTANDING
+/* Built on the phone with -nostdinc: no system headers. The few library functions the
+ * game code uses map to compiler built-ins, so they inline exactly as with the headers; the rest
+ * (sin, cos, ...) are resolved against the app's libc/libm when the game library loads. */
+typedef __INT8_TYPE__ int8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __INTPTR_TYPE__ intptr_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+typedef __SIZE_TYPE__ size_t;
+#define memcpy __builtin_memcpy
+#define memset __builtin_memset
+#define memmove __builtin_memmove
+#define memcmp __builtin_memcmp
+#define fabs __builtin_fabs
+#define fabsf __builtin_fabsf
+#define sqrt __builtin_sqrt
+#define sqrtf __builtin_sqrtf
+#define floor __builtin_floor
+#define ceil __builtin_ceil
+#define trunc __builtin_trunc
+#define nearbyint __builtin_nearbyint
+#define fmod __builtin_fmod
+#define remainder __builtin_remainder
+#define frexp __builtin_frexp
+#define ldexp __builtin_ldexp
+#define exp2 __builtin_exp2
+#define log2 __builtin_log2
+#define sin __builtin_sin
+#define cos __builtin_cos
+#define tan __builtin_tan
+#define atan2 __builtin_atan2
+#define isinf(x) __builtin_isinf(x)
+#define isnan(x) __builtin_isnan(x)
+#define signbit(x) __builtin_signbit(x)
+#else
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -298,7 +340,7 @@ static inline void kfxam(KCpu* c) {
     else if (v != v) c->fsw |= 0x0100;                            /* NaN */
     else if (isinf(v)) c->fsw |= 0x0500;                          /* infinity */
     else if (v == 0) c->fsw |= 0x4000;                            /* zero */
-    else if (fpclassify(v) == FP_SUBNORMAL) c->fsw |= 0x4400;     /* denormal */
+    else if (v != 0 && __builtin_fabs(v) < 2.2250738585072014e-308) c->fsw |= 0x4400;  /* denormal (non-zero, below DBL_MIN) */
     else c->fsw |= 0x0400;                                        /* normal */
 }
 

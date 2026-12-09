@@ -16,6 +16,14 @@ object Kiln {
     @JvmStatic
     external fun analyse(exePath: String, outDir: String, listener: ProgressListener?): String
 
+    /** Recompiles the game to C in [outDir] for the phone's compiler. "" on success, else the error. */
+    @JvmStatic
+    external fun recompile(exePath: String, configPath: String, outDir: String, listener: ProgressListener?): String
+
+    /** Changes whenever the interface between the runtime and game code changes (games must be rebuilt). */
+    @JvmStatic
+    external fun runtimeId(): String
+
     /** Loads the recompiled game library [lib] and runs the game on a native thread. Logs and crash reports go to [logDir]. */
     @JvmStatic
     external fun startGame(

@@ -150,8 +150,48 @@ class MainActivity : Activity() {
     private fun gameLibrary(cfg: GameConfig): File? {
         val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
         if (bundled.exists()) return bundled
-        val local = File(gameDir(cfg.id), "libkiln_game.so")
-        return if (local.exists()) local else null
+        return GameBuilder.builtLibrary(gameDir(cfg.id))
+    }
+
+    /** The game's config, copied out of the app's assets for the native side. */
+    private fun configFile(cfg: GameConfig): File {
+        val f = File(gameDir(cfg.id), "game.json")
+        assets.open(assets.list("")!!.first { name ->
+            runCatching { JSONObject(assets.open(name).bufferedReader().readText()).getString("id") == cfg.id }.getOrDefault(false)
+        }).use { input -> f.outputStream().use { input.copyTo(it) } }
+        return f
+    }
+
+    private fun confirmBuild(cfg: GameConfig) {
+        AlertDialog.Builder(this).setTitle("Build ${cfg.title}")
+            .setMessage("PocketKiln will turn your copy of the game into native code for this phone. " +
+                "It takes roughly 5 to 15 minutes and only needs doing once (and again after some PocketKiln updates).\n\n" +
+                "Keep PocketKiln open while it builds.")
+            .setPositiveButton("Build") { _, _ -> startBuild(cfg) }
+            .setNegativeButton("Not now", null).show()
+    }
+
+    private fun startBuild(cfg: GameConfig) {
+        setBusy("Getting ready to build…")
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        io.execute {
+            val result = runCatching {
+                GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg)) { text, pct -> post("$text · $pct%") }
+            }
+            ui.post {
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                setIdle()
+                refreshLibrary()
+                result.onSuccess { msg ->
+                    AlertDialog.Builder(this).setTitle("${cfg.title} is ready").setMessage("$msg Tap Play to start.")
+                        .setPositiveButton("Play") { _, _ -> play(cfg) }.setNegativeButton("Later", null).show()
+                }.onFailure { e ->
+                    AlertDialog.Builder(this).setTitle("Build failed")
+                        .setMessage("${e.message}\n\nIf this keeps happening, tap Share log and send it.")
+                        .setPositiveButton("OK", null).show()
+                }
+            }
+        }
     }
 
     private fun play(cfg: GameConfig) {
@@ -170,10 +210,7 @@ class MainActivity : Activity() {
                 .setPositiveButton("OK", null).show()
             return
         }
-        val cfgFile = File(gameDir(cfg.id), "game.json")
-        assets.open(assets.list("")!!.first { name ->
-            runCatching { JSONObject(assets.open(name).bufferedReader().readText()).getString("id") == cfg.id }.getOrDefault(false)
-        }).use { input -> cfgFile.outputStream().use { input.copyTo(it) } }
+        val cfgFile = configFile(cfg)
         startActivity(Intent(this, GameActivity::class.java)
             .putExtra("gameId", cfg.id)
             .putExtra("lib", lib.path)
@@ -216,7 +253,7 @@ class MainActivity : Activity() {
         ui.post {
             setIdle()
             refreshLibrary()
-            showReport(cfg, json)
+            if (gameLibrary(cfg) == null && !json.contains("\"error\"")) confirmBuild(cfg) else showReport(cfg, json)
         }
     }
 
@@ -260,8 +297,15 @@ class MainActivity : Activity() {
             if (gameLibrary(cfg) != null) row.addView(Button(this).apply {
                 text = "Play"
                 setOnClickListener { play(cfg) }
+            }) else row.addView(Button(this).apply {
+                text = if (GameBuilder.needsRebuild(gameDir(cfg.id))) "Rebuild game" else "Build game"
+                setOnClickListener { confirmBuild(cfg) }
             })
             card.addView(row)
+            if (gameLibrary(cfg) == null && GameBuilder.needsRebuild(gameDir(cfg.id))) card.addView(TextView(this).apply {
+                text = "PocketKiln was updated in a way that needs the game building again."
+                setPadding(0, 8, 0, 0)
+            })
             if (cfg.achievements.isNotEmpty()) {
                 val save = File(gameDir(cfg.id), "save")
                 card.addView(Button(this).apply {

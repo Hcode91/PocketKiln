@@ -12,8 +12,8 @@ android {
         applicationId = "com.hcode91.pocketkiln"
         minSdk = 29
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.4.11-alpha"
+        versionCode = 22
+        versionName = "0.5.0-alpha"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }
@@ -64,6 +64,13 @@ android {
     // into the APK. This folder is git-ignored and never exists on CI, so public builds contain no game code.
     val personalLibs = file("personal-libs")
     if (personalLibs.exists()) sourceSets["main"].jniLibs.srcDir(personalLibs)
+
+    // clang and lld for building games on the phone, put in app/toolchain-libs/<abi>/ by
+    // tools/android/termux_toolchain.py (CI runs it before every build). They run as programs from
+    // the app's library folder, so the libraries must be extracted on install.
+    val toolchainLibs = file("toolchain-libs")
+    if (toolchainLibs.exists()) sourceSets["main"].jniLibs.srcDir(toolchainLibs)
+    packaging { jniLibs { useLegacyPackaging = true } }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
