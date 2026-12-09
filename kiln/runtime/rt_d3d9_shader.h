@@ -1,4 +1,4 @@
-// PocketKiln runtime - Direct3D 9 shader model 2/3 bytecode -> GLSL ES 3.00 translator.
+// PocketKiln runtime - Direct3D 9 shader model 1/2/3 bytecode -> GLSL ES 3.00 translator.
 // SPDX-License-Identifier: MIT
 #pragma once
 

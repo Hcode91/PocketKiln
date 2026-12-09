@@ -62,6 +62,39 @@ struct Translator {
     bool writes_depth = false;
     bool uses_vpos = false, uses_vface = false;
     int max_const = 0;
+    int minor = 0;
+    std::vector<int> pad_regs;   // ps_1_x texm3x2pad / texm3x3pad: the t# registers of the matrix rows so far
+
+    // ps_1_x: colour inputs and texture coordinates are implicit (no dcl); note each as it is used
+    void ps1_use_t(int n) { if (!in_sem.count(100 + n)) in_sem[100 + n] = {5, n}; }
+    void ps1_use_v(int n) { if (!in_sem.count(n)) in_sem[n] = {10, n}; }
+    std::string ps1_tc(int n) { ps1_use_t(n); return varying_name(5, n); }   // stage n's texture coordinates
+    void ps1_sampler(int n, int type) {
+        if (sampler_type.count(n)) { sampler_type[n] = type; for (auto& sm : out.samplers) if (sm.reg == n) sm.type = type; return; }
+        sampler_type[n] = type;
+        out.samplers.push_back({n, type});
+    }
+    // Shader model 1 tokens carry no instruction length: the operand count per opcode
+    int sm1_len(uint32_t op) const {
+        switch (op) {
+        case 0: return 0;
+        case 1: case 6: case 7: case 14: case 15: case 16: case 19: case 78: case 79: return 2;
+        case 2: case 3: case 5: case 8: case 9: case 10: case 11: case 12: case 13: case 17: return 3;
+        case 20: case 21: case 22: case 23: case 24: return 3;
+        case 4: case 18: case 80: case 88: case 90: return 4;
+        case 31: return 2;   // dcl
+        case 81: return 5;   // def
+        case 64: return ps && minor >= 4 ? 2 : 1;   // texcoord / texcrd
+        case 65: return 1;   // texkill
+        case 66: return ps && minor >= 4 ? 2 : 1;   // tex / texld
+        case 67: case 68: case 69: case 70: case 71: case 72: case 73: case 74: case 75: case 77: return 2;
+        case 76: return 3;   // texm3x3spec
+        case 82: case 83: case 84: case 85: case 86: return 2;
+        case 87: return 1;   // texdepth
+        case 89: return 3;   // bem
+        default: return -1;
+        }
+    }
 
     static int rtype(uint32_t tok) { return (int)(((tok >> 28) & 7) | ((tok >> 8) & 0x18)); }
     static int rnum(uint32_t tok) { return (int)(tok & 0x7FF); }
@@ -76,6 +109,7 @@ struct Translator {
         switch (ty) {
         case R_TEMP: temps.insert(num); return "r" + std::to_string(num);
         case R_INPUT:
+            if (ps && major < 2) ps1_use_v(num);
             if (ps && major < 3) return "v" + std::to_string(num); // color inputs, mapped in dcl
             if (has_rel) return "vin[" + rel_expr(rel_tok) + "+" + std::to_string(num) + "]";
             return "v" + std::to_string(num);
@@ -87,6 +121,7 @@ struct Translator {
             return cn + std::to_string(base) + "]";
         }
         case R_ADDR:
+            if (ps && major < 2) ps1_use_t(num);
             if (ps) return "t" + std::to_string(num); // ps_1/2 texture coordinate register
             addr_used.insert(num);
             return "vec4(a" + std::to_string(num) + ")";
@@ -152,7 +187,7 @@ struct Translator {
         }
     }
 
-    struct Dst { std::string name; std::string mask; bool sat; int type; int num; };
+    struct Dst { std::string name; std::string mask; bool sat; int type; int num; int shift; };
 
     Dst dst(uint32_t tok) {
         Dst d;
@@ -169,16 +204,22 @@ struct Translator {
             if (m & 8) d.mask += 'w';
         }
         d.sat = ((tok >> 20) & 1) != 0;
+        d.shift = (int)((tok >> 24) & 0xF);   // ps_1_x _x2 _x4 _x8 _d2 _d4 _d8
         if (d.type == R_ADDR && !ps) d.name = "a" + std::to_string(d.num);
         return d;
     }
 
     void assign(const Dst& d, const std::string& vec4expr) {
         std::string e = vec4expr;
+        if (d.shift && major < 2) {
+            static const char* f[16] = {"1.0", "2.0", "4.0", "8.0", "1.0", "1.0", "1.0", "1.0", "1.0", "1.0", "1.0", "1.0", "1.0", "0.125", "0.25", "0.5"};
+            e = "(" + e + ")*" + f[d.shift];
+        }
         if (d.sat) e = "clamp(" + e + ",0.0,1.0)";
         if (d.type == R_ADDR && !ps) {
             std::string msk = d.mask.empty() ? "" : d.mask;
-            line(d.name + msk + " = ivec4(floor((" + e + ")+0.5))" + msk + ";");
+            // vs_1_1 "mov a0" rounds down; vs_2+ "mova" rounds to nearest
+            line(d.name + msk + " = ivec4(floor((" + e + ")" + (major < 2 ? "" : "+0.5") + "))" + msk + ";");
             return;
         }
         if (d.type == R_PREDICATE) {
@@ -198,6 +239,74 @@ struct Translator {
         return "equal";
     }
 
+    // ps_1_1 .. ps_1_4 texture instructions. Returns false for an opcode that isn't one (the shared switch handles it).
+    // The bump-mapping offset of texbem/texbeml (BUMPENVMAT texture stage states) isn't applied.
+    template <class SrcFn>
+    bool ps1_op(uint32_t op, uint32_t dtok, SrcFn S, size_t np) {
+        int dn = rnum(dtok);
+        std::string tn = "t" + std::to_string(dn), sn = "s" + std::to_string(dn);
+        auto set_t = [&](const std::string& e) { Dst d = dst(dtok); assign(d, e); };
+        auto padv = [&](size_t k) { return "k_pad" + std::to_string(pad_regs[k]); };
+        // the dot product of a matrix row (this stage's texture coordinates) with the source vector
+        auto row = [&](int stage, const std::string& v) { return "dot(" + ps1_tc(stage) + ".xyz,(" + v + ").xyz)"; };
+        switch (op) {
+        case 64:   // texcoord tN (1.1-1.3): the coordinates as a colour; texcrd rN, tM (1.4)
+            if (minor >= 4 && np >= 2) set_t("vec4((" + S(1) + ").xyz,1.0)");
+            else set_t("clamp(vec4(" + ps1_tc(dn) + ".xyz,1.0),0.0,1.0)");
+            return true;
+        case 66:   // tex tN (1.1-1.3) / texld rN, src (1.4): sample stage N
+            ps1_sampler(dn, sampler_type.count(dn) ? sampler_type[dn] : 2);
+            if (minor >= 4 && np >= 2) set_t("texture(" + sn + ",(" + S(1) + ").xy)");
+            else set_t("texture(" + sn + "," + ps1_tc(dn) + ".xy)");
+            return true;
+        case 67: case 68:   // texbem / texbeml tN, tM
+            ps1_sampler(dn, 2);
+            set_t("texture(" + sn + "," + ps1_tc(dn) + ".xy)");
+            return true;
+        case 69: ps1_sampler(dn, 2); set_t("texture(" + sn + ",(" + S(1) + ").wx)"); return true;   // texreg2ar
+        case 70: ps1_sampler(dn, 2); set_t("texture(" + sn + ",(" + S(1) + ").yz)"); return true;   // texreg2gb
+        case 82: ps1_sampler(dn, 2); set_t("texture(" + sn + ",(" + S(1) + ").xy)"); return true;   // texreg2rgb
+        case 71: case 73: {   // texm3x2pad / texm3x3pad tN, tM: one row of the matrix
+            if (pad_regs.size() >= 2) pad_regs.clear();
+            pad_regs.push_back(dn);
+            line("float k_pad" + std::to_string(dn) + " = " + row(dn, S(1)) + ";");
+            return true;
+        }
+        case 72: {   // texm3x2tex: the last row, then a 2D lookup
+            ps1_sampler(dn, 2);
+            std::string u = pad_regs.empty() ? "0.0" : padv(0);
+            set_t("texture(" + sn + ",vec2(" + u + "," + row(dn, S(1)) + "))");
+            pad_regs.clear();
+            return true;
+        }
+        case 74: case 76: case 77: case 86: {   // texm3x3tex / texm3x3spec / texm3x3vspec / texm3x3
+            std::string a = pad_regs.size() > 0 ? padv(0) : "0.0", b = pad_regs.size() > 1 ? padv(1) : "0.0";
+            std::string nv = "vec3(" + a + "," + b + "," + row(dn, S(1)) + ")";
+            if (op == 86) { set_t("vec4(" + nv + ",1.0)"); pad_regs.clear(); return true; }
+            ps1_sampler(dn, 3);
+            std::string dir = nv;
+            if (op == 76 || op == 77) {   // reflect the eye vector about the normal
+                std::string e;
+                if (op == 76) e = "(" + S(2) + ").xyz";
+                else e = "vec3(" + (pad_regs.size() > 0 ? ps1_tc(pad_regs[0]) + ".w" : std::string("0.0")) + "," +
+                         (pad_regs.size() > 1 ? ps1_tc(pad_regs[1]) + ".w" : std::string("0.0")) + "," + ps1_tc(dn) + ".w)";
+                line("vec3 k_n" + std::to_string(dn) + " = " + nv + ";");
+                std::string n = "k_n" + std::to_string(dn);
+                dir = "2.0*" + n + "*dot(" + n + "," + e + ")/max(dot(" + n + "," + n + "),1e-30)-" + e;
+            }
+            set_t("texture(" + sn + "," + dir + ")");
+            pad_regs.clear();
+            return true;
+        }
+        case 83: ps1_sampler(dn, 2); set_t("texture(" + sn + ",vec2(" + row(dn, S(1)) + ",0.0))"); return true;   // texdp3tex
+        case 85: set_t("vec4(" + row(dn, S(1)) + ")"); return true;   // texdp3
+        case 75: case 84: case 87: case 89:
+            err = "unsupported shader model 1 opcode " + std::to_string(op);
+            return true;
+        default: return false;
+        }
+    }
+
     bool run() {
         if (n < 2) { err = "empty"; return false; }
         uint32_t ver = t[0];
@@ -206,18 +315,26 @@ struct Translator {
         out.pixel = ps;
         out.major = major;
         out.minor = ver & 0xFF;
+        minor = (int)(ver & 0xFF);
+        if (ps && major < 2) temps.insert(0);   // r0 is the result
         p = 1;
         while (p < n) {
             uint32_t ins = t[p];
             if (ins == 0x0000FFFF) break;
             uint32_t op = ins & 0xFFFF;
             if (op == 0xFFFE) { p += 1 + ((ins >> 16) & 0x7FFF); continue; }
+            if (op == 0xFFFD) { p += 1; continue; }   // ps_1_4 phase
             uint32_t len = (ins >> 24) & 0xF;
+            if (major < 2) {
+                int l1 = sm1_len(op);
+                if (l1 < 0) { err = "unsupported shader model 1 opcode " + std::to_string(op); return false; }
+                len = (uint32_t)l1;
+                ins &= ~(1u << 28);   // no predication before shader model 2
+            }
             uint32_t ctl = (ins >> 16) & 0xFF;
             bool predicated = (ins >> 28) & 1;
             size_t q = p + 1;
             p += 1 + len;
-            if (major < 2) { err = "shader model 1 not supported"; return false; }
             // gather params (with relative tokens)
             struct Param { uint32_t tok; uint32_t rel; bool has_rel; };
             std::vector<Param> prm;
@@ -236,6 +353,10 @@ struct Translator {
             }
             (void)pred_tok;
             auto S = [&](int i) { return src(prm[i].tok, prm[i].rel, prm[i].has_rel); };
+            if (ps && major < 2 && ps1_op(op, prm.size() > 0 ? prm[0].tok : 0, [&](int i) { return S(i); }, prm.size())) {
+                if (!err.empty()) return false;
+                continue;
+            }
             switch (op) {
             case 0: break; // nop
             case 31: { // dcl
@@ -438,6 +559,7 @@ struct Translator {
         for (int l : labels) g << "void l" << l << "();\n";
         g << funcs.str();
         g << "void main() {\n";
+        if (!ps && major < 3) g << "  o_fog = vec4(1.0);\n";
         if (!ps)
             for (auto& [reg, sem] : in_sem)
                 g << "  v" << reg << " = ((k_bgra >> " << reg << ") & 1) != 0 ? a_v" << reg << ".zyxw : a_v" << reg << ";\n";
@@ -451,6 +573,7 @@ struct Translator {
             g << "  oC0 = vec4(0.0);\n";
         }
         g << body.str();
+        if (ps && major < 2) g << "  oC0 = r0;\n";
         if (!ps) {
             std::string pos = "vec4(0.0)";
             if (major >= 3) {

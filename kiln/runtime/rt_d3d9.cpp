@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -217,6 +218,7 @@ struct Program {
         float atr;
     } ffu;
     bool ffu_valid = false;
+    std::string src_vs, src_fs;   // fixed-function programs: their sources, for pairing with one shader
 };
 
 struct Stream { Buf* buf = nullptr; uint32_t offset = 0, stride = 0; };
@@ -247,6 +249,8 @@ struct Device {
     Buf* ib = nullptr;
     std::map<std::pair<Shader*, Shader*>, Program> programs;
     std::map<std::string, Program> ff_programs;
+    // a vertex shader with the fixed-function pixel stages, or the fixed-function vertex stage with a pixel shader
+    std::map<std::tuple<Program*, Shader*, Shader*>, Program> mixed_programs;
     std::map<std::pair<GLuint, GLuint>, GLuint> fbos;
     GLuint vao = 0, up_vbo = 0, up_ibo = 0;
     GLuint blit_prog = 0, blit_vbo = 0;
@@ -853,6 +857,9 @@ static Program* ff_program_build(Device* d, VDecl* decl, uint32_t* tex_mask) {
           "uniform vec4 k_ldir[4];\nuniform vec4 k_ldif[4];\nuniform vec4 k_matdif;\nuniform vec4 k_matamb;\n"
           "uniform int k_colvtx;\nuniform vec4 k_fogp;\n"
           "out vec4 v_col0;\nout vec4 v_col1;\nout vec4 v_tc[8];\nout float v_fog;\n";
+    // the same values under the names shaders use (varying_name), so a pixel shader can follow this vertex stage
+    vs += "out vec4 k_color0;\nout vec4 k_color1;\nout vec4 k_fog0;\n";
+    for (int k = 0; k < 8; ++k) vs += "out vec4 k_texcoord" + std::to_string(k) + ";\n";
     vs += "void main() {\n  vec4 P;\n";
     if (rhw) vs += "  float w = a_pos.w != 0.0 ? 1.0/a_pos.w : 1.0;\n"
                    "  P = vec4(((a_pos.x-k_vp.x)/k_vp.z)*2.0-1.0, 1.0-((a_pos.y-k_vp.y)/k_vp.w)*2.0, a_pos.z, 1.0) * w;\n";
@@ -870,6 +877,8 @@ static Program* ff_program_build(Device* d, VDecl* decl, uint32_t* tex_mask) {
     for (int k = 0; k < 8; ++k) vs += "  v_tc[" + std::to_string(k) + "] = a_tc" + std::to_string(k) + ";\n";
     if (fog) vs += rhw ? "  v_fog = c1.a;\n" : "  float z = (k_wv * vec4(a_pos.xyz,1.0)).z;\n  v_fog = clamp((k_fogp.y - z) / max(k_fogp.y - k_fogp.x, 1e-6), 0.0, 1.0);\n";
     else vs += "  v_fog = 1.0;\n";
+    vs += "  k_color0 = v_col0; k_color1 = v_col1; k_fog0 = vec4(v_fog);\n";
+    for (int k = 0; k < 8; ++k) vs += "  k_texcoord" + std::to_string(k) + " = v_tc[" + std::to_string(k) + "];\n";
     vs += "  P.xy += k_posfix.xy * P.w;\n  P.y *= k_posfix.z;\n  P.z = P.z * 2.0 - P.w;\n  gl_Position = P;\n}\n";
 
     std::string fs = "#version 300 es\nprecision highp float;\n"
@@ -894,6 +903,8 @@ static Program* ff_program_build(Device* d, VDecl* decl, uint32_t* tex_mask) {
 
     Program pr;
     std::string err;
+    pr.src_vs = vs;
+    pr.src_fs = fs;
     pr.prog = build_program(vs, fs, err);
     if (!pr.prog) log("fixed-function program failed (%s): %s", key.c_str(), err.c_str());
     else {
@@ -919,6 +930,72 @@ static void mat_mul(const float* a, const float* b, float* o) {
 }
 
 // ------------------------------------------------------------------ shader programs
+static const char* const k_ff_uniforms[15] = {"k_wvp", "k_wv", "k_vp", "k_posfix", "k_amb", "k_ldir", "k_ldif", "k_matdif", "k_matamb",
+                                              "k_colvtx", "k_fogp", "k_tfactor", "k_fogcol", "k_atfunc", "k_atref"};
+static void program_locations(Program& pr) {
+    pr.loc_c = glGetUniformLocation(pr.prog, "c");
+    pr.loc_ci = glGetUniformLocation(pr.prog, "ci");
+    pr.loc_cb = glGetUniformLocation(pr.prog, "cb");
+    pr.loc_posfix = glGetUniformLocation(pr.prog, "k_posfix");
+    pr.loc_bgra = glGetUniformLocation(pr.prog, "k_bgra");
+    pr.loc_atfunc = glGetUniformLocation(pr.prog, "k_atfunc");
+    pr.loc_atref = glGetUniformLocation(pr.prog, "k_atref");
+    pr.loc_pc = glGetUniformLocation(pr.prog, "pc");
+    pr.loc_pci = glGetUniformLocation(pr.prog, "pci");
+    pr.loc_pcb = glGetUniformLocation(pr.prog, "pcb");
+    if (pr.loc_c >= 0) {
+        pr.c_elem.resize(256);
+        for (int i = 0; i < 256; ++i) pr.c_elem[i] = glGetUniformLocation(pr.prog, ("c[" + std::to_string(i) + "]").c_str());
+    }
+    if (pr.loc_pc >= 0) {
+        pr.pc_elem.resize(224);
+        for (int i = 0; i < 224; ++i) pr.pc_elem[i] = glGetUniformLocation(pr.prog, ("pc[" + std::to_string(i) + "]").c_str());
+    }
+    for (int k = 0; k < 15; ++k) pr.ff_loc[k] = glGetUniformLocation(pr.prog, k_ff_uniforms[k]);
+    glUseProgram(pr.prog);
+    gl_touched();
+    for (int s = 0; s < 16; ++s) {
+        pr.loc_samp[s] = glGetUniformLocation(pr.prog, ("s" + std::to_string(s)).c_str());
+        if (pr.loc_samp[s] >= 0) glUniform1i(pr.loc_samp[s], s);
+    }
+}
+// One shader with the fixed-function stage for the other half. The fixed-function vertex stage also writes the
+// varyings shaders use; the fixed-function pixel stage is given a header that reads them instead of its own.
+static Program* mixed_program(Device* d, Program* ffp) {
+    auto key = std::make_tuple(ffp, d->vs, d->ps);
+    auto it = d->mixed_programs.find(key);
+    if (it != d->mixed_programs.end()) return &it->second;
+    Program pr;
+    std::string vs, fs, err;
+    if (d->vs) {
+        vs = d->vs->tr.glsl;
+        fs = ffp->src_fs;
+        std::string ins = "in vec4 v_col0;\nin vec4 v_col1;\nin vec4 v_tc[8];\nin float v_fog;\n";
+        std::string rep = "in vec4 k_color0;\nin vec4 k_color1;\nin vec4 k_fog0;\n";
+        for (int k = 0; k < 8; ++k) rep += "in vec4 k_texcoord" + std::to_string(k) + ";\n";
+        rep += "vec4 v_col0;\nvec4 v_col1;\nvec4 v_tc[8];\nfloat v_fog;\n";
+        std::string init = "void main() {\n  v_col0 = k_color0; v_col1 = k_color1; v_fog = clamp(k_fog0.x, 0.0, 1.0);\n";
+        for (int k = 0; k < 8; ++k) init += "  v_tc[" + std::to_string(k) + "] = k_texcoord" + std::to_string(k) + ";\n";
+        size_t a = fs.find(ins), b = fs.find("void main() {\n");
+        if (a == std::string::npos || b == std::string::npos || !d->vs->tr.ok || d->vs->tr.major >= 3) {
+            // shader model 3 vertex shaders only write the varyings they declare
+            log("no fixed-function pixel stage for this vertex shader");
+            return &(d->mixed_programs[key] = pr);
+        }
+        fs.replace(b, 14, init);
+        fs.replace(a, ins.size(), rep);
+    } else {
+        vs = ffp->src_vs;
+        fs = d->ps->tr.glsl;
+    }
+    pr.prog = build_program(vs, fs, err);
+    if (!pr.prog) log("mixed program failed: %s\n--- vs\n%s\n--- ps\n%s", err.c_str(), vs.c_str(), fs.c_str());
+    else {
+        pr.ok = true;
+        program_locations(pr);
+    }
+    return &(d->mixed_programs[key] = pr);
+}
 static Program* shader_program(Device* d) {
     auto key = std::make_pair(d->vs, d->ps);
     auto it = d->programs.find(key);
@@ -929,30 +1006,7 @@ static Program* shader_program(Device* d) {
     if (!pr.prog) log("shader program failed: %s\n--- vs\n%s\n--- ps\n%s", err.c_str(), d->vs->tr.glsl.c_str(), d->ps->tr.glsl.c_str());
     if (pr.prog) {
         pr.ok = true;
-        pr.loc_c = glGetUniformLocation(pr.prog, "c");
-        pr.loc_ci = glGetUniformLocation(pr.prog, "ci");
-        pr.loc_cb = glGetUniformLocation(pr.prog, "cb");
-        pr.loc_posfix = glGetUniformLocation(pr.prog, "k_posfix");
-        pr.loc_bgra = glGetUniformLocation(pr.prog, "k_bgra");
-        pr.loc_atfunc = glGetUniformLocation(pr.prog, "k_atfunc");
-        pr.loc_atref = glGetUniformLocation(pr.prog, "k_atref");
-        pr.loc_pc = glGetUniformLocation(pr.prog, "pc");
-        pr.loc_pci = glGetUniformLocation(pr.prog, "pci");
-        pr.loc_pcb = glGetUniformLocation(pr.prog, "pcb");
-        if (pr.loc_c >= 0) {
-            pr.c_elem.resize(256);
-            for (int i = 0; i < 256; ++i) pr.c_elem[i] = glGetUniformLocation(pr.prog, ("c[" + std::to_string(i) + "]").c_str());
-        }
-        if (pr.loc_pc >= 0) {
-            pr.pc_elem.resize(224);
-            for (int i = 0; i < 224; ++i) pr.pc_elem[i] = glGetUniformLocation(pr.prog, ("pc[" + std::to_string(i) + "]").c_str());
-        }
-        glUseProgram(pr.prog);
-        gl_touched();
-        for (int s = 0; s < 16; ++s) {
-            pr.loc_samp[s] = glGetUniformLocation(pr.prog, ("s" + std::to_string(s)).c_str());
-            if (pr.loc_samp[s] >= 0) glUniform1i(pr.loc_samp[s], s);
-        }
+        program_locations(pr);
     }
     return &(d->programs[key] = pr);
 }
@@ -1045,6 +1099,96 @@ struct DrawTimer {
     ~DrawTimer() { g_dt[3] += dticks() - t0; g_dt_draws++; }
 };
 static void menu_quads_frame_end();
+// uniforms of a program made from shaders (both, or one of them with fixed-function stages)
+static void shader_uniforms(Device* d, Program* pr, VDecl* decl, float vpw, float vph) {
+    if (d->vs) upload_consts(d->vsc, d->vsc_ser, 256, pr->vs_seen, d->cser, d->vs_last, d->vs->tr.deff, pr->c_elem);
+    if (d->ps) upload_consts(d->psc, d->psc_ser, 224, pr->ps_seen, d->cser, d->ps_last, d->ps->tr.deff, pr->pc_elem);
+    if (!pr->ints_valid || memcmp(pr->last_ci, d->vsi, sizeof pr->last_ci) || memcmp(pr->last_pci, d->psi, sizeof pr->last_pci) ||
+        memcmp(pr->last_cb, d->vsb, sizeof pr->last_cb) || memcmp(pr->last_pcb, d->psb, sizeof pr->last_pcb)) {
+        if (pr->loc_ci >= 0) glUniform4iv(pr->loc_ci, 16, &d->vsi[0][0]);
+        if (pr->loc_pci >= 0) glUniform4iv(pr->loc_pci, 16, &d->psi[0][0]);
+        if (pr->loc_cb >= 0) glUniform1iv(pr->loc_cb, 16, (const GLint*)d->vsb);
+        if (pr->loc_pcb >= 0) glUniform1iv(pr->loc_pcb, 16, (const GLint*)d->psb);
+        memcpy(pr->last_ci, d->vsi, sizeof pr->last_ci); memcpy(pr->last_pci, d->psi, sizeof pr->last_pci);
+        memcpy(pr->last_cb, d->vsb, sizeof pr->last_cb); memcpy(pr->last_pcb, d->psb, sizeof pr->last_pcb);
+        pr->ints_valid = true;
+    }
+    if (pr->loc_posfix >= 0 && (pr->last_posfix[0] != vpw || pr->last_posfix[1] != vph)) {
+        glUniform4f(pr->loc_posfix, -1.0f / vpw, 1.0f / vph, -1.0f, 0.0f);
+        pr->last_posfix[0] = vpw; pr->last_posfix[1] = vph;
+    }
+    int atf = d->rs[15] ? (int)d->rs[25] : 8;
+    float atr = (float)(d->rs[24] & 255);
+    if (pr->loc_atfunc >= 0 && pr->last_atf != atf) { glUniform1i(pr->loc_atfunc, atf); pr->last_atf = atf; }
+    if (pr->loc_atref >= 0 && pr->last_atr != atr) { glUniform1f(pr->loc_atref, atr); pr->last_atr = atr; }
+    if (d->vs && pr->bgra_decl != decl) {
+        int bgra = 0;
+        for (auto& e : decl->elems)
+            if (e.type == 4)
+                for (auto& in : d->vs->tr.inputs)
+                    if (in.usage == e.usage && in.index == e.index) bgra |= 1 << in.reg;
+        pr->bgra_decl = decl;
+        pr->bgra_val = bgra;
+    }
+    if (pr->loc_bgra >= 0 && pr->last_bgra != pr->bgra_val) { glUniform1i(pr->loc_bgra, pr->bgra_val); pr->last_bgra = pr->bgra_val; }
+}
+// uniforms of the fixed-function stages (only those the program has are set)
+static void ff_uniforms(Device* d, Program* pr, float vpw, float vph) {
+    Program::FFU u;
+    memset(&u, 0, sizeof u);
+    mat_mul(d->transforms[256], d->transforms[2], u.wv);   // world * view
+    mat_mul(u.wv, d->transforms[3], u.wvp);                 // * projection
+    u.vp[0] = (float)d->viewport[0]; u.vp[1] = (float)d->viewport[1]; u.vp[2] = vpw; u.vp[3] = vph;
+    u.posfix[0] = -1.0f / vpw; u.posfix[1] = 1.0f / vph; u.posfix[2] = -1.0f;
+    uint32_t amb = d->rs[139];
+    u.amb[0] = ((amb >> 16) & 255) / 255.f; u.amb[1] = ((amb >> 8) & 255) / 255.f; u.amb[2] = (amb & 255) / 255.f; u.amb[3] = 1.f;
+    int nl = 0;
+    for (int i = 0; i < 8 && nl < 4; ++i) {
+        if (!d->light_on[i]) continue;
+        const float* L = d->lights[i];
+        // D3DLIGHT9: Type, Diffuse(4), Specular(4), Ambient(4), Position(3), Direction(3), ...
+        float dir[3] = {L[17], L[18], L[19]};
+        const float* V = d->transforms[2];
+        float* o = &u.ldir[nl * 4];
+        for (int k = 0; k < 3; ++k) o[k] = dir[0] * V[0 * 4 + k] + dir[1] * V[1 * 4 + k] + dir[2] * V[2 * 4 + k];
+        float len = std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
+        if (len > 0) for (int k = 0; k < 3; ++k) o[k] /= len;
+        memcpy(&u.ldif[nl * 4], &L[1], 16);
+        nl++;
+    }
+    memcpy(u.md, &d->material[0], 16);
+    memcpy(u.ma, &d->material[4], 16);
+    u.colvtx = d->rs[141] ? 1 : 0;
+    memcpy(&u.fogp[0], &d->rs[36], 4);
+    memcpy(&u.fogp[1], &d->rs[37], 4);
+    uint32_t tf = d->rs[60];
+    u.tf[0] = ((tf >> 16) & 255) / 255.f; u.tf[1] = ((tf >> 8) & 255) / 255.f; u.tf[2] = (tf & 255) / 255.f; u.tf[3] = (tf >> 24) / 255.f;
+    uint32_t fc = d->rs[34];
+    u.fc[0] = ((fc >> 16) & 255) / 255.f; u.fc[1] = ((fc >> 8) & 255) / 255.f; u.fc[2] = (fc & 255) / 255.f; u.fc[3] = 1.f;
+    u.atf = d->rs[15] ? (int)d->rs[25] : 8;
+    u.atr = (float)(d->rs[24] & 255);
+    Program::FFU& l = pr->ffu;
+    bool all = !pr->ffu_valid;
+#define FFCH(f) (all || memcmp(&u.f, &l.f, sizeof u.f))
+    if (FFCH(wvp)) glUniformMatrix4fv(pr->ff_loc[0], 1, GL_FALSE, u.wvp);
+    if (FFCH(wv)) glUniformMatrix4fv(pr->ff_loc[1], 1, GL_FALSE, u.wv);
+    if (FFCH(vp)) glUniform4fv(pr->ff_loc[2], 1, u.vp);
+    if (FFCH(posfix)) glUniform4fv(pr->ff_loc[3], 1, u.posfix);
+    if (FFCH(amb)) glUniform4fv(pr->ff_loc[4], 1, u.amb);
+    if (FFCH(ldir)) glUniform4fv(pr->ff_loc[5], 4, u.ldir);
+    if (FFCH(ldif)) glUniform4fv(pr->ff_loc[6], 4, u.ldif);
+    if (FFCH(md)) glUniform4fv(pr->ff_loc[7], 1, u.md);
+    if (FFCH(ma)) glUniform4fv(pr->ff_loc[8], 1, u.ma);
+    if (FFCH(colvtx)) glUniform1i(pr->ff_loc[9], u.colvtx);
+    if (FFCH(fogp)) glUniform4fv(pr->ff_loc[10], 1, u.fogp);
+    if (FFCH(tf)) glUniform4fv(pr->ff_loc[11], 1, u.tf);
+    if (FFCH(fc)) glUniform4fv(pr->ff_loc[12], 1, u.fc);
+    if (FFCH(atf)) glUniform1i(pr->ff_loc[13], u.atf);
+    if (FFCH(atr)) glUniform1f(pr->ff_loc[14], u.atr);
+#undef FFCH
+    l = u;
+    pr->ffu_valid = true;
+}
 static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
     uint64_t st0 = dticks();
     if (d->rs[7] && d->rs[14]) g_depth_draws++;
@@ -1062,95 +1206,23 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         pr = shader_program(d);
         if (!pr->ok) return false;
         use_program(pr->prog);
-        upload_consts(d->vsc, d->vsc_ser, 256, pr->vs_seen, d->cser, d->vs_last, d->vs->tr.deff, pr->c_elem);
-        upload_consts(d->psc, d->psc_ser, 224, pr->ps_seen, d->cser, d->ps_last, d->ps->tr.deff, pr->pc_elem);
-        if (!pr->ints_valid || memcmp(pr->last_ci, d->vsi, sizeof pr->last_ci) || memcmp(pr->last_pci, d->psi, sizeof pr->last_pci) ||
-            memcmp(pr->last_cb, d->vsb, sizeof pr->last_cb) || memcmp(pr->last_pcb, d->psb, sizeof pr->last_pcb)) {
-            if (pr->loc_ci >= 0) glUniform4iv(pr->loc_ci, 16, &d->vsi[0][0]);
-            if (pr->loc_pci >= 0) glUniform4iv(pr->loc_pci, 16, &d->psi[0][0]);
-            if (pr->loc_cb >= 0) glUniform1iv(pr->loc_cb, 16, (const GLint*)d->vsb);
-            if (pr->loc_pcb >= 0) glUniform1iv(pr->loc_pcb, 16, (const GLint*)d->psb);
-            memcpy(pr->last_ci, d->vsi, sizeof pr->last_ci); memcpy(pr->last_pci, d->psi, sizeof pr->last_pci);
-            memcpy(pr->last_cb, d->vsb, sizeof pr->last_cb); memcpy(pr->last_pcb, d->psb, sizeof pr->last_pcb);
-            pr->ints_valid = true;
-        }
-        if (pr->loc_posfix >= 0 && (pr->last_posfix[0] != vpw || pr->last_posfix[1] != vph)) {
-            glUniform4f(pr->loc_posfix, -1.0f / vpw, 1.0f / vph, -1.0f, 0.0f);
-            pr->last_posfix[0] = vpw; pr->last_posfix[1] = vph;
-        }
-        int atf = d->rs[15] ? (int)d->rs[25] : 8;
-        float atr = (float)(d->rs[24] & 255);
-        if (pr->loc_atfunc >= 0 && pr->last_atf != atf) { glUniform1i(pr->loc_atfunc, atf); pr->last_atf = atf; }
-        if (pr->loc_atref >= 0 && pr->last_atr != atr) { glUniform1f(pr->loc_atref, atr); pr->last_atr = atr; }
-        if (pr->bgra_decl != decl) {
-            int bgra = 0;
-            for (auto& e : decl->elems)
-                if (e.type == 4)
-                    for (auto& in : d->vs->tr.inputs)
-                        if (in.usage == e.usage && in.index == e.index) bgra |= 1 << in.reg;
-            pr->bgra_decl = decl;
-            pr->bgra_val = bgra;
-        }
-        if (pr->loc_bgra >= 0 && pr->last_bgra != pr->bgra_val) { glUniform1i(pr->loc_bgra, pr->bgra_val); pr->last_bgra = pr->bgra_val; }
+        shader_uniforms(d, pr, decl, vpw, vph);
         bind_textures(d, &d->ps->tr.samplers, 0);
+    } else if (d->vs || d->ps) {
+        Program* ffp = ff_program(d, decl, &ff_mask);
+        if (!ffp->ok) return false;
+        pr = mixed_program(d, ffp);
+        if (!pr->ok) return false;
+        use_program(pr->prog);
+        shader_uniforms(d, pr, decl, vpw, vph);
+        ff_uniforms(d, pr, vpw, vph);
+        if (d->ps) bind_textures(d, &d->ps->tr.samplers, 0);
+        else bind_textures(d, nullptr, ff_mask);
     } else {
         pr = ff_program(d, decl, &ff_mask);
         if (!pr->ok) return false;
         use_program(pr->prog);
-        Program::FFU u;
-        memset(&u, 0, sizeof u);
-        mat_mul(d->transforms[256], d->transforms[2], u.wv);   // world * view
-        mat_mul(u.wv, d->transforms[3], u.wvp);                 // * projection
-        u.vp[0] = (float)d->viewport[0]; u.vp[1] = (float)d->viewport[1]; u.vp[2] = vpw; u.vp[3] = vph;
-        u.posfix[0] = -1.0f / vpw; u.posfix[1] = 1.0f / vph; u.posfix[2] = -1.0f;
-        uint32_t amb = d->rs[139];
-        u.amb[0] = ((amb >> 16) & 255) / 255.f; u.amb[1] = ((amb >> 8) & 255) / 255.f; u.amb[2] = (amb & 255) / 255.f; u.amb[3] = 1.f;
-        int nl = 0;
-        for (int i = 0; i < 8 && nl < 4; ++i) {
-            if (!d->light_on[i]) continue;
-            const float* L = d->lights[i];
-            // D3DLIGHT9: Type, Diffuse(4), Specular(4), Ambient(4), Position(3), Direction(3), ...
-            float dir[3] = {L[17], L[18], L[19]};
-            const float* V = d->transforms[2];
-            float* o = &u.ldir[nl * 4];
-            for (int k = 0; k < 3; ++k) o[k] = dir[0] * V[0 * 4 + k] + dir[1] * V[1 * 4 + k] + dir[2] * V[2 * 4 + k];
-            float len = std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
-            if (len > 0) for (int k = 0; k < 3; ++k) o[k] /= len;
-            memcpy(&u.ldif[nl * 4], &L[1], 16);
-            nl++;
-        }
-        memcpy(u.md, &d->material[0], 16);
-        memcpy(u.ma, &d->material[4], 16);
-        u.colvtx = d->rs[141] ? 1 : 0;
-        memcpy(&u.fogp[0], &d->rs[36], 4);
-        memcpy(&u.fogp[1], &d->rs[37], 4);
-        uint32_t tf = d->rs[60];
-        u.tf[0] = ((tf >> 16) & 255) / 255.f; u.tf[1] = ((tf >> 8) & 255) / 255.f; u.tf[2] = (tf & 255) / 255.f; u.tf[3] = (tf >> 24) / 255.f;
-        uint32_t fc = d->rs[34];
-        u.fc[0] = ((fc >> 16) & 255) / 255.f; u.fc[1] = ((fc >> 8) & 255) / 255.f; u.fc[2] = (fc & 255) / 255.f; u.fc[3] = 1.f;
-        u.atf = d->rs[15] ? (int)d->rs[25] : 8;
-        u.atr = (float)(d->rs[24] & 255);
-        Program::FFU& l = pr->ffu;
-        bool all = !pr->ffu_valid;
-#define FFCH(f) (all || memcmp(&u.f, &l.f, sizeof u.f))
-        if (FFCH(wvp)) glUniformMatrix4fv(pr->ff_loc[0], 1, GL_FALSE, u.wvp);
-        if (FFCH(wv)) glUniformMatrix4fv(pr->ff_loc[1], 1, GL_FALSE, u.wv);
-        if (FFCH(vp)) glUniform4fv(pr->ff_loc[2], 1, u.vp);
-        if (FFCH(posfix)) glUniform4fv(pr->ff_loc[3], 1, u.posfix);
-        if (FFCH(amb)) glUniform4fv(pr->ff_loc[4], 1, u.amb);
-        if (FFCH(ldir)) glUniform4fv(pr->ff_loc[5], 4, u.ldir);
-        if (FFCH(ldif)) glUniform4fv(pr->ff_loc[6], 4, u.ldif);
-        if (FFCH(md)) glUniform4fv(pr->ff_loc[7], 1, u.md);
-        if (FFCH(ma)) glUniform4fv(pr->ff_loc[8], 1, u.ma);
-        if (FFCH(colvtx)) glUniform1i(pr->ff_loc[9], u.colvtx);
-        if (FFCH(fogp)) glUniform4fv(pr->ff_loc[10], 1, u.fogp);
-        if (FFCH(tf)) glUniform4fv(pr->ff_loc[11], 1, u.tf);
-        if (FFCH(fc)) glUniform4fv(pr->ff_loc[12], 1, u.fc);
-        if (FFCH(atf)) glUniform1i(pr->ff_loc[13], u.atf);
-        if (FFCH(atr)) glUniform1f(pr->ff_loc[14], u.atr);
-#undef FFCH
-        l = u;
-        pr->ffu_valid = true;
+        ff_uniforms(d, pr, vpw, vph);
         bind_textures(d, nullptr, ff_mask);
     }
 
@@ -1161,7 +1233,7 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
     uint64_t key[2 + 16 * 2];
     int nk = 0;
     key[nk++] = (uint64_t)(uintptr_t)decl;
-    key[nk++] = use_shaders ? (uint64_t)(uintptr_t)d->vs : 1;
+    key[nk++] = d->vs ? (uint64_t)(uintptr_t)d->vs : 1;
     uint32_t smask = 0;
     for (auto& e : decl->elems) if (e.type != 17 && e.stream < 16) smask |= 1u << e.stream;
     for (int st = 0; st < 16; ++st) {
@@ -1188,7 +1260,7 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
     for (auto& e : decl->elems) {
         if (e.type == 17) continue; // UNUSED
         int loc = -1;
-        if (use_shaders) {
+        if (d->vs) {
             for (auto& in : d->vs->tr.inputs) if (in.usage == e.usage && in.index == e.index) { loc = in.reg; break; }
             if (loc < 0 && e.usage == 9) for (auto& in : d->vs->tr.inputs) if (in.usage == 0 && in.index == e.index) { loc = in.reg; break; }
         } else loc = ff_location(e.usage, e.index);
@@ -1820,6 +1892,29 @@ static Buf* streamed_vb(Device* d) {
 }
 
 static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
+// KILN_DRAWLOG=<frame>: one line per draw in that presented frame with the state that decides how it looks;
+// KILN_DRAWSTOP=<n> leaves out every frame's draws after the n-th (true = skip this draw)
+static bool draw_log(Device* d, const char* kind, uint32_t type, uint32_t count) {
+    static const char* spec = kiln_switch("KILN_DRAWLOG");
+    static const char* stop = kiln_switch("KILN_DRAWSTOP");
+    if (!spec && !stop) return false;
+    static int n = 0, frame = -1;
+    if (g_dbg_frame != frame) { frame = g_dbg_frame; n = 0; }
+    ++n;
+    if (stop && n > atoi(stop)) return true;   // every frame, so the screenshots show it
+    if (!spec || g_dbg_frame + 1 != atoi(spec)) return false;
+    std::string tx;
+    for (int k = 0; k < 4; ++k)
+        if (Tex* t = d->tex[k]) { char b[48]; snprintf(b, sizeof b, " t%d=%ux%u/f%u", k, t->w, t->h, t->fmt); tx += b; }
+    Surf* rt = d->rt[0];
+    log("draw %d %s prim %u n %u rt %ux%u%s vp %u,%u %ux%u vs %p ps %p fvf %X z %u/%u ab %u %u>%u at %u ref %u fog %u cull %u "
+        "op0 %u(%X,%X) aop0 %u op1 %u%s",
+        n, kind, type, count, rt ? rt->w : 0, rt ? rt->h : 0, rt && rt->is_backbuffer ? " bb" : "", d->viewport[0], d->viewport[1],
+        d->viewport[2], d->viewport[3], (void*)d->vs, (void*)d->ps, d->decl ? 0xDEC1u : d->fvf, d->rs[7], d->rs[14], d->rs[27], d->rs[19],
+        d->rs[20], d->rs[15], d->rs[24], d->rs[28], d->rs[22], d->tss[0][1], d->tss[0][2], d->tss[0][3], d->tss[0][4], d->tss[1][1],
+        tx.c_str());
+    return false;
+}
 static void Dev_DrawPrimitive(KCpu* c) {
     DEV;
     g_draw_count++;
@@ -1827,6 +1922,7 @@ static void Dev_DrawPrimitive(KCpu* c) {
     if (!kplat::draw_enabled()) { ret(c, 4, 0); return; }
     uint32_t type = A(1), start = A(2), count = A(3);
     uint32_t nv = prim_verts(type, count);
+    if (draw_log(d, "DP", type, count)) { ret(c, 4, 0); return; }
     if (Buf* vb = count ? streamed_vb(d) : nullptr) {
         uint32_t stride = d->streams[0].stride;
         uint64_t src = (uint64_t)d->streams[0].offset + (uint64_t)start * stride;
@@ -1847,6 +1943,7 @@ static void Dev_DrawIndexedPrimitive(KCpu* c) {
     uint32_t type = A(1), start_index = A(5), count = A(6);
     int32_t base = (int32_t)A(2);
     uint32_t minv = A(3), numv = A(4);
+    if (draw_log(d, "DIP", type, count)) { ret(c, 7, 0); return; }
     Buf* vb = count && d->ib ? streamed_vb(d) : nullptr;
     if (vb) {
         // copy vertices base+minv .. base+minv+numv and rebase the indices onto where they land
@@ -1949,7 +2046,22 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride) 
     }
     uint32_t cv = 0;
     if (col >= 0) memcpy(&cv, v + col, 4);
-    if (logit) krt::log("quad f%d %.0f,%.0f-%.0f,%.0f nv %u tex %p col %08X", g_dbg_frame, x0, y0, x1, y1, nv, (void*)d->tex[0], cv);
+    if (logit) {
+        // texture coordinates (set 0) range, and the texture's size, levels and format
+        int tc = -1;
+        for (auto& e : decl->elems) if (e.usage == 5 && e.index == 0 && e.type == 1) tc = e.offset;
+        float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+        if (tc >= 0) {
+            u0 = v0 = 1e9f; u1 = v1 = -1e9f;
+            for (uint32_t i = 0; i < nv; ++i) {
+                float uv[2]; memcpy(uv, v + i * stride + tc, 8);
+                u0 = std::min(u0, uv[0]); v0 = std::min(v0, uv[1]); u1 = std::max(u1, uv[0]); v1 = std::max(v1, uv[1]);
+            }
+        }
+        Tex* t = d->tex[0];
+        krt::log("quad f%d %.0f,%.0f-%.0f,%.0f nv %u tex %p col %08X uv %.3f,%.3f-%.3f,%.3f tex %ux%u lv %u f %u", g_dbg_frame, x0, y0, x1, y1, nv,
+                 (void*)t, cv, u0, v0, u1, v1, t ? t->w : 0, t ? t->h : 0, t ? t->levels : 0, t ? t->fmt : 0);
+    }
     if (record) {
         float vw = (float)std::max(1u, d->viewport[2]), vh = (float)std::max(1u, d->viewport[3]);
         MenuQuad q{(x0 - d->viewport[0]) / vw, (y0 - d->viewport[1]) / vh, (x1 - d->viewport[0]) / vw, (y1 - d->viewport[1]) / vh, d->tex[0], cv};
@@ -1964,6 +2076,7 @@ static void Dev_DrawPrimitiveUP(KCpu* c) {
     if (!kplat::draw_enabled()) { d->streams[0].buf = nullptr; ret(c, 5, 0); return; }
     uint32_t type = A(1), count = A(2), data = A(3), stride = A(4);
     uint32_t nv = prim_verts(type, count);
+    if (draw_log(d, "DPUP", type, count)) { d->streams[0].buf = nullptr; ret(c, 5, 0); return; }
     quad_log(d, KMEM + data, nv, stride);
     if (count && stride && setup_draw(d, 0, stride)) {
         uint32_t off = ring_put(g_vring, KMEM + data, nv * stride, stride);
@@ -1979,6 +2092,7 @@ static void Dev_DrawIndexedPrimitiveUP(KCpu* c) {
     if (!kplat::draw_enabled()) { d->streams[0].buf = nullptr; d->ib = nullptr; ret(c, 9, 0); return; }
     uint32_t type = A(1), minv = A(2), numv = A(3), count = A(4), idx = A(5), ifmt = A(6), data = A(7), stride = A(8);
     uint32_t ni = prim_verts(type, count);
+    if (draw_log(d, "DIPUP", type, count)) { d->streams[0].buf = nullptr; d->ib = nullptr; ret(c, 9, 0); return; }
     bool i32 = ifmt == F_INDEX32;
     if (count && stride && setup_draw(d, 0, stride)) {
         uint32_t off = ring_put(g_vring, KMEM + data, (minv + numv) * stride, stride);
