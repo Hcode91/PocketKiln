@@ -42,6 +42,7 @@ const GameModuleInfo* game_module_named(const std::string& name) {
     for (auto& m : g_game_mods) if (lower_s(m.info.file) == n) return &m.info;
     return nullptr;
 }
+bool game_has_modules() { return !g_game_mods.empty(); }
 const GameModuleInfo* game_module_at(uint32_t base) {
     for (auto& m : g_game_mods) if (m.info.base == base) return &m.info;
     return nullptr;

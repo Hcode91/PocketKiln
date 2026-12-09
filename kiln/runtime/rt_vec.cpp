@@ -223,6 +223,15 @@ extern "C" void kiln_sse_op(KCpu* c, uint32_t va, int m, int dst, int src, uint3
             return;
         }
         case ZYDIS_MNEMONIC_PEXTRW: *r = c->xmm[src].w[imm & 7]; return;
+        case ZYDIS_MNEMONIC_MOVMSKPS: {   // sign bits of the four floats
+            uint32_t v = 0;
+            for (int i = 0; i < 4; ++i) v |= (c->xmm[src].d[i] >> 31) << i;
+            *r = v;
+            return;
+        }
+        case ZYDIS_MNEMONIC_MOVMSKPD:
+            *r = (uint32_t)(c->xmm[src].q[0] >> 63) | (uint32_t)(c->xmm[src].q[1] >> 63) << 1;
+            return;
         case ZYDIS_MNEMONIC_PMOVMSKB: {
             uint32_t v = 0;
             for (int i = 0; i < 16; ++i) v |= (uint32_t)(c->xmm[src].b[i] >> 7) << i;
@@ -248,6 +257,12 @@ extern "C" void kiln_sse_op(KCpu* c, uint32_t va, int m, int dst, int src, uint3
     case ZYDIS_MNEMONIC_MULSS: d.f[0] *= s.f[0]; return;
     case ZYDIS_MNEMONIC_DIVSS: d.f[0] /= s.f[0]; return;
     case ZYDIS_MNEMONIC_SQRTSS: d.f[0] = std::sqrt(s.f[0]); return;
+    case ZYDIS_MNEMONIC_SQRTPS: for (int i = 0; i < 4; ++i) d.f[i] = std::sqrt(s.f[i]); return;
+    // reciprocal estimates: the CPU's are approximate (about 12 bits); exact values are within that
+    case ZYDIS_MNEMONIC_RSQRTSS: d.f[0] = 1.0f / std::sqrt(s.f[0]); return;
+    case ZYDIS_MNEMONIC_RSQRTPS: for (int i = 0; i < 4; ++i) d.f[i] = 1.0f / std::sqrt(s.f[i]); return;
+    case ZYDIS_MNEMONIC_RCPSS: d.f[0] = 1.0f / s.f[0]; return;
+    case ZYDIS_MNEMONIC_RCPPS: for (int i = 0; i < 4; ++i) d.f[i] = 1.0f / s.f[i]; return;
     case ZYDIS_MNEMONIC_ADDPD: for (int i = 0; i < 2; ++i) d.fd[i] += s.fd[i]; return;
     case ZYDIS_MNEMONIC_SUBPD: for (int i = 0; i < 2; ++i) d.fd[i] -= s.fd[i]; return;
     case ZYDIS_MNEMONIC_MULPD: for (int i = 0; i < 2; ++i) d.fd[i] *= s.fd[i]; return;
@@ -284,6 +299,10 @@ extern "C" void kiln_sse_op(KCpu* c, uint32_t va, int m, int dst, int src, uint3
     }
     case ZYDIS_MNEMONIC_SHUFPD: { KXmm r; r.fd[0] = d.fd[imm & 1]; r.fd[1] = s.fd[(imm >> 1) & 1]; d = r; return; }
     case ZYDIS_MNEMONIC_UNPCKLPD: d.q[1] = s.q[0]; return;
+    case ZYDIS_MNEMONIC_UNPCKLPS: { KXmm r; r.d[0] = d.d[0]; r.d[1] = s.d[0]; r.d[2] = d.d[1]; r.d[3] = s.d[1]; d = r; return; }
+    case ZYDIS_MNEMONIC_UNPCKHPS: { KXmm r; r.d[0] = d.d[2]; r.d[1] = s.d[2]; r.d[2] = d.d[3]; r.d[3] = s.d[3]; d = r; return; }
+    case ZYDIS_MNEMONIC_MOVHLPS: d.q[0] = s.q[1]; return;
+    case ZYDIS_MNEMONIC_MOVLHPS: d.q[1] = s.q[0]; return;
     case ZYDIS_MNEMONIC_UNPCKHPD: d.q[0] = d.q[1]; d.q[1] = s.q[1]; return;
     case ZYDIS_MNEMONIC_PSHUFD: { KXmm r; for (int i = 0; i < 4; ++i) r.d[i] = s.d[(imm >> (2 * i)) & 3]; d = r; return; }
     case ZYDIS_MNEMONIC_PSHUFLW: { KXmm r = s; for (int i = 0; i < 4; ++i) r.w[i] = s.w[(imm >> (2 * i)) & 3]; d = r; return; }

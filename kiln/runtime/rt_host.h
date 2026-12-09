@@ -100,6 +100,8 @@ uint32_t suspend_thread(uint32_t handle);
 struct KObject {
     virtual ~KObject() = default;
     virtual bool wait(uint32_t ms) { (void)ms; return true; } // true = signalled
+    // the game closed its last handle; objects still in use (a running thread) free themselves later
+    virtual void release() { delete this; }
 };
 uint32_t handle_new(KObject* o);
 KObject* handle_get(uint32_t h);
@@ -134,6 +136,8 @@ struct GameModuleInfo {
 };
 const GameModuleInfo* game_module_named(const std::string& name);   // by file name, any case, ".dll" optional
 const GameModuleInfo* game_module_at(uint32_t base);
+bool game_has_modules();                       // the game is split over its own DLLs
+bool runtime_has_dll(const std::string& dll);  // the runtime provides functions for this system DLL
 uint32_t game_module_export(const GameModuleInfo& m, const std::string& name);   // "#n" for an ordinal; 0 if none
 // Starts a game DLL (DllMain, DLL_PROCESS_ATTACH) the first time it's loaded, after the game DLLs it imports from
 void game_module_attach(const GameModuleInfo& m, KCpu* c);

@@ -581,9 +581,14 @@ std::string FuncEmitter::emit_vec(const Insn& i) {
             if (mk == 0) return fmt("wr32(ea,(uint32_t)c->mm[%d]);", src);
             return reg_wr(i.o[0].reg.value, fmt("(uint32_t)c->mm[%d]", src));
         }
+        if (m == ZYDIS_MNEMONIC_MOVNTQ && mk == 0) return fmt("wr64(ea,c->mm[%d]);", src);
+        if (m == ZYDIS_MNEMONIC_CVTPI2PS && dst >= 0 && dst < 8) {   // xmm low half <- two int32 from mm/m64
+            std::string v = mk == 1 ? "rd64(ea)" : fmt("c->mm[%d]", src);
+            return fmt("{uint64_t v_=%s;c->xmm[%d].f[0]=(float)(int32_t)v_;c->xmm[%d].f[1]=(float)(int32_t)(v_>>32);}", v.c_str(), dst, dst);
+        }
         if (m == ZYDIS_MNEMONIC_EMMS) return ";";
     }
-    if (m == ZYDIS_MNEMONIC_EMMS) return ";";
+    if (m == ZYDIS_MNEMONIC_EMMS || m == ZYDIS_MNEMONIC_FEMMS) return ";";
     if (m == ZYDIS_MNEMONIC_LDMXCSR) return "c->mxcsr=rd32(ea);";
     if (m == ZYDIS_MNEMONIC_STMXCSR) return "wr32(ea,c->mxcsr);";
     if (m == ZYDIS_MNEMONIC_PREFETCHNTA || m == ZYDIS_MNEMONIC_PREFETCHT0 || m == ZYDIS_MNEMONIC_PREFETCHT1 ||

@@ -335,6 +335,15 @@ static void missing_import(KCpu* c) {
     fatal("called an unimplemented Windows function (see thunk name above)");
 }
 
+bool runtime_has_dll(const std::string& dll) {
+    std::string d = lower(dll);
+    if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
+    d += "!";
+    for (auto& [k, v] : g_imports) if (k.compare(0, d.size(), d) == 0) return true;
+    for (auto& [k, v] : g_import_stubs) if (k.compare(0, d.size(), d) == 0) return true;
+    return false;
+}
+
 uint32_t resolve_import_optional(const std::string& dll, const std::string& name) {
     std::string d = lower(dll);
     if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
@@ -656,7 +665,7 @@ void handle_close(uint32_t h) {
         o = it->second;
         g_handles.erase(it);
     }
-    delete o;
+    o->release();
 }
 
 // ------------------------------------------------------------------ threads
@@ -717,12 +726,22 @@ struct ThreadObj : KObject {
     std::mutex mu;
     std::condition_variable cv;
     bool started = false, done = false;
+    bool closed = false;         // the game closed the handle (often straight after CreateThread)
     uint32_t suspend_count = 0;  // the thread runs only while this is 0 (Windows SuspendThread/ResumeThread)
     uint32_t exit_code = 0;
     bool wait(uint32_t ms) override {
         std::unique_lock<std::mutex> lk(mu);
         if (ms == 0xFFFFFFFFu) { cv.wait(lk, [&] { return done; }); return true; }
         return cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return done; });
+    }
+    // a thread keeps running after its handle is closed, so it frees itself when it ends
+    void release() override {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            closed = true;
+            if (!done) return;
+        }
+        delete this;
     }
 };
 
@@ -737,12 +756,16 @@ static void* thread_main(void* p) {
     }
     bind_thread(t->cpu);
     uint32_t r = call_guest(t->cpu, t->start, {t->param});
+    bool free_it;
     {
         std::lock_guard<std::mutex> lk(t->mu);
         t->exit_code = r;
         t->done = true;
+        t->cv.notify_all();
+        free_it = t->closed;
     }
-    t->cv.notify_all();
+    t_self_thread = nullptr;
+    if (free_it) delete t;
     return nullptr;
 }
 

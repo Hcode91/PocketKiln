@@ -569,6 +569,14 @@ static uint32_t load_module(const std::string& n) {
         game_module_attach(*m, cpu_current());
         return m->base;
     }
+    // A game split over its own DLLs (Unreal Engine) probes for optional ones, e.g. a "<package>.dll"
+    // of native code for each package it loads: one that is neither the game's nor a system DLL the
+    // runtime provides doesn't exist, as on Windows.
+    if (game_has_modules() && !runtime_has_dll(l)) {
+        log("LoadLibrary(%s): not found", l.c_str());
+        set_last_error(126);
+        return 0;
+    }
     std::lock_guard<std::mutex> lk(g_mod_mu);
     for (auto& [h, m] : g_modules) if (m == l) return h;
     uint32_t h = g_next_module;
@@ -652,6 +660,15 @@ static uint32_t seh_records(KCpu* c, uint32_t eip, uint32_t esp_after, uint32_t&
     wr32(ctx + 0xBC, 0x1B); wr32(ctx + 0xC0, 0x202); wr32(ctx + 0xC4, esp_after); wr32(ctx + 0xC8, 0x23);
     return sp;
 }
+// Windows links a registration of its own (the dispatcher's "nested exception" frame) at the head of fs:[0] while
+// each handler runs. MSVC relies on it: _UnwindNestedFrames saves the head, unwinds to the catching frame and links
+// the saved head back on top, and _JumpToContinuation unlinks it again before jumping to the code after the catch.
+// Without this frame the saved head is the catching frame itself, which then gets linked to itself (a loop).
+static void seh_nt_frame_handler(KCpu* c) { ret(c, 4, 1); }   // ExceptionContinueSearch, for dispatch and unwind
+static uint32_t seh_nt_handler_addr() {
+    static const uint32_t a = reg_thunk("ntdll!ExceptionDispatcherFrame", seh_nt_frame_handler);
+    return a;
+}
 static void RaiseException(KCpu* c) {
     uint32_t code = A(0), flags = A(1), nargs = A(2), args = A(3);
     uint32_t esp0 = c->esp, eip = rd32(esp0);
@@ -661,10 +678,25 @@ static void RaiseException(KCpu* c) {
     wr32(rec + 0, code); wr32(rec + 4, flags & 1); wr32(rec + 12, eip); wr32(rec + 16, n);
     for (uint32_t k = 0; k < n; ++k) wr32(rec + 20 + 4 * k, rd32(args + 4 * k));
     if (g_trace_imports) log("RaiseException %08X at %08X", code, eip);
-    c->esp = rec - 16;
+    uint32_t ntframe = rec - 32;   // 8 bytes: next, handler
+    c->esp = ntframe - 16;
     seh_dispatch_begin();
+    uint32_t walked = 0;
     for (uint32_t reg = rd32(c->fs_base); reg && reg != 0xFFFFFFFFu; reg = rd32(reg)) {
+        if (++walked > 4096) {   // a broken (circular) chain would otherwise spin here for ever
+            std::string chain;
+            uint32_t r2 = rd32(c->fs_base);
+            for (int k = 0; k < 12 && r2 && r2 != 0xFFFFFFFFu; ++k, r2 = rd32(r2)) {
+                char b[40]; snprintf(b, sizeof b, " %08X(h=%08X)", r2, rd32(r2 + 4)); chain += b;
+            }
+            fatal("exception %08X at %08X: handler chain loops:%s", code, eip, chain.c_str());
+        }
+        uint32_t head = rd32(c->fs_base);
+        wr32(ntframe, head);
+        wr32(ntframe + 4, seh_nt_handler_addr());
+        wr32(c->fs_base, ntframe);
         uint32_t r = call_guest(c, rd32(reg + 4), {rec, reg, ctx, dc}, true);
+        if (rd32(c->fs_base) == ntframe) wr32(c->fs_base, rd32(ntframe));
         if (r == 0) {  // ExceptionContinueExecution
             seh_dispatch_end();
             if (flags & 1) fatal("handler tried to continue a non-continuable exception %08X", code);
