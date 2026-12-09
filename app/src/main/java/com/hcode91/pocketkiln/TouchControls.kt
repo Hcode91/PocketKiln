@@ -22,8 +22,12 @@ import kotlin.math.min
  *    else confirms, like A), swipe to move the menu cursor, two-finger tap to go back (B)
  * Reports XInput-style state (buttons, left stick) through onChange and keyboard keys through onKey.
  *
- * The "dpad" layout (games driven by a d-pad, like NO-SKIN) is simpler: a fixed d-pad bottom left (eight
- * directions, slide between them), Confirm (A) and Back (B) bottom right, Pause (Start) top centre.
+ * The "dpad" layout (games driven by a d-pad) is simpler: a fixed d-pad bottom left (eight directions, slide between
+ * them), Confirm (A) and Back (B) bottom right, Pause (Start) top centre.
+ *
+ * The "native" layout draws nothing: you touch the game itself. A tap asks the game's runtime what's under the finger
+ * (an arrow, an option, a menu line...) and presses what that takes; holding still holds Confirm, a two-finger tap is
+ * Back, a swipe presses that direction. Pause is the phone's back gesture (see GameActivity).
  */
 class TouchControls(
     context: Context,
@@ -32,6 +36,7 @@ class TouchControls(
     private val layout: String = "sadx",
 ) : View(context) {
     private val dpadMode = layout == "dpad"
+    private val nativeMode = layout == "native"
 
     /** A pad button (bit) or, when vk != 0, a keyboard key. */
     private data class Btn(
@@ -120,6 +125,7 @@ class TouchControls(
     }
 
     override fun onDraw(canvas: Canvas) {
+        if (nativeMode) return
         if (dpadMode) drawDpad(canvas)
         else if (menuMode) {
             // no stick hint in menus: the whole screen is the control
@@ -267,6 +273,7 @@ class TouchControls(
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (nativeMode) return nativeTouch(e)
         val i = e.actionIndex
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> press(e.getPointerId(i), e.getX(i), e.getY(i))
@@ -290,7 +297,7 @@ class TouchControls(
     // the stick and camera never take a touch meant for a menu.
     private val pollMode = object : Runnable {
         override fun run() {
-            if (!dpadMode && stickPointer < 0 && camPointer < 0 && menuPointer < 0) {
+            if (!dpadMode && !nativeMode && stickPointer < 0 && camPointer < 0 && menuPointer < 0) {
                 val m = Kiln.inMenu() == 1
                 if (m != menuMode) { menuMode = m; invalidate() }
             }
@@ -382,8 +389,76 @@ class TouchControls(
         held.remove(id)
     }
 
+    // ---- native touch: the game itself is the control ----
+    private var downX = 0f
+    private var downY = 0f
+    private var downAt = 0L
+    private var fingers = 0
+    private var twoFinger = false
+    private var holding = false
+    private var swiped = false
+    private val holdA = Runnable {
+        if (fingers == 1 && !twoFinger && !swiped) { holding = true; sequenceBits = 0x1000; report() }
+    }
+    private var sequenceBits = 0
+    private val queue = ArrayDeque<Int>()
+    private val nextPress: Runnable = object : Runnable {
+        override fun run() {
+            if (sequenceBits != 0 && !holding) { sequenceBits = 0; report(); postDelayed(this, PRESS_MS); return }
+            val b = queue.removeFirstOrNull() ?: return
+            sequenceBits = b
+            report()
+            postDelayed(this, PRESS_MS)
+        }
+    }
+
+    /** Presses one after another, each held long enough for the game to see it. */
+    private fun play(keys: String) {
+        for (ch in keys) {
+            queue.addLast(when (ch) { 'L' -> 0x0004; 'R' -> 0x0008; 'U' -> 0x0001; 'D' -> 0x0002; 'B' -> 0x2000; 'S' -> 0x0010; else -> 0x1000 })
+        }
+        removeCallbacks(nextPress)
+        post(nextPress)
+    }
+
+    /** The phone's back gesture: the game's pause menu. */
+    fun pause() = play("S")
+
+    private fun nativeTouch(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                fingers = 1; twoFinger = false; holding = false; swiped = false
+                downX = e.x; downY = e.y; downAt = android.os.SystemClock.uptimeMillis()
+                postDelayed(holdA, HOLD_MS)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> { fingers = e.pointerCount; if (fingers == 2) twoFinger = true; removeCallbacks(holdA) }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = e.x - downX
+                val dy = e.y - downY
+                if (!swiped && !holding && !twoFinger && hypot(dx, dy) > minOf(width, height) / 10f) {
+                    swiped = true
+                    removeCallbacks(holdA)
+                    play(if (abs(dx) > abs(dy)) (if (dx > 0) "R" else "L") else (if (dy > 0) "D" else "U"))
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> fingers = e.pointerCount - 1
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(holdA)
+                val quick = android.os.SystemClock.uptimeMillis() - downAt < HOLD_MS
+                when {
+                    holding -> { holding = false; sequenceBits = 0; report() }
+                    e.actionMasked == MotionEvent.ACTION_CANCEL -> Unit
+                    twoFinger -> play("B")
+                    !swiped && quick -> play(Kiln.touchTap64(downX, downY))
+                }
+                fingers = 0
+            }
+        }
+        return true
+    }
+
     private fun report() {
-        val mask = held.values.fold(0) { a, b -> a or b } or pulseBits or dpadBits
+        val mask = held.values.fold(0) { a, b -> a or b } or pulseBits or dpadBits or sequenceBits
         val cam = (if (camX < 0f) 0x0100 else 0) or (if (camX > 0f) 0x0200 else 0) // LB left, RB right
         val sx = if (pulseLx != 0f || pulseLy != 0f) pulseLx else stickX
         val sy = if (pulseLx != 0f || pulseLy != 0f) pulseLy else stickY
@@ -398,5 +473,7 @@ class TouchControls(
     private companion object {
         const val PULSE_MS = 150L
         const val TAP_MS = 350L
+        const val PRESS_MS = 70L   // one press in a tap's sequence, and the gap after it
+        const val HOLD_MS = 400L   // a touch held this long holds Confirm
     }
 }

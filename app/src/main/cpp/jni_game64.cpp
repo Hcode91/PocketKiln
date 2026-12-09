@@ -23,6 +23,7 @@ namespace k64 {
 void log(const char* fmt, ...);
 void log_set_file(const char* path);
 int run_game(const std::string& exe, const std::string& game_dir, const std::string& save_dir);
+std::string gm_touch_tap(float x, float y);
 }
 
 // Bumped when the recompiler's output changes in a way that needs games rebuilt, beyond changes to k64_rt.h
@@ -130,4 +131,11 @@ Java_com_hcode91_pocketkiln_Kiln_startGame64(JNIEnv* env, jclass, jstring lib, j
     bool ok = pthread_create(&th, &at, game_thread, a) == 0;
     if (ok) pthread_detach(th);
     return ok;
+}
+
+// What a tap at screen pixel (x, y) presses in a GameMaker game, worked out from what's drawn there: L R U D for
+// directions and A to confirm, in order; "" for nothing.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_touchTap64(JNIEnv* env, jclass, jfloat x, jfloat y) {
+    return env->NewStringUTF(k64::gm_touch_tap(x, y).c_str());
 }

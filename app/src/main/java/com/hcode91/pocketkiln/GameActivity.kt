@@ -122,6 +122,12 @@ class GameActivity : Activity() {
     }
 
     override fun onResume() { super.onResume(); Kiln.setPaused(false); hideSystemUi() }
+
+    // with touch on the game itself there's no Pause button: the back gesture opens the game's pause menu
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (cfg?.touchLayout == "native") controls.pause() else @Suppress("DEPRECATION") super.onBackPressed()
+    }
     override fun onPause() { Kiln.setPaused(true); super.onPause() }
 
     private fun push() {

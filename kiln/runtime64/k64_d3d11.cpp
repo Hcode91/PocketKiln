@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: MIT
 #include "k64_host.h"
 #include "k64_dxbc.h"
+#include "kiln/gm.h"
 #include "platform.h"
 
 #include <GLES3/gl3.h>
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace k64 {
@@ -165,6 +167,7 @@ struct Texture : Resource {
     std::vector<uint8_t> staging;     // CPU copy for staging/dynamic textures (mip 0)
     bool backbuffer = false;
     uint64_t serial = 0;              // never reused (an address can be, once a texture is freed)
+    int page_size = -2;               // touch: index of its size among the game's texture page sizes (-1 none, -2 not yet looked up)
     Texture();
     ~Texture() override;
     uint64_t query(uint32_t d1) override {
@@ -238,6 +241,7 @@ static GLuint g_vao = 0, g_default_sampler = 0;
 // was freed can get its address, and would then be handed the old framebuffer, attached to a deleted texture.
 static std::map<std::pair<uint64_t, uint64_t>, GLuint> g_fbos;
 static uint64_t g_next_serial = 1;
+static std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> g_target_size;   // render target serial -> size
 static std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::unique_ptr<Program>> g_programs;
 static uint64_t g_next_shader_id = 1;
 
@@ -323,6 +327,7 @@ static uint64_t new_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t bi
     auto* t = new Texture;
     t->w = w; t->h = h; t->format = format; t->bind = bind; t->usage = usage; t->mips = mips;
     if (!make_texture(t)) { delete t; return 0; }
+    if (bind & 0x20) g_target_size[t->serial] = {w, h};
     gl_check("CreateTexture2D");
     return wrap(t, vt_texture);
 }
@@ -639,6 +644,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
 static GLenum topology() {
     switch (g_st.topology) { case 1: return GL_POINTS; case 2: return GL_LINES; case 3: return GL_LINE_STRIP; case 5: return GL_TRIANGLE_STRIP; default: return GL_TRIANGLES; }
 }
+static void track_draw(uint32_t first, uint32_t count, const uint8_t* indices = nullptr, size_t isz = 0, int32_t ibase = 0);
 static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t instances) {
     Buffer* ib = host<Buffer>(g_st.ib);
     if (!ib) return;
@@ -654,6 +660,7 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     }
     if (!count) return;
     if (!prepare(lo, hi - lo + 1, base, instances)) return;
+    if (instances <= 1) track_draw(0, count, ix, isz, base);
     ib->ensure(off, off + count * isz);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl);
     GLenum t = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
@@ -664,9 +671,308 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
 }
 
 // ================================================================ ID3D11DeviceContext
+// ================================================================ what's on screen (GameMaker touch)
+// For every sprite drawn, which sprite it is (recognised by its rectangle on its texture page, from data.win) and where
+// it landed; for a render target drawn into another (the game's screen scaled up onto the back buffer), where it went.
+// At Present the frame's list becomes the one taps are tested against.
+struct DrawnSprite { int sprite = -1; uint16_t frame = 0; bool flipped = false; float x0, y0, x1, y1; };
+struct DrawnTarget { uint64_t src = 0; float x0, y0, x1, y1, u0, v0, u1, v1; };   // a render target drawn as a quad
+struct DrawnText { float x0, y0, x1, y1; uint32_t color; int glyphs; uint32_t draw; };   // a line of text
+struct DrawnItem { bool target = false, text = false; DrawnSprite s; DrawnTarget t; DrawnText x; };
+struct FrameItems { std::map<uint64_t, std::vector<DrawnItem>> by_target; uint64_t backbuffer = 0; int bb_w = 0, bb_h = 0;
+                    float dx = 0, dy = 0, dw = 1, dh = 1; };
+static FrameItems g_building, g_shown;
+static std::mutex g_shown_mu;
+static std::vector<std::string> g_sprite_names;
+static std::unordered_map<uint64_t, std::pair<int, uint16_t>> g_frame_key;   // page size + rectangle -> (sprite, frame)
+static std::vector<std::pair<uint32_t, uint32_t>> g_page_sizes;                   // the distinct page sizes (their index is in the key)
+static bool g_track = false;
+static uint32_t g_draw_serial = 0;
+static std::vector<char> g_is_font;   // per sprite id: a font's glyphs
+
+// a frame's key: its rectangle (12 bits each, as pages are at most 4096 pixels) and its page size's index; ~0 if it can't
+// be one (a size never seen, or out of range)
+static uint64_t frame_key(uint32_t pw, uint32_t ph, int x, int y, int w, int h, bool add = false) {
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x > 4095 || y > 4095 || w > 4095 || h > 4095) return ~0ull;
+    size_t k = 0;
+    while (k < g_page_sizes.size() && g_page_sizes[k] != std::make_pair(pw, ph)) ++k;
+    if (k == g_page_sizes.size()) {
+        if (!add || k >= 1024) return ~0ull;
+        g_page_sizes.push_back({pw, ph});
+    }
+    return (uint64_t)x | (uint64_t)y << 12 | (uint64_t)w << 24 | (uint64_t)h << 36 | (uint64_t)k << 48;
+}
+void gm_touch_load(const std::vector<kiln::gm::SpriteFrame>& frames) {
+    std::unordered_map<std::string, int> ids;
+    for (const auto& f : frames) {
+        auto it = ids.find(f.sprite);
+        int id = it != ids.end() ? it->second : (int)g_sprite_names.size();
+        if (it == ids.end()) { ids[f.sprite] = id; g_sprite_names.push_back(f.sprite); g_is_font.push_back(f.sprite.rfind("font:", 0) == 0); }
+        // letters are drawn with a one-pixel border around the glyph
+        bool font = f.sprite.rfind("font:", 0) == 0;
+        uint64_t k = font ? frame_key(f.page_w, f.page_h, f.x - 1, f.y - 1, f.w + 2, f.h + 2, true) : frame_key(f.page_w, f.page_h, f.x, f.y, f.w, f.h, true);
+        if (k == ~0ull) continue;
+        auto e = g_frame_key.find(k);
+        if (e == g_frame_key.end()) g_frame_key[k] = {id, f.frame};
+        else if (e->second.first != id) e->second.first = -2;   // shared by two sprites: not recognisable
+    }
+    g_track = !g_frame_key.empty();
+    log("touch: %zu sprites, %zu frames recognisable", g_sprite_names.size(), g_frame_key.size());
+}
+
+// called for list-of-triangles draws: finds GameMaker's sprite vertex layout and records each quad (with an index buffer,
+// vertex k of the draw is indices[k] + base)
+static void track_draw(uint32_t first, uint32_t count, const uint8_t* indices, size_t isz, int32_t ibase) {
+    // quads: six vertices each in a triangle list, or one four-vertex strip (how a screen gets scaled onto another)
+    bool strip = g_st.topology == 5 && count == 4;
+    if (!g_track || (!strip && (g_st.topology != 4 || count < 6))) return;
+    const uint32_t per = strip ? 4 : 6;
+    InputLayout* il = host<InputLayout>(g_st.layout);
+    Buffer* vb = host<Buffer>(g_st.vb[0]);
+    Buffer* cb = host<Buffer>(g_st.cb[ST_VS][0]);
+    RTV* rtv = host<RTV>(g_st.rtv[0]);
+    SRV* srv = host<SRV>(g_st.srv[ST_PS][0]);
+    if (!il || !vb || !cb || cb->size < 192 || !rtv || !rtv->tex() || !srv || !srv->tex()) return;
+    int pos = -1, uv = -1, col = -1;
+    ++g_draw_serial;
+    for (auto& e : il->elems) {
+        if (e.slot != 0) continue;
+        if (e.name == "COLOR" && e.index == 0 && e.format == 28) col = (int)e.offset;
+        if (e.name == "POSITION" && e.index == 0 && (e.format == 6 || e.format == 16)) pos = (int)e.offset;
+        if (e.name == "TEXCOORD" && e.index == 0 && e.format == 16) uv = (int)e.offset;
+    }
+    if (pos < 0 || uv < 0) return;
+    uint32_t stride = g_st.vb_stride[0];
+    size_t base = g_st.vb_offset[0];
+    auto vertex = [&](uint32_t k) -> const uint8_t* {
+        size_t v = indices ? (size_t)((isz == 4 ? ((const uint32_t*)indices)[k] : ((const uint16_t*)indices)[k]) + ibase) : k;
+        size_t off = base + v * stride;
+        return off + stride <= vb->size ? vb->data.data() + off : nullptr;
+    };
+    const float* m = (const float*)(cb->data.data() + 8 * 16);   // the world-view-projection matrix (rows)
+    Texture* tex = srv->tex();
+    Texture* rt = rtv->tex();
+    auto& list = g_building.by_target[rt->serial];
+    for (uint32_t q = first; q + per <= first + count; q += per) {
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
+        float ux_at_minx = 0, ux_at_maxx = 0;
+        uint32_t color = 0xFFFFFFFF;
+        for (uint32_t k = 0; k < per; ++k) {
+            const uint8_t* v = vertex(q + k);
+            if (!v) return;
+            float p[2], t[2];
+            std::memcpy(p, v + pos, 8);
+            std::memcpy(t, v + uv, 8);
+            if (col >= 0 && k == 0) std::memcpy(&color, v + col, 4);
+            float cx = p[0] * m[0] + p[1] * m[4] + m[12], cy = p[0] * m[1] + p[1] * m[5] + m[13], cw = p[0] * m[3] + p[1] * m[7] + m[15];
+            if (cw == 0) cw = 1;
+            float sx = g_st.vp[0] + (cx / cw + 1) * 0.5f * g_st.vp[2], sy = g_st.vp[1] + (1 - cy / cw) * 0.5f * g_st.vp[3];
+            if (sx < x0) { x0 = sx; ux_at_minx = t[0]; }
+            if (sx > x1) { x1 = sx; ux_at_maxx = t[0]; }
+            y0 = std::min(y0, sy); y1 = std::max(y1, sy);
+            u0 = std::min(u0, t[0]); v0 = std::min(v0, t[1]); u1 = std::max(u1, t[0]); v1 = std::max(v1, t[1]);
+        }
+        DrawnItem it;
+        if (tex->bind & 0x20) {   // a render target drawn into this one
+            it.target = true;
+            it.t = {tex->serial, x0, y0, x1, y1, u0, v0, u1, v1};
+            list.push_back(it);
+            continue;
+        }
+        int px = (int)std::lround(u0 * tex->w), py = (int)std::lround(v0 * tex->h);
+        int pw = (int)std::lround((u1 - u0) * tex->w), ph = (int)std::lround((v1 - v0) * tex->h);
+        if (tex->page_size == -2) {
+            tex->page_size = -1;
+            for (size_t k = 0; k < g_page_sizes.size(); ++k) if (g_page_sizes[k] == std::make_pair(tex->w, tex->h)) tex->page_size = (int)k;
+        }
+        if (tex->page_size < 0 || px < 0 || py < 0 || pw <= 0 || ph <= 0 || px > 4095 || py > 4095 || pw > 4095 || ph > 4095) continue;
+        auto f = g_frame_key.find((uint64_t)px | (uint64_t)py << 12 | (uint64_t)pw << 24 | (uint64_t)ph << 36 | (uint64_t)tex->page_size << 48);
+        if (f == g_frame_key.end() || f->second.first < 0) continue;
+        if (g_is_font[f->second.first]) {
+            // a letter: joins the line being drawn if it's next to it, in the same colour
+            if (!list.empty() && list.back().text) {
+                DrawnText& l = list.back().x;
+                float h = l.y1 - l.y0;
+                if (l.draw == g_draw_serial && l.color == color && std::fabs(y0 - l.y0) <= h * 0.6f && x0 >= l.x0 && x0 <= l.x1 + h) {
+                    l.x1 = std::max(l.x1, x1); l.y0 = std::min(l.y0, y0); l.y1 = std::max(l.y1, y1); ++l.glyphs;
+                    continue;
+                }
+            }
+            it.text = true;
+            it.x = {x0, y0, x1, y1, color, 1, g_draw_serial};
+            list.push_back(it);
+            continue;
+        }
+        it.s = {f->second.first, f->second.second, ux_at_minx > ux_at_maxx, x0, y0, x1, y1};
+        list.push_back(it);
+    }
+}
+
+// everything at a point of a render target (following render targets drawn into it), topmost first: the item, the
+// target it's in and the point in that target's pixels
+struct Hit { const DrawnItem* item; uint64_t target; float x, y; };
+static void hits_in(const FrameItems& fr, uint64_t target, float x, float y, int depth, std::vector<Hit>& out) {
+    auto it = fr.by_target.find(target);
+    if (it == fr.by_target.end() || depth > 4) return;
+    for (auto i = it->second.rbegin(); i != it->second.rend(); ++i) {
+        if (i->target) {
+            const DrawnTarget& t = i->t;
+            if (x < t.x0 || x >= t.x1 || y < t.y0 || y >= t.y1) continue;
+            if (fr.by_target.find(t.src) == fr.by_target.end()) continue;
+            auto sz = g_target_size.find(t.src);
+            if (sz == g_target_size.end()) continue;
+            // the point in the source target: its texture coordinates times its size
+            float fu = t.u0 + (x - t.x0) / (t.x1 - t.x0) * (t.u1 - t.u0), fv = t.v0 + (y - t.y0) / (t.y1 - t.y0) * (t.v1 - t.v0);
+            hits_in(fr, t.src, fu * sz->second.first, fv * sz->second.second, depth + 1, out);
+            // a target drawn more than once (a shaking screen draws it at small offsets): the first is enough
+            return;
+        }
+        float x0 = i->text ? i->x.x0 : i->s.x0, y0 = i->text ? i->x.y0 : i->s.y0, x1 = i->text ? i->x.x1 : i->s.x1, y1 = i->text ? i->x.y1 : i->s.y1;
+        // text is easier to hit with a little room around it
+        float pad = i->text ? (y1 - y0) * 0.25f : 0;
+        if (x >= x0 - pad && x < x1 + pad && y >= y0 - pad && y < y1 + pad) out.push_back({&*i, target, x, y});
+    }
+}
+static std::vector<Hit> hits_at(const FrameItems& fr, float x, float y) {
+    std::vector<Hit> out;
+    if (!fr.backbuffer || fr.dw <= 0 || fr.dh <= 0) return out;
+    // screen -> back buffer (Present letterboxes it)
+    hits_in(fr, fr.backbuffer, (x - fr.dx) / fr.dw * fr.bb_w, (y - fr.dy) / fr.dh * fr.bb_h, 0, out);
+    return out;
+}
+
+// What's under a touch at (x, y) in screen pixels: every recognised sprite there, topmost first (text lines as "text").
+std::vector<GmTouchHit> gm_touch_hits(float x, float y) {
+    std::lock_guard<std::mutex> lk(g_shown_mu);
+    std::vector<GmTouchHit> out;
+    for (auto& h : hits_at(g_shown, x, y))
+        out.push_back(h.item->text ? GmTouchHit{"text", h.item->x.glyphs, false} : GmTouchHit{g_sprite_names[h.item->s.sprite], h.item->s.frame, h.item->s.flipped});
+    return out;
+}
+
+// ---------------------------------------------------------------- what a tap does
+// Decided from what's drawn, not from a list of the game's screens: an arrow presses its direction; the option between
+// arrows, or a button prompt, confirms; a line of a text menu that has a pointer moves the pointer there and confirms;
+// other text, or empty space on a screen with nothing to choose, confirms (dialogue goes on). Empty space where there are
+// choices does nothing, so a stray tap can't pick something. Returns the presses: L R U D for directions, A to confirm.
+static bool name_has(int sprite, const char* part) { return g_sprite_names[sprite].find(part) != std::string::npos; }
+static bool is_arrow(const DrawnItem& i) { return !i.target && !i.text && name_has(i.s.sprite, "arrow"); }
+static bool is_pointer(const DrawnItem& i) { return !i.target && !i.text && (name_has(i.s.sprite, "pointer") || name_has(i.s.sprite, "cursor")); }
+static bool is_button(const DrawnItem& i) { return !i.target && !i.text && name_has(i.s.sprite, "button"); }
+static float cx(const DrawnSprite& s) { return (s.x0 + s.x1) / 2; }
+static float cy(const DrawnSprite& s) { return (s.y0 + s.y1) / 2; }
+static bool same_row(float a0, float a1, float b0, float b1) { return std::min(a1, b1) - std::max(a0, b0) > 0; }
+
+// the option an arrow belongs to: the nearest sprite beside it on its row that isn't an arrow, a pointer, a button or
+// part of the background
+static bool is_background(int sprite) {
+    const std::string& n = g_sprite_names[sprite];
+    return n.rfind("bck", 0) == 0 || n.find("background") != std::string::npos;
+}
+static const DrawnSprite* option_of(const std::vector<DrawnItem>& items, const DrawnSprite& arrow) {
+    const DrawnSprite* best = nullptr;
+    float bd = 1e9f;
+    for (auto& i : items) {
+        if (i.target || i.text || is_arrow(i) || is_pointer(i) || is_button(i) || is_background(i.s.sprite)) continue;
+        const DrawnSprite& o = i.s;
+        float w = o.x1 - o.x0, h = o.y1 - o.y0;
+        if (w > 200 || h > 150 || !same_row(arrow.y0, arrow.y1, o.y0, o.y1)) continue;
+        if (o.x0 < arrow.x1 && o.x1 > arrow.x0) continue;   // beside it, not under or around it
+        float d = std::fabs(cx(o) - cx(arrow));
+        if (d < bd && d < 120) { bd = d; best = &o; }
+    }
+    return best;
+}
+
+std::string gm_touch_tap(float x, float y) {
+    std::lock_guard<std::mutex> lk(g_shown_mu);
+    auto hits = hits_at(g_shown, x, y);
+    // the screen the game draws its things on: the layer of the topmost hit, or the deepest one
+    uint64_t layer = 0;
+    for (auto& h : hits) { layer = h.target; break; }
+    if (!layer) return "";
+    const std::vector<DrawnItem>& items = g_shown.by_target.at(layer);
+    bool choices = false;
+    const DrawnSprite* pointer = nullptr;
+    for (auto& i : items) {
+        if (is_arrow(i)) choices = true;
+        if (is_pointer(i)) { choices = true; pointer = &i.s; }
+    }
+    // a button prompt (with its letter drawn on top) always confirms
+    for (auto& h : hits)
+        if (h.target == layer && is_button(*h.item)) return "A";
+    // between two lines of text: the nearer one
+    const DrawnItem* nearest_text = nullptr;
+    float nd = 1e9f;
+    for (auto& h : hits) {
+        if (h.target != layer || !h.item->text) continue;
+        float d = std::fabs(h.y - (h.item->x.y0 + h.item->x.y1) / 2);
+        if (d < nd) { nd = d; nearest_text = h.item; }
+    }
+    for (auto& h : hits) {
+        if (h.target != layer) continue;
+        if (h.item->text && h.item != nearest_text) continue;
+        const DrawnItem& i = *h.item;
+        if (is_arrow(i)) {
+            const DrawnSprite* o = option_of(items, i.s);
+            if (o) return cx(i.s) < cx(*o) ? "L" : "R";
+            return i.s.frame % 2 ? "L" : "R";
+        }
+        if (is_button(i)) return "A";
+        if (i.text) {
+            if (!pointer) return "A";
+            // a text menu: its lines are those in the pointer's column (centred or left-aligned like the pointed one)
+            const DrawnText* sel = nullptr;
+            for (auto& j : items)
+                if (j.text && same_row(j.x.y0, j.x.y1, pointer->y0, pointer->y1) && j.x.x0 >= pointer->x0) { sel = &j.x; break; }
+            if (!sel) return "A";
+            std::vector<const DrawnText*> lines;
+            float sc = (sel->x0 + sel->x1) / 2;
+            for (auto& j : items) {
+                if (!j.text) continue;
+                float c = (j.x.x0 + j.x.x1) / 2;
+                if (std::fabs(c - sc) < 12 || std::fabs(j.x.x0 - sel->x0) < 3) lines.push_back(&j.x);
+            }
+            // titles are drawn in a colour no other line has
+            std::map<uint32_t, int> colours;
+            for (auto* l : lines) colours[l->color]++;
+            std::vector<const DrawnText*> menu;
+            for (auto* l : lines) if (l == sel || l->color == sel->color || colours[l->color] > 1) menu.push_back(l);
+            std::sort(menu.begin(), menu.end(), [](const DrawnText* a, const DrawnText* b) { return a->y0 < b->y0; });
+            int from = -1, to = -1;
+            for (size_t k = 0; k < menu.size(); ++k) {
+                if (menu[k] == sel) from = (int)k;
+                if (menu[k] == &i.x) to = (int)k;
+            }
+            if (from < 0 || to < 0) return "";
+            std::string keys(std::abs(to - from), to > from ? 'D' : 'U');
+            return keys + "A";
+        }
+        if (!choices) return "A";
+        // the option between arrows
+        for (auto& a : items)
+            if (is_arrow(a) && option_of(items, a.s) == &i.s) return "A";
+    }
+    return choices ? "" : "A";
+}
+
+// KILN_TOUCH_DUMP=<frame>: logs what's recognised on screen at that frame (in back buffer pixels)
+static void dump_shown(int frame) {
+    std::lock_guard<std::mutex> lk(g_shown_mu);
+    log("touch dump, frame %d: back buffer %llu %dx%d", frame, (unsigned long long)g_shown.backbuffer, g_shown.bb_w, g_shown.bb_h);
+    for (auto& [t, items] : g_shown.by_target) {
+        for (auto& i : items) {
+            if (i.target) log("  target %llu: target %llu drawn at %.0f,%.0f-%.0f,%.0f", (unsigned long long)t, (unsigned long long)i.t.src, i.t.x0, i.t.y0, i.t.x1, i.t.y1);
+            else if (i.text) log("  target %llu: text (%d letters, colour %08x) at %.0f,%.0f-%.0f,%.0f", (unsigned long long)t, i.x.glyphs, i.x.color, i.x.x0, i.x.y0, i.x.x1, i.x.y1);
+            else log("  target %llu: %s[%u]%s at %.0f,%.0f-%.0f,%.0f", (unsigned long long)t, g_sprite_names[i.s.sprite].c_str(), i.s.frame,
+                     i.s.flipped ? " mirrored" : "", i.s.x0, i.s.y0, i.s.x1, i.s.y1);
+        }
+    }
+}
+
 FN(Ctx_Draw) {
     uint32_t n = (uint32_t)A(1), s = (uint32_t)A(2);
-    if (n && prepare(s, n, 0, 1)) { glDrawArrays(topology(), (GLint)s, (GLsizei)n); ++g_draws; gl_check("Draw"); }
+    if (n && prepare(s, n, 0, 1)) { track_draw(s, n); glDrawArrays(topology(), (GLint)s, (GLsizei)n); ++g_draws; gl_check("Draw"); }
 }
 FN(Ctx_DrawIndexed) { draw_indexed((uint32_t)A(1), (uint32_t)A(2), (int32_t)A(3), 1); }
 FN(Ctx_DrawInstanced) {
@@ -1153,6 +1459,32 @@ FN(Sc_Present) {
         }
         glBlitFramebuffer(0, 0, (GLint)bb->w, (GLint)bb->h, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         gl_check("Present (blit to the screen)");
+        if (g_track) {
+            g_building.backbuffer = bb->serial; g_building.bb_w = (int)bb->w; g_building.bb_h = (int)bb->h;
+            // (the screen's y runs down here, as the blit flips it)
+            g_building.dx = (float)dx; g_building.dy = (float)(sh - dy - dh); g_building.dw = (float)dw; g_building.dh = (float)dh;
+            { std::lock_guard<std::mutex> lk(g_shown_mu); std::swap(g_shown, g_building); }
+            g_building.by_target.clear();
+            // KILN_TOUCH_DUMP="frame,frame,...": what's on screen at those frames
+            static std::vector<int> dump_at = [] {
+                std::vector<int> v;
+                for (const char* p = std::getenv("KILN_TOUCH_DUMP"); p && *p;) { v.push_back((int)std::strtol(p, (char**)&p, 10)); if (*p == ',') ++p; else break; }
+                return v;
+            }();
+            if (std::find(dump_at.begin(), dump_at.end(), g_frame_no) != dump_at.end()) {
+                dump_shown(g_frame_no);
+                // KILN_TOUCH_TEST="x,y;x,y": what's under those screen points
+                if (const char* t = std::getenv("KILN_TOUCH_TEST")) {
+                    for (const char* p = t; *p;) {
+                        float tx = std::strtof(p, (char**)&p); if (*p == ',') ++p;
+                        float ty = std::strtof(p, (char**)&p); if (*p == ';') ++p;
+                        std::string hits;
+                        for (auto& h : gm_touch_hits(tx, ty)) hits += " " + h.sprite + "[" + std::to_string(h.frame) + "]" + (h.flipped ? "m" : "");
+                        log("touch test %.0f,%.0f:%s -> \"%s\"", tx, ty, hits.c_str(), gm_touch_tap(tx, ty).c_str());
+                    }
+                }
+            }
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         kplat::gl_swap();
         kplat::on_frame(sc->frame++);

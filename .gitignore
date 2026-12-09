@@ -30,3 +30,4 @@ kout*/
 *.o
 *.apk
 tools/android/__pycache__/
+.kotlin/

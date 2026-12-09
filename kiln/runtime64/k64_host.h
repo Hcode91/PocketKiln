@@ -112,6 +112,16 @@ void register_misc();
 void register_d3d11();
 
 // Runs the game: maps the exe, sets up the process and the main thread, calls its entry point.
+// GameMaker games: recognising what's under a touch (k64_d3d11.cpp)
+struct GmTouchHit { std::string sprite; int frame; bool flipped; };
+std::vector<GmTouchHit> gm_touch_hits(float x, float y);
+// what a tap at screen (x, y) presses: L R U D, A to confirm (in order), or "" for nothing
+std::string gm_touch_tap(float x, float y);
+}
+namespace kiln::gm { struct SpriteFrame; }
+namespace k64 {
+void gm_touch_load(const std::vector<kiln::gm::SpriteFrame>& frames);
+
 int run_game(const std::string& exe, const std::string& game_dir, const std::string& save_dir);
 
 } // namespace k64

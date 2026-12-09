@@ -204,4 +204,116 @@ const char* type_name(Type t) {
     return "?";
 }
 
+// ------------------------------------------------------------------ sprites
+
+namespace {
+struct Reader {
+    FILE* f = nullptr;
+    ~Reader() { if (f) std::fclose(f); }
+    bool read(uint32_t off, void* out, size_t n) { return std::fseek(f, off, SEEK_SET) == 0 && std::fread(out, 1, n, f) == n; }
+    uint32_t u32(uint32_t off) { uint32_t v = 0; read(off, &v, 4); return v; }
+    std::string str(uint32_t off) {   // a STRG string: its length is just before it
+        uint32_t n = u32(off - 4);
+        if (n > 4096) return {};
+        std::string s(n, '\0');
+        return read(off, s.data(), n) ? s : std::string();
+    }
+};
+} // namespace
+
+bool sprite_frames(const std::string& path, std::vector<SpriteFrame>& out, std::string& err) {
+    Reader r;
+    r.f = std::fopen(path.c_str(), "rb");
+    if (!r.f) { err = "cannot open " + path; return false; }
+    std::fseek(r.f, 0, SEEK_END);
+    uint32_t size = (uint32_t)std::ftell(r.f);
+    std::map<std::string, std::pair<uint32_t, uint32_t>> ch;
+    for (uint32_t o = 8; o + 8 <= size;) {
+        char n[4];
+        if (!r.read(o, n, 4)) break;
+        uint32_t s = r.u32(o + 4);
+        ch[std::string(n, 4)] = {o + 8, s};
+        o += 8 + s;
+    }
+    for (const char* need : {"SPRT", "TPAG", "TXTR"})
+        if (!ch.count(need)) { err = std::string("no ") + need + " chunk"; return false; }
+    // texture pages: size at +12, +16
+    std::vector<std::pair<uint32_t, uint32_t>> pages;
+    uint32_t t = ch["TXTR"].first, nt = r.u32(t);
+    for (uint32_t i = 0; i < nt && i < 100000; ++i) {
+        uint32_t e = r.u32(t + 4 + 4 * i);
+        pages.push_back({r.u32(e + 12), r.u32(e + 16)});
+    }
+    // page items: source rectangle and page index
+    struct Item { uint16_t x, y, w, h; int16_t page; };
+    std::map<uint32_t, Item> items;
+    uint32_t a = ch["TPAG"].first, na = r.u32(a);
+    for (uint32_t i = 0; i < na && i < 1000000; ++i) {
+        uint32_t e = r.u32(a + 4 + 4 * i);
+        uint16_t v[11];
+        if (!r.read(e, v, sizeof v)) continue;
+        items[e] = {v[0], v[1], v[2], v[3], (int16_t)v[10]};
+    }
+    // sprites: the frame list is a count followed by that many page-item pointers, after a header whose length varies
+    // with the sprite format version, so it's found by looking for exactly that
+    uint32_t sp = ch["SPRT"].first, ns = r.u32(sp);
+    for (uint32_t i = 0; i < ns && i < 100000; ++i) {
+        uint32_t e = r.u32(sp + 4 + 4 * i);
+        if (!e) continue;
+        std::string name = r.str(r.u32(e));
+        uint32_t words[96];
+        if (!r.read(e, words, sizeof words)) continue;
+        for (int k = 10; k < 64; ++k) {
+            uint32_t c = words[k];
+            if (c == 0 || c > 64 || k + 1 + (int)c > 96) continue;
+            bool ok = true;
+            for (uint32_t j = 0; j < c && ok; ++j) ok = items.count(words[k + 1 + j]) > 0;
+            if (!ok) continue;
+            for (uint32_t j = 0; j < c; ++j) {
+                const Item& it = items[words[k + 1 + j]];
+                if (it.page < 0 || (size_t)it.page >= pages.size()) continue;
+                out.push_back({name, (uint16_t)j, pages[it.page].first, pages[it.page].second, it.x, it.y, it.w, it.h});
+            }
+            break;
+        }
+    }
+    // fonts: their glyphs, as "font:<name>" with the character code as the frame. A font points to its page item (the
+    // glyphs' rectangles are relative to it) and, after a header that varies by version, lists its glyphs: a count
+    // followed by pointers into the chunk, each to {character, x, y, w, h}.
+    if (ch.count("FONT")) {
+        uint32_t fo = ch["FONT"].first, fl = ch["FONT"].second, nf = r.u32(fo);
+        for (uint32_t i = 0; i < nf && i < 10000; ++i) {
+            uint32_t e = r.u32(fo + 4 + 4 * i);
+            if (!e) continue;
+            uint32_t words[48];
+            if (!r.read(e, words, sizeof words)) continue;
+            std::string name = "font:" + r.str(words[0]);
+            int item = -1;
+            for (int k = 2; k < 16 && item < 0; ++k) if (items.count(words[k])) item = k;
+            if (item < 0) continue;
+            const Item& it = items[words[item]];
+            if (it.page < 0 || (size_t)it.page >= pages.size()) continue;
+            for (int k = item + 1; k < 46; ++k) {
+                uint32_t c = words[k];
+                if (c == 0 || c > 65536) continue;
+                uint32_t first = words[k + 1];
+                if (first < fo || first >= fo + fl) continue;
+                std::vector<uint32_t> gp(c);
+                if (!r.read(e + 4 * (k + 1), gp.data(), 4 * c)) break;
+                bool ok = true;
+                for (uint32_t g : gp) if (g < fo || g + 10 > fo + fl) { ok = false; break; }
+                if (!ok) continue;
+                for (uint32_t g : gp) {
+                    uint16_t v[5];
+                    if (!r.read(g, v, sizeof v) || !v[3] || !v[4]) continue;
+                    out.push_back({name, v[0], pages[it.page].first, pages[it.page].second, (uint16_t)(it.x + v[1]), (uint16_t)(it.y + v[2]), v[3], v[4]});
+                }
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace kiln::gm
+

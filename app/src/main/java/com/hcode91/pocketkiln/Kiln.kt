@@ -47,6 +47,13 @@ object Kiln {
     @JvmStatic
     external fun startGame64(lib: String, exe: String, gameDir: String, saveDir: String, logDir: String): Boolean
 
+    /**
+     * What a tap at screen pixel ([x], [y]) presses in a 64-bit GameMaker game, from what's drawn under it: L R U D for
+     * directions and A to confirm, in order; "" for nothing.
+     */
+    @JvmStatic
+    external fun touchTap64(x: Float, y: Float): String
+
     /** Loads the recompiled game library [lib] and runs the game on a native thread. Logs and crash reports go to [logDir]. */
     @JvmStatic
     external fun startGame(

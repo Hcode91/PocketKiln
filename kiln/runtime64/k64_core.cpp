@@ -4,6 +4,7 @@
 #include "k64_host.h"
 
 #include "kiln/pe64.h"
+#include "kiln/gm.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -401,6 +402,16 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     register_user32();
     register_misc();
     register_d3d11();
+    // a GameMaker game: its sprites, so taps can be matched to what's drawn under them
+    {
+        std::vector<kiln::gm::SpriteFrame> frames;
+        std::string why;
+        std::string dw = game_dir + "/data.win";
+        if (access(dw.c_str(), R_OK) == 0 && !std::getenv("KILN_NO_TOUCH")) {   // (KILN_NO_TOUCH: for comparing)
+            if (kiln::gm::sprite_frames(dw, frames, why)) gm_touch_load(frames);
+            else log("touch: couldn't read the sprites (%s)", why.c_str());
+        }
+    }
 
     // imports: each IAT slot gets a thunk address; k64_import uses the same thunks by index
     std::unordered_map<std::string, int> missing;

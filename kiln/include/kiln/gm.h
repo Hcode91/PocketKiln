@@ -89,6 +89,13 @@ private:
     uint32_t u32(uint32_t off) const;
 };
 
+// A sprite frame's place on its texture page (TPAG), for recognising sprites in draw calls: the frame's rectangle on
+// the page and the page's size.
+struct SpriteFrame { std::string sprite; uint16_t frame = 0; uint32_t page_w = 0, page_h = 0; uint16_t x = 0, y = 0, w = 0, h = 0; };
+
+// Reads every sprite's frames from data.win (just the SPRT, TPAG and TXTR entries and the names, not the whole file).
+bool sprite_frames(const std::string& path, std::vector<SpriteFrame>& out, std::string& err);
+
 const char* op_name(Op op);
 const char* type_name(Type t);
 
