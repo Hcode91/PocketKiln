@@ -1,0 +1,1154 @@
+// PocketKiln - x86-64 (Windows PE32+) to C recompiler
+// SPDX-License-Identifier: MIT
+//
+// Every function becomes `void f_<va>(K64* c)`. Branches inside a function are gotos, direct calls are C
+// calls (with the return address pushed on the guest stack, which the game's code relies on for its
+// stack arguments), calls through the import table go to k64_import, and anything computed at run time
+// goes through k64_call / k64_jump. Flags are lazy: each flag-setting instruction records its operands
+// in C locals and conditions are worked out from them, which clang folds to plain compares.
+#include "kiln/recomp64.h"
+
+#include <Zydis/Zydis.h>
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <set>
+#include <sys/stat.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace kiln {
+namespace {
+
+std::string fmt(const char* f, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, f);
+    int n = std::vsnprintf(buf, sizeof buf, f, ap);
+    va_end(ap);
+    if (n < (int)sizeof buf) return buf;
+    std::string s(n + 1, '\0');
+    va_start(ap, f);
+    std::vsnprintf(s.data(), s.size(), f, ap);
+    va_end(ap);
+    s.resize(n);
+    return s;
+}
+
+std::string hx(uint64_t v) { return fmt("0x%llXull", (unsigned long long)v); }
+std::string fname(uint64_t va) { return fmt("f_%llX", (unsigned long long)va); }
+std::string lname(uint64_t va) { return fmt("L_%llX", (unsigned long long)va); }
+
+ZydisDecoder make_decoder() {
+    ZydisDecoder d;
+    ZydisDecoderInit(&d, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    return d;
+}
+
+struct Insn {
+    uint64_t va = 0;
+    ZydisDecodedInstruction d;
+    ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+};
+
+bool decode(const uint8_t* p, size_t avail, uint64_t va, Insn& in) {
+    static thread_local ZydisDecoder dec = make_decoder();
+    in.va = va;
+    return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, p, avail, &in.d, in.o));
+}
+
+int cc_of(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_JO: case ZYDIS_MNEMONIC_SETO: case ZYDIS_MNEMONIC_CMOVO: return 0;
+    case ZYDIS_MNEMONIC_JNO: case ZYDIS_MNEMONIC_SETNO: case ZYDIS_MNEMONIC_CMOVNO: return 1;
+    case ZYDIS_MNEMONIC_JB: case ZYDIS_MNEMONIC_SETB: case ZYDIS_MNEMONIC_CMOVB: return 2;
+    case ZYDIS_MNEMONIC_JNB: case ZYDIS_MNEMONIC_SETNB: case ZYDIS_MNEMONIC_CMOVNB: return 3;
+    case ZYDIS_MNEMONIC_JZ: case ZYDIS_MNEMONIC_SETZ: case ZYDIS_MNEMONIC_CMOVZ: return 4;
+    case ZYDIS_MNEMONIC_JNZ: case ZYDIS_MNEMONIC_SETNZ: case ZYDIS_MNEMONIC_CMOVNZ: return 5;
+    case ZYDIS_MNEMONIC_JBE: case ZYDIS_MNEMONIC_SETBE: case ZYDIS_MNEMONIC_CMOVBE: return 6;
+    case ZYDIS_MNEMONIC_JNBE: case ZYDIS_MNEMONIC_SETNBE: case ZYDIS_MNEMONIC_CMOVNBE: return 7;
+    case ZYDIS_MNEMONIC_JS: case ZYDIS_MNEMONIC_SETS: case ZYDIS_MNEMONIC_CMOVS: return 8;
+    case ZYDIS_MNEMONIC_JNS: case ZYDIS_MNEMONIC_SETNS: case ZYDIS_MNEMONIC_CMOVNS: return 9;
+    case ZYDIS_MNEMONIC_JP: case ZYDIS_MNEMONIC_SETP: case ZYDIS_MNEMONIC_CMOVP: return 10;
+    case ZYDIS_MNEMONIC_JNP: case ZYDIS_MNEMONIC_SETNP: case ZYDIS_MNEMONIC_CMOVNP: return 11;
+    case ZYDIS_MNEMONIC_JL: case ZYDIS_MNEMONIC_SETL: case ZYDIS_MNEMONIC_CMOVL: return 12;
+    case ZYDIS_MNEMONIC_JNL: case ZYDIS_MNEMONIC_SETNL: case ZYDIS_MNEMONIC_CMOVNL: return 13;
+    case ZYDIS_MNEMONIC_JLE: case ZYDIS_MNEMONIC_SETLE: case ZYDIS_MNEMONIC_CMOVLE: return 14;
+    case ZYDIS_MNEMONIC_JNLE: case ZYDIS_MNEMONIC_SETNLE: case ZYDIS_MNEMONIC_CMOVNLE: return 15;
+    default: return -1;
+    }
+}
+bool is_jcc(ZydisMnemonic m) { return m >= ZYDIS_MNEMONIC_JB && m <= ZYDIS_MNEMONIC_JZ && m != ZYDIS_MNEMONIC_JMP && cc_of(m) >= 0; }
+bool is_loopish(ZydisMnemonic m) {
+    return m == ZYDIS_MNEMONIC_LOOP || m == ZYDIS_MNEMONIC_LOOPE || m == ZYDIS_MNEMONIC_LOOPNE ||
+           m == ZYDIS_MNEMONIC_JRCXZ || m == ZYDIS_MNEMONIC_JECXZ;
+}
+bool ends_flow(ZydisMnemonic m) {
+    return m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_INT3 || m == ZYDIS_MNEMONIC_HLT || m == ZYDIS_MNEMONIC_UD2 ||
+           m == ZYDIS_MNEMONIC_IRETQ || m == ZYDIS_MNEMONIC_IRETD || m == ZYDIS_MNEMONIC_INT || m == ZYDIS_MNEMONIC_INT1;
+}
+int szc(int bits) { return bits <= 8 ? 0 : bits == 16 ? 1 : bits == 32 ? 2 : 3; }
+uint64_t mask_of(int bits) { return bits >= 64 ? ~0ull : (1ull << bits) - 1; }
+
+// imports that never return: decoding stops after a call to them
+bool noreturn_import(const std::string& n) {
+    return n == "ExitProcess" || n == "TerminateProcess" || n == "ExitThread" || n == "RaiseException" ||
+           n == "FreeLibraryAndExitThread" || n == "_CxxThrowException" || n == "abort" || n == "exit" || n == "_exit" ||
+           n == "RtlUnwindEx" || n == "RtlUnwind";
+}
+
+// ------------------------------------------------------------------ registers
+
+// General-purpose register: index 0-15 (x86 order), width in bits, and whether it's AH/CH/DH/BH.
+bool gpr(ZydisRegister r, int& idx, int& bits, bool& high) {
+    high = false;
+    if (r >= ZYDIS_REGISTER_RAX && r <= ZYDIS_REGISTER_R15) { idx = r - ZYDIS_REGISTER_RAX; bits = 64; return true; }
+    if (r >= ZYDIS_REGISTER_EAX && r <= ZYDIS_REGISTER_R15D) { idx = r - ZYDIS_REGISTER_EAX; bits = 32; return true; }
+    if (r >= ZYDIS_REGISTER_AX && r <= ZYDIS_REGISTER_R15W) { idx = r - ZYDIS_REGISTER_AX; bits = 16; return true; }
+    if (r >= ZYDIS_REGISTER_AL && r <= ZYDIS_REGISTER_R15B) {
+        int k = r - ZYDIS_REGISTER_AL;   // AL CL DL BL AH CH DH BH SPL BPL SIL DIL R8B..R15B
+        bits = 8;
+        if (k < 4) idx = k;
+        else if (k < 8) { idx = k - 4; high = true; }
+        else idx = k - 4;
+        return true;
+    }
+    return false;
+}
+int xmm(ZydisRegister r) {
+    if (r >= ZYDIS_REGISTER_XMM0 && r <= ZYDIS_REGISTER_XMM15) return r - ZYDIS_REGISTER_XMM0;
+    if (r >= ZYDIS_REGISTER_YMM0 && r <= ZYDIS_REGISTER_YMM15) return r - ZYDIS_REGISTER_YMM0;
+    return -1;
+}
+
+std::string reg_rd(ZydisRegister r) {
+    int i, b;
+    bool h;
+    if (gpr(r, i, b, h)) {
+        if (b == 64) return fmt("c->r[%d]", i);
+        if (b == 32) return fmt("(uint64_t)(uint32_t)c->r[%d]", i);
+        if (b == 16) return fmt("(uint64_t)(uint16_t)c->r[%d]", i);
+        if (h) return fmt("(uint64_t)(uint8_t)(c->r[%d]>>8)", i);
+        return fmt("(uint64_t)(uint8_t)c->r[%d]", i);
+    }
+    switch (r) {
+    case ZYDIS_REGISTER_CS: return "0x33ull";
+    case ZYDIS_REGISTER_SS: case ZYDIS_REGISTER_DS: case ZYDIS_REGISTER_ES: return "0x2Bull";
+    case ZYDIS_REGISTER_FS: return "0x53ull";
+    case ZYDIS_REGISTER_GS: return "0x2Bull";
+    default: return "0ull/*unknown register*/";
+    }
+}
+
+std::string reg_wr(ZydisRegister r, const std::string& v) {
+    int i, b;
+    bool h;
+    if (!gpr(r, i, b, h)) return "/*write to a non-GPR ignored*/;";
+    if (b == 64) return fmt("c->r[%d]=(uint64_t)(%s);", i, v.c_str());
+    if (b == 32) return fmt("c->r[%d]=(uint32_t)(%s);", i, v.c_str());   // 32-bit writes clear the top half
+    if (b == 16) return fmt("c->r[%d]=(c->r[%d]&~0xFFFFull)|(uint16_t)(%s);", i, i, v.c_str());
+    if (h) return fmt("c->r[%d]=(c->r[%d]&~0xFF00ull)|((uint64_t)(uint8_t)(%s)<<8);", i, i, v.c_str());
+    return fmt("c->r[%d]=(c->r[%d]&~0xFFull)|(uint8_t)(%s);", i, i, v.c_str());
+}
+
+// ------------------------------------------------------------------ program-wide facts
+
+struct Program {
+    const Pe64Image& pe;
+    std::set<uint64_t> fstarts;                                    // every function we emit
+    std::unordered_map<uint64_t, std::vector<uint64_t>> tables;    // va of `jmp reg` -> targets
+    std::unordered_map<uint64_t, uint32_t> iat_index;              // IAT slot va -> import index
+    std::unordered_set<uint64_t> noreturn_iat;
+    uint64_t text_lo = ~0ull, text_hi = 0;
+    explicit Program(const Pe64Image& p) : pe(p) {
+        for (uint32_t k = 0; k < pe.imports().size(); ++k) {
+            iat_index[pe.imports()[k].iat_va] = k;
+            if (noreturn_import(pe.imports()[k].name)) noreturn_iat.insert(pe.imports()[k].iat_va);
+        }
+        for (auto& s : pe.sections())
+            if (s.executable()) {
+                text_lo = std::min<uint64_t>(text_lo, pe.image_base() + s.rva);
+                text_hi = std::max<uint64_t>(text_hi, pe.image_base() + s.rva + std::max(s.vsize, s.raw_size));
+            }
+    }
+    bool code(uint64_t va) const { return pe.is_code_va(va); }
+};
+
+uint64_t target_of(const Insn& in, int k) {
+    ZyanU64 t = 0;
+    ZydisCalcAbsoluteAddress(&in.d, &in.o[k], in.va, &t);
+    return t;
+}
+
+// RIP-relative memory operand -> absolute address
+bool rip_abs(const Insn& in, const ZydisDecodedOperand& o, uint64_t& a) {
+    if (o.type != ZYDIS_OPERAND_TYPE_MEMORY || o.mem.base != ZYDIS_REGISTER_RIP || o.mem.index != ZYDIS_REGISTER_NONE) return false;
+    a = in.va + in.d.length + (int64_t)o.mem.disp.value;
+    return true;
+}
+
+// ------------------------------------------------------------------ one function
+
+class Func {
+public:
+    Func(Program& p, uint64_t start) : p_(p), start_(start) {}
+
+    // decodes the body; returns call targets found
+    void discover(std::vector<uint64_t>& calls, uint64_t& bad);
+    std::string emit(Recomp64Stats& st);
+    const std::map<uint64_t, Insn>& insns() const { return insns_; }
+
+    std::string emit_insn(const Insn& i, bool& term, Recomp64Stats& st);
+
+private:
+    Program& p_;
+    uint64_t start_;
+    std::map<uint64_t, Insn> insns_;
+    std::set<uint64_t> labels_;
+
+    void find_table(uint64_t jmp_va);
+    std::string ea_expr(const Insn& i, const ZydisDecodedOperand& o, bool with_seg = true);
+    int mem_index(const Insn& i) const;
+    std::string rd(const Insn& i, int k);
+    std::string wr(const Insn& i, int k, const std::string& v);
+    std::string goto_or_tail(uint64_t t);
+    std::string emit_vec(const Insn& i, Recomp64Stats& st);
+};
+
+int Func::mem_index(const Insn& i) const {
+    for (int k = 0; k < i.d.operand_count_visible; ++k)
+        if (i.o[k].type == ZYDIS_OPERAND_TYPE_MEMORY) return k;
+    return -1;
+}
+
+std::string Func::ea_expr(const Insn& i, const ZydisDecodedOperand& o, bool with_seg) {
+    uint64_t a;
+    if (rip_abs(i, o, a)) return hx(a);
+    std::string e;
+    auto add = [&](const std::string& s) { if (!e.empty()) e += "+"; e += s; };
+    if (with_seg && o.mem.segment == ZYDIS_REGISTER_GS) add("c->gs_base");
+    if (with_seg && o.mem.segment == ZYDIS_REGISTER_FS) add("c->fs_base");
+    if (o.mem.base != ZYDIS_REGISTER_NONE) add(reg_rd(o.mem.base));
+    if (o.mem.index != ZYDIS_REGISTER_NONE) {
+        if (o.mem.scale > 1) add(fmt("%s*%u", reg_rd(o.mem.index).c_str(), o.mem.scale));
+        else add(reg_rd(o.mem.index));
+    }
+    if (o.mem.disp.has_displacement || e.empty()) add(hx((uint64_t)o.mem.disp.value));
+    if (i.d.address_width == 32) return "(uint64_t)(uint32_t)(" + e + ")";
+    return "(uint64_t)(" + e + ")";
+}
+
+std::string Func::rd(const Insn& i, int k) {
+    const auto& o = i.o[k];
+    switch (o.type) {
+    case ZYDIS_OPERAND_TYPE_REGISTER: return reg_rd(o.reg.value);
+    case ZYDIS_OPERAND_TYPE_MEMORY:
+        switch (o.size) {
+        case 8: return "(uint64_t)m8(ea)";
+        case 16: return "(uint64_t)m16(ea)";
+        case 32: return "(uint64_t)m32(ea)";
+        default: return "m64(ea)";
+        }
+    case ZYDIS_OPERAND_TYPE_IMMEDIATE: {
+        int b = i.d.operand_width ? i.d.operand_width : o.size;
+        uint64_t v = o.imm.is_signed ? (uint64_t)o.imm.value.s : o.imm.value.u;
+        return hx(v & mask_of(b));
+    }
+    default: return "0ull";
+    }
+}
+
+std::string Func::wr(const Insn& i, int k, const std::string& v) {
+    const auto& o = i.o[k];
+    if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) return reg_wr(o.reg.value, v);
+    if (o.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+        switch (o.size) {
+        case 8: return fmt("w8(ea,(uint8_t)(%s));", v.c_str());
+        case 16: return fmt("w16(ea,(uint16_t)(%s));", v.c_str());
+        case 32: return fmt("w32(ea,(uint32_t)(%s));", v.c_str());
+        default: return fmt("w64(ea,(uint64_t)(%s));", v.c_str());
+        }
+    }
+    return "/*bad write*/;";
+}
+
+std::string Func::goto_or_tail(uint64_t t) {
+    if (insns_.count(t) && !(t != start_ && p_.fstarts.count(t))) {
+        labels_.insert(t);
+        return "goto " + lname(t) + ";";
+    }
+    if (p_.fstarts.count(t)) return "{" + fname(t) + "(c);return;}";
+    return "{k64_jump(c," + hx(t) + ");return;}";
+}
+
+// MSVC jump tables: `mov r32, [base + idx*4 + table_rva]` (entries are RVAs, base = __ImageBase), optionally
+// indexed through a byte table `movzx idx, byte [base + idx + bytes_rva]`, bounded by `cmp idx, n; ja`.
+void Func::find_table(uint64_t jmp_va) {
+    const uint64_t base = p_.pe.image_base();
+    std::vector<const Insn*> prev;
+    for (auto it = insns_.find(jmp_va); it != insns_.begin() && prev.size() < 16;) {
+        --it;
+        prev.push_back(&it->second);
+    }
+    const Insn* load = nullptr;
+    const Insn* bytes = nullptr;
+    int64_t bound = -1;
+    for (const Insn* in : prev) {
+        auto m = in->d.mnemonic;
+        if (!load && (m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVSXD) && in->o[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            in->o[1].size == 32 && in->o[1].mem.scale == 4 && in->o[1].mem.index != ZYDIS_REGISTER_NONE) {
+            load = in;
+            continue;
+        }
+        if (load && !bytes && m == ZYDIS_MNEMONIC_MOVZX && in->o[1].type == ZYDIS_OPERAND_TYPE_MEMORY && in->o[1].size == 8 &&
+            in->o[1].mem.index != ZYDIS_REGISTER_NONE && in->o[1].mem.scale <= 1) {
+            bytes = in;
+            continue;
+        }
+        if (load && m == ZYDIS_MNEMONIC_CMP && in->o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            bound = (int64_t)in->o[1].imm.value.u;
+            break;
+        }
+    }
+    if (!load) return;
+    uint64_t table = base + (uint64_t)load->o[1].mem.disp.value;
+    std::vector<uint64_t> targets;
+    auto entry = [&](uint64_t k, uint64_t& t) -> bool {
+        const uint8_t* q = p_.pe.ptr_va(table + 4 * k);
+        if (!q) return false;
+        uint32_t rva;
+        std::memcpy(&rva, q, 4);
+        t = base + rva;
+        return p_.code(t);
+    };
+    uint64_t n = 0;
+    if (bytes) {
+        uint64_t btab = base + (uint64_t)bytes->o[1].mem.disp.value;
+        uint64_t nb = bound >= 0 ? (uint64_t)bound + 1 : 0;
+        if (nb == 0 || nb > 4096) return;
+        for (uint64_t k = 0; k < nb; ++k) {
+            const uint8_t* q = p_.pe.ptr_va(btab + k);
+            if (!q) return;
+            n = std::max<uint64_t>(n, *q + 1ull);
+        }
+    } else if (bound >= 0 && bound < 4096) {
+        n = (uint64_t)bound + 1;
+    } else {
+        n = 4096;   // no bound found: entries up to the first that isn't code
+    }
+    for (uint64_t k = 0; k < n; ++k) {
+        uint64_t t;
+        if (!entry(k, t)) { if (bound < 0 && !bytes) break; return; }
+        targets.push_back(t);
+    }
+    if (!targets.empty()) p_.tables[jmp_va] = targets;
+}
+
+void Func::discover(std::vector<uint64_t>& calls, uint64_t& bad) {
+    std::deque<uint64_t> work{start_};
+    while (!work.empty()) {
+        uint64_t va = work.front();
+        work.pop_front();
+        while (true) {
+            if (insns_.count(va) || !p_.code(va)) break;
+            if (va != start_ && p_.fstarts.count(va)) break;       // ran into another function: a tail call
+            Insn in;
+            const uint8_t* q = p_.pe.ptr_va(va);
+            if (!decode(q, 15, va, in)) { bad++; break; }
+            insns_.emplace(va, in);
+            auto m = in.d.mnemonic;
+            uint64_t next = va + in.d.length;
+            if (ends_flow(m)) break;
+            if (is_jcc(m) || is_loopish(m)) {
+                work.push_back(target_of(in, 0));
+                va = next;
+                continue;
+            }
+            if (m == ZYDIS_MNEMONIC_JMP) {
+                if (in.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    uint64_t t = target_of(in, 0);
+                    if (t == start_ || !p_.fstarts.count(t)) work.push_back(t);
+                } else if (in.o[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    find_table(va);
+                    auto it = p_.tables.find(va);
+                    if (it != p_.tables.end())
+                        for (uint64_t t : it->second) work.push_back(t);
+                }
+                break;
+            }
+            if (m == ZYDIS_MNEMONIC_CALL) {
+                if (in.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) calls.push_back(target_of(in, 0));
+                uint64_t slot;
+                if (rip_abs(in, in.o[0], slot) && p_.noreturn_iat.count(slot)) break;
+            }
+            va = next;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ vector instructions
+
+std::string Func::emit_vec(const Insn& i, Recomp64Stats& st) {
+    const auto m = i.d.mnemonic;
+    const int nv = i.d.operand_count_visible;
+    int mk = mem_index(i);
+    bool vex = i.d.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX || i.d.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX;
+    auto vidx = [&](int k) -> int {
+        if (k >= nv) return -1;
+        const auto& o = i.o[k];
+        if (o.type != ZYDIS_OPERAND_TYPE_REGISTER) return -1;
+        int x = xmm(o.reg.value);
+        if (x >= 0) return x;
+        int g, b;
+        bool h;
+        if (gpr(o.reg.value, g, b, h)) return (b == 64 ? 200 : 100) + g;
+        return -1;
+    };
+    int dst = vidx(0), src = vidx(1), src2 = vidx(2);
+    uint32_t imm = 0;
+    for (int k = 0; k < nv; ++k)
+        if (i.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) imm = (uint32_t)i.o[k].imm.value.u;
+    bool ymm = false;     // 256-bit forms go to the runtime (the CPU we report has no AVX, so games shouldn't use them)
+    for (int k = 0; k < nv; ++k)
+        if ((i.o[k].type == ZYDIS_OPERAND_TYPE_REGISTER && i.o[k].reg.value >= ZYDIS_REGISTER_YMM0 && i.o[k].reg.value <= ZYDIS_REGISTER_YMM15) ||
+            (i.o[k].type == ZYDIS_OPERAND_TYPE_MEMORY && i.o[k].size == 256))
+            ymm = true;
+    auto X = [](int r) { return fmt("c->x[%d]", r); };
+    // VEX three-operand scalar/packed forms: dst = src1 op src2; SSE two-operand: dst = dst op src
+    int a = vex && nv >= 3 ? src : dst;           // first source register
+    int bsrc = vex && nv >= 3 ? src2 : src;       // second source register (if not memory)
+    bool bmem = mk >= 0 && mk == (vex && nv >= 3 ? 2 : 1);
+    // VEX writes to an xmm register clear bits 128-255, which we don't keep, so nothing to do there
+    std::string pre_copy = (vex && nv >= 3 && a != dst && a >= 0 && a < 16) ? fmt("{KX t_=%s;", X(a).c_str()) : "";
+    (void)pre_copy;
+    if (ymm) goto runtime;
+
+    switch (m) {
+    case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVDQA: case ZYDIS_MNEMONIC_MOVDQU:
+    case ZYDIS_MNEMONIC_MOVAPD: case ZYDIS_MNEMONIC_MOVUPD: case ZYDIS_MNEMONIC_LDDQU:
+    case ZYDIS_MNEMONIC_VMOVAPS: case ZYDIS_MNEMONIC_VMOVUPS: case ZYDIS_MNEMONIC_VMOVDQA: case ZYDIS_MNEMONIC_VMOVDQU:
+    case ZYDIS_MNEMONIC_VMOVAPD: case ZYDIS_MNEMONIC_VMOVUPD: case ZYDIS_MNEMONIC_MOVNTPS: case ZYDIS_MNEMONIC_MOVNTDQ:
+    case ZYDIS_MNEMONIC_VMOVNTDQ: case ZYDIS_MNEMONIC_MOVNTPD:
+        if (mk == 1) return fmt("m128(ea,&%s);", X(dst).c_str());
+        if (mk == 0) return fmt("w128(ea,&%s);", X(src).c_str());
+        return fmt("%s=%s;", X(dst).c_str(), X(src).c_str());
+    case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_VMOVSS:
+        if (mk == 1) return fmt("%s.q[0]=m32(ea);%s.q[1]=0;", X(dst).c_str(), X(dst).c_str());
+        if (mk == 0) return fmt("w32(ea,%s.d[0]);", X(src).c_str());
+        if (vex && nv == 3) return fmt("{KX t_=%s;t_.d[0]=%s.d[0];%s=t_;}", X(src).c_str(), X(src2).c_str(), X(dst).c_str());
+        return fmt("%s.d[0]=%s.d[0];", X(dst).c_str(), X(src).c_str());
+    case ZYDIS_MNEMONIC_MOVSD: case ZYDIS_MNEMONIC_VMOVSD:
+        if (mk == 1) return fmt("%s.q[0]=m64(ea);%s.q[1]=0;", X(dst).c_str(), X(dst).c_str());
+        if (mk == 0) return fmt("w64(ea,%s.q[0]);", X(src).c_str());
+        if (vex && nv == 3) return fmt("{KX t_=%s;t_.q[0]=%s.q[0];%s=t_;}", X(src).c_str(), X(src2).c_str(), X(dst).c_str());
+        return fmt("%s.q[0]=%s.q[0];", X(dst).c_str(), X(src).c_str());
+    case ZYDIS_MNEMONIC_MOVQ: case ZYDIS_MNEMONIC_VMOVQ: case ZYDIS_MNEMONIC_MOVD: case ZYDIS_MNEMONIC_VMOVD: {
+        bool q = m == ZYDIS_MNEMONIC_MOVQ || m == ZYDIS_MNEMONIC_VMOVQ;
+        if (dst >= 0 && dst < 16) {                       // xmm <- r/m or xmm
+            std::string v;
+            if (mk == 1) v = q ? "m64(ea)" : "(uint64_t)m32(ea)";
+            else if (src >= 100) v = q ? reg_rd(i.o[1].reg.value) : "(uint64_t)(uint32_t)" + reg_rd(i.o[1].reg.value);
+            else v = q ? X(src) + ".q[0]" : "(uint64_t)" + X(src) + ".d[0]";
+            return fmt("{uint64_t v_=%s;%s.q[0]=v_;%s.q[1]=0;}", v.c_str(), X(dst).c_str(), X(dst).c_str());
+        }
+        if (mk == 0) return q ? fmt("w64(ea,%s.q[0]);", X(src).c_str()) : fmt("w32(ea,%s.d[0]);", X(src).c_str());
+        return reg_wr(i.o[0].reg.value, q ? X(src) + ".q[0]" : "(uint64_t)" + X(src) + ".d[0]");
+    }
+    case ZYDIS_MNEMONIC_MOVLPS: case ZYDIS_MNEMONIC_MOVLPD:
+        if (mk == 0) return fmt("w64(ea,%s.q[0]);", X(src).c_str());
+        if (mk == 1) return fmt("%s.q[0]=m64(ea);", X(dst).c_str());
+        break;
+    case ZYDIS_MNEMONIC_MOVHPS: case ZYDIS_MNEMONIC_MOVHPD:
+        if (mk == 0) return fmt("w64(ea,%s.q[1]);", X(src).c_str());
+        if (mk == 1) return fmt("%s.q[1]=m64(ea);", X(dst).c_str());
+        break;
+    case ZYDIS_MNEMONIC_MOVLHPS: return fmt("%s.q[1]=%s.q[0];", X(dst).c_str(), X(src).c_str());
+    case ZYDIS_MNEMONIC_MOVHLPS: return fmt("%s.q[0]=%s.q[1];", X(dst).c_str(), X(src).c_str());
+    case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_PXOR:
+    case ZYDIS_MNEMONIC_VXORPS: case ZYDIS_MNEMONIC_VXORPD: case ZYDIS_MNEMONIC_VPXOR:
+    case ZYDIS_MNEMONIC_ANDPS: case ZYDIS_MNEMONIC_ANDPD: case ZYDIS_MNEMONIC_PAND:
+    case ZYDIS_MNEMONIC_VANDPS: case ZYDIS_MNEMONIC_VANDPD: case ZYDIS_MNEMONIC_VPAND:
+    case ZYDIS_MNEMONIC_ORPS: case ZYDIS_MNEMONIC_ORPD: case ZYDIS_MNEMONIC_POR:
+    case ZYDIS_MNEMONIC_VORPS: case ZYDIS_MNEMONIC_VORPD: case ZYDIS_MNEMONIC_VPOR:
+    case ZYDIS_MNEMONIC_ANDNPS: case ZYDIS_MNEMONIC_ANDNPD: case ZYDIS_MNEMONIC_PANDN:
+    case ZYDIS_MNEMONIC_VANDNPS: case ZYDIS_MNEMONIC_VANDNPD: case ZYDIS_MNEMONIC_VPANDN: {
+        std::string name = ZydisMnemonicGetString(m);
+        bool xr = name.find("xor") != std::string::npos, an = name.find("andn") != std::string::npos;
+        bool nd = !an && name.find("and") != std::string::npos;
+        if (xr && !bmem && a == bsrc) return fmt("%s.q[0]=0;%s.q[1]=0;", X(dst).c_str(), X(dst).c_str());
+        const char* op = xr ? "^" : (nd || an) ? "&" : "|";
+        std::string bq0 = bmem ? "m64(ea)" : X(bsrc) + ".q[0]";
+        std::string bq1 = bmem ? "m64(ea+8)" : X(bsrc) + ".q[1]";
+        std::string aq0 = (an ? "~" : "") + X(a) + ".q[0]", aq1 = (an ? "~" : "") + X(a) + ".q[1]";
+        return fmt("{uint64_t l_=%s%s%s,h_=%s%s%s;%s.q[0]=l_;%s.q[1]=h_;}", aq0.c_str(), op, bq0.c_str(), aq1.c_str(), op,
+                   bq1.c_str(), X(dst).c_str(), X(dst).c_str());
+    }
+    case ZYDIS_MNEMONIC_ADDSS: case ZYDIS_MNEMONIC_SUBSS: case ZYDIS_MNEMONIC_MULSS: case ZYDIS_MNEMONIC_DIVSS:
+    case ZYDIS_MNEMONIC_VADDSS: case ZYDIS_MNEMONIC_VSUBSS: case ZYDIS_MNEMONIC_VMULSS: case ZYDIS_MNEMONIC_VDIVSS:
+    case ZYDIS_MNEMONIC_MINSS: case ZYDIS_MNEMONIC_MAXSS: case ZYDIS_MNEMONIC_VMINSS: case ZYDIS_MNEMONIC_VMAXSS:
+    case ZYDIS_MNEMONIC_ADDSD: case ZYDIS_MNEMONIC_SUBSD: case ZYDIS_MNEMONIC_MULSD: case ZYDIS_MNEMONIC_DIVSD:
+    case ZYDIS_MNEMONIC_VADDSD: case ZYDIS_MNEMONIC_VSUBSD: case ZYDIS_MNEMONIC_VMULSD: case ZYDIS_MNEMONIC_VDIVSD:
+    case ZYDIS_MNEMONIC_MINSD: case ZYDIS_MNEMONIC_MAXSD: case ZYDIS_MNEMONIC_VMINSD: case ZYDIS_MNEMONIC_VMAXSD: {
+        std::string name = ZydisMnemonicGetString(m);
+        if (name[0] == 'v') name = name.substr(1);
+        bool dbl = name.back() == 'd';
+        std::string op = name.substr(0, 3);
+        std::string fa = X(a) + (dbl ? ".fd[0]" : ".f[0]");
+        std::string fb = bmem ? (dbl ? "mf64(ea)" : "mf32(ea)") : X(bsrc) + (dbl ? ".fd[0]" : ".f[0]");
+        std::string e;
+        if (op == "add") e = fa + "+" + fb;
+        else if (op == "sub") e = fa + "-" + fb;
+        else if (op == "mul") e = fa + "*" + fb;
+        else if (op == "div") e = fa + "/" + fb;
+        else if (op == "min") e = fmt("%s(%s,%s)", dbl ? "k64mind" : "k64minf", fa.c_str(), fb.c_str());
+        else e = fmt("%s(%s,%s)", dbl ? "k64maxd" : "k64maxf", fa.c_str(), fb.c_str());
+        if (vex && nv >= 3 && a != dst)
+            return fmt("{KX t_=%s;t_.%s=%s;%s=t_;}", X(a).c_str(), dbl ? "fd[0]" : "f[0]", e.c_str(), X(dst).c_str());
+        return fmt("%s.%s=%s;", X(dst).c_str(), dbl ? "fd[0]" : "f[0]", e.c_str());
+    }
+    case ZYDIS_MNEMONIC_SQRTSS: case ZYDIS_MNEMONIC_SQRTSD: {
+        bool dbl = m == ZYDIS_MNEMONIC_SQRTSD;
+        std::string v = mk == 1 ? (dbl ? "mf64(ea)" : "mf32(ea)") : X(src) + (dbl ? ".fd[0]" : ".f[0]");
+        return fmt("%s.%s=%s(%s);", X(dst).c_str(), dbl ? "fd[0]" : "f[0]", dbl ? "sqrt" : "sqrtf", v.c_str());
+    }
+    case ZYDIS_MNEMONIC_ADDPS: case ZYDIS_MNEMONIC_SUBPS: case ZYDIS_MNEMONIC_MULPS: case ZYDIS_MNEMONIC_DIVPS:
+    case ZYDIS_MNEMONIC_ADDPD: case ZYDIS_MNEMONIC_SUBPD: case ZYDIS_MNEMONIC_MULPD: case ZYDIS_MNEMONIC_DIVPD: {
+        std::string name = ZydisMnemonicGetString(m);
+        bool dbl = name.back() == 'd';
+        const char* op = name[0] == 'a' ? "+" : name[0] == 's' ? "-" : name[0] == 'm' ? "*" : "/";
+        std::string s = mk == 1 ? "{KX b_;m128(ea,&b_);" : fmt("{KX b_=%s;", X(src).c_str());
+        int n = dbl ? 2 : 4;
+        for (int k = 0; k < n; ++k)
+            s += fmt("%s.%s[%d]%s=b_.%s[%d];", X(dst).c_str(), dbl ? "fd" : "f", k, op, dbl ? "fd" : "f", k);
+        return s + "}";
+    }
+    case ZYDIS_MNEMONIC_CVTSI2SS: case ZYDIS_MNEMONIC_CVTSI2SD: case ZYDIS_MNEMONIC_VCVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SD: {
+        bool dbl = m == ZYDIS_MNEMONIC_CVTSI2SD || m == ZYDIS_MNEMONIC_VCVTSI2SD;
+        int sk = vex && nv >= 3 ? 2 : 1;
+        int bits = i.o[sk].size;
+        std::string v = i.o[sk].type == ZYDIS_OPERAND_TYPE_MEMORY ? (bits == 64 ? "m64(ea)" : "(uint64_t)m32(ea)") : reg_rd(i.o[sk].reg.value);
+        std::string sv = bits == 64 ? "(int64_t)(" + v + ")" : "(int32_t)(" + v + ")";
+        if (vex && nv >= 3 && a != dst)
+            return fmt("{KX t_=%s;t_.%s=(%s)%s;%s=t_;}", X(a).c_str(), dbl ? "fd[0]" : "f[0]", dbl ? "double" : "float", sv.c_str(), X(dst).c_str());
+        return fmt("%s.%s=(%s)%s;", X(dst).c_str(), dbl ? "fd[0]" : "f[0]", dbl ? "double" : "float", sv.c_str());
+    }
+    case ZYDIS_MNEMONIC_CVTTSS2SI: case ZYDIS_MNEMONIC_CVTTSD2SI: case ZYDIS_MNEMONIC_CVTSS2SI: case ZYDIS_MNEMONIC_CVTSD2SI:
+    case ZYDIS_MNEMONIC_VCVTTSS2SI: case ZYDIS_MNEMONIC_VCVTTSD2SI: case ZYDIS_MNEMONIC_VCVTSS2SI: case ZYDIS_MNEMONIC_VCVTSD2SI: {
+        std::string name = ZydisMnemonicGetString(m);
+        bool dbl = name.find("sd2") != std::string::npos;
+        bool tr = name.find("cvtt") != std::string::npos;
+        int bits = i.o[0].size;
+        std::string v = mk == 1 ? (dbl ? "mf64(ea)" : "(double)mf32(ea)") : (dbl ? X(src) + ".fd[0]" : "(double)" + X(src) + ".f[0]");
+        if (!tr) v = "k64round(c," + v + ")";
+        return reg_wr(i.o[0].reg.value, bits == 64 ? "(uint64_t)k64cvt64(" + v + ")" : "(uint64_t)(uint32_t)k64cvt32(" + v + ")");
+    }
+    case ZYDIS_MNEMONIC_CVTSS2SD: case ZYDIS_MNEMONIC_VCVTSS2SD: {
+        std::string v = bmem ? "mf32(ea)" : X(bsrc) + ".f[0]";
+        if (vex && nv >= 3 && a != dst) return fmt("{KX t_=%s;t_.fd[0]=(double)%s;%s=t_;}", X(a).c_str(), v.c_str(), X(dst).c_str());
+        return fmt("%s.fd[0]=(double)%s;", X(dst).c_str(), v.c_str());
+    }
+    case ZYDIS_MNEMONIC_CVTSD2SS: case ZYDIS_MNEMONIC_VCVTSD2SS: {
+        std::string v = bmem ? "mf64(ea)" : X(bsrc) + ".fd[0]";
+        if (vex && nv >= 3 && a != dst) return fmt("{KX t_=%s;t_.f[0]=(float)%s;%s=t_;}", X(a).c_str(), v.c_str(), X(dst).c_str());
+        return fmt("%s.f[0]=(float)%s;", X(dst).c_str(), v.c_str());
+    }
+    case ZYDIS_MNEMONIC_CVTDQ2PD: {
+        std::string s = mk == 1 ? "{int32_t a_=(int32_t)m32(ea),b_=(int32_t)m32(ea+4);" : fmt("{int32_t a_=%s.sd[0],b_=%s.sd[1];", X(src).c_str(), X(src).c_str());
+        return s + fmt("%s.fd[0]=a_;%s.fd[1]=b_;}", X(dst).c_str(), X(dst).c_str());
+    }
+    case ZYDIS_MNEMONIC_CVTDQ2PS: {
+        std::string s = mk == 1 ? "{KX b_;m128(ea,&b_);" : fmt("{KX b_=%s;", X(src).c_str());
+        for (int k = 0; k < 4; ++k) s += fmt("%s.f[%d]=(float)b_.sd[%d];", X(dst).c_str(), k, k);
+        return s + "}";
+    }
+    case ZYDIS_MNEMONIC_CVTPS2PD: {
+        std::string s = mk == 1 ? "{float a_=mf32(ea),b_=mf32(ea+4);" : fmt("{float a_=%s.f[0],b_=%s.f[1];", X(src).c_str(), X(src).c_str());
+        return s + fmt("%s.fd[0]=a_;%s.fd[1]=b_;}", X(dst).c_str(), X(dst).c_str());
+    }
+    case ZYDIS_MNEMONIC_COMISS: case ZYDIS_MNEMONIC_UCOMISS: case ZYDIS_MNEMONIC_COMISD: case ZYDIS_MNEMONIC_UCOMISD:
+    case ZYDIS_MNEMONIC_VCOMISS: case ZYDIS_MNEMONIC_VUCOMISS: case ZYDIS_MNEMONIC_VCOMISD: case ZYDIS_MNEMONIC_VUCOMISD: {
+        std::string name = ZydisMnemonicGetString(m);
+        bool dbl = name.back() == 'd';
+        std::string x = dbl ? X(dst) + ".fd[0]" : "(double)" + X(dst) + ".f[0]";
+        std::string y = mk == 1 ? (dbl ? "mf64(ea)" : "(double)mf32(ea)") : (dbl ? X(src) + ".fd[0]" : "(double)" + X(src) + ".f[0]");
+        return fmt("fx=k64comi(%s,%s);fk=KF64(K64F_EAGER,3);", x.c_str(), y.c_str());
+    }
+    case ZYDIS_MNEMONIC_UNPCKLPS: {
+        std::string s = mk == 1 ? "{KX b_;m128(ea,&b_);" : fmt("{KX b_=%s;", X(src).c_str());
+        return s + fmt("KX a_=%s;%s.d[0]=a_.d[0];%s.d[1]=b_.d[0];%s.d[2]=a_.d[1];%s.d[3]=b_.d[1];}", X(dst).c_str(), X(dst).c_str(),
+                       X(dst).c_str(), X(dst).c_str(), X(dst).c_str());
+    }
+    case ZYDIS_MNEMONIC_UNPCKLPD: case ZYDIS_MNEMONIC_PUNPCKLQDQ: {
+        std::string v = mk == 1 ? "m64(ea)" : X(src) + ".q[0]";
+        return fmt("%s.q[1]=%s;", X(dst).c_str(), v.c_str());
+    }
+    case ZYDIS_MNEMONIC_SHUFPS: {
+        std::string s = mk == 1 ? "{KX b_;m128(ea,&b_);" : fmt("{KX b_=%s;", X(src).c_str());
+        s += fmt("KX a_=%s;", X(dst).c_str());
+        s += fmt("%s.d[0]=a_.d[%u];%s.d[1]=a_.d[%u];%s.d[2]=b_.d[%u];%s.d[3]=b_.d[%u];}", X(dst).c_str(), imm & 3,
+                 X(dst).c_str(), (imm >> 2) & 3, X(dst).c_str(), (imm >> 4) & 3, X(dst).c_str(), (imm >> 6) & 3);
+        return s;
+    }
+    case ZYDIS_MNEMONIC_PSHUFD: {
+        std::string s = mk == 1 ? "{KX b_;m128(ea,&b_);" : fmt("{KX b_=%s;", X(src).c_str());
+        s += fmt("%s.d[0]=b_.d[%u];%s.d[1]=b_.d[%u];%s.d[2]=b_.d[%u];%s.d[3]=b_.d[%u];}", X(dst).c_str(), imm & 3, X(dst).c_str(),
+                 (imm >> 2) & 3, X(dst).c_str(), (imm >> 4) & 3, X(dst).c_str(), (imm >> 6) & 3);
+        return s;
+    }
+    case ZYDIS_MNEMONIC_LDMXCSR: case ZYDIS_MNEMONIC_VLDMXCSR: return "c->mxcsr=m32(ea);";
+    case ZYDIS_MNEMONIC_STMXCSR: case ZYDIS_MNEMONIC_VSTMXCSR: return "w32(ea,c->mxcsr);";
+    case ZYDIS_MNEMONIC_SFENCE: case ZYDIS_MNEMONIC_LFENCE: case ZYDIS_MNEMONIC_MFENCE: return "__atomic_thread_fence(__ATOMIC_SEQ_CST);";
+    case ZYDIS_MNEMONIC_PREFETCHNTA: case ZYDIS_MNEMONIC_PREFETCHT0: case ZYDIS_MNEMONIC_PREFETCHT1:
+    case ZYDIS_MNEMONIC_PREFETCHT2: case ZYDIS_MNEMONIC_PREFETCHW: case ZYDIS_MNEMONIC_PREFETCH:
+    case ZYDIS_MNEMONIC_VZEROUPPER: case ZYDIS_MNEMONIC_EMMS: case ZYDIS_MNEMONIC_FEMMS:
+        return ";";
+    default:
+        break;
+    }
+runtime:
+    st.via_runtime[ZydisMnemonicGetString(m)]++;
+    int mem_bits = mk >= 0 ? i.o[mk].size : 0;
+    return fmt("k64_vec(c,%s,%d,%d,%d,%d,%s,%d,%uu,%d);", hx(i.va).c_str(), (int)m, dst, src, src2, mk >= 0 ? "ea" : "0",
+               mk >= 0 ? mk : -1, imm, mem_bits);
+}
+
+// ------------------------------------------------------------------ main instruction emitter
+
+std::string Func::emit_insn(const Insn& i, bool& term, Recomp64Stats& st) {
+    term = false;
+    const auto m = i.d.mnemonic;
+    const uint64_t next = i.va + i.d.length;
+    const int nv = i.d.operand_count_visible;
+    int mk = mem_index(i);
+    std::string pre;
+    if (mk >= 0 && m != ZYDIS_MNEMONIC_LEA && m != ZYDIS_MNEMONIC_NOP) pre = "uint64_t ea=" + ea_expr(i, i.o[mk]) + ";";
+    auto W = [&](int k, const std::string& v) { return wr(i, k, v); };
+    auto R = [&](int k) { return rd(i, k); };
+    const int s0 = nv >= 1 ? szc(i.o[0].size) : 3;
+    const uint64_t msk = mask_of(nv >= 1 ? i.o[0].size : 64);
+    const bool lock = (i.d.attributes & ZYDIS_ATTRIB_HAS_LOCK) != 0;
+    auto unimpl = [&]() {
+        std::string n = ZydisMnemonicGetString(m);
+        st.unimplemented[n]++;
+        return fmt("k64_unimpl(c,%s,\"%s\");", hx(i.va).c_str(), n.c_str());
+    };
+    std::string b;
+
+    // x87: interpreted by the runtime (MSVC x64 code barely uses it)
+    if (i.d.meta.isa_ext == ZYDIS_ISA_EXT_X87 || m == ZYDIS_MNEMONIC_FISTTP) {
+        st.via_runtime[std::string("x87:") + ZydisMnemonicGetString(m)]++;
+        int64_t opnd = 0;
+        for (int k = 0; k < nv; ++k)
+            if (i.o[k].type == ZYDIS_OPERAND_TYPE_REGISTER && i.o[k].reg.value >= ZYDIS_REGISTER_ST0 && i.o[k].reg.value <= ZYDIS_REGISTER_ST7)
+                opnd |= (int64_t)(i.o[k].reg.value - ZYDIS_REGISTER_ST0) << (4 * k);
+        int bits = mk >= 0 ? i.o[mk].size : 0;
+        return "{" + pre + fmt("k64_x87(c,%s,%d|(%d<<10)|(%lld<<20),%s);", hx(i.va).c_str(), (int)m, bits >> 3, (long long)opnd,
+                               mk >= 0 ? "ea" : "0") + "}";
+    }
+    // vector
+    switch (i.d.meta.isa_ext) {
+    case ZYDIS_ISA_EXT_SSE: case ZYDIS_ISA_EXT_SSE2: case ZYDIS_ISA_EXT_SSE3: case ZYDIS_ISA_EXT_SSSE3:
+    case ZYDIS_ISA_EXT_SSE4: case ZYDIS_ISA_EXT_SSE4A: case ZYDIS_ISA_EXT_AVX: case ZYDIS_ISA_EXT_AVX2: case ZYDIS_ISA_EXT_FMA:
+    case ZYDIS_ISA_EXT_F16C: case ZYDIS_ISA_EXT_MMX: case ZYDIS_ISA_EXT_AMD3DNOW: case ZYDIS_ISA_EXT_AMD3DNOW_PREFETCH:
+    case ZYDIS_ISA_EXT_AES: case ZYDIS_ISA_EXT_PCLMULQDQ:
+        if (i.d.meta.category != ZYDIS_CATEGORY_STRINGOP && m != ZYDIS_MNEMONIC_MOVSD && m != ZYDIS_MNEMONIC_CMPSD)
+            return "{" + pre + emit_vec(i, st) + "}";
+        if (m == ZYDIS_MNEMONIC_MOVSD || m == ZYDIS_MNEMONIC_CMPSD)
+            if (nv >= 1 && i.o[0].type != ZYDIS_OPERAND_TYPE_REGISTER ? true : (nv >= 1 && xmm(i.o[0].reg.value) >= 0) || (nv >= 2 && i.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER && xmm(i.o[1].reg.value) >= 0))
+                if (i.d.meta.category != ZYDIS_CATEGORY_STRINGOP) return "{" + pre + emit_vec(i, st) + "}";
+        break;
+    default: break;
+    }
+
+    // control flow
+    if (is_jcc(m)) return fmt("if(k64cond(%d,fk,fa,fb,fr,fx))%s", cc_of(m), goto_or_tail(target_of(i, 0)).c_str());
+    if (is_loopish(m)) {
+        std::string g = goto_or_tail(target_of(i, 0));
+        const char* cx = i.d.address_width == 32 ? "(uint32_t)c->r[1]" : "c->r[1]";
+        switch (m) {
+        case ZYDIS_MNEMONIC_LOOP: return fmt("c->r[1]=%s-1;if(%s)%s", cx, cx, g.c_str());
+        case ZYDIS_MNEMONIC_LOOPE: return fmt("c->r[1]=%s-1;if(%s&&k64cond(4,fk,fa,fb,fr,fx))%s", cx, cx, g.c_str());
+        case ZYDIS_MNEMONIC_LOOPNE: return fmt("c->r[1]=%s-1;if(%s&&!k64cond(4,fk,fa,fb,fr,fx))%s", cx, cx, g.c_str());
+        default: return fmt("if(!%s)%s", cx, g.c_str());
+        }
+    }
+    if (m == ZYDIS_MNEMONIC_JMP) {
+        term = true;
+        if (i.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) return goto_or_tail(target_of(i, 0));
+        uint64_t slot;
+        if (rip_abs(i, i.o[0], slot)) {
+            auto it = p_.iat_index.find(slot);
+            if (it != p_.iat_index.end()) return fmt("{k64_import(c,%u);return;}", it->second);
+        }
+        b = "{" + pre + "uint64_t t=" + R(0) + ";";
+        auto it = p_.tables.find(i.va);
+        if (it != p_.tables.end()) {
+            b += "switch(t){";
+            std::set<uint64_t> done;
+            for (uint64_t t : it->second)
+                if (done.insert(t).second && insns_.count(t)) { labels_.insert(t); b += "case " + hx(t) + ":goto " + lname(t) + ";"; }
+            b += "default:break;}";
+            st.jump_tables++;
+        } else {
+            st.unresolved_jumps++;
+        }
+        return b + "k64_jump(c,t);return;}";
+    }
+    if (m == ZYDIS_MNEMONIC_CALL) {
+        if (i.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            uint64_t t = target_of(i, 0);
+            if (t == next) return "kpush64(c," + hx(next) + ");";
+            if (p_.fstarts.count(t)) return "kpush64(c," + hx(next) + ");" + fname(t) + "(c);";
+            return "kpush64(c," + hx(next) + ");k64_call(c," + hx(t) + ");";
+        }
+        uint64_t slot;
+        if (rip_abs(i, i.o[0], slot)) {
+            auto it = p_.iat_index.find(slot);
+            if (it != p_.iat_index.end()) {
+                if (p_.noreturn_iat.count(slot)) term = true;
+                return "kpush64(c," + hx(next) + ");" + fmt("k64_import(c,%u);", it->second) + (term ? "return;" : "");
+            }
+        }
+        return "{" + pre + "uint64_t t=" + R(0) + ";kpush64(c," + hx(next) + ");k64_call(c,t);}";
+    }
+    if (m == ZYDIS_MNEMONIC_RET) {
+        term = true;
+        uint64_t n = nv >= 1 ? i.o[0].imm.value.u : 0;
+        return fmt("c->r[4]+=%lluull;return;", (unsigned long long)(8 + n));
+    }
+    if (ends_flow(m) || m == ZYDIS_MNEMONIC_SYSCALL || m == ZYDIS_MNEMONIC_SYSENTER) {
+        term = true;
+        return fmt("k64_fault(c,%s,\"%s\");return;", hx(i.va).c_str(), ZydisMnemonicGetString(m));
+    }
+
+    switch (m) {
+    case ZYDIS_MNEMONIC_NOP: case ZYDIS_MNEMONIC_PAUSE: case ZYDIS_MNEMONIC_ENDBR64: case ZYDIS_MNEMONIC_PREFETCHW:
+    case ZYDIS_MNEMONIC_PREFETCHNTA: case ZYDIS_MNEMONIC_PREFETCHT0: case ZYDIS_MNEMONIC_PREFETCHT1: case ZYDIS_MNEMONIC_PREFETCHT2:
+    case ZYDIS_MNEMONIC_FWAIT:
+        return ";";
+    case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX:
+        b = W(0, R(1));
+        break;
+    case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD: {
+        int sb = i.o[1].size;
+        const char* t = sb == 8 ? "int8_t" : sb == 16 ? "int16_t" : "int32_t";
+        b = W(0, fmt("(uint64_t)(int64_t)(%s)(%s)", t, R(1).c_str()));
+        break;
+    }
+    case ZYDIS_MNEMONIC_LEA:
+        b = W(0, ea_expr(i, i.o[1], false));
+        break;
+    case ZYDIS_MNEMONIC_PUSH:
+        if (i.o[0].size == 16) b = "{uint64_t v=" + R(0) + ";c->r[4]-=2;w16(c->r[4],(uint16_t)v);}";
+        else b = "{uint64_t v=" + R(0) + ";kpush64(c,v);}";
+        break;
+    case ZYDIS_MNEMONIC_POP:
+        if (i.o[0].type == ZYDIS_OPERAND_TYPE_MEMORY) b = "{uint64_t v=kpop64(c);uint64_t ea=" + ea_expr(i, i.o[0]) + ";w64(ea,v);}";
+        else if (i.o[0].size == 16) b = "{uint64_t v=m16(c->r[4]);c->r[4]+=2;" + W(0, "v") + "}";
+        else b = "{uint64_t v=kpop64(c);" + W(0, "v") + "}";
+        return b;
+    case ZYDIS_MNEMONIC_XCHG:
+        if (mk >= 0) {
+            int r = mk == 0 ? 1 : 0;
+            int sz = i.o[mk].size;
+            const char* t = sz == 8 ? "uint8_t" : sz == 16 ? "uint16_t" : sz == 32 ? "uint32_t" : "uint64_t";
+            b = fmt("{%s o_=__atomic_exchange_n((%s*)(uintptr_t)ea,(%s)(%s),__ATOMIC_SEQ_CST);%s}", t, t, t, R(r).c_str(), W(r, "o_").c_str());
+        } else {
+            b = "{uint64_t a_=" + R(0) + ",b_=" + R(1) + ";" + W(0, "b_") + W(1, "a_") + "}";
+        }
+        break;
+    case ZYDIS_MNEMONIC_CBW: b = "c->r[0]=(c->r[0]&~0xFFFFull)|(uint16_t)(int16_t)(int8_t)c->r[0];"; break;
+    case ZYDIS_MNEMONIC_CWDE: b = "c->r[0]=(uint32_t)(int32_t)(int16_t)c->r[0];"; break;
+    case ZYDIS_MNEMONIC_CDQE: b = "c->r[0]=(uint64_t)(int64_t)(int32_t)c->r[0];"; break;
+    case ZYDIS_MNEMONIC_CWD: b = "c->r[2]=(c->r[2]&~0xFFFFull)|(((int16_t)c->r[0]<0)?0xFFFFu:0u);"; break;
+    case ZYDIS_MNEMONIC_CDQ: b = "c->r[2]=(uint32_t)((int32_t)c->r[0]>>31);"; break;
+    case ZYDIS_MNEMONIC_CQO: b = "c->r[2]=(uint64_t)((int64_t)c->r[0]>>63);"; break;
+    case ZYDIS_MNEMONIC_BSWAP:
+        b = W(0, i.o[0].size == 64 ? "__builtin_bswap64(" + R(0) + ")" : "__builtin_bswap32((uint32_t)" + R(0) + ")");
+        break;
+    case ZYDIS_MNEMONIC_LEAVE: b = "c->r[4]=c->r[5];c->r[5]=kpop64(c);"; break;
+    case ZYDIS_MNEMONIC_ENTER:
+        if (i.o[1].imm.value.u != 0) { b = unimpl(); break; }    // nested frames: never seen in compiled code
+        b = fmt("kpush64(c,c->r[5]);c->r[5]=c->r[4];c->r[4]-=%lluull;", (unsigned long long)i.o[0].imm.value.u); break;
+    case ZYDIS_MNEMONIC_PUSHFQ: b = "kpush64(c,k64eflags(fk,fa,fb,fr,fx)|((uint64_t)c->df<<10)|0x200u);"; break;
+    case ZYDIS_MNEMONIC_POPFQ: b = "{uint64_t v=kpop64(c);fx=v;fk=KF64(K64F_EAGER,3);c->df=(v>>10)&1;}"; break;
+    case ZYDIS_MNEMONIC_SAHF: b = "fx=(k64eflags(fk,fa,fb,fr,fx)&KFL_OF)|((c->r[0]>>8)&0xD5u);fk=KF64(K64F_EAGER,3);"; break;
+    case ZYDIS_MNEMONIC_LAHF: b = "c->r[0]=(c->r[0]&~0xFF00ull)|((k64eflags(fk,fa,fb,fr,fx)&0xFFu)<<8);"; break;
+    case ZYDIS_MNEMONIC_CLC: b = "fx=k64eflags(fk,fa,fb,fr,fx)&~(uint64_t)KFL_CF;fk=KF64(K64F_EAGER,3);"; break;
+    case ZYDIS_MNEMONIC_STC: b = "fx=k64eflags(fk,fa,fb,fr,fx)|KFL_CF;fk=KF64(K64F_EAGER,3);"; break;
+    case ZYDIS_MNEMONIC_CMC: b = "fx=k64eflags(fk,fa,fb,fr,fx)^KFL_CF;fk=KF64(K64F_EAGER,3);"; break;
+    case ZYDIS_MNEMONIC_CLD: b = "c->df=0;"; break;
+    case ZYDIS_MNEMONIC_STD: b = "c->df=1;"; break;
+    case ZYDIS_MNEMONIC_CPUID: b = "k64_cpuid(c);"; break;
+    case ZYDIS_MNEMONIC_XGETBV: b = "c->r[0]=3;c->r[2]=0;"; break;      // x87 and SSE state only: no AVX
+    case ZYDIS_MNEMONIC_RDTSC: b = "{uint64_t t=k64_rdtsc();c->r[0]=(uint32_t)t;c->r[2]=t>>32;}"; break;
+    case ZYDIS_MNEMONIC_XLAT: b = "c->r[0]=(c->r[0]&~0xFFull)|m8(c->r[3]+(uint8_t)c->r[0]);"; break;
+
+    case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_CMP:
+    case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_TEST: {
+        const char* op = m == ZYDIS_MNEMONIC_ADD ? "+" : (m == ZYDIS_MNEMONIC_SUB || m == ZYDIS_MNEMONIC_CMP) ? "-"
+                       : (m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_TEST) ? "&" : m == ZYDIS_MNEMONIC_OR ? "|" : "^";
+        const char* kind = m == ZYDIS_MNEMONIC_ADD ? "K64F_ADD" : (m == ZYDIS_MNEMONIC_SUB || m == ZYDIS_MNEMONIC_CMP) ? "K64F_SUB" : "K64F_LOGIC";
+        bool store = m != ZYDIS_MNEMONIC_CMP && m != ZYDIS_MNEMONIC_TEST;
+        // xor r, r: zero without reading
+        if (m == ZYDIS_MNEMONIC_XOR && mk < 0 && i.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER && i.o[0].reg.value == i.o[1].reg.value) {
+            b = fmt("fa=0;fb=0;fr=0;fk=KF64(K64F_LOGIC,%d);", s0) + W(0, "0");
+            break;
+        }
+        if (lock && mk == 0 && store && i.o[0].size >= 32) {
+            const char* fn = m == ZYDIS_MNEMONIC_ADD ? "__atomic_fetch_add" : m == ZYDIS_MNEMONIC_SUB ? "__atomic_fetch_sub"
+                           : m == ZYDIS_MNEMONIC_AND ? "__atomic_fetch_and" : m == ZYDIS_MNEMONIC_OR ? "__atomic_fetch_or" : "__atomic_fetch_xor";
+            const char* t = i.o[0].size == 32 ? "uint32_t" : "uint64_t";
+            b = fmt("fb=%s;fa=%s((%s*)(uintptr_t)ea,(%s)fb,__ATOMIC_SEQ_CST);fr=(fa%sfb)&%s;fk=KF64(%s,%d);", R(1).c_str(), fn, t, t,
+                    op, hx(msk).c_str(), kind, s0);
+            break;
+        }
+        b = fmt("fa=%s;fb=%s;fr=(fa%sfb)&%s;fk=KF64(%s,%d);", R(0).c_str(), R(1).c_str(), op, hx(msk).c_str(), kind, s0);
+        if (store) b += W(0, "fr");
+        break;
+    }
+    case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB:
+        b = fmt("{uint64_t cin=k64cf(fk,fa,fb,fr,fx);uint64_t r_=%s(%d,%s,%s,cin,&fx);fk=KF64(K64F_EAGER,3);%s}",
+                m == ZYDIS_MNEMONIC_ADC ? "k64adc" : "k64sbb", s0, R(0).c_str(), R(1).c_str(), W(0, "r_").c_str());
+        break;
+    case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC: {
+        bool inc = m == ZYDIS_MNEMONIC_INC;
+        if (lock && mk == 0 && i.o[0].size >= 32) {
+            const char* t = i.o[0].size == 32 ? "uint32_t" : "uint64_t";
+            b = fmt("fx=k64cf(fk,fa,fb,fr,fx);fa=%s((%s*)(uintptr_t)ea,1,__ATOMIC_SEQ_CST);fr=(fa%s1)&%s;fk=KF64(%s,%d);",
+                    inc ? "__atomic_fetch_add" : "__atomic_fetch_sub", t, inc ? "+" : "-", hx(msk).c_str(), inc ? "K64F_INC" : "K64F_DEC", s0);
+            break;
+        }
+        b = fmt("fx=k64cf(fk,fa,fb,fr,fx);fa=%s;fr=(fa%s1)&%s;fk=KF64(%s,%d);", R(0).c_str(), inc ? "+" : "-", hx(msk).c_str(),
+                inc ? "K64F_INC" : "K64F_DEC", s0);
+        b += W(0, "fr");
+        break;
+    }
+    case ZYDIS_MNEMONIC_NEG:
+        b = fmt("fa=%s;fb=0;fr=(0-fa)&%s;fk=KF64(K64F_NEG,%d);", R(0).c_str(), hx(msk).c_str(), s0) + W(0, "fr");
+        break;
+    case ZYDIS_MNEMONIC_NOT:
+        b = W(0, "~" + R(0));
+        break;
+    case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: {
+        const char* fn = m == ZYDIS_MNEMONIC_SHL ? "k64shl" : m == ZYDIS_MNEMONIC_SHR ? "k64shr" : "k64sar";
+        std::string cnt = nv >= 2 ? R(1) : "1";
+        // a 32-bit register destination is written (top half cleared) even when the count is 0
+        std::string zero = (s0 == 2 && mk != 0) ? "else{" + W(0, R(0)) + "}" : "";
+        b = fmt("{uint32_t n=(uint32_t)(%s)&%d;if(n){fa=%s;fr=%s(%d,fa,n,&fx);fk=KF64(K64F_SHIFT,%d);%s}%s}", cnt.c_str(),
+                s0 == 3 ? 63 : 31, R(0).c_str(), fn, s0, s0, W(0, "fr").c_str(), zero.c_str());
+        break;
+    }
+    case ZYDIS_MNEMONIC_ROL: case ZYDIS_MNEMONIC_ROR: case ZYDIS_MNEMONIC_RCL: case ZYDIS_MNEMONIC_RCR: {
+        const char* fn = m == ZYDIS_MNEMONIC_ROL ? "k64rol" : m == ZYDIS_MNEMONIC_ROR ? "k64ror" : m == ZYDIS_MNEMONIC_RCL ? "k64rcl" : "k64rcr";
+        std::string cnt = nv >= 2 ? R(1) : "1";
+        std::string zero = (s0 == 2 && mk != 0) ? "else{" + W(0, R(0)) + "}" : "";
+        b = fmt("{uint32_t n=(uint32_t)(%s)&%d;if(n){uint64_t ef=k64eflags(fk,fa,fb,fr,fx);uint64_t r_=%s(%d,%s,n,&ef);fx=ef;fk=KF64(K64F_EAGER,3);%s}%s}",
+                cnt.c_str(), s0 == 3 ? 63 : 31, fn, s0, R(0).c_str(), W(0, "r_").c_str(), zero.c_str());
+        break;
+    }
+    case ZYDIS_MNEMONIC_SHLD: case ZYDIS_MNEMONIC_SHRD:
+    {
+        std::string zero = (s0 == 2 && mk != 0) ? "else{" + W(0, R(0)) + "}" : "";
+        b = fmt("{uint32_t n=(uint32_t)(%s)&%d;if(n){fa=%s;fr=%s(%d,fa,%s,n,&fx);fk=KF64(K64F_SHIFT,%d);%s}%s}", R(2).c_str(),
+                s0 == 3 ? 63 : 31, R(0).c_str(), m == ZYDIS_MNEMONIC_SHLD ? "k64shld" : "k64shrd", s0, R(1).c_str(), s0, W(0, "fr").c_str(), zero.c_str());
+    }
+        break;
+    case ZYDIS_MNEMONIC_MUL: {
+        int bb = i.o[0].size;
+        if (bb == 64) b = fmt("{unsigned __int128 q=(unsigned __int128)c->r[0]*%s;c->r[0]=(uint64_t)q;c->r[2]=(uint64_t)(q>>64);fr=c->r[0];fx=c->r[2]!=0;fk=KF64(K64F_MUL,3);}", R(0).c_str());
+        else if (bb == 32) b = fmt("{uint64_t q=(uint64_t)(uint32_t)c->r[0]*(uint32_t)%s;c->r[0]=(uint32_t)q;c->r[2]=q>>32;fr=c->r[0];fx=c->r[2]!=0;fk=KF64(K64F_MUL,2);}", R(0).c_str());
+        else if (bb == 16) b = fmt("{uint32_t q=(uint32_t)(uint16_t)c->r[0]*(uint16_t)%s;c->r[0]=(c->r[0]&~0xFFFFull)|(uint16_t)q;c->r[2]=(c->r[2]&~0xFFFFull)|(q>>16);fr=(uint16_t)q;fx=(q>>16)!=0;fk=KF64(K64F_MUL,1);}", R(0).c_str());
+        else b = fmt("{uint32_t q=(uint32_t)(uint8_t)c->r[0]*(uint8_t)%s;c->r[0]=(c->r[0]&~0xFFFFull)|(uint16_t)q;fr=(uint8_t)q;fx=(q>>8)!=0;fk=KF64(K64F_MUL,0);}", R(0).c_str());
+        break;
+    }
+    case ZYDIS_MNEMONIC_IMUL: {
+        int bb = i.o[0].size;
+        if (nv == 1) {
+            if (bb == 64) b = fmt("{__int128 q=(__int128)(int64_t)c->r[0]*(int64_t)%s;c->r[0]=(uint64_t)q;c->r[2]=(uint64_t)(q>>64);fr=c->r[0];fx=q!=(__int128)(int64_t)q;fk=KF64(K64F_MUL,3);}", R(0).c_str());
+            else if (bb == 32) b = fmt("{int64_t q=(int64_t)(int32_t)c->r[0]*(int32_t)%s;c->r[0]=(uint32_t)q;c->r[2]=(uint32_t)((uint64_t)q>>32);fr=(uint32_t)q;fx=q!=(int64_t)(int32_t)q;fk=KF64(K64F_MUL,2);}", R(0).c_str());
+            else if (bb == 16) b = fmt("{int32_t q=(int32_t)(int16_t)c->r[0]*(int16_t)%s;c->r[0]=(c->r[0]&~0xFFFFull)|(uint16_t)q;c->r[2]=(c->r[2]&~0xFFFFull)|(uint16_t)(q>>16);fr=(uint16_t)q;fx=q!=(int16_t)q;fk=KF64(K64F_MUL,1);}", R(0).c_str());
+            else b = fmt("{int32_t q=(int32_t)(int8_t)c->r[0]*(int8_t)%s;c->r[0]=(c->r[0]&~0xFFFFull)|(uint16_t)q;fr=(uint8_t)q;fx=q!=(int8_t)q;fk=KF64(K64F_MUL,0);}", R(0).c_str());
+        } else {
+            std::string x = nv == 2 ? R(0) : R(1), y = nv == 2 ? R(1) : R(2);
+            if (bb == 64) b = fmt("{__int128 q=(__int128)(int64_t)(%s)*(int64_t)(%s);fr=(uint64_t)q;fx=q!=(__int128)(int64_t)q;fk=KF64(K64F_MUL,3);%s}", x.c_str(), y.c_str(), W(0, "fr").c_str());
+            else if (bb == 32) b = fmt("{int64_t q=(int64_t)(int32_t)(%s)*(int32_t)(%s);fr=(uint32_t)q;fx=q!=(int64_t)(int32_t)q;fk=KF64(K64F_MUL,2);%s}", x.c_str(), y.c_str(), W(0, "fr").c_str());
+            else b = fmt("{int32_t q=(int32_t)(int16_t)(%s)*(int16_t)(%s);fr=(uint16_t)q;fx=q!=(int16_t)q;fk=KF64(K64F_MUL,1);%s}", x.c_str(), y.c_str(), W(0, "fr").c_str());
+        }
+        break;
+    }
+    case ZYDIS_MNEMONIC_DIV: case ZYDIS_MNEMONIC_IDIV: {
+        int bb = i.o[0].size;
+        bool sg = m == ZYDIS_MNEMONIC_IDIV;
+        std::string dz = fmt("k64_fault(c,%s,\"divide error\");return;", hx(i.va).c_str());
+        if (bb == 64) {
+            if (sg) b = fmt("{__int128 n=(__int128)(((unsigned __int128)c->r[2]<<64)|c->r[0]);int64_t d=(int64_t)%s;if(!d){%s}__int128 q=n/d;if(q!=(int64_t)q){%s}c->r[0]=(uint64_t)q;c->r[2]=(uint64_t)(int64_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());
+            else b = fmt("{unsigned __int128 n=((unsigned __int128)c->r[2]<<64)|c->r[0];uint64_t d=%s;if(!d){%s}unsigned __int128 q=n/d;if(q>>64){%s}c->r[0]=(uint64_t)q;c->r[2]=(uint64_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());
+        } else if (bb == 32) {
+            if (sg) b = fmt("{int64_t n=(int64_t)(((uint64_t)(uint32_t)c->r[2]<<32)|(uint32_t)c->r[0]);int32_t d=(int32_t)%s;if(!d){%s}int64_t q=n/d;if(q!=(int32_t)q){%s}c->r[0]=(uint32_t)q;c->r[2]=(uint32_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());
+            else b = fmt("{uint64_t n=((uint64_t)(uint32_t)c->r[2]<<32)|(uint32_t)c->r[0];uint32_t d=(uint32_t)%s;if(!d){%s}uint64_t q=n/d;if(q>>32){%s}c->r[0]=(uint32_t)q;c->r[2]=(uint32_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());
+        } else if (bb == 16) {
+            if (sg) b = fmt("{int32_t n=(int32_t)(((c->r[2]&0xFFFF)<<16)|(c->r[0]&0xFFFF));int16_t d=(int16_t)%s;if(!d){%s}int32_t q=n/d;if(q!=(int16_t)q){%s}c->r[0]=(c->r[0]&~0xFFFFull)|(uint16_t)q;c->r[2]=(c->r[2]&~0xFFFFull)|(uint16_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());
+            else b = fmt("{uint32_t n=(uint32_t)(((c->r[2]&0xFFFF)<<16)|(c->r[0]&0xFFFF));uint16_t d=(uint16_t)%s;if(!d){%s}uint32_t q=n/d;if(q>>16){%s}c->r[0]=(c->r[0]&~0xFFFFull)|(uint16_t)q;c->r[2]=(c->r[2]&~0xFFFFull)|(uint16_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());
+        } else {
+            if (sg) b = fmt("{int16_t n=(int16_t)c->r[0];int8_t d=(int8_t)%s;if(!d){%s}int16_t q=n/d;if(q!=(int8_t)q){%s}int16_t r_=n%%d;c->r[0]=(c->r[0]&~0xFFFFull)|(uint8_t)q|((uint64_t)(uint8_t)r_<<8);}", R(0).c_str(), dz.c_str(), dz.c_str());
+            else b = fmt("{uint16_t n=(uint16_t)c->r[0];uint8_t d=(uint8_t)%s;if(!d){%s}uint16_t q=n/d;if(q>>8){%s}uint16_t r_=n%%d;c->r[0]=(c->r[0]&~0xFFFFull)|(uint8_t)q|((uint64_t)(uint8_t)r_<<8);}", R(0).c_str(), dz.c_str(), dz.c_str());
+        }
+        break;
+    }
+    case ZYDIS_MNEMONIC_XADD:
+        if (mk == 0 && i.o[0].size >= 32) {
+            const char* t = i.o[0].size == 32 ? "uint32_t" : "uint64_t";
+            b = fmt("{fb=%s;fa=__atomic_fetch_add((%s*)(uintptr_t)ea,(%s)fb,__ATOMIC_SEQ_CST);fr=(fa+fb)&%s;fk=KF64(K64F_ADD,%d);%s}",
+                    R(1).c_str(), t, t, hx(msk).c_str(), s0, W(1, "fa").c_str());
+        } else {
+            b = fmt("{fa=%s;fb=%s;fr=(fa+fb)&%s;fk=KF64(K64F_ADD,%d);%s%s}", R(0).c_str(), R(1).c_str(), hx(msk).c_str(), s0,
+                    W(1, "fa").c_str(), W(0, "fr").c_str());
+        }
+        break;
+    case ZYDIS_MNEMONIC_CMPXCHG: {
+        int bb = i.o[0].size;
+        if (mk == 0 && bb >= 16) {
+            const char* t = bb == 16 ? "uint16_t" : bb == 32 ? "uint32_t" : "uint64_t";
+            std::string acc = bb == 16 ? "(uint16_t)c->r[0]" : bb == 32 ? "(uint32_t)c->r[0]" : "c->r[0]";
+            std::string set = bb == 16 ? "c->r[0]=(c->r[0]&~0xFFFFull)|e_;" : bb == 32 ? "c->r[0]=(uint32_t)e_;" : "c->r[0]=e_;";
+            b = fmt("{%s e_=%s;int ok_=__atomic_compare_exchange_n((%s*)(uintptr_t)ea,&e_,(%s)(%s),0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);fa=%s;fb=e_;fr=(fa-fb)&%s;fk=KF64(K64F_SUB,%d);if(!ok_){%s}}",
+                    t, acc.c_str(), t, t, R(1).c_str(), acc.c_str(), hx(msk).c_str(), s0, set.c_str());
+        } else {
+            std::string acc = s0 == 0 ? "(uint8_t)c->r[0]" : s0 == 1 ? "(uint16_t)c->r[0]" : s0 == 2 ? "(uint32_t)c->r[0]" : "c->r[0]";
+            ZydisRegister accr = s0 == 0 ? ZYDIS_REGISTER_AL : s0 == 1 ? ZYDIS_REGISTER_AX : s0 == 2 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX;
+            b = fmt("{uint64_t d_=%s;fa=%s;fb=d_;fr=(fa-fb)&%s;fk=KF64(K64F_SUB,%d);if(fr==0){%s}else{%s}}", R(0).c_str(), acc.c_str(),
+                    hx(msk).c_str(), s0, W(0, R(1)).c_str(), reg_wr(accr, "d_").c_str());
+        }
+        break;
+    }
+    case ZYDIS_MNEMONIC_CMPXCHG16B:
+        b = "{unsigned __int128 e_=((unsigned __int128)c->r[2]<<64)|c->r[0];unsigned __int128 n_=((unsigned __int128)c->r[1]<<64)|c->r[3];"
+            "int ok_=__atomic_compare_exchange_n((unsigned __int128*)(uintptr_t)ea,&e_,n_,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);"
+            "fx=k64eflags(fk,fa,fb,fr,fx)&~(uint64_t)KFL_ZF;if(ok_)fx|=KFL_ZF;else{c->r[0]=(uint64_t)e_;c->r[2]=(uint64_t)(e_>>64);}fk=KF64(K64F_EAGER,3);}";
+        break;
+    case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTS: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTC: {
+        int bb = i.o[0].size;
+        std::string bit = R(1);
+        if (mk == 0 && i.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER)   // a register bit offset can reach past the operand
+            pre += fmt("ea+=(uint64_t)(((int64_t)%s(%s)>>%d)*%d);", bb == 64 ? "" : bb == 32 ? "(int32_t)" : "(int16_t)", bit.c_str(),
+                       bb == 64 ? 6 : bb == 32 ? 5 : 4, bb / 8);
+        b = fmt("{uint64_t v_=%s;uint32_t n=(uint32_t)(%s)&%d;uint64_t ef=k64eflags(fk,fa,fb,fr,fx);fx=(ef&~(uint64_t)KFL_CF)|((v_>>n)&1);fk=KF64(K64F_EAGER,3);",
+                R(0).c_str(), bit.c_str(), bb - 1);
+        if (m == ZYDIS_MNEMONIC_BTS) b += W(0, "v_|(1ull<<n)");
+        if (m == ZYDIS_MNEMONIC_BTR) b += W(0, "v_&~(1ull<<n)");
+        if (m == ZYDIS_MNEMONIC_BTC) b += W(0, "v_^(1ull<<n)");
+        b += "}";
+        break;
+    }
+    case ZYDIS_MNEMONIC_BSF: case ZYDIS_MNEMONIC_BSR: {
+        int bb = i.o[0].size;
+        std::string r = m == ZYDIS_MNEMONIC_BSF ? "__builtin_ctzll(v_)" : fmt("63-__builtin_clzll(v_)");
+        b = fmt("{uint64_t v_=%s&%s;uint64_t ef=k64eflags(fk,fa,fb,fr,fx);if(!v_){ef|=KFL_ZF;}else{ef&=~(uint64_t)KFL_ZF;%s}fx=ef;fk=KF64(K64F_EAGER,3);}",
+                R(1).c_str(), hx(mask_of(bb)).c_str(), W(0, r).c_str());
+        break;
+    }
+    case ZYDIS_MNEMONIC_TZCNT: case ZYDIS_MNEMONIC_LZCNT: case ZYDIS_MNEMONIC_POPCNT: {
+        int bb = i.o[0].size;
+        std::string v = R(1) + "&" + hx(mask_of(bb));
+        std::string r = m == ZYDIS_MNEMONIC_POPCNT ? "(uint64_t)__builtin_popcountll(v_)"
+                      : m == ZYDIS_MNEMONIC_TZCNT ? fmt("(v_?(uint64_t)__builtin_ctzll(v_):%d)", bb)
+                                                  : fmt("(v_?(uint64_t)(__builtin_clzll(v_)-%d):%d)", 64 - bb, bb);
+        std::string cf = m == ZYDIS_MNEMONIC_POPCNT ? "0" : "(v_==0)";
+        b = fmt("{uint64_t v_=%s;uint64_t r_=%s;fx=(r_==0?KFL_ZF:0)|(%s?KFL_CF:0);fk=KF64(K64F_EAGER,3);%s}", v.c_str(), r.c_str(),
+                cf.c_str(), W(0, "r_").c_str());
+        break;
+    }
+    case ZYDIS_MNEMONIC_MOVSB: case ZYDIS_MNEMONIC_MOVSW: case ZYDIS_MNEMONIC_MOVSD: case ZYDIS_MNEMONIC_MOVSQ:
+    case ZYDIS_MNEMONIC_STOSB: case ZYDIS_MNEMONIC_STOSW: case ZYDIS_MNEMONIC_STOSD: case ZYDIS_MNEMONIC_STOSQ:
+    case ZYDIS_MNEMONIC_CMPSB: case ZYDIS_MNEMONIC_CMPSW: case ZYDIS_MNEMONIC_CMPSD: case ZYDIS_MNEMONIC_CMPSQ:
+    case ZYDIS_MNEMONIC_SCASB: case ZYDIS_MNEMONIC_SCASW: case ZYDIS_MNEMONIC_SCASD: case ZYDIS_MNEMONIC_SCASQ:
+    case ZYDIS_MNEMONIC_LODSB: case ZYDIS_MNEMONIC_LODSW: case ZYDIS_MNEMONIC_LODSD: case ZYDIS_MNEMONIC_LODSQ: {
+        std::string n = ZydisMnemonicGetString(m);
+        char last = n.back();
+        int sz = last == 'b' ? 1 : last == 'w' ? 2 : last == 'd' ? 4 : 8;
+        int fsz = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3;
+        bool rep = (i.d.attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE | ZYDIS_ATTRIB_HAS_REPNE)) != 0;
+        bool repz = (i.d.attributes & (ZYDIS_ATTRIB_HAS_REPE | ZYDIS_ATTRIB_HAS_REP)) != 0;
+        std::string base = n.substr(0, 4);
+        if (base == "movs") b = fmt("k64_rep_movs(c,%d,%d);", sz, rep);
+        else if (base == "stos") b = fmt("k64_rep_stos(c,%d,%d);", sz, rep);
+        else if (base == "lods") b = fmt("k64_lods(c,%d,%d);", sz, rep);
+        else if (base == "cmps") b = fmt("if(!%d||c->r[1]){fr=k64_rep_cmps(c,%d,%d,%d,&fa,&fb);fk=KF64(K64F_SUB,%d);}", rep, sz, rep, repz, fsz);
+        else b = fmt("if(!%d||c->r[1]){fr=k64_rep_scas(c,%d,%d,%d,&fa,&fb);fk=KF64(K64F_SUB,%d);}", rep, sz, rep, repz, fsz);
+        break;
+    }
+    default:
+        if (cc_of(m) >= 0) {
+            std::string mn = ZydisMnemonicGetString(m);
+            if (mn.rfind("set", 0) == 0) { b = W(0, fmt("(uint64_t)k64cond(%d,fk,fa,fb,fr,fx)", cc_of(m))); break; }
+            if (mn.rfind("cmov", 0) == 0) {
+                // a 32-bit cmov always clears the top half of the destination, even when it doesn't move
+                std::string keep = i.o[0].size == 32 ? "else{" + W(0, R(0)) + "}" : "";
+                b = fmt("if(k64cond(%d,fk,fa,fb,fr,fx)){%s}%s", cc_of(m), W(0, R(1)).c_str(), keep.c_str());
+                break;
+            }
+        }
+        b = unimpl();
+        break;
+    }
+    return "{" + pre + b + "}";
+}
+
+std::string Func::emit(Recomp64Stats& st) {
+    // first pass: bodies (they decide which labels exist)
+    std::vector<std::pair<uint64_t, std::string>> body;
+    std::string tail;
+    for (auto it = insns_.begin(); it != insns_.end(); ++it) {
+        bool term = false;
+        std::string s = emit_insn(it->second, term, st);
+        uint64_t next = it->first + it->second.d.length;
+        auto nx = std::next(it);
+        if (!term && (nx == insns_.end() || nx->first != next)) {
+            // falls through to code that isn't next in address order (or belongs to another function)
+            if (insns_.count(next) && !(next != start_ && p_.fstarts.count(next))) { labels_.insert(next); s += "goto " + lname(next) + ";"; }
+            else if (p_.fstarts.count(next)) s += "{" + fname(next) + "(c);return;}";
+            else s += "{k64_jump(c," + hx(next) + ");return;}";
+        }
+        body.push_back({it->first, s});
+    }
+    std::string out = "void " + fname(start_) + "(K64* c){uint64_t fa=0,fb=0,fr=0,fx=0;int fk=KF64(K64F_LOGIC,3);(void)fa;(void)fb;(void)fr;(void)fx;(void)fk;\n";
+    if (insns_.begin()->first != start_) out += "goto " + lname(start_) + ";\n", labels_.insert(start_);
+    for (auto& [va, s] : body) {
+        if (labels_.count(va)) out += lname(va) + ":;\n";
+        out += s + "\n";
+    }
+    out += "}\n";
+    return out;
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ whole program
+
+bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats& st, std::string& err) {
+    Program p(pe);
+    const uint64_t base = pe.image_base();
+    std::deque<uint64_t> todo;
+    auto add = [&](uint64_t va) { if (p.code(va) && p.fstarts.insert(va).second) todo.push_back(va); };
+    add(pe.entry_va());
+    for (const auto& f : pe.functions())
+        if (!f.parent) add(base + f.begin);
+    // function pointers in data (vtables, callbacks): aligned qwords pointing at a known function start, or at
+    // code that starts after padding (leaf functions have no .pdata entry)
+    std::set<uint64_t> pdata_starts;
+    for (const auto& f : pe.functions()) pdata_starts.insert(base + f.begin);
+    for (const auto& s : pe.sections()) {
+        if (s.executable()) continue;
+        uint64_t lo = base + s.rva, hi = lo + std::min(s.vsize, s.raw_size);
+        for (uint64_t a = (lo + 7) & ~7ull; a + 8 <= hi; a += 8) {
+            uint64_t v;
+            std::memcpy(&v, pe.ptr_va(a), 8);
+            if (v < p.text_lo || v >= p.text_hi || !p.code(v)) continue;
+            if (pdata_starts.count(v)) { add(v); continue; }
+            const uint8_t* prev = pe.ptr_va(v - 1);
+            if ((v & 15) == 0 || (prev && (*prev == 0xCC || *prev == 0xC3 || *prev == 0x90))) add(v);
+        }
+    }
+
+    // discover every function body (call targets become functions too)
+    std::map<uint64_t, std::unique_ptr<Func>> funcs;
+    uint64_t n = 0;
+    while (!todo.empty()) {
+        uint64_t va = todo.front();
+        todo.pop_front();
+        auto f = std::make_unique<Func>(p, va);
+        std::vector<uint64_t> calls;
+        f->discover(calls, st.bad_decodes);
+        for (uint64_t t : calls) add(t);
+        funcs[va] = std::move(f);
+        if (opt.progress && ++n % 2000 == 0) opt.progress("discovering", n, 0);
+    }
+    // a function discovered before a later one was found may have walked into it: rediscover those
+    for (auto& [va, f] : funcs) {
+        bool overlap = false;
+        for (auto& [a, in] : f->insns()) if (a != va && p.fstarts.count(a)) { overlap = true; break; }
+        if (overlap) {
+            auto g = std::make_unique<Func>(p, va);
+            std::vector<uint64_t> calls;
+            uint64_t bad = 0;
+            g->discover(calls, bad);
+            f = std::move(g);
+        }
+    }
+
+    mkdir(opt.out_dir.c_str(), 0755);
+    // declarations
+    {
+        std::string h = "/* generated by PocketKiln: declarations of the recompiled functions */\n#include \"k64_rt.h\"\n";
+        for (auto& [va, f] : funcs) h += "void " + fname(va) + "(K64* c);\n";
+        FILE* o = std::fopen((opt.out_dir + "/k64_decls.h").c_str(), "wb");
+        if (!o) { err = "can't write to " + opt.out_dir; return false; }
+        std::fwrite(h.data(), 1, h.size(), o);
+        std::fclose(o);
+    }
+    // bodies
+    std::string cur;
+    uint64_t cur_insns = 0, done = 0;
+    auto flush = [&]() -> bool {
+        if (cur.empty()) return true;
+        char name[64];
+        std::snprintf(name, sizeof name, "/k64_funcs_%03llu.c", (unsigned long long)st.files);
+        FILE* o = std::fopen((opt.out_dir + name).c_str(), "wb");
+        if (!o) { err = "can't write " + std::string(name); return false; }
+        std::string head = "#include \"k64_decls.h\"\n";
+        std::fwrite(head.data(), 1, head.size(), o);
+        std::fwrite(cur.data(), 1, cur.size(), o);
+        std::fclose(o);
+        st.files++;
+        cur.clear();
+        cur_insns = 0;
+        return true;
+    };
+    for (auto& [va, f] : funcs) {
+        if (f->insns().empty()) continue;
+        cur += f->emit(st);
+        cur_insns += f->insns().size();
+        st.instructions += f->insns().size();
+        st.functions++;
+        if (cur_insns >= opt.insns_per_file && !flush()) return false;
+        if (opt.progress && ++done % 2000 == 0) opt.progress("writing", done, funcs.size());
+    }
+    if (!flush()) return false;
+    // address -> function table, sorted for binary search
+    {
+        std::string t = "#include \"k64_decls.h\"\nconst struct { uint64_t va; K64Func fn; } k64_funcs[] = {\n";
+        for (auto& [va, f] : funcs)
+            if (!f->insns().empty()) t += "{" + hx(va) + "," + fname(va) + "},\n";
+        t += "};\nconst uint64_t k64_nfuncs = sizeof k64_funcs / sizeof *k64_funcs;\n";
+        FILE* o = std::fopen((opt.out_dir + "/k64_table.c").c_str(), "wb");
+        if (!o) { err = "can't write k64_table.c"; return false; }
+        std::fwrite(t.data(), 1, t.size(), o);
+        std::fclose(o);
+    }
+    return true;
+}
+
+std::string recompile64_insn(const uint8_t* code, size_t len, uint64_t va, const std::string& name) {
+    static Pe64Image empty;
+    Program p(empty);
+    Func f(p, va);
+    Insn in;
+    if (!decode(code, len, va, in)) return "";
+    auto m = in.d.mnemonic;
+    if (m == ZYDIS_MNEMONIC_CALL || m == ZYDIS_MNEMONIC_JMP || m == ZYDIS_MNEMONIC_RET || is_jcc(m) || is_loopish(m) || ends_flow(m))
+        return "";
+    Recomp64Stats st;
+    bool term;
+    std::string body = f.emit_insn(in, term, st);
+    if (!st.unimplemented.empty()) return "";
+    return "void " + name + "(K64* c){uint64_t fa=c->lfa,fb=c->lfb,fr=c->lfr,fx=c->lfx;int fk=c->lfk;\n" + body +
+           "\nK64FSAVE();}\n";
+}
+
+} // namespace kiln

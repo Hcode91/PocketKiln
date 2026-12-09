@@ -20,6 +20,7 @@ add_library(kiln_core STATIC
     src/ios_recomp.cpp
     src/pe64.cpp
     src/gm.cpp
+    src/recomp64.cpp
 )
 # Testing switches (KILN_* environment variables, see include/kiln/debug_switches.h): desktop builds only.
 if(NOT ANDROID)
@@ -39,6 +40,15 @@ if(KILN_BUILD_TOOLS AND NOT ANDROID)
     add_executable(kiln-survey64 tools/kiln_survey64.cpp)
     target_link_libraries(kiln-survey64 PRIVATE kiln_core)
     add_executable(kiln-gm-dis tools/kiln_gm_dis.cpp)
+    add_executable(kiln-recomp64 tools/kiln_recomp64.cpp)
+    target_link_libraries(kiln-recomp64 PRIVATE kiln_core)
+    # differential tester: runs instructions on the real CPU, so x86-64 hosts only
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        enable_language(ASM)
+        add_executable(kiln-fuzz64 tools/kiln_fuzz64.cpp tools/fuzz64_native.S)
+        target_link_libraries(kiln-fuzz64 PRIVATE kiln_core dl)
+        set_target_properties(kiln-fuzz64 PROPERTIES ENABLE_EXPORTS ON)
+    endif()
     target_link_libraries(kiln-gm-dis PRIVATE kiln_core)
 endif()
 
