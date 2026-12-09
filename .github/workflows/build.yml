@@ -41,7 +41,9 @@ jobs:
 
       - name: clang and lld for the phone (Termux's Android builds)
         run: |
-          sudo apt-get install -y -q patchelf > /dev/null
+          # Ubuntu's patchelf (0.18) writes segments whose file offsets don't line up with their addresses,
+          # which Android refuses to load; 0.19 doesn't
+          pip install --quiet patchelf==0.19.3.0
           python3 tools/android/termux_toolchain.py build-toolchain app/toolchain-libs/arm64-v8a
 
       - name: OpenAL Soft build (cached)

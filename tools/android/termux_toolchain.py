@@ -11,6 +11,7 @@ Usage: termux_toolchain.py <work dir> <jniLibs/arm64-v8a dir>
 import glob
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import urllib.request
@@ -29,6 +30,20 @@ def index():
         if 'Package' in fields:
             out[fields['Package']] = fields['Filename']
     return out
+
+
+def misaligned_segments(path):
+    """PT_LOAD segments whose (offset - address) isn't a multiple of 4096."""
+    with open(path, 'rb') as f:
+        d = f.read(1 << 16)
+    phoff = struct.unpack_from('<Q', d, 32)[0]
+    n = struct.unpack_from('<H', d, 56)[0]
+    bad = []
+    for i in range(n):
+        kind, _, off, va = struct.unpack_from('<IIQQ', d, phoff + 56 * i)
+        if kind == 1 and (off - va) % 4096:
+            bad.append(f'offset {off:#x} at {va:#x}')
+    return bad
 
 
 def run(*a):
@@ -83,6 +98,12 @@ def main():
             run('patchelf', '--set-soname', new, dst)
         for old, n2 in renamed.items():
             run('patchelf', '--replace-needed', old, n2, dst)
+    # every loadable segment's file offset must line up with its address (mod the page size), or Android
+    # kills the program as it loads (exit 139, no output). Some patchelf versions break this: check.
+    for new in copies.values():
+        bad = misaligned_segments(os.path.join(out, new))
+        if bad:
+            sys.exit(f'error: {new} has segments Android can\'t load ({bad}): use patchelf 0.19 or newer')
     total = sum(os.path.getsize(os.path.join(out, n)) for n in copies.values())
     print(f'clang ({os.path.basename(clang)}) and lld ready: {len(copies)} files, {total >> 20} MB')
 
