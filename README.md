@@ -40,6 +40,12 @@ the busiest scenes.
    game, and again after updates that change how games are built (the app tells you).
 4. Tap **Play**.
 
+> **Heads-up:** building uses every CPU core for several minutes, so your phone will likely get
+> warm or hot and use a fair bit of battery while it builds. That's normal and stops when the
+> build finishes. It's best to plug in, leave the phone somewhere it can cool (not under a pillow or in
+> a tight case), and not play anything else at the same time. If the phone gets too hot it may slow
+> the build down to protect itself.
+
 ## Features
 
 - **Touch controls made for the game**: a floating stick wherever your left thumb lands,
