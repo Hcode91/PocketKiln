@@ -320,6 +320,10 @@ FN(GetRawInputDeviceInfoA) { ret(c, ~0ull); }
 // ================================================================ monitors and display modes
 static constexpr uint64_t MONITOR = 0x50001;
 FN(MonitorFromWindow) { ret(c, MONITOR); }
+FN(MonitorFromPoint) { ret(c, MONITOR); }
+FN(IsIconic) { ret(c, 0); }   // never minimised
+FN(InvalidateRect) { ret(c, 1); }
+FN(SetLayeredWindowAttributes) { ret(c, 1); }
 FN(GetMonitorInfoW) {
     screen_init();
     uint64_t p = A(1);
@@ -411,7 +415,7 @@ void register_user32() {
     R(SetCursor); R(GetCursorPos); R(SetCursorPos); R(SetWindowsHookExW); R(UnhookWindowsHookEx); R(CallNextHookEx);
     R(PeekMessageW); R(TranslateMessage); R(DispatchMessageW); R(SendMessageW); R(SendMessageA); R(PostMessageW);
     R(PostThreadMessageW); R(MsgWaitForMultipleObjectsEx); R(GetAsyncKeyState); R(GetKeyState); R(keybd_event);
-    R(GetRawInputDeviceList); R(GetRawInputDeviceInfoA); R(MonitorFromWindow); R(GetMonitorInfoW); R(EnumDisplaySettingsW);
+    R(GetRawInputDeviceList); R(GetRawInputDeviceInfoA); R(MonitorFromWindow); R(MonitorFromPoint); R(IsIconic); R(InvalidateRect); R(SetLayeredWindowAttributes); R(GetMonitorInfoW); R(EnumDisplaySettingsW);
     R(EnumDisplaySettingsA); R(EnumDisplayDevicesW); R(GetSystemMetrics); R(OpenClipboard); R(CloseClipboard); R(EmptyClipboard);
     R(IsClipboardFormatAvailable); R(GetClipboardData); R(SetClipboardData);
 #undef R

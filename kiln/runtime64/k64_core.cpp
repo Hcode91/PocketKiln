@@ -428,7 +428,11 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
         g_import_thunks.push_back(th);
         w64(im.iat_va, th);
     }
-    if (!missing.empty()) log("%zu imports not implemented yet", missing.size());
+    if (!missing.empty()) {
+        std::string names;
+        for (const auto& m : missing) names += (names.empty() ? "" : ", ") + m.first;
+        log("%zu imports not implemented yet: %s", missing.size(), names.c_str());
+    }
 
     // PEB
     g_proc.peb = vmalloc(0x1000);

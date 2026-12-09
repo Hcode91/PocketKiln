@@ -37,7 +37,8 @@ player PocketKiln now includes (the recompiler ported to C++, writing exactly th
 runner is recompiled from x86-64 and runs on a new 64-bit runtime (Win32, Direct3D 11 on GLES 3 with a
 shader-model-4 → GLSL ES translator, WASAPI, XInput). The game's own code (`data.win`) still runs in
 GameMaker's interpreter at first; from 0.9.0 it's translated to C as well (see below). From 0.10.2 its
-Steam achievement unlocks on the phone too: a stand-in for GameMaker's Steamworks extension records them.
+Steam achievements unlock on the phone too: a stand-in for GameMaker's Steamworks extension records them.
+From 0.11.0 the current Steam version, 1.2.4.0, is supported (with all four achievements); 1.0.2.0 still is too.
 
 ## Getting started
 
@@ -71,7 +72,8 @@ same way.
 - **Achievements**: the game's own achievements unlock on the phone, with a pop-up in
   game, a list from the pause menu and the library, and unlock dates. The pictures are
   downloaded once from Steam's public achievements page for the game. (They don't unlock
-  on your Steam account.) NO-SKIN's one achievement in its 1.0.2.0 build works the same way.
+  on your Steam account.) NO-SKIN's achievements work the same way (1.0.2.0 only has
+  the first of its four).
 - **Sound**, the intro movie, and black side bars around the 4:3 picture.
 - **Performance overlay** and **cheats** per game, from the game's card in the library.
 - **Shader cache**: compiled shaders are kept, so they're built once per phone.

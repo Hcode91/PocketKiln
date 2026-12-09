@@ -595,7 +595,7 @@ class MainActivity : Activity() {
                     val dest = File(gameDir(cfg.id), cfg.exe)
                     val hash = copyAndHash(exe.uri, dest)
                     lastHash = hash
-                    if (hash == cfg.sha1) {
+                    if (hash in cfg.sha1s) {
                         // other files the game needs from its folder (a GameMaker game's data.win)
                         val missing = cfg.requires.filter { dir.findFile(it) == null }
                         if (missing.isNotEmpty()) {
@@ -608,7 +608,21 @@ class MainActivity : Activity() {
                             }
                             return@execute
                         }
-                        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+                        if (cfg.isWin64) {
+                            // a 64-bit game is built from its exe and data.win: if either changed (a game update), the
+                            // build made from the old ones must go
+                            val files = (listOf(hash) + cfg.requires.map { r ->
+                                post("Checking $r…")
+                                hashOf(dir.findFile(r)!!.uri)
+                            }).joinToString(",")
+                            if (prefs.getString("files_${cfg.id}", null) != files) {
+                                File(gameDir(cfg.id), GameBuilder.LIB_NAME).delete()
+                                File(gameDir(cfg.id), "build.json").delete()
+                            }
+                            prefs.edit().putString("files_${cfg.id}", files).apply()
+                        }
+                        prefs.edit()
                             .putString("tree_${cfg.id}", dir.uri.toString())
                             .putString("path_${cfg.id}", treePath(tree, dir) ?: "").apply()
                         matched = cfg
@@ -786,6 +800,15 @@ class MainActivity : Activity() {
             .putExtra("logDir", (if (GameActivity.running) File(filesDir, "logs") else LogReport.prepareRun(this, cfg.id)).path)
             .putExtra("cheats", cfg.cheats.keys.filter { prefs.getBoolean("cheat_${cfg.id}_$it", false) }.joinToString(","))
             .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true)))
+    }
+
+    private fun hashOf(src: Uri): String {
+        val md = MessageDigest.getInstance("SHA-1")
+        contentResolver.openInputStream(src)!!.use { input ->
+            val buf = ByteArray(1 shl 20)
+            while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n) }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun copyAndHash(src: Uri, dest: File): String {

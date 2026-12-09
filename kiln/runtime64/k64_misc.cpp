@@ -195,6 +195,10 @@ FN(CancelMibChangeNotify2) { ret(c, 0); }
 FN(InternetGetConnectedState) { if (A(0)) w32(A(0), 0x20); ret(c, 0); }   // INTERNET_CONNECTION_OFFLINE
 FN(InternetNull) { set_last_error(12007); ret(c, 0); }   // ERROR_INTERNET_NAME_NOT_RESOLVED
 FN(InternetTrue) { ret(c, 1); }
+// AVRT: multimedia thread scheduling hints
+FN(AvSetMmThreadCharacteristics) { if (A(1)) w32(A(1), 1); ret(c, 0x4156); }   // any non-null handle
+FN(AvSetMmThreadPriority) { ret(c, 1); }
+FN(AvRevertMmThreadCharacteristics) { ret(c, 1); }
 
 void register_misc() {
 #define R(dll, name) reg_import(dll, #name, name)
@@ -215,6 +219,9 @@ void register_misc() {
         R(x, XInputGetState); R(x, XInputSetState); R(x, XInputGetCapabilities); R(x, XInputEnable);
     }
     R("dinput8.dll", DirectInput8Create);
+    reg_import("avrt.dll", "AvSetMmThreadCharacteristicsA", AvSetMmThreadCharacteristics);
+    reg_import("avrt.dll", "AvSetMmThreadCharacteristicsW", AvSetMmThreadCharacteristics);
+    R("avrt.dll", AvSetMmThreadPriority); R("avrt.dll", AvRevertMmThreadCharacteristics);
     R("dwmapi.dll", DwmSetWindowAttribute); R("dwmapi.dll", DwmGetWindowAttribute); R("dwmapi.dll", DwmGetCompositionTimingInfo);
     R("imm32.dll", ImmGetContext); R("imm32.dll", ImmReleaseContext); R("imm32.dll", ImmAssociateContext);
     R("imm32.dll", ImmSetCompositionWindow); R("imm32.dll", ImmSetCandidateWindow);

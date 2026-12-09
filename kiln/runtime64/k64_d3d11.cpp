@@ -949,9 +949,12 @@ std::string gm_touch_tap(float x, float y) {
             return keys + "A";
         }
         if (!choices) return "A";
-        // the option between arrows
-        for (auto& a : items)
-            if (is_arrow(a) && option_of(items, a.s) == &i.s) return "A";
+        // the option between arrows (by sprite and place: games may draw the same option more than once)
+        for (auto& a : items) {
+            if (!is_arrow(a)) continue;
+            const DrawnSprite* o = option_of(items, a.s);
+            if (o && o->sprite == i.s.sprite && std::fabs(cx(*o) - cx(i.s)) < 2 && std::fabs(cy(*o) - cy(i.s)) < 2) return "A";
+        }
     }
     return choices ? "" : "A";
 }

@@ -342,6 +342,24 @@ FN(ExitThread) {
 }
 FN(FreeLibraryAndExitThread) { ExitThread(c); }
 FN(SetThreadPriority) { ret(c, 1); }
+FN(SetPriorityClass) { ret(c, 1); }
+FN(SetProcessInformation) { ret(c, 1); }   // power throttling hints
+// Memory protection isn't enforced (all guest memory stays readable and writable): report success.
+FN(VirtualProtect) {
+    if (A(3)) w32(A(3), 0x04);   // PAGE_READWRITE
+    ret(c, 1);
+}
+// PathCchCombine(out, cch, a, b): b if it's absolute, otherwise a\b
+FN(PathCchCombine) {
+    std::u16string a = A(2) ? gwstr(A(2)) : u"", b = A(3) ? gwstr(A(3)) : u"", r;
+    bool abs = (b.size() >= 2 && b[1] == u':') || (!b.empty() && (b[0] == u'\\' || b[0] == u'/'));
+    if (abs || a.empty()) r = b;
+    else if (b.empty()) r = a;
+    else r = a + ((a.back() == u'\\' || a.back() == u'/') ? u"" : u"\\") + b;
+    if (r.size() + 1 > A32(1)) { ret(c, 0x8007007A); return; }   // HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
+    put_wstr(A(0), A32(1), r);
+    ret(c, 0);
+}
 FN(GetCurrentThread) { ret(c, CURRENT_THREAD); }
 FN(GetCurrentThreadId) { ret(c, current_tid()); }
 FN(GetCurrentProcess) { ret(c, CURRENT_PROCESS); }
@@ -763,6 +781,7 @@ static uint64_t load_library(const std::string& name) {
 FN(LoadLibraryA) { ret(c, load_library(gstr(A(0)))); }
 FN(LoadLibraryW) { ret(c, load_library(gwstr8(A(0)))); }
 FN(LoadLibraryExW) { ret(c, load_library(gwstr8(A(0)))); }
+FN(LoadLibraryExA) { ret(c, load_library(gstr(A(0)))); }
 FN(FreeLibrary) { ret(c, 1); }
 FN(GetModuleHandleW) {
     if (!A(0)) { ret(c, g_proc.image_base); return; }
@@ -1371,7 +1390,8 @@ void register_kernel32() {
     R(GlobalAlloc); R(GlobalLock); R(GlobalUnlock); R(GlobalFree); R(VirtualQuery);
     R(CloseHandle); R(WaitForSingleObject); R(WaitForSingleObjectEx); R(CreateEventW); R(CreateEventExW); R(CreateEventExA);
     R(SetEvent); R(ResetEvent); R(CreateSemaphoreExW); R(CreateWaitableTimerW); R(SetWaitableTimer);
-    R(CreateThread); R(ResumeThread); R(GetExitCodeThread); R(ExitThread); R(FreeLibraryAndExitThread); R(SetThreadPriority);
+    R(CreateThread); R(ResumeThread); R(GetExitCodeThread); R(ExitThread); R(FreeLibraryAndExitThread); R(SetThreadPriority); R(SetPriorityClass); R(SetProcessInformation); R(VirtualProtect);
+    reg_import("api-ms-win-core-path-l1-1-0.dll", "PathCchCombine", PathCchCombine);
     R(GetCurrentThread); R(GetCurrentThreadId); R(GetCurrentProcess); R(GetCurrentProcessId); R(GetCurrentProcessorNumber);
     R(FlushProcessWriteBuffers); R(Sleep); R(SwitchToThread); R(ExitProcess); R(TerminateProcess); R(CreateProcessW);
     R(TlsAlloc); R(TlsFree); R(TlsSetValue); R(TlsGetValue); R(FlsAlloc); R(FlsFree); R(FlsSetValue); R(FlsGetValue);
@@ -1391,7 +1411,7 @@ void register_kernel32() {
     R(EncodePointer); R(DecodePointer); R(SetUnhandledExceptionFilter); R(UnhandledExceptionFilter); R(SetConsoleCtrlHandler);
     R(GetStartupInfoW); R(GetCommandLineW); R(GetCommandLineA); R(GetEnvironmentStringsW); R(FreeEnvironmentStringsW);
     R(GetEnvironmentVariableA); R(SetEnvironmentVariableA); R(SetEnvironmentVariableW); R(ExpandEnvironmentStringsW);
-    R(LoadLibraryA); R(LoadLibraryW); R(LoadLibraryExW); R(FreeLibrary); R(GetModuleHandleW); R(GetModuleHandleExW);
+    R(LoadLibraryA); R(LoadLibraryW); R(LoadLibraryExW); R(LoadLibraryExA); R(FreeLibrary); R(GetModuleHandleW); R(GetModuleHandleExW);
     R(GetProcAddress); R(GetModuleFileNameW); R(RtlPcToFileHeader);
     R(GetStdHandle); R(SetStdHandle); R(CreateFileW); R(ReadFile); R(WriteFile); R(WriteConsoleW); R(ReadConsoleW);
     R(GetConsoleMode); R(GetConsoleOutputCP); R(GetConsoleWindow); R(PeekNamedPipe); R(SetFilePointer); R(SetFilePointerEx);

@@ -25,7 +25,11 @@ data class GameConfig(
     val requires: List<String> = emptyList(),
     /** How the game is played on the phone, for its page: (what you do, what it does). */
     val controls: List<Pair<String, String>> = emptyList(),
+    /** SHA-1s of older versions of the exe that are still supported. */
+    val otherSha1: List<String> = emptyList(),
 ) {
+    /** Every supported version of the exe: [sha1] (the latest) first. */
+    val sha1s get() = listOf(sha1) + otherSha1
     val isIphone get() = platform.startsWith("iphone")
     /** A 64-bit Windows game, run on the 64-bit runtime. */
     val isWin64 get() = platform == "win64-x64"
@@ -62,6 +66,9 @@ object GameCatalog {
                         requires = j.optJSONArray("requires")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
                         controls = j.optJSONArray("controls")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("do") to it.getString("does") } }
+                        } ?: emptyList(),
+                        otherSha1 = j.optJSONArray("other_versions")?.let { a ->
+                            (0 until a.length()).map { k -> a.getJSONObject(k).getString("sha1").lowercase() }
                         } ?: emptyList(),
                         steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
                     )

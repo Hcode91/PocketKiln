@@ -907,6 +907,17 @@ std::string Func::emit_insn(const Insn& i, bool& term, Recomp64Stats& st) {
                 s0 == 3 ? 63 : 31, R(0).c_str(), fn, s0, s0, W(0, "fr").c_str(), zero.c_str());
         break;
     }
+    // BMI2 shifts: dst = src shifted by a register count, flags untouched
+    case ZYDIS_MNEMONIC_SHLX: case ZYDIS_MNEMONIC_SHRX: case ZYDIS_MNEMONIC_SARX: {
+        const bool q = s0 == 3;
+        const char* n = q ? "(uint32_t)(%s)&63" : "(uint32_t)(%s)&31";
+        std::string cnt = fmt(n, R(2).c_str());
+        std::string v = m == ZYDIS_MNEMONIC_SHLX ? (q ? "(%s)<<n_" : "(uint64_t)(uint32_t)((uint32_t)(%s)<<n_)")
+                      : m == ZYDIS_MNEMONIC_SHRX ? (q ? "(%s)>>n_" : "(uint64_t)((uint32_t)(%s)>>n_)")
+                      : (q ? "(uint64_t)((int64_t)(%s)>>n_)" : "(uint64_t)(uint32_t)((int32_t)(uint32_t)(%s)>>n_)");
+        b = "{uint32_t n_=" + cnt + ";" + W(0, fmt(v.c_str(), R(1).c_str())) + "}";
+        break;
+    }
     case ZYDIS_MNEMONIC_ROL: case ZYDIS_MNEMONIC_ROR: case ZYDIS_MNEMONIC_RCL: case ZYDIS_MNEMONIC_RCR: {
         const char* fn = m == ZYDIS_MNEMONIC_ROL ? "k64rol" : m == ZYDIS_MNEMONIC_ROR ? "k64ror" : m == ZYDIS_MNEMONIC_RCL ? "k64rcl" : "k64rcr";
         std::string cnt = nv >= 2 ? R(1) : "1";
