@@ -78,7 +78,8 @@ object GameBuilder {
                         if (phase == "writing" && total > 0) 4 + (done * 6 / total).toInt() else 2)
                 }
             },
-            flags = listOf("-ffreestanding", "-nostdinc", "-DPPN_FREESTANDING"),
+            // the same flags as PC builds, which work with the phone's clang (with -ffreestanding it crashed at once)
+            flags = listOf("-mno-outline-atomics", "-nostdinc", "-DPPN_FREESTANDING"),
             hidden = { false },
             linkWith = listOf("libkilnios.so"), system = false,
             runtime = Kiln.iosRuntimeId())
@@ -197,6 +198,7 @@ object GameBuilder {
         checkCancelled()
         if (code != 0) {
             Log.e(TAG, "build: $what failed ($code): ${output.takeLast(3000)}")
+            if (output.isBlank()) Log.e(TAG, "build: command was: ${args.joinToString(" ")}")
             throw Failed("$what failed:\n${output.takeLast(1500).ifBlank { "exit code $code" }}")
         }
     }
