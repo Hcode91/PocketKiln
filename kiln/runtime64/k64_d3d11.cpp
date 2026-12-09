@@ -164,7 +164,9 @@ struct Texture : Resource {
     bool swizzled_bgra = false;       // BGRA stored as RGBA with a sampler swizzle (textures never rendered to)
     std::vector<uint8_t> staging;     // CPU copy for staging/dynamic textures (mip 0)
     bool backbuffer = false;
-    ~Texture() override { if (gl) glDeleteTextures(1, &gl); }
+    uint64_t serial = 0;              // never reused (an address can be, once a texture is freed)
+    Texture();
+    ~Texture() override;
     uint64_t query(uint32_t d1) override {
         return d1 == IID_IUnknown || d1 == IID_ID3D11Texture2D || d1 == IID_ID3D11Resource || d1 == IID_IDXGISurface ? com : 0;
     }
@@ -232,7 +234,10 @@ struct State {
 
 static State g_st;
 static GLuint g_vao = 0, g_default_sampler = 0;
-static std::map<std::pair<uint64_t, uint64_t>, GLuint> g_fbos;     // (rtv0 texture, dsv texture) -> framebuffer
+// (colour texture serial, depth texture serial) -> framebuffer. Serials, not addresses: a texture created after one
+// was freed can get its address, and would then be handed the old framebuffer, attached to a deleted texture.
+static std::map<std::pair<uint64_t, uint64_t>, GLuint> g_fbos;
+static uint64_t g_next_serial = 1;
 static std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::unique_ptr<Program>> g_programs;
 static uint64_t g_next_shader_id = 1;
 
@@ -324,7 +329,7 @@ static uint64_t new_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t bi
 
 // ================================================================ framebuffers
 static GLuint fbo_for(Texture* color, Texture* depth) {
-    auto key = std::make_pair((uint64_t)color, (uint64_t)depth);
+    auto key = std::make_pair(color ? color->serial : 0, depth ? depth->serial : 0);
     auto it = g_fbos.find(key);
     if (it != g_fbos.end()) return it->second;
     GLuint f;
@@ -341,11 +346,16 @@ static GLuint fbo_for(Texture* color, Texture* depth) {
 // forget framebuffers using a texture that's going away
 static void drop_fbos(Texture* t) {
     for (auto it = g_fbos.begin(); it != g_fbos.end();) {
-        if (it->first.first == (uint64_t)t || it->first.second == (uint64_t)t) { glDeleteFramebuffers(1, &it->second); it = g_fbos.erase(it); }
+        if (it->first.first == t->serial || it->first.second == t->serial) { glDeleteFramebuffers(1, &it->second); it = g_fbos.erase(it); }
         else ++it;
     }
 }
-struct TextureFboCleanup { ~TextureFboCleanup() {} };
+Texture::Texture() : serial(g_next_serial++) {}
+// its framebuffers go with it
+Texture::~Texture() {
+    drop_fbos(this);
+    if (gl) glDeleteTextures(1, &gl);
+}
 
 static void bind_targets() {
     RTV* r = host<RTV>(g_st.rtv[0]);

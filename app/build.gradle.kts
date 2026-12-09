@@ -12,8 +12,8 @@ android {
         applicationId = "com.hcode91.pocketkiln"
         minSdk = 29
         targetSdk = 35
-        versionCode = 35
-        versionName = "0.9.2-alpha"
+        versionCode = 36
+        versionName = "0.9.3-alpha"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }
