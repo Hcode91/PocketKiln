@@ -2226,6 +2226,37 @@ static void Surf_GetContainer(KCpu* c) {
     if (s->tex) { com_addref_obj(s->tex->obj); wr32(A(2), s->tex->obj); ret(c, 3, 0); }
     else { wr32(A(2), 0); ret(c, 3, 0x80004002u); }
 }
+// Render targets (the back buffer included) are GL textures; locking one reads it back into guest memory and
+// unlocking writes it back. Games draw movies this way (SWAT 4's Bink player locks the back buffer). Rows are
+// stored top-down in both, so no flip. 32-bit formats only.
+static bool surf_rt_lockable(const Surf* s) { return s->gl_tex && (s->fmt == F_A8R8G8B8 || s->fmt == F_X8R8G8B8); }
+static void surf_rt_readback(Surf* s) {
+    gl_touched();
+    GLuint fb;
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->gl_tex, 0);
+    uint8_t* p = KMEM + s->lockmem;
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, (GLsizei)s->w, (GLsizei)s->h, GL_RGBA, GL_UNSIGNED_BYTE, p);
+    for (size_t k = 0, n = (size_t)s->w * s->h; k < n; ++k) std::swap(p[4 * k], p[4 * k + 2]);   // RGBA -> BGRA
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fb);
+}
+static void surf_rt_upload(Surf* s) {
+    gl_touched();
+    size_t n = (size_t)s->w * s->h;
+    std::vector<uint8_t> rgba(4 * n);
+    const uint8_t* p = KMEM + s->lockmem;
+    bool opaque = s->fmt == F_X8R8G8B8;
+    for (size_t k = 0; k < n; ++k) {
+        rgba[4 * k] = p[4 * k + 2]; rgba[4 * k + 1] = p[4 * k + 1]; rgba[4 * k + 2] = p[4 * k];
+        rgba[4 * k + 3] = opaque ? 255 : p[4 * k + 3];
+    }
+    glBindTexture(GL_TEXTURE_2D, s->gl_tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)s->w, (GLsizei)s->h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+}
 static void Surf_LockRect(KCpu* c) {
     Surf* s = H<Surf>(A(0));
     uint32_t out = A(1);
@@ -2247,6 +2278,10 @@ static void Surf_LockRect(KCpu* c) {
     if (!s->lockmem) s->lockmem = galloc(level_bytes(s->fmt, s->w, s->h), true);
     wr32(out, pitch_of(s->fmt, s->w));
     wr32(out + 4, s->lockmem);
+    if (surf_rt_lockable(s)) {
+        surf_rt_readback(s);
+        if (rect) wr32(out + 4, s->lockmem + rd32(rect + 4) * pitch_of(s->fmt, s->w) + rd32(rect) * 4);
+    }
     ret(c, 4, 0);
 }
 static void Surf_UnlockRect(KCpu* c) {
@@ -2262,6 +2297,7 @@ static void Surf_UnlockRect(KCpu* c) {
         }
     }
     if (s->tex) tex_upload(s->tex, s->face, s->level);
+    else if (s->lockmem && surf_rt_lockable(s)) surf_rt_upload(s);
     ret(c, 1, 0);
 }
 static void Surf_GetDC(KCpu* c) { wr32(A(1), 0x60001); ret(c, 2, 0); }
