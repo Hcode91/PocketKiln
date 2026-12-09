@@ -63,11 +63,11 @@ class GameActivity : Activity() {
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) = Kiln.setSurface(h.surface)
             override fun surfaceDestroyed(h: SurfaceHolder) = Kiln.setSurface(null)
         })
+        cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
         controls = TouchControls(this, { b, x, y -> touchButtons = b; touchLx = x; touchLy = y; push() },
-            { vk, down -> Kiln.setKey(vk, down) })
+            { vk, down -> Kiln.setKey(vk, down) }, cfg?.touchLayout ?: "sadx")
         root.addView(surface)
         root.addView(controls)
-        cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
         saveDir = intent.getStringExtra("saveDir")?.let { File(it) }
         popup = cfg?.let { c ->
             Achievements.fetchIcons(this, c) {}  // so the first unlock pop-up already has its picture
@@ -102,7 +102,10 @@ class GameActivity : Activity() {
         if (savedInstanceState == null && !started) {
             started = true
             val i = intent
-            Kiln.startGame(
+            if (i.getBooleanExtra("win64", false)) Kiln.startGame64(
+                i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
+                i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "",
+            ) else Kiln.startGame(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("config") ?: "",
                 i.getStringExtra("logDir") ?: "",

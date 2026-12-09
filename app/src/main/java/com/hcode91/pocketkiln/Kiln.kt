@@ -32,6 +32,18 @@ object Kiln {
     @JvmStatic
     external fun iosRuntimeId(): String
 
+    /** Recompiles a 64-bit Windows game's executable to C in [outDir]. "" on success, else the error. */
+    @JvmStatic
+    external fun recompile64(exePath: String, outDir: String, listener: ProgressListener?): String
+
+    /** Like [runtimeId], for the 64-bit Windows runtime. */
+    @JvmStatic
+    external fun runtime64Id(): String
+
+    /** Loads a recompiled 64-bit game library [lib] and runs the game on a native thread. Logs go to [logDir]. */
+    @JvmStatic
+    external fun startGame64(lib: String, exe: String, gameDir: String, saveDir: String, logDir: String): Boolean
+
     /** Loads the recompiled game library [lib] and runs the game on a native thread. Logs and crash reports go to [logDir]. */
     @JvmStatic
     external fun startGame(

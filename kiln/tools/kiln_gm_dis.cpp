@@ -10,7 +10,7 @@
 using namespace kiln::gm;
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: %s <data.win> [code entry]\n", argv[0]); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: %s <data.win> [code entry, or * for all]\n", argv[0]); return 2; }
     DataWin dw;
     if (!dw.load(argv[1])) { std::fprintf(stderr, "error: %s\n", dw.error().c_str()); return 1; }
     std::printf("%s: bytecode %d, %zu strings, %zu code entries, %zu variables, %zu functions\n", dw.game_name().c_str(),
@@ -30,7 +30,8 @@ int main(int argc, char** argv) {
             if (varop && in.var < 0) unresolved_var++;
             if (in.op == Op::Call && in.func < 0) unresolved_fn++;
         }
-        if (argc > 2 && e.name == argv[2]) {
+        if (argc > 2 && (e.name == argv[2] || std::string(argv[2]) == "*")) {
+            if (std::string(argv[2]) == "*") std::printf("== %s\n", e.name.c_str());
             for (const auto& in : v) {
                 std::printf("%6u  %s.%s.%s", in.addr, op_name(in.op), type_name(in.t1), type_name(in.t2));
                 if (in.var >= 0) std::printf("  %s [%d kind %#x]", dw.variables()[in.var].name.c_str(), in.value16, (unsigned)in.var_kind);

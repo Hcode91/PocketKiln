@@ -19,8 +19,16 @@ data class GameConfig(
     val steamApp: Int = 0,
     /** iPhone games: the app's bundle identifier, which is how an .ipa is recognised. */
     val bundleId: String = "",
+    /** Touch control layout: "sadx" (floating stick, camera drag, Jump/Action/Whistle) or "dpad" (d-pad, Confirm/Back). */
+    val touchLayout: String = "sadx",
+    /** Other files the game folder must have (besides the exe), e.g. a GameMaker game's data.win. */
+    val requires: List<String> = emptyList(),
 ) {
     val isIphone get() = platform.startsWith("iphone")
+    /** A 64-bit Windows game, run on the 64-bit runtime. */
+    val isWin64 get() = platform == "win64-x64"
+    /** The library section it's listed in: "pc", "pc64" or "iphone". */
+    val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; else -> "pc" }
 }
 
 data class Achievement(val name: String, val desc: String)
@@ -47,6 +55,8 @@ object GameCatalog {
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc")) } }
                         } ?: emptyList(),
                         bundleId = j.optString("bundle_id"),
+                        touchLayout = j.optString("touch_layout", "sadx"),
+                        requires = j.optJSONArray("requires")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
                         steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
                     )
                 }.getOrNull()

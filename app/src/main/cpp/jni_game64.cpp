@@ -1,0 +1,112 @@
+// PocketKiln - JNI bridge for 64-bit Windows games: the x86-64 recompiler (kiln/src/recomp64.cpp) and starting a
+// recompiled game on the 64-bit runtime (kiln/runtime64). Surface, input and pausing share the platform layer with
+// 32-bit games (jni_game.cpp).
+// SPDX-License-Identifier: MIT
+#include <jni.h>
+#include <android/log.h>
+#include <dlfcn.h>
+#include <pthread.h>
+
+#include <cstdio>
+#include <string>
+
+#include "kiln/pe64.h"
+#include "kiln/recomp64.h"
+
+extern "C" const char kiln_k64_header[];
+extern "C" void k64_set_function_table(const void* table, uint64_t count);
+extern "C" void pocketkiln_install_crash_handler(const char* path);
+extern "C" void pocketkiln_thread_altstack();
+
+namespace k64 {
+void log(const char* fmt, ...);
+void log_set_file(const char* path);
+int run_game(const std::string& exe, const std::string& game_dir, const std::string& save_dir);
+}
+
+// Bumped when the recompiler's output changes in a way that needs games rebuilt, beyond changes to k64_rt.h
+static const char RECOMP64_VERSION[] = "recomp64-1";
+
+namespace {
+std::string jstr(JNIEnv* env, jstring s) {
+    const char* c = env->GetStringUTFChars(s, nullptr);
+    std::string out(c ? c : "");
+    if (c) env->ReleaseStringUTFChars(s, c);
+    return out;
+}
+
+struct Start64 { std::string lib, exe, game_dir, save_dir; };
+
+void* game_thread(void* p) {
+    Start64* a = (Start64*)p;
+    pocketkiln_thread_altstack();
+    void* h = dlopen(a->lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { k64::log("could not load the game library %s: %s", a->lib.c_str(), dlerror()); return nullptr; }
+    const void* table = dlsym(h, "k64_funcs");
+    const uint64_t* count = (const uint64_t*)dlsym(h, "k64_nfuncs");
+    if (!table || !count) { k64::log("the game library has no function table"); return nullptr; }
+    k64_set_function_table(table, *count);
+    k64::log("game library loaded: %llu functions", (unsigned long long)*count);
+    int rc = k64::run_game(a->exe, a->game_dir, a->save_dir);
+    k64::log("game exited with %d", rc);
+    return nullptr;
+}
+} // namespace
+
+// Recompiles a 64-bit Windows executable to C in [outDir] (k64_decls.h, k64_funcs_NNN.c, k64_table.c and
+// k64_rt.h). Returns "" on success or an error message.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_recompile64(JNIEnv* env, jclass, jstring exePath, jstring outDir, jobject listener) {
+    jmethodID onProgress = nullptr;
+    if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;JJ)V");
+    kiln::Pe64Image pe;
+    if (!pe.load(jstr(env, exePath))) return env->NewStringUTF(("Reading the game: " + pe.error()).c_str());
+    kiln::Recomp64Options opt;
+    opt.out_dir = jstr(env, outDir);
+    opt.progress = [env, listener, onProgress](const char* phase, uint64_t done, uint64_t total) {
+        if (!onProgress) return;
+        jstring ph = env->NewStringUTF(phase);
+        env->CallVoidMethod(listener, onProgress, ph, (jlong)done, (jlong)total);
+        env->DeleteLocalRef(ph);
+    };
+    kiln::Recomp64Stats st;
+    std::string err;
+    if (!kiln::recompile64(pe, opt, st, err)) return env->NewStringUTF(("Recompiling: " + err).c_str());
+    FILE* f = std::fopen((opt.out_dir + "/k64_rt.h").c_str(), "wb");
+    if (!f) return env->NewStringUTF("Couldn't write k64_rt.h");
+    std::fputs(kiln_k64_header, f);
+    std::fclose(f);
+    __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "64-bit: recompiled %llu functions, %llu instructions into %llu files",
+                        (unsigned long long)st.functions, (unsigned long long)st.instructions, (unsigned long long)st.files);
+    return env->NewStringUTF("");
+}
+
+// Identifies the 64-bit runtime's interface with game code: a game built against another must be rebuilt.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_runtime64Id(JNIEnv* env, jclass) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](const char* p) { for (; *p; ++p) { h ^= (unsigned char)*p; h *= 1099511628211ull; } };
+    mix(kiln_k64_header);
+    mix(RECOMP64_VERSION);
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)h);
+    return env->NewStringUTF(buf);
+}
+
+// Loads the recompiled game library and runs the game on a native thread; logs and crash reports go to [logDir].
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_hcode91_pocketkiln_Kiln_startGame64(JNIEnv* env, jclass, jstring lib, jstring exe, jstring gameDir, jstring saveDir, jstring logDir) {
+    std::string logs = jstr(env, logDir);
+    if (!logs.empty()) {
+        k64::log_set_file((logs + "/game.log").c_str());
+        pocketkiln_install_crash_handler((logs + "/crash.txt").c_str());
+    }
+    auto* a = new Start64{jstr(env, lib), jstr(env, exe), jstr(env, gameDir), jstr(env, saveDir)};
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 16u << 20);
+    pthread_t th;
+    bool ok = pthread_create(&th, &at, game_thread, a) == 0;
+    if (ok) pthread_detach(th);
+    return ok;
+}

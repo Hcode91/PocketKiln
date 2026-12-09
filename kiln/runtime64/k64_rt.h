@@ -131,6 +131,9 @@ uint64_t k64_rep_cmps(K64* c, int size, int rep, int repz, uint64_t* fa, uint64_
 uint64_t k64_rep_scas(K64* c, int size, int rep, int repz, uint64_t* fa, uint64_t* fb);
 void k64_lods(K64* c, int size, int rep);
 /* dst, a, b: xmm 0-15, GPR 100+i (32-bit) / 200+i (64-bit), -2 memory at ea, -1 none */
+/* rdx:rax / d into rax (quotient) and rdx (remainder); nonzero when the quotient doesn't fit (a #DE fault) */
+int k64_udiv64(K64* c, uint64_t d);
+int k64_idiv64(K64* c, int64_t d);
 void k64_vec(K64* c, uint64_t va, int op, int dst, int a, int b, uint64_t ea, int has_imm, uint32_t imm, int mem_bits);
 void k64_x87(K64* c, uint64_t va, int op, uint64_t ea);
 

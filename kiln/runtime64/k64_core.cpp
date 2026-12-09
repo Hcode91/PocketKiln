@@ -15,11 +15,17 @@
 #include <unistd.h>
 #include <unordered_map>
 
-extern "C" {
-// the recompiled game: address -> function, sorted
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
+// the recompiled game: address -> function, sorted (k64_funcs / k64_nfuncs in the game's library)
 struct K64FuncEntry { uint64_t va; K64Func fn; };
-extern const K64FuncEntry k64_funcs[];
-extern const uint64_t k64_nfuncs;
+static const K64FuncEntry* k64_funcs;
+static uint64_t k64_nfuncs;
+extern "C" void k64_set_function_table(const void* table, uint64_t count) {
+    k64_funcs = (const K64FuncEntry*)table;
+    k64_nfuncs = count;
 }
 
 namespace k64 {
@@ -38,7 +44,11 @@ void log(const char* f, ...) {
     std::vsnprintf(buf, sizeof buf, f, ap);
     va_end(ap);
     std::lock_guard<std::mutex> lk(g_log_mu);
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "%s", buf);
+#else
     std::fprintf(stderr, "[kiln64] %s\n", buf);
+#endif
     if (g_log_file) { std::fprintf(g_log_file, "%s\n", buf); std::fflush(g_log_file); }
 }
 void fatal(const char* f, ...) {

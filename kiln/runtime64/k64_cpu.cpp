@@ -542,3 +542,27 @@ void k64_x87(K64* c, uint64_t va, int op, uint64_t ea) {
 }
 
 } // extern "C"
+
+// ---------------------------------------------------------------- 128-bit by 64-bit division (div/idiv r64)
+extern "C" int k64_udiv64(K64* c, uint64_t d) {
+    unsigned __int128 n = ((unsigned __int128)c->r[2] << 64) | c->r[0];
+    unsigned __int128 q = n / d;
+    if (q >> 64) return 1;
+    c->r[0] = (uint64_t)q;
+    c->r[2] = (uint64_t)(n % d);
+    return 0;
+}
+extern "C" int k64_idiv64(K64* c, int64_t d) {
+    __int128 n = (__int128)(((unsigned __int128)c->r[2] << 64) | c->r[0]);
+    if (d == -1) {   // the quotient is -n: fits only if n is a 64-bit value other than the most negative
+        if (n != (int64_t)n || (int64_t)n == INT64_MIN) return 1;
+        c->r[0] = (uint64_t)-(int64_t)n;
+        c->r[2] = 0;
+        return 0;
+    }
+    __int128 q = n / d;
+    if (q != (int64_t)q) return 1;
+    c->r[0] = (uint64_t)q;
+    c->r[2] = (uint64_t)(int64_t)(n % d);
+    return 0;
+}

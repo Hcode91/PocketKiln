@@ -59,10 +59,12 @@ class MainActivity : Activity() {
     private lateinit var platformIcon: ImageView
     private lateinit var platformLabel: TextView
     /** The platform the library shows: PC games or iPhone games. */
-    private var iphone: Boolean
-        get() = getSharedPreferences(PREFS, MODE_PRIVATE).getString("platform", "pc") == "iphone"
-        set(v) { getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("platform", if (v) "iphone" else "pc").apply() }
-    private val shown get() = catalog.filter { it.isIphone == iphone }
+    private var section: String
+        get() = getSharedPreferences(PREFS, MODE_PRIVATE).getString("platform", "pc") ?: "pc"
+        set(v) { getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("platform", v).apply() }
+    private val iphone get() = section == "iphone"
+    private val shown get() = catalog.filter { it.section == section }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -203,14 +205,14 @@ class MainActivity : Activity() {
         return when {
             !prefs.contains("tree_${cfg.id}") -> State.NOT_ADDED
             gameLibrary(cfg) != null -> State.READY
-            GameBuilder.needsRebuild(gameDir(cfg.id), cfg.isIphone) -> State.REBUILD
+            GameBuilder.needsRebuild(gameDir(cfg.id), cfg) -> State.REBUILD
             else -> State.BUILD
         }
     }
 
     private fun name(cfg: GameConfig) = cfg.title.substringBefore(" (").trim()
     private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else "PC" }
-    private fun platformName(cfg: GameConfig) = if (cfg.isIphone) "iPhone" else "Windows PC"
+    private fun platformName(cfg: GameConfig) = sectionName(cfg.section)
 
     private fun stateText(s: State) = when (s) {
         State.NOT_ADDED -> "Not added"
@@ -222,7 +224,7 @@ class MainActivity : Activity() {
     private fun refreshLibrary() {
         grid.removeAllViews()
         platformIcon.setImageResource(if (iphone) R.drawable.ic_phone else R.drawable.ic_pc)
-        platformLabel.text = if (iphone) "iPhone" else "Windows PC"
+        platformLabel.text = sectionName(section)
         val list = shown
         val games = list.filter { filter.isBlank() || it.title.contains(filter, ignoreCase = true) }
         countLabel.text = "${list.size} ${if (list.size == 1) "game" else "games"} supported"
@@ -397,7 +399,7 @@ class MainActivity : Activity() {
             if (row.childCount > 0) p.addView(row, gap())
         }
 
-        if (s == State.READY && !cfg.isIphone) {
+        if (s == State.READY && !cfg.isIphone && !cfg.isWin64) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
@@ -463,7 +465,7 @@ class MainActivity : Activity() {
         val p = sheetPanel()
         val d = bottomSheet(p)
         p.addView(Ui.text(this, "Platform", 18f, Ui.TEXT, bold = true).apply { setPadding(dp(8f), 0, 0, dp(8f)) })
-        fun row(icon: Int, label: String, sub: String, isIphone: Boolean) = LinearLayout(this).apply {
+        fun row(icon: Int, label: String, sub: String, key: String) = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8f), dp(14f), dp(8f), dp(14f))
@@ -474,14 +476,14 @@ class MainActivity : Activity() {
                 addView(Ui.text(this@MainActivity, label, 16f, Ui.TEXT))
                 addView(Ui.text(this@MainActivity, sub, 12f, Ui.TEXT_DIM))
             }, LinearLayout.LayoutParams(0, -2, 1f))
-            if (iphone == isIphone) addView(Ui.icon(this@MainActivity, R.drawable.ic_check_circle, Ui.ACCENT, 20f))
+            if (section == key) addView(Ui.icon(this@MainActivity, R.drawable.ic_check_circle, Ui.ACCENT, 20f))
             isClickable = true
-            setOnClickListener { d.dismiss(); iphone = isIphone; refreshLibrary() }
+            setOnClickListener { d.dismiss(); section = key; refreshLibrary() }
         }
-        val pcCount = catalog.count { !it.isIphone }
-        val iosCount = catalog.count { it.isIphone }
-        p.addView(row(R.drawable.ic_pc, "Windows PC (32-bit)", "$pcCount ${if (pcCount == 1) "game" else "games"} · from your game folder", false))
-        p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "$iosCount ${if (iosCount == 1) "game" else "games"} · from your .ipa files", true))
+        fun count(key: String) = catalog.count { it.section == key }.let { n -> "$n ${if (n == 1) "game" else "games"}" }
+        p.addView(row(R.drawable.ic_pc, "Windows PC (32-bit)", "${count("pc")} · from your game folder", "pc"))
+        p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
+        p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(Ui.text(this, "More platforms are on the way.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(8f), dp(6f), 0, 0) })
         d.show()
     }
@@ -498,6 +500,7 @@ class MainActivity : Activity() {
             val result = runCatching {
                 val progress = { text: String, pct: Int -> ui.post { screen.update(text, pct) }; Unit }
                 if (cfg.isIphone) GameBuilder.buildIos(this, cfg, gameDir(cfg.id), iosExe(cfg), progress)
+                else if (cfg.isWin64) GameBuilder.build64(this, cfg, gameDir(cfg.id), File(gameDir(cfg.id), cfg.exe), progress)
                 else GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg), progress)
             }
             ui.post {
@@ -576,6 +579,18 @@ class MainActivity : Activity() {
                     val hash = copyAndHash(exe.uri, dest)
                     lastHash = hash
                     if (hash == cfg.sha1) {
+                        // other files the game needs from its folder (a GameMaker game's data.win)
+                        val missing = cfg.requires.filter { dir.findFile(it) == null }
+                        if (missing.isNotEmpty()) {
+                            dest.delete()
+                            ui.post {
+                                setIdle()
+                                AlertDialog.Builder(this).setTitle("Files missing")
+                                    .setMessage("Found ${cfg.exe}, but the folder doesn't have ${missing.joinToString(", ")}. Pick the game's whole folder.")
+                                    .setPositiveButton("OK", null).show()
+                            }
+                            return@execute
+                        }
                         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                             .putString("tree_${cfg.id}", dir.uri.toString())
                             .putString("path_${cfg.id}", treePath(tree, dir) ?: "").apply()
@@ -598,6 +613,9 @@ class MainActivity : Activity() {
                     AlertDialog.Builder(this).setTitle("Not supported").setMessage(msg)
                         .setPositiveButton("OK", null).show()
                 }
+            } else if (m.isWin64) {
+                // the 64-bit recompiler reads the game when it's built; nothing to analyse first
+                ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
             } else {
                 runAnalysis(m)
             }
@@ -660,7 +678,7 @@ class MainActivity : Activity() {
             tmp.deleteRecursively()
             ui.post {
                 setIdle()
-                result.onSuccess { cfg -> iphone = true; refreshLibrary(); showSheet(cfg) }
+                result.onSuccess { cfg -> section = "iphone"; refreshLibrary(); showSheet(cfg) }
                     .onFailure { e ->
                         AlertDialog.Builder(this).setTitle("Not supported").setMessage(e.message ?: e.toString())
                             .setPositiveButton("OK", null).show()
@@ -693,7 +711,7 @@ class MainActivity : Activity() {
         if (cfg.isIphone) return GameBuilder.builtIosLibrary(gameDir(cfg.id))
         val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
         if (bundled.exists()) return bundled
-        return GameBuilder.builtLibrary(gameDir(cfg.id))
+        return GameBuilder.builtFor(gameDir(cfg.id), cfg)
     }
 
     /** The game's config, copied out of the app's assets for the native side. */
@@ -734,6 +752,7 @@ class MainActivity : Activity() {
         val cfgFile = configFile(cfg)
         startActivity(Intent(this, GameActivity::class.java)
             .putExtra("gameId", cfg.id)
+            .putExtra("win64", cfg.isWin64)
             .putExtra("lib", lib.path)
             .putExtra("exe", File(path, cfg.exe).path)
             .putExtra("gameDir", path)

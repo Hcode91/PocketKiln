@@ -950,8 +950,9 @@ std::string Func::emit_insn(const Insn& i, bool& term, Recomp64Stats& st) {
         bool sg = m == ZYDIS_MNEMONIC_IDIV;
         std::string dz = fmt("k64_fault(c,%s,\"divide error\");return;", hx(i.va).c_str());
         if (bb == 64) {
-            if (sg) b = fmt("{__int128 n=(__int128)(((unsigned __int128)c->r[2]<<64)|c->r[0]);int64_t d=(int64_t)%s;if(!d){%s}__int128 q=n/d;if(q!=(int64_t)q){%s}c->r[0]=(uint64_t)q;c->r[2]=(uint64_t)(int64_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());
-            else b = fmt("{unsigned __int128 n=((unsigned __int128)c->r[2]<<64)|c->r[0];uint64_t d=%s;if(!d){%s}unsigned __int128 q=n/d;if(q>>64){%s}c->r[0]=(uint64_t)q;c->r[2]=(uint64_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());
+            // rdx:rax by a 64-bit divisor runs in the runtime: 128-bit division needs a helper the game library can't link
+            if (sg) b = fmt("{int64_t d=(int64_t)%s;if(!d){%s}if(k64_idiv64(c,d)){%s}}", R(0).c_str(), dz.c_str(), dz.c_str());
+            else b = fmt("{uint64_t d=%s;if(!d){%s}if(k64_udiv64(c,d)){%s}}", R(0).c_str(), dz.c_str(), dz.c_str());
         } else if (bb == 32) {
             if (sg) b = fmt("{int64_t n=(int64_t)(((uint64_t)(uint32_t)c->r[2]<<32)|(uint32_t)c->r[0]);int32_t d=(int32_t)%s;if(!d){%s}int64_t q=n/d;if(q!=(int32_t)q){%s}c->r[0]=(uint32_t)q;c->r[2]=(uint32_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());
             else b = fmt("{uint64_t n=((uint64_t)(uint32_t)c->r[2]<<32)|(uint32_t)c->r[0];uint32_t d=(uint32_t)%s;if(!d){%s}uint64_t q=n/d;if(q>>32){%s}c->r[0]=(uint32_t)q;c->r[2]=(uint32_t)(n%%d);}", R(0).c_str(), dz.c_str(), dz.c_str());

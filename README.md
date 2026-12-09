@@ -33,6 +33,11 @@ Company 2 from your own `.ipa` files. These were first tested natively in
 [PocketPear](https://github.com/Hcode91/PocketPear)'s Compile to Native, whose recompiler and
 player PocketKiln now includes (the recompiler ported to C++, writing exactly the same code).
 
+**64-bit Windows games** (new in 0.8.0, first test): NO-SKIN (Steam), a GameMaker game. Its 64-bit
+runner is recompiled from x86-64 and runs on a new 64-bit runtime (Win32, Direct3D 11 on GLES 3 with a
+shader-model-4 → GLSL ES translator, WASAPI, XInput). The game's own code (`data.win`) still runs in
+GameMaker's interpreter for now; translating it to native code is the next step.
+
 ## Getting started
 
 1. Install the APK from the Releases page (it's large, about 75 MB, because it carries a
@@ -80,6 +85,11 @@ same way.
    shader-model-3 → GLSL translator), DirectSound, XInput and DirectInput natively. Games with their
    own stack-switching task systems get host fibers (see `games/*.json` → `hle`).
 
+64-bit games follow the same steps with `src/recomp64.cpp` (x86-64 → C, the game image
+identity-mapped at its own address so guest pointers are host pointers) and `runtime64/`. The
+differential tester `kiln-fuzz64` runs instructions taken from the game on the real CPU and compares
+them with the generated C.
+
 `tests/difftest` checks the recompiler against the Unicorn x86 emulator on real instructions taken
 from the game, with random register and memory states.
 
@@ -92,6 +102,9 @@ kiln/              native core (C++17), shared by the app and the host tools
   src/recomp.cpp   x86 -> C translator
   runtime/         Win32 / D3D9 / audio / input replacement + fibers
   host/            desktop test runner (headless EGL, PNG frame dumps)
+  src/recomp64.cpp x86-64 (PE32+) -> C translator
+  runtime64/       64-bit Win32 / D3D11 / WASAPI / XInput replacement, DXBC -> GLSL ES
+  src/gm.cpp       GameMaker data.win reader and bytecode decoder
   src/ios_recomp.cpp  iPhone (ARMv6 Mach-O) -> C translator
   tools/           kiln-analyse, kiln-recomp, kiln-ios-recomp
 ios/runtime/       the iPhone player (C): guest memory, Objective-C, Foundation, UIKit, GLES 1, OpenAL
@@ -135,7 +148,8 @@ test key. See [docs/signing.md](docs/signing.md).
 
 PocketKiln is not affiliated with, endorsed by or connected to SEGA, Valve or any other
 game publisher or platform holder. SEGA, Sonic Adventure and Sonic the Hedgehog are
-trademarks of SEGA Corporation, and Steam is a trademark of Valve Corporation. All
+trademarks of SEGA Corporation, Steam is a trademark of Valve Corporation, and GameMaker is
+a trademark of its owner. All
 names are used only to identify compatible software.
 
 Code in this repository is MIT licensed. Zydis is MIT licensed.

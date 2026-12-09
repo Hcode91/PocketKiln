@@ -16,7 +16,7 @@ add_library(pocketkiln SHARED jni.cpp jni_game.cpp platform_android.cpp crash.cp
 target_include_directories(pocketkiln PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtime)
 target_link_libraries(pocketkiln PRIVATE
     kiln_core
-    -Wl,--whole-archive kiln_runtime -Wl,--no-whole-archive
+    -Wl,--whole-archive kiln_runtime kiln_runtime64 -Wl,--no-whole-archive
     Zydis EGL GLESv3 aaudio android log dl)
 
 # ---------------------------------------------------------------- iPhone games
@@ -43,3 +43,11 @@ target_link_libraries(kilnios PRIVATE EGL GLESv1_CM android log dl m)
 file(READ ${IOS_RT}/cpu.h IOS_CPU_H)
 configure_file(${CMAKE_CURRENT_LIST_DIR}/ios_header.cpp.in ${CMAKE_BINARY_DIR}/ios_header.cpp @ONLY)
 target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/ios_header.cpp jni_ios.cpp)
+
+# ---------------------------------------------------------------- 64-bit Windows games
+# The 64-bit runtime (kiln/runtime64) is in libpocketkiln.so too; k64_rt.h as a string for building games on the phone.
+set(K64_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtime64/k64_rt.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${K64_RT})
+file(READ ${K64_RT} K64_RT_H)
+configure_file(${CMAKE_CURRENT_LIST_DIR}/k64_header.cpp.in ${CMAKE_BINARY_DIR}/k64_header.cpp @ONLY)
+target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/k64_header.cpp jni_game64.cpp)

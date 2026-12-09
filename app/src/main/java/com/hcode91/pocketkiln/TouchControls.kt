@@ -21,26 +21,38 @@ import kotlin.math.min
  *  - on title screens, menus and movies (when the game says so): tap a menu item to pick it (anywhere
  *    else confirms, like A), swipe to move the menu cursor, two-finger tap to go back (B)
  * Reports XInput-style state (buttons, left stick) through onChange and keyboard keys through onKey.
+ *
+ * The "dpad" layout (games driven by a d-pad, like NO-SKIN) is simpler: a fixed d-pad bottom left (eight
+ * directions, slide between them), Confirm (A) and Back (B) bottom right, Pause (Start) top centre.
  */
 class TouchControls(
     context: Context,
     private val onChange: (buttons: Int, lx: Int, ly: Int) -> Unit,
     private val onKey: (vk: Int, down: Boolean) -> Unit,
+    private val layout: String = "sadx",
 ) : View(context) {
+    private val dpadMode = layout == "dpad"
 
     /** A pad button (bit) or, when vk != 0, a keyboard key. */
     private data class Btn(
         val bit: Int, val icon: Icon, val rgb: Int, val vk: Int = 0,
         var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f,
     )
-    private enum class Icon { JUMP, ACTION, WHISTLE, PAUSE }
+    private enum class Icon { JUMP, ACTION, WHISTLE, PAUSE, CONFIRM, BACK }
 
     // Colours of the three playable leads: Sonic blue, Tails orange, Knuckles red, plus ring gold
     private val jump = Btn(0x1000, Icon.JUMP, 0x1E5FE0)
     private val action = Btn(0x2000, Icon.ACTION, 0xF39A1E)
     private val whistle = Btn(0x8000, Icon.WHISTLE, 0xD9262B)
     private val pause = Btn(0x0010, Icon.PAUSE, 0xF2C41C)
-    private val buttons = listOf(jump, action, whistle, pause)
+    // d-pad layout: Confirm and Back in the reds and magentas of NO-SKIN's menus
+    private val confirm = Btn(0x1000, Icon.CONFIRM, 0xE0442A)
+    private val back = Btn(0x2000, Icon.BACK, 0xB81FB8)
+    private val buttons = if (dpadMode) listOf(confirm, back, pause) else listOf(jump, action, whistle, pause)
+    private var dpadPointer = -1
+    private var dpadBits = 0
+    private var dpadCx = 0f
+    private var dpadCy = 0f
     private var keysDown = HashSet<Int>()
     private val held = HashMap<Int, Int>() // pointer id -> button bit
 
@@ -102,10 +114,14 @@ class TouchControls(
         action.apply { r = unit * 0.75f; cx = jump.cx - unit * 2.4f; cy = h - unit * 1.3f }
         whistle.apply { r = unit * 0.6f; cx = jump.cx - unit * 0.3f; cy = jump.cy - unit * 2.3f }
         pause.apply { r = unit * 0.5f; cx = w / 2f; cy = unit * 0.8f }
+        confirm.apply { r = unit * 0.95f; cx = w - unit * 1.7f; cy = h - unit * 2.4f }
+        back.apply { r = unit * 0.8f; cx = confirm.cx - unit * 2.3f; cy = h - unit * 1.4f }
+        dpadCx = unit * 2.7f; dpadCy = h - unit * 2.7f
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (menuMode) {
+        if (dpadMode) drawDpad(canvas)
+        else if (menuMode) {
             // no stick hint in menus: the whole screen is the control
         } else if (stickPointer >= 0) {
             canvas.drawCircle(stickOx, stickOy, stickR, fill)
@@ -122,6 +138,51 @@ class TouchControls(
             rim.strokeWidth = b.r * 0.07f
             canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
             drawIcon(canvas, b)
+        }
+    }
+
+    /** A plus-shaped d-pad; the pressed directions light up. */
+    private fun drawDpad(canvas: Canvas) {
+        val arm = stickR * 0.95f   // centre to the end of an arm
+        val half = stickR * 0.33f  // half the arm's width
+        val base = tint(0x2A2A33, 150)
+        btnFill.color = base
+        oval.set(dpadCx - half, dpadCy - arm, dpadCx + half, dpadCy + arm)
+        canvas.drawRoundRect(oval, half * 0.4f, half * 0.4f, btnFill)
+        oval.set(dpadCx - arm, dpadCy - half, dpadCx + arm, dpadCy + half)
+        canvas.drawRoundRect(oval, half * 0.4f, half * 0.4f, btnFill)
+        // lit arms
+        btnFill.color = tint(0xE0442A, 200)
+        if (dpadBits and 0x1 != 0) { oval.set(dpadCx - half, dpadCy - arm, dpadCx + half, dpadCy - half); canvas.drawRoundRect(oval, half * 0.4f, half * 0.4f, btnFill) }
+        if (dpadBits and 0x2 != 0) { oval.set(dpadCx - half, dpadCy + half, dpadCx + half, dpadCy + arm); canvas.drawRoundRect(oval, half * 0.4f, half * 0.4f, btnFill) }
+        if (dpadBits and 0x4 != 0) { oval.set(dpadCx - arm, dpadCy - half, dpadCx - half, dpadCy + half); canvas.drawRoundRect(oval, half * 0.4f, half * 0.4f, btnFill) }
+        if (dpadBits and 0x8 != 0) { oval.set(dpadCx + half, dpadCy - half, dpadCx + arm, dpadCy + half); canvas.drawRoundRect(oval, half * 0.4f, half * 0.4f, btnFill) }
+        // small arrowheads on each arm
+        val t = half * 0.55f
+        val d = arm - half * 0.9f
+        for ((dx, dy) in listOf(0f to -1f, 0f to 1f, -1f to 0f, 1f to 0f)) {
+            val tx = dpadCx + dx * (d + t * 0.5f)
+            val ty = dpadCy + dy * (d + t * 0.5f)
+            path.reset()
+            path.moveTo(tx, ty)
+            path.lineTo(tx - dx * t - dy * t, ty - dy * t - dx * t)
+            path.lineTo(tx - dx * t + dy * t, ty - dy * t + dx * t)
+            path.close()
+            canvas.drawPath(path, glyph)
+        }
+        rim.strokeWidth = half * 0.12f
+    }
+
+    /** Which d-pad directions a finger at (x, y) presses: eight directions around the centre. */
+    private fun dpadAt(x: Float, y: Float): Int {
+        val dx = x - dpadCx
+        val dy = y - dpadCy
+        if (hypot(dx, dy) < stickR * 0.22f) return 0
+        val a = Math.toDegrees(kotlin.math.atan2(-dy.toDouble(), dx.toDouble())).let { if (it < 0) it + 360 else it }
+        val sector = ((a + 22.5) / 45).toInt() % 8   // 0 right, 1 up-right, 2 up, ... 7 down-right
+        return when (sector) {
+            0 -> 0x8; 1 -> 0x8 or 0x1; 2 -> 0x1; 3 -> 0x1 or 0x4
+            4 -> 0x4; 5 -> 0x4 or 0x2; 6 -> 0x2; else -> 0x2 or 0x8
         }
     }
 
@@ -172,6 +233,28 @@ class TouchControls(
                 canvas.drawLine(x + s * 0.72f, y - s * 0.15f, x + s * 1.0f, y - s * 0.28f, glyphLine)
                 canvas.drawLine(x + s * 0.25f, y - s * 0.6f, x + s * 0.32f, y - s * 0.95f, glyphLine)
             }
+            Icon.CONFIRM -> {
+                glyphLine.strokeWidth = s * 0.3f
+                path.moveTo(x - s * 0.7f, y + s * 0.02f)
+                path.lineTo(x - s * 0.18f, y + s * 0.55f)
+                path.lineTo(x + s * 0.75f, y - s * 0.5f)
+                canvas.drawPath(path, glyphLine)
+            }
+            Icon.BACK -> {
+                // a hooked arrow turning back to the left
+                glyphLine.strokeWidth = s * 0.26f
+                val rr = s * 0.55f
+                oval.set(x - rr * 0.6f, y - rr, x + rr * 1.4f, y + rr)
+                canvas.drawArc(oval, -90f, 180f, false, glyphLine)
+                canvas.drawLine(x + rr * 0.4f, y + rr, x - rr * 0.3f, y + rr, glyphLine)
+                val h = s * 0.42f
+                path.moveTo(x - rr * 0.3f - h * 1.1f, y - rr)
+                path.lineTo(x - rr * 0.3f + h * 0.2f, y - rr - h * 0.85f)
+                path.lineTo(x - rr * 0.3f + h * 0.2f, y - rr + h * 0.85f)
+                path.close()
+                canvas.drawPath(path, glyph)
+                canvas.drawLine(x - rr * 0.3f, y - rr, x + rr * 0.4f, y - rr, glyphLine)
+            }
             Icon.PAUSE -> {
                 val bw = s * 0.28f
                 val bh = s * 0.75f
@@ -190,6 +273,7 @@ class TouchControls(
             MotionEvent.ACTION_MOVE -> for (k in 0 until e.pointerCount) move(e.getPointerId(k), e.getX(k), e.getY(k))
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> release(e.getPointerId(i))
             MotionEvent.ACTION_CANCEL -> {
+                dpadPointer = -1; dpadBits = 0
                 held.clear(); stickPointer = -1; camPointer = -1; menuPointer = -1; menuFingers = 0
                 stickX = 0f; stickY = 0f; camX = 0f; camY = 0f
             }
@@ -206,7 +290,7 @@ class TouchControls(
     // the stick and camera never take a touch meant for a menu.
     private val pollMode = object : Runnable {
         override fun run() {
-            if (stickPointer < 0 && camPointer < 0 && menuPointer < 0) {
+            if (!dpadMode && stickPointer < 0 && camPointer < 0 && menuPointer < 0) {
                 val m = Kiln.inMenu() == 1
                 if (m != menuMode) { menuMode = m; invalidate() }
             }
@@ -219,6 +303,10 @@ class TouchControls(
 
     private fun press(id: Int, x: Float, y: Float) {
         for (b in buttons) if (hypot(x - b.cx, y - b.cy) < b.r * 1.25f) { held[id] = b.bit; return }
+        if (dpadMode) {
+            if (x < width / 2f && dpadPointer < 0) { dpadPointer = id; dpadBits = dpadAt(x, y) }
+            return
+        }
         if (stickPointer < 0 && camPointer < 0 && menuPointer < 0) menuMode = Kiln.inMenu() == 1
         if (menuMode) {
             menuFingers++
@@ -238,6 +326,7 @@ class TouchControls(
     }
 
     private fun move(id: Int, x: Float, y: Float) {
+        if (id == dpadPointer) { dpadBits = dpadAt(x, y); return }
         if (id == menuPointer) {
             // each swipe step of about one stick-width flicks the stick once in that direction
             val dx = x - menuOx
@@ -270,6 +359,7 @@ class TouchControls(
     }
 
     private fun release(id: Int) {
+        if (id == dpadPointer) { dpadPointer = -1; dpadBits = 0; return }
         if (menuMode && menuFingers > 0) {
             if (id == menuPointer) {
                 val quick = android.os.SystemClock.uptimeMillis() - menuDownAt < TAP_MS
@@ -293,7 +383,7 @@ class TouchControls(
     }
 
     private fun report() {
-        val mask = held.values.fold(0) { a, b -> a or b } or pulseBits
+        val mask = held.values.fold(0) { a, b -> a or b } or pulseBits or dpadBits
         val cam = (if (camX < 0f) 0x0100 else 0) or (if (camX > 0f) 0x0200 else 0) // LB left, RB right
         val sx = if (pulseLx != 0f || pulseLy != 0f) pulseLx else stickX
         val sy = if (pulseLx != 0f || pulseLy != 0f) pulseLy else stickY

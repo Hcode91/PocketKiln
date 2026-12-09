@@ -20,17 +20,20 @@ object GameBuilder {
     const val LIB_NAME = "libkiln_game.so"
 
     /** The game's library, if it was built on this phone for the runtime in this version of the app. */
-    fun builtLibrary(gameDir: File): File? {
+    fun builtLibrary(gameDir: File, win64: Boolean = false): File? {
         val lib = File(gameDir, LIB_NAME)
         val info = File(gameDir, "build.json")
         if (!lib.exists() || !info.exists()) return null
         val runtime = runCatching { JSONObject(info.readText()).getString("runtime") }.getOrNull()
-        return if (runtime == Kiln.runtimeId()) lib else null
+        return if (runtime == (if (win64) Kiln.runtime64Id() else Kiln.runtimeId())) lib else null
     }
 
+    /** The library for [cfg] built on this phone for this version of the app, if there is one. */
+    fun builtFor(gameDir: File, cfg: GameConfig): File? =
+        if (cfg.isIphone) builtIosLibrary(gameDir) else builtLibrary(gameDir, cfg.isWin64)
+
     /** A library built here exists but for an older runtime: the game needs building again. */
-    fun needsRebuild(gameDir: File, iphone: Boolean = false) =
-        File(gameDir, LIB_NAME).exists() && (if (iphone) builtIosLibrary(gameDir) else builtLibrary(gameDir)) == null
+    fun needsRebuild(gameDir: File, cfg: GameConfig) = File(gameDir, LIB_NAME).exists() && builtFor(gameDir, cfg) == null
 
     class Failed(message: String) : Exception(message)
 
@@ -66,6 +69,22 @@ object GameBuilder {
             // the runtime in libpocketkiln.so, and the system's libm for sin/cos
             linkWith = listOf("libpocketkiln.so"), system = true,
             runtime = Kiln.runtimeId())
+    }
+
+    /** Builds a 64-bit Windows game: the same steps, with the x86-64 recompiler and the 64-bit runtime (also in libpocketkiln.so). */
+    fun build64(ctx: Context, cfg: GameConfig, gameDir: File, exe: File, progress: (String, Int) -> Unit): String {
+        if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
+        return buildWith(ctx, cfg, gameDir, progress,
+            recompile = { gen ->
+                Kiln.recompile64(exe.path, gen.path) { phase, done, total ->
+                    val pct = if (total > 0) (done * 100 / total).toInt() else 0
+                    progress(if (phase.startsWith("writ", true)) "Writing it as C" else "Reading the game's code", 1 + pct / 12)
+                }
+            },
+            flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING"),
+            hidden = { it.startsWith("k64_funcs_") },
+            linkWith = listOf("libpocketkiln.so"), system = true,
+            runtime = Kiln.runtime64Id())
     }
 
     /** Builds an iPhone game: the same steps, with the iPhone recompiler and player (libkilnios.so). */
