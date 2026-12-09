@@ -2,7 +2,7 @@
 
 # PocketKiln
 
-PocketKiln turns PC games you own into **native Android code** using static
+PocketKiln turns PC and iPhone games you own into **native Android code** using static
 recompilation. The game's original machine code is translated to C and compiled to
 ARM64. No emulator or JIT runs the game's code while you play.
 
@@ -28,6 +28,11 @@ Recompiled games stay in the app's private storage and launch from the app's lib
 intro movie, menus, sound and achievements, at 60 fps most of the time with drops in
 the busiest scenes.
 
+**iPhone games** (new in 0.7.0): Marble Blast Mobile, Glyder 2 (iPad) and Battlefield: Bad
+Company 2 from your own `.ipa` files. These were first tested natively in
+[PocketPear](https://github.com/Hcode91/PocketPear)'s Compile to Native, whose recompiler and
+player PocketKiln now includes (the recompiler ported to C++, writing exactly the same code).
+
 ## Getting started
 
 1. Install the APK from the Releases page (it's large, about 75 MB, because it carries a
@@ -39,6 +44,10 @@ the busiest scenes.
    takes several minutes. Keep the app open while it builds. You only do this once per
    game, and again after updates that change how games are built (the app tells you).
 4. Tap **Play**.
+
+For iPhone games, switch the platform to **iPhone** at the top of the library, tap **+** and
+pick the game's `.ipa`. PocketKiln unpacks it into its own storage, then it builds and plays the
+same way.
 
 > **Heads-up:** building uses every CPU core for several minutes, so your phone will likely get
 > warm or hot and use a fair bit of battery while it builds. That's normal and stops when the
@@ -83,7 +92,9 @@ kiln/              native core (C++17), shared by the app and the host tools
   src/recomp.cpp   x86 -> C translator
   runtime/         Win32 / D3D9 / audio / input replacement + fibers
   host/            desktop test runner (headless EGL, PNG frame dumps)
-  tools/           kiln-analyse, kiln-recomp
+  src/ios_recomp.cpp  iPhone (ARMv6 Mach-O) -> C translator
+  tools/           kiln-analyse, kiln-recomp, kiln-ios-recomp
+ios/runtime/       the iPhone player (C): guest memory, Objective-C, Foundation, UIKit, GLES 1, OpenAL
 app/               Android app (Kotlin + JNI)
 games/             per-game configs (identification only)
 third_party/zydis  x86 decoder (MIT, git submodule)

@@ -1,0 +1,9 @@
+{
+  "id": "ios-battlefield-bad-company-2",
+  "title": "Battlefield: Bad Company 2",
+  "platform": "iphone-armv6",
+  "bundle_id": "com.ea.bcbf2.bv",
+  "exe": "bfbctwo",
+  "sha1": "e42ec95d10664ad2f08591cd4f1577533fd43919",
+  "notes": "Version 1.0.2 (2011). Tested natively in PocketPear's Compile to Native first."
+}

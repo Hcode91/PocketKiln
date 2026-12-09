@@ -18,3 +18,28 @@ target_link_libraries(pocketkiln PRIVATE
     kiln_core
     -Wl,--whole-archive kiln_runtime -Wl,--no-whole-archive
     Zydis EGL GLESv3 aaudio android log dl)
+
+# ---------------------------------------------------------------- iPhone games
+# libkilnios.so: the player recompiled iPhone games run on (ios/runtime, from PocketPear's Compile to
+# Native). A game's library links against it. OpenAL Soft (libopenal.so) is loaded at run time.
+set(IOS_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../ios/runtime)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IOS_RT}/gen_gl.py ${IOS_RT}/cpu.h)
+execute_process(COMMAND ${Python3_EXECUTABLE} -I ${IOS_RT}/gen_gl.py WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+                RESULT_VARIABLE GEN_GL_RESULT)
+if(NOT GEN_GL_RESULT EQUAL 0)
+    message(FATAL_ERROR "gen_gl.py failed")
+endif()
+add_library(kilnios SHARED
+    ${IOS_RT}/core.c ${IOS_RT}/libc.c ${IOS_RT}/objc.c ${IOS_RT}/foundation.c ${IOS_RT}/uikit.c ${IOS_RT}/gl.c
+    ${CMAKE_BINARY_DIR}/gl_gen.c ${IOS_RT}/pvrtc.c ${IOS_RT}/threads.c ${IOS_RT}/al.c ${IOS_RT}/main.c ${IOS_RT}/text.c
+    ${IOS_RT}/nib.c ${IOS_RT}/audio.c ${IOS_RT}/cf.c ${IOS_RT}/net.c ${IOS_RT}/foundation2.c ${IOS_RT}/platform_android.c)
+target_include_directories(kilnios PRIVATE ${IOS_RT} ${IOS_RT}/include)
+target_compile_options(kilnios PRIVATE -w -O2)
+target_link_options(kilnios PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(kilnios PRIVATE EGL GLESv1_CM android log dl m)
+
+# cpu.h as a string: the header an iPhone game's C is compiled against
+file(READ ${IOS_RT}/cpu.h IOS_CPU_H)
+configure_file(${CMAKE_CURRENT_LIST_DIR}/ios_header.cpp.in ${CMAKE_BINARY_DIR}/ios_header.cpp @ONLY)
+target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/ios_header.cpp jni_ios.cpp)

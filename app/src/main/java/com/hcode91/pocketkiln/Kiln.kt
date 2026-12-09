@@ -24,6 +24,14 @@ object Kiln {
     @JvmStatic
     external fun runtimeId(): String
 
+    /** Recompiles an iPhone game's executable to C in [outDir]. "" on success, else the error. */
+    @JvmStatic
+    external fun iosRecompile(exePath: String, outDir: String, listener: ProgressListener?): String
+
+    /** Like [runtimeId], for the iPhone player. */
+    @JvmStatic
+    external fun iosRuntimeId(): String
+
     /** Loads the recompiled game library [lib] and runs the game on a native thread. Logs and crash reports go to [logDir]. */
     @JvmStatic
     external fun startGame(

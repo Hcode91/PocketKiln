@@ -17,7 +17,11 @@ data class GameConfig(
     val achievements: List<Achievement> = emptyList(),
     /** Steam app id, for the achievement pictures on Steam's public achievements page (0 = none). */
     val steamApp: Int = 0,
-)
+    /** iPhone games: the app's bundle identifier, which is how an .ipa is recognised. */
+    val bundleId: String = "",
+) {
+    val isIphone get() = platform.startsWith("iphone")
+}
 
 data class Achievement(val name: String, val desc: String)
 
@@ -42,6 +46,7 @@ object GameCatalog {
                         achievements = j.optJSONObject("achievements")?.optJSONArray("list")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc")) } }
                         } ?: emptyList(),
+                        bundleId = j.optString("bundle_id"),
                         steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
                     )
                 }.getOrNull()

@@ -39,6 +39,7 @@ import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.Executors
+import java.util.zip.ZipInputStream
 
 /** The library: a grid of supported games, a sheet per game, and the build screen. */
 class MainActivity : Activity() {
@@ -55,6 +56,13 @@ class MainActivity : Activity() {
     private var filter = ""
     private var sheet: Dialog? = null
     private var buildScreen: BuildScreen? = null
+    private lateinit var platformIcon: ImageView
+    private lateinit var platformLabel: TextView
+    /** The platform the library shows: PC games or iPhone games. */
+    private var iphone: Boolean
+        get() = getSharedPreferences(PREFS, MODE_PRIVATE).getString("platform", "pc") == "iphone"
+        set(v) { getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("platform", if (v) "iphone" else "pc").apply() }
+    private val shown get() = catalog.filter { it.isIphone == iphone }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -123,15 +131,16 @@ class MainActivity : Activity() {
         }
         col.addView(busyBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12f) })
 
-        // platform selector (one platform for now)
+        // platform selector
+        platformIcon = Ui.icon(this, R.drawable.ic_pc, Ui.ACCENT, 22f)
+        platformLabel = Ui.text(this, "Windows PC", 15f, Ui.TEXT, bold = true).apply { setPadding(dp(12f), 0, 0, 0) }
         val platform = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = Ui.panel(this@MainActivity, 12f)
             setPadding(dp(14f), dp(12f), dp(10f), dp(12f))
-            addView(Ui.icon(this@MainActivity, R.drawable.ic_pc, Ui.ACCENT, 22f))
-            addView(Ui.text(this@MainActivity, "Windows PC", 15f, Ui.TEXT, bold = true).apply { setPadding(dp(12f), 0, 0, 0) },
-                LinearLayout.LayoutParams(0, -2, 1f))
+            addView(platformIcon)
+            addView(platformLabel, LinearLayout.LayoutParams(0, -2, 1f))
             addView(Ui.icon(this@MainActivity, R.drawable.ic_expand, Ui.TEXT_DIM, 22f))
             isClickable = true
             setOnClickListener { showPlatforms() }
@@ -153,8 +162,8 @@ class MainActivity : Activity() {
             setPadding(p, p, p, p)
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Ui.ACCENT) }
             elevation = Ui.dp(this@MainActivity, 8f)
-            contentDescription = "Add game folder"
-            setOnClickListener { pickFolder() }
+            contentDescription = "Add game"
+            setOnClickListener { pickGame() }
         }
         root.addView(fab, FrameLayout.LayoutParams(dp(60f), dp(60f), Gravity.BOTTOM or Gravity.END).apply {
             setMargins(0, 0, dp(22f), dp(28f))
@@ -194,13 +203,14 @@ class MainActivity : Activity() {
         return when {
             !prefs.contains("tree_${cfg.id}") -> State.NOT_ADDED
             gameLibrary(cfg) != null -> State.READY
-            GameBuilder.needsRebuild(gameDir(cfg.id)) -> State.REBUILD
+            GameBuilder.needsRebuild(gameDir(cfg.id), cfg.isIphone) -> State.REBUILD
             else -> State.BUILD
         }
     }
 
     private fun name(cfg: GameConfig) = cfg.title.substringBefore(" (").trim()
-    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { "PC" }
+    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else "PC" }
+    private fun platformName(cfg: GameConfig) = if (cfg.isIphone) "iPhone" else "Windows PC"
 
     private fun stateText(s: State) = when (s) {
         State.NOT_ADDED -> "Not added"
@@ -211,8 +221,11 @@ class MainActivity : Activity() {
 
     private fun refreshLibrary() {
         grid.removeAllViews()
-        val games = catalog.filter { filter.isBlank() || it.title.contains(filter, ignoreCase = true) }
-        countLabel.text = "${catalog.size} ${if (catalog.size == 1) "game" else "games"} supported"
+        platformIcon.setImageResource(if (iphone) R.drawable.ic_phone else R.drawable.ic_pc)
+        platformLabel.text = if (iphone) "iPhone" else "Windows PC"
+        val list = shown
+        val games = list.filter { filter.isBlank() || it.title.contains(filter, ignoreCase = true) }
+        countLabel.text = "${list.size} ${if (list.size == 1) "game" else "games"} supported"
         games.chunked(2).forEach { pair ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             pair.forEachIndexed { i, cfg ->
@@ -222,15 +235,16 @@ class MainActivity : Activity() {
             grid.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16f) })
         }
         if (games.isEmpty()) grid.addView(Ui.text(this, "No games match \"$filter\".", 14f, Ui.TEXT_DIM))
-        for (cfg in catalog) Covers.fetch(this, cfg) { refreshLibrary() }
+        for (cfg in list) Covers.fetch(this, cfg) { refreshLibrary() }
     }
 
-    /** The cover in a rounded 2:3 frame, or a placeholder until it has downloaded. */
+    /** The cover in a rounded frame (2:3 for PC box art, square for an iPhone game's artwork), or a placeholder. */
     private fun cover(cfg: GameConfig, radius: Float): FrameLayout {
+        val square = cfg.isIphone
         val frame = object : FrameLayout(this) {
             override fun onMeasure(w: Int, h: Int) {
                 val width = MeasureSpec.getSize(w)
-                super.onMeasure(w, MeasureSpec.makeMeasureSpec(width * 3 / 2, MeasureSpec.EXACTLY))
+                super.onMeasure(w, MeasureSpec.makeMeasureSpec(if (square) width else width * 3 / 2, MeasureSpec.EXACTLY))
             }
         }
         frame.background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Ui.PANEL_HI, Ui.PANEL)).apply {
@@ -323,7 +337,7 @@ class MainActivity : Activity() {
         head.addView(cover(cfg, 10f), LinearLayout.LayoutParams(dp(76f), -2))
         val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16f), dp(4f), dp(4f), 0) }
         info.addView(Ui.text(this, name(cfg), 19f, Ui.TEXT, bold = true))
-        info.addView(Ui.text(this, "${edition(cfg)} · Windows PC", 13f, Ui.TEXT_DIM).apply { setPadding(0, dp(4f), 0, 0) })
+        info.addView(Ui.text(this, "${edition(cfg)} · ${platformName(cfg)}", 13f, Ui.TEXT_DIM).apply { setPadding(0, dp(4f), 0, 0) })
         val (statusIcon, statusColor) = when (s) {
             State.READY -> R.drawable.ic_check_circle to Ui.GOOD
             State.BUILD -> R.drawable.ic_check_circle to Ui.ACCENT
@@ -340,6 +354,12 @@ class MainActivity : Activity() {
         if (s == State.REBUILD) info.addView(Ui.text(this, "PocketKiln was updated in a way that needs the game building again.", 12f, Ui.TEXT_DIM).apply {
             setPadding(0, dp(6f), 0, 0)
         })
+        if (cfg.isIphone && s != State.NOT_ADDED) {
+            val sha = getSharedPreferences(PREFS, MODE_PRIVATE).getString("sha1_${cfg.id}", cfg.sha1)
+            if (sha != cfg.sha1) info.addView(Ui.text(this, "Your copy is a different version from the one tested. It may still work.", 12f, Ui.TEXT_DIM).apply {
+                setPadding(0, dp(6f), 0, 0)
+            })
+        }
         head.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
         head.addView(Ui.iconButton(this, R.drawable.ic_close, Ui.TEXT_DIM) { d.dismiss() })
         p.addView(head)
@@ -347,7 +367,9 @@ class MainActivity : Activity() {
         val gap = { LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) } }
         val first = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) }
         when (s) {
-            State.NOT_ADDED -> p.addView(Ui.button(this, "Add Game Folder", R.drawable.ic_folder, true) { d.dismiss(); pickFolder() }, first)
+            State.NOT_ADDED -> p.addView(Ui.button(this, if (cfg.isIphone) "Add .ipa" else "Add Game Folder", R.drawable.ic_folder, true) {
+                d.dismiss(); pickGame(cfg.isIphone)
+            }, first)
             State.BUILD, State.REBUILD -> {
                 p.addView(Ui.button(this, if (s == State.REBUILD) "Rebuild Game" else "Build Game", R.drawable.ic_build, true) {
                     d.dismiss(); startBuild(cfg)
@@ -357,7 +379,9 @@ class MainActivity : Activity() {
             }
             State.READY -> p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
         }
-        if (s != State.NOT_ADDED) p.addView(Ui.button(this, "Change Game Folder", R.drawable.ic_folder, false) { d.dismiss(); pickFolder() }, gap())
+        if (s != State.NOT_ADDED) p.addView(Ui.button(this, if (cfg.isIphone) "Change .ipa" else "Change Game Folder", R.drawable.ic_folder, false) {
+            d.dismiss(); pickGame(cfg.isIphone)
+        }, gap())
 
         if (s != State.NOT_ADDED) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -373,7 +397,7 @@ class MainActivity : Activity() {
             if (row.childCount > 0) p.addView(row, gap())
         }
 
-        if (s == State.READY) {
+        if (s == State.READY && !cfg.isIphone) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
@@ -414,7 +438,7 @@ class MainActivity : Activity() {
     private fun showMenu() {
         val p = sheetPanel()
         val d = bottomSheet(p)
-        p.addView(menuItem(R.drawable.ic_folder, "Add game folder") { d.dismiss(); pickFolder() })
+        p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
         p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
         if (!Environment.isExternalStorageManager()) p.addView(menuItem(R.drawable.ic_warning, "Allow file access") {
             d.dismiss()
@@ -427,11 +451,11 @@ class MainActivity : Activity() {
     private fun showAbout() {
         val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: ""
         AlertDialog.Builder(this).setTitle("PocketKiln $version")
-            .setMessage("Turns PC games you own into native Android code, on your phone.\n\n" +
+            .setMessage("Turns PC and iPhone games you own into native Android code, on your phone.\n\n" +
                 "No game files or game code come with the app: games are built from your own copy and stay on this phone.\n\n" +
-                "Not affiliated with SEGA, Valve or any game publisher.\n\n" +
+                "Not affiliated with SEGA, Valve, Apple or any game publisher.\n\n" +
                 "Open source (MIT): github.com/Hcode91/PocketKiln\n" +
-                "Includes clang and lld (LLVM, Apache-2.0 with LLVM exception) and Zydis (MIT).")
+                "Includes clang and lld (LLVM, Apache-2.0 with LLVM exception), Zydis (MIT) and OpenAL Soft (LGPL).")
             .setPositiveButton("OK", null).show()
     }
 
@@ -439,16 +463,25 @@ class MainActivity : Activity() {
         val p = sheetPanel()
         val d = bottomSheet(p)
         p.addView(Ui.text(this, "Platform", 18f, Ui.TEXT, bold = true).apply { setPadding(dp(8f), 0, 0, dp(8f)) })
-        p.addView(LinearLayout(this).apply {
+        fun row(icon: Int, label: String, sub: String, isIphone: Boolean) = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8f), dp(14f), dp(8f), dp(14f))
-            addView(Ui.icon(this@MainActivity, R.drawable.ic_pc, Ui.ACCENT, 22f))
-            addView(Ui.text(this@MainActivity, "Windows PC (32-bit)", 16f, Ui.TEXT).apply { setPadding(dp(16f), 0, 0, 0) },
-                LinearLayout.LayoutParams(0, -2, 1f))
-            addView(Ui.icon(this@MainActivity, R.drawable.ic_check_circle, Ui.ACCENT, 20f))
-            setOnClickListener { d.dismiss() }
-        })
+            addView(Ui.icon(this@MainActivity, icon, Ui.ACCENT, 22f))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16f), 0, 0, 0)
+                addView(Ui.text(this@MainActivity, label, 16f, Ui.TEXT))
+                addView(Ui.text(this@MainActivity, sub, 12f, Ui.TEXT_DIM))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (iphone == isIphone) addView(Ui.icon(this@MainActivity, R.drawable.ic_check_circle, Ui.ACCENT, 20f))
+            isClickable = true
+            setOnClickListener { d.dismiss(); iphone = isIphone; refreshLibrary() }
+        }
+        val pcCount = catalog.count { !it.isIphone }
+        val iosCount = catalog.count { it.isIphone }
+        p.addView(row(R.drawable.ic_pc, "Windows PC (32-bit)", "$pcCount ${if (pcCount == 1) "game" else "games"} · from your game folder", false))
+        p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "$iosCount ${if (iosCount == 1) "game" else "games"} · from your .ipa files", true))
         p.addView(Ui.text(this, "More platforms are on the way.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(8f), dp(6f), 0, 0) })
         d.show()
     }
@@ -457,13 +490,15 @@ class MainActivity : Activity() {
 
     private fun startBuild(cfg: GameConfig) {
         if (buildScreen != null) return
-        val screen = BuildScreen(this, name(cfg), onCancel = { GameBuilder.cancel() }, onPlay = { play(cfg) }, onShareLog = { LogReport.share(this, io) })
+        val screen = BuildScreen(this, name(cfg), platformName(cfg), onCancel = { GameBuilder.cancel() }, onPlay = { play(cfg) }, onShareLog = { LogReport.share(this, io) })
         buildScreen = screen
         screen.setOnDismissListener { buildScreen = null; refreshLibrary() }
         screen.show()
         io.execute {
             val result = runCatching {
-                GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg)) { text, pct -> ui.post { screen.update(text, pct) } }
+                val progress = { text: String, pct: Int -> ui.post { screen.update(text, pct) }; Unit }
+                if (cfg.isIphone) GameBuilder.buildIos(this, cfg, gameDir(cfg.id), iosExe(cfg), progress)
+                else GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg), progress)
             }
             ui.post {
                 result.onSuccess { screen.finished(it) }
@@ -476,6 +511,11 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- adding a game
 
     private fun pickFolder() = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_TREE)
+
+    private fun pickGame(forIphone: Boolean = iphone) {
+        if (!forIphone) { pickFolder(); return }
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_IPA)
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -508,9 +548,14 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data ?: return
-        if (requestCode != REQ_TREE || resultCode != RESULT_OK) return
-        contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        importGame(uri)
+        if (resultCode != RESULT_OK) return
+        when (requestCode) {
+            REQ_TREE -> {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                importGame(uri)
+            }
+            REQ_IPA -> importIpa(uri)
+        }
     }
 
     private fun gameDir(id: String) = File(filesDir, "games/$id").apply { mkdirs() }
@@ -524,7 +569,7 @@ class MainActivity : Activity() {
             var matched: GameConfig? = null
             var lastHash: String? = null
             for (dir in candidates) {
-                for (cfg in catalog) {
+                for (cfg in catalog.filter { !it.isIphone }) {
                     val exe = dir.findFile(cfg.exe) ?: continue
                     post("Checking ${cfg.exe}…")
                     val dest = File(gameDir(cfg.id), cfg.exe)
@@ -559,6 +604,80 @@ class MainActivity : Activity() {
         }
     }
 
+    /** The game's .app folder, unpacked from the .ipa when it was added. */
+    private fun iosApp(cfg: GameConfig): File? = gameDir(cfg.id).listFiles()?.firstOrNull { it.isDirectory && it.name.endsWith(".app") }
+
+    private fun iosExe(cfg: GameConfig) = File(iosApp(cfg) ?: File(gameDir(cfg.id), "missing.app"), cfg.exe)
+
+    /**
+     * Adds an iPhone game: unpacks the .ipa's app into the game's folder (it stays on this phone) and
+     * recognises it by its bundle identifier. The app's iTunes artwork becomes the cover.
+     */
+    private fun importIpa(uri: Uri) {
+        setBusy("Unpacking the .ipa…")
+        io.execute {
+            val tmp = File(filesDir, "games/.import").apply { deleteRecursively(); mkdirs() }
+            val result = runCatching {
+                var count = 0
+                ZipInputStream(contentResolver.openInputStream(uri)!!.buffered(1 shl 16)).use { zip ->
+                    val root = tmp.canonicalPath + File.separator
+                    while (true) {
+                        val e = zip.nextEntry ?: break
+                        val out = File(tmp, e.name)
+                        if (!out.canonicalPath.startsWith(root)) continue     // no paths outside the folder
+                        if (e.isDirectory) { out.mkdirs(); continue }
+                        out.parentFile?.mkdirs()
+                        out.outputStream().use { zip.copyTo(it, 1 shl 16) }
+                        if (++count % 200 == 0) post("Unpacking the .ipa… ($count files)")
+                    }
+                }
+                val app = File(tmp, "Payload").listFiles()?.firstOrNull { it.isDirectory && it.name.endsWith(".app") }
+                    ?: error("That file isn't an iPhone app (.ipa): it has no Payload folder.")
+                val plist = File(app, "Info.plist").takeIf { it.exists() }?.readBytes() ?: error("The app has no Info.plist.")
+                // binary and XML plists both hold the identifier as plain text
+                val text = String(plist, Charsets.ISO_8859_1)
+                val cfg = catalog.filter { it.isIphone }.firstOrNull { c -> File(app, c.exe).exists() && text.contains(c.bundleId) }
+                    ?: error("This game isn't on PocketKiln's list of iPhone games yet.")
+                post("Checking ${name(cfg)}…")
+                val sha = sha1(File(app, cfg.exe))
+                val dir = gameDir(cfg.id)
+                val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+                dir.listFiles()?.filter { it.name.endsWith(".app") }?.forEach { it.deleteRecursively() }
+                // a different executable needs building again
+                if (prefs.getString("sha1_${cfg.id}", null) != sha) {
+                    File(dir, GameBuilder.LIB_NAME).delete()
+                    File(dir, "build.json").delete()
+                }
+                if (!app.renameTo(File(dir, app.name))) error("Couldn't move the game into place.")
+                File(tmp, "iTunesArtwork").takeIf { it.exists() }?.let { art ->
+                    val f = Covers.file(this, cfg.id)
+                    f.parentFile?.mkdirs()
+                    if (android.graphics.BitmapFactory.decodeFile(art.path) != null) art.copyTo(f, overwrite = true)
+                }
+                prefs.edit().putString("tree_${cfg.id}", uri.toString()).putString("sha1_${cfg.id}", sha).apply()
+                cfg
+            }
+            tmp.deleteRecursively()
+            ui.post {
+                setIdle()
+                result.onSuccess { cfg -> iphone = true; refreshLibrary(); showSheet(cfg) }
+                    .onFailure { e ->
+                        AlertDialog.Builder(this).setTitle("Not supported").setMessage(e.message ?: e.toString())
+                            .setPositiveButton("OK", null).show()
+                    }
+            }
+        }
+    }
+
+    private fun sha1(f: File): String {
+        val md = MessageDigest.getInstance("SHA-1")
+        f.inputStream().use { input ->
+            val buf = ByteArray(1 shl 20)
+            while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n) }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
     /** Filesystem path for a folder picked through the document tree (primary storage only). */
     private fun treePath(tree: Uri, dir: DocumentFile): String? {
         val id = runCatching { DocumentsContract.getDocumentId(dir.uri) }.getOrNull()
@@ -571,6 +690,7 @@ class MainActivity : Activity() {
 
     /** Recompiled game library: a personal build bundled in the APK, or one compiled on this phone. */
     private fun gameLibrary(cfg: GameConfig): File? {
+        if (cfg.isIphone) return GameBuilder.builtIosLibrary(gameDir(cfg.id))
         val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
         if (bundled.exists()) return bundled
         return GameBuilder.builtLibrary(gameDir(cfg.id))
@@ -587,6 +707,16 @@ class MainActivity : Activity() {
 
     private fun play(cfg: GameConfig) {
         val lib = gameLibrary(cfg) ?: return
+        if (cfg.isIphone) {
+            val app = iosApp(cfg) ?: return
+            startActivity(Intent(this, IosGameActivity::class.java)
+                .putExtra("library", lib.path)
+                .putExtra("exe", File(app, cfg.exe).path)
+                .putExtra("bundle", app.path)
+                .putExtra("docs", File(gameDir(cfg.id), "Documents").path)
+                .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
+            return
+        }
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val path = prefs.getString("path_${cfg.id}", "") ?: ""
         if (!Environment.isExternalStorageManager()) {
@@ -684,6 +814,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_TREE = 1
+        private const val REQ_IPA = 2
         const val PREFS = "library"
     }
 }
@@ -695,6 +826,7 @@ class MainActivity : Activity() {
 class BuildScreen(
     private val activity: Activity,
     private val game: String,
+    private val platform: String,
     private val onCancel: () -> Unit,
     private val onPlay: () -> Unit,
     private val onShareLog: () -> Unit,
@@ -746,7 +878,7 @@ class BuildScreen(
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16f) })
 
         val card = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; background = Ui.panel(activity, 14f) }
-        card.addView(Ui.infoRow(activity, "Platform", "Windows PC"))
+        card.addView(Ui.infoRow(activity, "Platform", platform))
         card.addView(Ui.divider(activity))
         card.addView(Ui.infoRow(activity, "Game", game))
         card.addView(Ui.divider(activity))

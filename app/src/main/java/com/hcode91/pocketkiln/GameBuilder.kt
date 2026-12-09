@@ -11,7 +11,7 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Builds a game on the phone: the recompiler turns the game's .exe into C, the bundled clang compiles
+ * Builds a game on the phone: the recompiler turns the game's code (a PC .exe or an iPhone app) into C, the bundled clang compiles
  * each file to ARM64 and lld links them into libkiln_game.so in the game's folder, next to build.json
  * (which runtime it was built for). Nothing leaves the phone.
  */
@@ -29,7 +29,8 @@ object GameBuilder {
     }
 
     /** A library built here exists but for an older runtime: the game needs building again. */
-    fun needsRebuild(gameDir: File) = File(gameDir, LIB_NAME).exists() && builtLibrary(gameDir) == null
+    fun needsRebuild(gameDir: File, iphone: Boolean = false) =
+        File(gameDir, LIB_NAME).exists() && (if (iphone) builtIosLibrary(gameDir) else builtLibrary(gameDir)) == null
 
     class Failed(message: String) : Exception(message)
 
@@ -45,18 +46,64 @@ object GameBuilder {
     private fun checkCancelled() { if (cancelled) throw Failed("Cancelled") }
 
     /**
-     * Runs the whole build; [progress] gets a line of text and a percentage. Returns a short summary,
-     * or throws [Failed] with a message for the player. Call off the main thread.
+     * Runs the whole build of a PC game; [progress] gets a line of text and a percentage. Returns a short
+     * summary, or throws [Failed] with a message for the player. Call off the main thread.
      */
     fun build(ctx: Context, cfg: GameConfig, gameDir: File, configFile: File, progress: (String, Int) -> Unit): String {
+        val exe = File(gameDir, cfg.exe)
+        if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
+        return buildWith(ctx, cfg, gameDir, progress,
+            recompile = { gen ->
+                Kiln.recompile(exe.path, configFile.path, gen.path) { phase, done, total ->
+                    val pct = if (total > 0) (done * 100 / total).toInt() else 0
+                    progress(if (phase.startsWith("analys", true)) "Reading the game's code" else "Writing it as C", 1 + pct / 12)
+                }
+            },
+            // atomics inline: the helper library clang would otherwise call isn't linked
+            flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING"),
+            // game functions are hidden so calls between them bind directly; only the table is looked up
+            hidden = { it.startsWith("k_funcs_") },
+            // the runtime in libpocketkiln.so, and the system's libm for sin/cos
+            linkWith = listOf("libpocketkiln.so"), system = true,
+            runtime = Kiln.runtimeId())
+    }
+
+    /** Builds an iPhone game: the same steps, with the iPhone recompiler and player (libkilnios.so). */
+    fun buildIos(ctx: Context, cfg: GameConfig, gameDir: File, exe: File, progress: (String, Int) -> Unit): String {
+        if (!exe.exists()) throw Failed("The game's ${exe.name} is missing. Add the .ipa again.")
+        return buildWith(ctx, cfg, gameDir, progress,
+            recompile = { gen ->
+                Kiln.iosRecompile(exe.path, gen.path) { phase, done, total ->
+                    progress(if (phase == "writing") "Writing it as C" else "Reading the game's code",
+                        if (phase == "writing" && total > 0) 4 + (done * 6 / total).toInt() else 2)
+                }
+            },
+            flags = listOf("-ffreestanding", "-nostdinc", "-DPPN_FREESTANDING"),
+            hidden = { false },
+            linkWith = listOf("libkilnios.so"), system = false,
+            runtime = Kiln.iosRuntimeId())
+    }
+
+    /** The game's library, if it was built on this phone for the iPhone player in this version of the app. */
+    fun builtIosLibrary(gameDir: File): File? {
+        val lib = File(gameDir, LIB_NAME)
+        val info = File(gameDir, "build.json")
+        if (!lib.exists() || !info.exists()) return null
+        val runtime = runCatching { JSONObject(info.readText()).getString("runtime") }.getOrNull()
+        return if (runtime == Kiln.iosRuntimeId()) lib else null
+    }
+
+    private fun buildWith(
+        ctx: Context, cfg: GameConfig, gameDir: File, progress: (String, Int) -> Unit,
+        recompile: (File) -> String, flags: List<String>, hidden: (String) -> Boolean,
+        linkWith: List<String>, system: Boolean, runtime: String,
+    ): String {
         cancelled = false
         val t0 = System.currentTimeMillis()
         val native = ctx.applicationInfo.nativeLibraryDir
         val clang = File(native, "libkilnclang.so")
         val lld = File(native, "libkilnlld.so")
         if (!clang.exists() || !lld.exists()) throw Failed("This copy of PocketKiln doesn't include the compiler.")
-        val exe = File(gameDir, cfg.exe)
-        if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
 
         val work = File(ctx.cacheDir, "build/${cfg.id}")
         work.deleteRecursively()
@@ -65,10 +112,7 @@ object GameBuilder {
 
         // 1. the game's code as C
         progress("Reading the game's code", 1)
-        val err = Kiln.recompile(exe.path, configFile.path, gen.path) { phase, done, total ->
-            val pct = if (total > 0) (done * 100 / total).toInt() else 0
-            progress(if (phase.startsWith("analys", true)) "Reading the game's code" else "Writing it as C", 1 + pct / 12)
-        }
+        val err = recompile(gen)
         checkCancelled()
         if (err.isNotEmpty()) throw Failed(err)
         val sources = gen.listFiles { f -> f.name.endsWith(".c") }!!.sortedByDescending { it.length() }
@@ -83,7 +127,7 @@ object GameBuilder {
         val pool = Executors.newFixedThreadPool(cores.coerceIn(1, 8))
         val done = AtomicInteger(0)
         val env = mapOf("LD_LIBRARY_PATH" to native, "TMPDIR" to work.path)
-        Log.i(TAG, "build: ${sources.size} files, $cores cores, ${budgetMb} MB for compiling")
+        Log.i(TAG, "build ${cfg.id}: ${sources.size} files, $cores cores, ${budgetMb} MB for compiling")
         progress("Compiling (0 of ${sources.size})", 10)
         val jobs: List<Future<File>> = sources.map { src ->
             pool.submit<File> {
@@ -93,11 +137,10 @@ object GameBuilder {
                 try {
                     checkCancelled()
                     val obj = File(objDir, src.name.removeSuffix(".c") + ".o")
-                    val args = mutableListOf(clang.path, "--target=aarch64-linux-android26", "-O2", "-fPIC",
-                        // atomics inline: the helper library clang would otherwise call isn't linked
-                        "-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING", "-w", "-I", gen.path, "-c", src.path, "-o", obj.path)
-                    // game functions are hidden so calls between them bind directly; only the table is looked up
-                    if (src.name.startsWith("k_funcs_")) args.add(4, "-fvisibility=hidden")
+                    val args = mutableListOf(clang.path, "--target=aarch64-linux-android26", "-O2", "-fPIC")
+                    if (hidden(src.name)) args += "-fvisibility=hidden"
+                    args += flags
+                    args += listOf("-w", "-I", gen.path, "-c", src.path, "-o", obj.path)
                     run(args, env, work, "Compiling ${src.name}")
                     val n = done.incrementAndGet()
                     progress("Compiling ($n of ${sources.size})", 10 + 85 * n / sources.size)
@@ -117,19 +160,20 @@ object GameBuilder {
         }
         checkCancelled()
 
-        // 3. link against the runtime in libpocketkiln.so (and the system's libm for sin/cos)
+        // 3. link against the player
         progress("Linking", 96)
         val out = File(gameDir, "$LIB_NAME.new")
         val link = mutableListOf(lld.path, "-flavor", "gnu", "-shared", "-o", out.path, "-soname", LIB_NAME,
-            "-z", "max-page-size=16384", "--hash-style=gnu", "--allow-shlib-undefined")
+            "-z", "max-page-size=16384", "--hash-style=gnu")
+        if (system) link += "--allow-shlib-undefined"
         link += objs.map { it.path }
-        link += File(native, "libpocketkiln.so").path
-        listOf("/system/lib64/libm.so", "/system/lib64/libc.so").filter { File(it).exists() }.forEach { link += it }
+        link += linkWith.map { File(native, it).path }
+        if (system) listOf("/system/lib64/libm.so", "/system/lib64/libc.so").filter { File(it).exists() }.forEach { link += it }
         run(link, env, work, "Linking")
         if (!out.renameTo(File(gameDir, LIB_NAME))) throw Failed("Couldn't save the built game.")
         val secs = (System.currentTimeMillis() - t0) / 1000
         File(gameDir, "build.json").writeText(JSONObject()
-            .put("runtime", Kiln.runtimeId())
+            .put("runtime", runtime)
             .put("app", runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "")
             .put("files", sources.size)
             .put("seconds", secs)
@@ -137,7 +181,7 @@ object GameBuilder {
             .toString(1))
         work.deleteRecursively()
         progress("Done", 100)
-        Log.i(TAG, "build: done in ${secs}s")
+        Log.i(TAG, "build ${cfg.id}: done in ${secs}s")
         return "Built in ${secs / 60} min ${secs % 60} s."
     }
 

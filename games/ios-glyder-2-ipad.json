@@ -1,0 +1,9 @@
+{
+  "id": "ios-glyder-2-ipad",
+  "title": "Glyder 2 (iPad)",
+  "platform": "iphone-armv6",
+  "bundle_id": "com.glu.glyder2-xga",
+  "exe": "Glyder2",
+  "sha1": "d9b1b12278a5e3067cb7b0a694afbd9a204e772e",
+  "notes": "iPad version 1.2.2 (2010). Tested natively in PocketPear's Compile to Native first."
+}
