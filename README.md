@@ -1,45 +1,46 @@
 # PocketKiln
 
-PocketKiln turns games you own into **native Android code** using static
-recompilation. The game's original machine code is translated to C and compiled
-to ARM64 on your phone. No emulator or JIT runs the game's code while you play.
+PocketKiln turns PC games you own into **native Android code** using static
+recompilation. The game's original machine code is translated to C and compiled to
+ARM64. No emulator or JIT runs the game's code while you play.
 
-Everything happens inside the app, from your own game files. Recompiled games stay
-in the app's private storage and launch from the app's library.
+Recompiled games stay in the app's private storage and launch from the app's library.
 
 > **No game files, game code or anything derived from them is in this repository,
 > and none will ever be accepted.** You must supply your own legally owned copy.
 > Recompiled games are for your personal use only. Don't share them.
+
+> **Alpha.** Building the game on your phone (stage 4 below) isn't finished yet, so
+> downloaded builds can't play a game on their own yet. Everything else is in place.
 
 ## Status
 
 | Stage | What it does | Status |
 |---|---|---|
 | 1. Analyse | Map every function, switch table, vtable and API call in the game | ✅ working |
-| 2. Recompile | Translate x86 code (integer, x87 FPU, MMX, SSE/SSE2) to C | ✅ working (desktop-verified) |
-| 3. Runtime | Win32 + Direct3D 9 on OpenGL ES 3, DirectSound mixer → AAudio, XInput ← touch/gamepad | ✅ working on desktop, Android layer built |
-| 4. On-device compile | Compile the generated C to ARM64 on the phone with bundled clang | ⏳ next |
-| 5. Play | Launch from the library or a home-screen shortcut | ✅ Play button (personal builds) |
+| 2. Recompile | Translate x86 code (integer, x87 FPU, MMX, SSE/SSE2) to C | ✅ working |
+| 3. Runtime | Win32 + Direct3D 9 on OpenGL ES 3, DirectSound mixer → AAudio, XInput ← touch/gamepad | ✅ working on Android |
+| 4. On-device compile | Compile the generated C to ARM64 on the phone with a bundled compiler | ⏳ in progress |
+| 5. Play | Launch from the library, a home-screen shortcut or another app | ✅ working |
 
-Sonic Adventure DX (Steam) boots through the logos, title screen and attract-mode demo on the
-desktop test harness. Known gaps: the intro movie (Sofdec) shows green frames.
+**Sonic Adventure DX (Steam)** plays well in testing on a Galaxy S23, including the
+intro movie, menus, sound and achievements, at 60 fps most of the time with drops in
+the busiest scenes.
 
-## Platforms
+## Features
 
-| Platform | Status |
-|---|---|
-| Windows PC (32-bit x86) | In progress |
-
-More platforms will be added as separate modules.
-
-## Supported games
-
-| Game | Version | Config |
-|---|---|---|
-| Sonic Adventure DX | Steam (2014 build) | [`games/sadx-steam.json`](games/sadx-steam.json) |
-
-Each config only identifies the game (file name + SHA-1) and lists any fixes the
-recompiler needs. If your copy doesn't match, the app tells you its SHA-1.
+- **Touch controls made for the game**: a floating stick wherever your left thumb lands,
+  drag on the right to turn the camera, and Jump, Action, Whistle and Pause buttons.
+  Controllers work too, and the touch controls hide while one is in use.
+- **Touch in menus**: on title screens and menus, tap an item to pick it, swipe to move
+  the cursor, tap anywhere else to confirm and two-finger tap to go back.
+- **Achievements**: the game's own achievements unlock on the phone, with a pop-up in
+  game, a list from the pause menu and the library, and unlock dates. The pictures are
+  downloaded once from Steam's public achievements page for the game. (They don't unlock
+  on your Steam account.)
+- **Sound**, the intro movie, and black side bars around the 4:3 picture.
+- **Performance overlay** and **cheats** per game, from the game's card in the library.
+- **Shader cache**: compiled shaders are kept, so they're built once per phone.
 
 ## How it works
 
@@ -72,7 +73,11 @@ third_party/zydis  x86 decoder (MIT, git submodule)
 ## Building
 
 GitHub Actions builds the APK on every push (see the **Actions** tab, artifact
-`PocketKiln-apk`). To build the host analyser on a PC:
+`PocketKiln-apk`).
+
+The desktop test runner reads testing switches from `KILN_*` environment variables
+(logging, memory dumps, scripted input). They're compiled only into desktop builds,
+never into Android ones. To build the host analyser on a PC:
 
 ```
 git clone --recursive https://github.com/Hcode91/PocketKiln
@@ -91,13 +96,24 @@ cmake --build build-host --target kiln-recomp
 KILN_CONFIG=games/sadx-steam.json KILN_MAX_FRAMES=600 ./build-host/kiln-run game.exe <game dir> <save dir>
 ```
 
+## Signing
+
+Official builds are signed with a private release key; local and fork builds use a public
+test key. See [docs/signing.md](docs/signing.md).
+
 ## Legal
 
-PocketKiln is not affiliated with or endorsed by any game publisher. All game
-names are trademarks of their respective owners and are used only to identify
-compatible software.
+PocketKiln is not affiliated with, endorsed by or connected to SEGA, Valve or any other
+game publisher or platform holder. SEGA, Sonic Adventure and Sonic the Hedgehog are
+trademarks of SEGA Corporation, and Steam is a trademark of Valve Corporation. All
+names are used only to identify compatible software.
 
 Code in this repository is MIT licensed. Zydis is MIT licensed.
+
+## AI use
+
+PocketKiln was built with the help of AI (Anthropic's Claude), directed and tested by
+its author on a real phone.
 
 ## Starting a game from another app
 

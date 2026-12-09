@@ -1,5 +1,6 @@
 // PocketKiln runtime - KERNEL32 replacement.
 // SPDX-License-Identifier: MIT
+#include "kiln/debug_switches.h"
 #include "rt_host.h"
 
 #include <dirent.h>
@@ -250,9 +251,9 @@ static void CreateFileA(KCpu* c) {
     std::string n = gstr(A(0));
     uint32_t h = open_file(n, A(1), A(4));
     if (n.find(".sfd") != std::string::npos || n.find(".SFD") != std::string::npos) g_dbg_movie_handle = h;
-    static const bool file_log = getenv("KILN_FILELOG") != nullptr;
+    static const bool file_log = kiln_switch("KILN_FILELOG") != nullptr;
     // KILN_TRACE_AFTER=<text>: start import tracing once a file whose name contains <text> is opened
-    static const char* trace_after = getenv("KILN_TRACE_AFTER");
+    static const char* trace_after = kiln_switch("KILN_TRACE_AFTER");
     if (trace_after && n.find(trace_after) != std::string::npos) g_trace_imports = 1;
     if (g_trace_imports || file_log || h == 0xFFFFFFFFu) log("CreateFileA(\"%s\") -> %X", n.c_str(), h);
     ret(c, 7, h);
@@ -270,7 +271,7 @@ static void ReadFile(KCpu* c) {
     if (!f) { ret(c, 5, 0); return; }
     ssize_t r = f->std_kind ? 0 : ::read(f->fd, KMEM + buf, n);
     if (r < 0) r = 0;
-    if (getenv("KILN_MOVIELOG") && A(0) == g_dbg_movie_handle) {
+    if (kiln_switch("KILN_MOVIELOG") && A(0) == g_dbg_movie_handle) {
         static int k = 0;
         if (k++ < 40) log("ReadFile h=%X n=%u -> %d (pos now %lld) ovl=%08X thread %u", A(0), n, (int)r, (long long)lseek(f->fd, 0, SEEK_CUR), A(4), cpu_current()->thread_id);
     }

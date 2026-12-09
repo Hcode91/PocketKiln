@@ -4,6 +4,7 @@
 // Rendering convention: everything is drawn upside down (clip-space y negated) so GL
 // framebuffer row 0 holds the top of the image, exactly like D3D surfaces. Present()
 // flips once when copying the back buffer to the screen.
+#include "kiln/debug_switches.h"
 #include "rt_host.h"
 #include "rt_d3d9.h"
 #include "rt_d3d9_shader.h"
@@ -969,7 +970,7 @@ static void upload_dirty(Buf* b, GLenum target) {
         glBindBuffer(target, b->gl);
         glBufferSubData(target, b->dirty_lo, b->dirty_hi - b->dirty_lo, KMEM + b->mem + b->dirty_lo);
         g_vb_bytes += b->dirty_hi - b->dirty_lo;
-        if (getenv("KILN_VBLOG")) {
+        if (kiln_switch("KILN_VBLOG")) {
             static int n = 0;
             if (n++ < 400) krt::log("VBUP buf %p size %u usage %X pool %u range %u-%u", (void*)b, b->size, b->usage, b->pool, b->dirty_lo, b->dirty_hi);
         }
@@ -1021,7 +1022,7 @@ static std::atomic<int> g_depth_draws_last{0};
 int kiln_scene_depth_draws() { return g_depth_draws_last.load(); }
 static void scene_frame_end() {
     g_depth_draws_last = g_depth_draws;
-    static const bool slog = getenv("KILN_SCENELOG") != nullptr;
+    static const bool slog = kiln_switch("KILN_SCENELOG") != nullptr;
     static int f = 0;
     if (slog && ++f % 30 == 0) krt::log("scene: frame %d depth draws %d menu %d paused %d", f, g_depth_draws, kiln_in_menu(), kiln_is_paused());
     g_depth_draws = 0;
@@ -1435,11 +1436,11 @@ extern "C" uint32_t kiln_heap_top();
 // KILN_LOGFRAME=n: log every transform / vertex shader constant upload during presented frame n, with the caller.
 static int g_dbg_frame = 0;
 static bool dbg_log_now() {
-    static int want = getenv("KILN_LOGFRAME") ? atoi(getenv("KILN_LOGFRAME")) : -1;
+    static int want = kiln_switch("KILN_LOGFRAME") ? atoi(kiln_switch("KILN_LOGFRAME")) : -1;
     return g_dbg_frame + 1 == want;
 }
 static void debug_camdump(Device* d) {
-    static const char* spec = getenv("KILN_CAMDUMP");
+    static const char* spec = kiln_switch("KILN_CAMDUMP");
     int frame = ++g_dbg_frame;
     if (!spec) return;
     char key[16];
@@ -1895,7 +1896,7 @@ std::vector<MenuQuad> menu_quads_snapshot() {
 }
 
 static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride) {
-    static const char* spec = getenv("KILN_QUADLOG");
+    static const char* spec = kiln_switch("KILN_QUADLOG");
     if (!nv || !stride) return;
     bool logit = spec && (std::string(",") + spec + ",").find("," + std::to_string(g_dbg_frame) + ",") != std::string::npos;
     bool record = g_mq_on && nv == 4;
@@ -1910,7 +1911,7 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride) 
     if (xyz) {
         for (auto& e : decl->elems) if (e.usage == 0 && e.index == 0) pos = e.offset;
         if (pos < 0) return;
-        if (logit && d->vs && getenv("KILN_QUADRAW")) {
+        if (logit && d->vs && kiln_switch("KILN_QUADRAW")) {
             float a[3], b[3];
             memcpy(a, v + pos, 12); memcpy(b, v + 2 * stride + pos, 12);
             krt::log("quadraw v0 %g %g %g v2 %g %g %g | c0 %g %g %g %g c1 %g %g %g %g c2 %g %g %g %g c3 %g %g %g %g c4 %g %g %g %g c5 %g %g %g %g",
@@ -2229,7 +2230,7 @@ static void Surf_LockRect(KCpu* c) {
     Surf* s = H<Surf>(A(0));
     uint32_t out = A(1);
     uint32_t rect = A(2);
-    if (getenv("KILN_MOVIELOG") && rect) {
+    if (kiln_switch("KILN_MOVIELOG") && rect) {
         static int n = 0;
         if (n++ < 5) log("Surf_LockRect rect %d,%d-%d,%d flags %X", rd32(rect), rd32(rect + 4), rd32(rect + 8), rd32(rect + 12), A(3));
     }
@@ -2250,7 +2251,7 @@ static void Surf_LockRect(KCpu* c) {
 }
 static void Surf_UnlockRect(KCpu* c) {
     Surf* s = H<Surf>(A(0));
-    if (getenv("KILN_MOVIELOG") && s->tex) {
+    if (kiln_switch("KILN_MOVIELOG") && s->tex) {
         static int n = 0;
         if (++n % 60 == 0) {
             const uint8_t* p = KMEM + s->tex->mem[s->face * s->tex->levels + s->level];

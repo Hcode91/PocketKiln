@@ -1,5 +1,6 @@
 // PocketKiln runtime - process start: map the game image, resolve imports, run the entry point.
 // SPDX-License-Identifier: MIT
+#include "kiln/debug_switches.h"
 #include "kiln_start.h"
 #include "rt_host.h"
 
@@ -95,7 +96,7 @@ int kiln_start(const KilnStartInfo& si) {
         }
     }
     // test mode: KILN_TEST_CALL=addr,arg,arg...  (args starting with ' are strings)
-    if (const char* tc = getenv("KILN_TEST_CALL")) {
+    if (const char* tc = kiln_switch("KILN_TEST_CALL")) {
         std::vector<std::string> parts;
         std::string all = tc;
         size_t i = 0;

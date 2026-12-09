@@ -1,5 +1,6 @@
 // PocketKiln runtime - guest memory, dispatcher, thunks, threads, CPU helpers.
 // SPDX-License-Identifier: MIT
+#include "kiln/debug_switches.h"
 #include "rt_host.h"
 
 #include <sys/mman.h>
@@ -45,7 +46,7 @@ namespace krt {
 int g_trace_imports = 0;
 
 static void dump_ring() {
-    if (const char* dm = getenv("KILN_DUMP")) {
+    if (const char* dm = kiln_switch("KILN_DUMP")) {
         std::string all = dm;
         size_t i = 0;
         while (i < all.size()) {
@@ -126,7 +127,7 @@ extern "C" { uint32_t kiln_watch_addr = 0; }
 static uint32_t g_watch_last = 0;
 static int g_watch_hits = 0;
 static void watch_init() {
-    if (const char* w = getenv("KILN_WATCH")) { kiln_watch_addr = (uint32_t)strtoul(w, nullptr, 16); g_watch_last = 0xDEADBEEFu; }
+    if (const char* w = kiln_switch("KILN_WATCH")) { kiln_watch_addr = (uint32_t)strtoul(w, nullptr, 16); g_watch_last = 0xDEADBEEFu; }
 }
 extern "C" void kiln_watch_check(uint32_t va) {
     uint32_t v;
@@ -135,7 +136,7 @@ extern "C" void kiln_watch_check(uint32_t va) {
     uint32_t old = g_watch_last;
     g_watch_last = v;
     if (++g_watch_hits > 400) return;
-    static int depth = getenv("KILN_WATCH_DEPTH") ? atoi(getenv("KILN_WATCH_DEPTH")) : 8;
+    static int depth = kiln_switch("KILN_WATCH_DEPTH") ? atoi(kiln_switch("KILN_WATCH_DEPTH")) : 8;
     char buf[4096];
     int n = 0;
     for (uint32_t k = (uint32_t)depth; k >= 1; --k) n += snprintf(buf + n, sizeof buf - n, "%08X ", kiln_ring[(kiln_ring_i - 1 - k) & 4095]);

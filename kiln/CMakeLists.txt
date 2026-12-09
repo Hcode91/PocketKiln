@@ -18,6 +18,10 @@ add_library(kiln_core STATIC
     src/recomp.cpp
     src/config.cpp
 )
+# Testing switches (KILN_* environment variables, see include/kiln/debug_switches.h): desktop builds only.
+if(NOT ANDROID)
+    add_compile_definitions(KILN_DEBUG_SWITCHES)
+endif()
 target_include_directories(kiln_core PUBLIC include)
 target_link_libraries(kiln_core PUBLIC Zydis)
 

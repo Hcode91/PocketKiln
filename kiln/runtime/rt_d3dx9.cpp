@@ -1,5 +1,6 @@
 // PocketKiln runtime - the parts of D3DX9 (d3dx9_43.dll) the game uses.
 // SPDX-License-Identifier: MIT
+#include "kiln/debug_switches.h"
 #include "rt_host.h"
 #include "rt_d3d9.h"
 
@@ -320,7 +321,7 @@ static void D3DXCreateTexture(KCpu* c) {
     Device* d = d3d9_device_from(A(0));
     uint32_t w = A(1) ? A(1) : 256, h = A(2) ? A(2) : 256;
     uint32_t fmt = A(5) ? A(5) : 21;
-    if (getenv("KILN_MOVIELOG")) log("D3DXCreateTexture %ux%u levels %u usage %X fmt %u pool %u", w, h, A(3), A(4), fmt, A(6));
+    if (kiln_switch("KILN_MOVIELOG")) log("D3DXCreateTexture %ux%u levels %u usage %X fmt %u pool %u", w, h, A(3), A(4), fmt, A(6));
     wr32(A(7), d3d9_create_texture(d, 0, w, h, 1, A(3) == 0xFFFFFFFFu ? 0 : A(3), A(4), fmt, A(6)));
     ret(c, 8, 0);
 }

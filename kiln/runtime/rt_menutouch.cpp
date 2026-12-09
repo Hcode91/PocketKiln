@@ -103,8 +103,7 @@ void walk(float x, float y) {
     bool have_last = false;
     for (int step = 0; step < 20; ++step) {
         Menu m = read_menu(menu_quads_snapshot(), x, y);
-        if (!m.ok) { krt::log("menu walk: lost the menu"); break; }
-        krt::log("menu walk %d: highlight %.2f,%.2f target %.2f,%.2f", step, m.cur.x0, m.cur.y0, m.target.x0, m.target.y0);
+        if (!m.ok) break;
         if (same(m.cur, m.target)) { hold(0x1000, 0, 0); break; }  // A
         if (have_last && same(last, m.cur)) {
             if (flip) break;  // stuck: leave it where it is

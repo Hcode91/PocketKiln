@@ -8,6 +8,7 @@
 //   4. scan data sections for pointers into undiscovered code (vtables, callbacks)
 //   5. scan remaining code gaps for functions that start after alignment padding
 // Repeat 4-5 until nothing new turns up.
+#include "kiln/debug_switches.h"
 #include "kiln/analyse.h"
 
 #include <Zydis/Zydis.h>
@@ -341,7 +342,7 @@ void Analyser::analyse_function(Function& f) {
                             targets.push_back(e);
                         }
                     }
-                    if (const char* dbg = getenv("KILN_DBG_TBL")) {
+                    if (const char* dbg = kiln_switch("KILN_DBG_TBL")) {
                         uint32_t a = (uint32_t)strtoul(dbg, nullptr, 16);
                         if ((a >= table && a < table + count * 4) || (byte_table && a >= byte_table && a < byte_table + (uint32_t)bound))
                             fprintf(stderr, "table covering %08X: jmp at %08X table %08X count %u byte_table %08X bound %lld\n", a, va, table,
@@ -381,7 +382,7 @@ size_t Analyser::scan_data_pointers() {
             if (!pe_.read_u32(lo + off, v) || !in_code(v)) continue;
             if (funcs_.count(v)) continue;
             bool readonly = !s.writable();
-            if (getenv("KILN_DBG_PTR") && v == (uint32_t)strtoul(getenv("KILN_DBG_PTR"), nullptr, 16))
+            if (kiln_switch("KILN_DBG_PTR") && v == (uint32_t)strtoul(kiln_switch("KILN_DBG_PTR"), nullptr, 16))
                 fprintf(stderr, "dbg ptr at %08X -> %08X mark %d readonly %d sec %s\n", lo + off, v, mark_at(v), readonly, s.name.c_str());
             if (readonly && mark_at(v) != B_TABLE) {
                 // vtables: runs of code pointers in read-only data
