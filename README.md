@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" alt="PocketKiln icon">
+
 # PocketKiln
 
 PocketKiln turns PC games you own into **native Android code** using static
