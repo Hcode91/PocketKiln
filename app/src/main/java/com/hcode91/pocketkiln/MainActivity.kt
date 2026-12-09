@@ -237,7 +237,12 @@ class MainActivity : Activity() {
             grid.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16f) })
         }
         if (games.isEmpty()) grid.addView(Ui.text(this, "No games match \"$filter\".", 14f, Ui.TEXT_DIM))
-        for (cfg in list) Covers.fetch(this, cfg) { refreshLibrary() }
+        for (cfg in list) {
+            Covers.fetch(this, cfg) { refreshLibrary() }
+            // the game's own icon, from the copy of its .exe kept when the folder was added
+            if (!cfg.isIphone && getSharedPreferences(PREFS, MODE_PRIVATE).contains("tree_${cfg.id}"))
+                Covers.fromExe(this, cfg, File(gameDir(cfg.id), cfg.exe)) { refreshLibrary() }
+        }
     }
 
     /** The cover in a rounded frame (2:3 for PC box art, square for an iPhone game's artwork), or a placeholder. */

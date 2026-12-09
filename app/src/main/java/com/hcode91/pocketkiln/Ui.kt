@@ -209,7 +209,30 @@ object Covers {
 
     fun file(c: Context, id: String) = File(c.filesDir, "covers/$id.jpg")
 
-    fun get(c: Context, id: String): Bitmap? = file(c, id).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
+    /** A cover made from the game's own icon (from its .exe): used when there's no box art. */
+    fun iconFile(c: Context, id: String) = File(c.filesDir, "covers/$id-icon.png")
+
+    fun get(c: Context, id: String): Bitmap? =
+        (file(c, id).takeIf { it.exists() } ?: iconFile(c, id).takeIf { it.exists() })?.let { BitmapFactory.decodeFile(it.path) }
+
+    /** Makes the icon cover from a PC game's .exe if it doesn't exist yet; [done] runs on the main thread if it made one. */
+    fun fromExe(c: Context, cfg: GameConfig, exe: File, done: () -> Unit) {
+        if (cfg.isIphone || !exe.exists() || iconFile(c, cfg.id).exists()) return
+        synchronized(busy) { if (!busy.add(cfg.id + "#icon")) return }
+        val app = c.applicationContext
+        Thread {
+            val made = runCatching {
+                val icon = ExeIcon.largest(exe) ?: return@runCatching false
+                val f = iconFile(app, cfg.id)
+                f.parentFile?.mkdirs()
+                val tmp = File(f.path + ".tmp")
+                tmp.outputStream().use { ExeIcon.cover(icon).compress(Bitmap.CompressFormat.PNG, 100, it) }
+                tmp.renameTo(f)
+            }.onFailure { Log.i("PocketKiln", "icon for ${cfg.id}: $it") }.getOrDefault(false)
+            synchronized(busy) { busy.remove(cfg.id + "#icon") }
+            if (made) Handler(Looper.getMainLooper()).post(done)
+        }.start()
+    }
 
     /** Downloads the cover if it's missing; [done] runs on the main thread once it's there. */
     fun fetch(c: Context, cfg: GameConfig, done: () -> Unit) {
