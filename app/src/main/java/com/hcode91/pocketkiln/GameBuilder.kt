@@ -211,6 +211,12 @@ object GameBuilder {
             Log.e(TAG, "build: diagnose [$name] $r")
         }
         Log.e(TAG, "build: diagnose source ${File(src).length()} bytes; env ${env}; free memory ${Runtime.getRuntime().freeMemory() shr 20} MB")
+        // the installed copies of the compiler: a damaged or cut-short library crashes it at start
+        File(exe).parentFile?.listFiles()?.sortedBy { it.name }?.forEach { f ->
+            Log.e(TAG, "build: diagnose file ${f.name} ${f.length()} bytes")
+        }
+        val fs = android.os.StatFs(dir.path)
+        Log.e(TAG, "build: diagnose free storage ${fs.availableBytes shr 20} MB")
     }
 
     private fun run(args: List<String>, env: Map<String, String>, dir: File, what: String) {
