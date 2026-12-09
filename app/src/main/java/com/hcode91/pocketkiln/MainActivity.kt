@@ -352,7 +352,7 @@ class MainActivity : Activity() {
                 p.addView(Ui.button(this, if (s == State.REBUILD) "Rebuild Game" else "Build Game", R.drawable.ic_build, true) {
                     d.dismiss(); startBuild(cfg)
                 }, first)
-                p.addView(Ui.text(this, "Turns your copy into native code for this phone. It takes several minutes and only needs doing once.",
+                p.addView(Ui.text(this, "Turns your copy into native code for this phone. It takes several minutes, only needs doing once, and your phone will likely get warm while it builds.",
                     12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
             }
             State.READY -> p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
@@ -733,6 +733,17 @@ class BuildScreen(
         body.addView(step, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10f) })
         body.addView(Ui.text(activity, "Keep PocketKiln open while it builds.", 12f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER; setPadding(0, dp(4f), 0, 0) },
             LinearLayout.LayoutParams(-1, -2))
+        // building uses every core for minutes: say so before anyone worries
+        body.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Ui.panel(activity, 12f)
+            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+            addView(Ui.icon(activity, R.drawable.ic_warning, Ui.WARN, 20f))
+            addView(Ui.text(activity, "Your phone will probably get warm or hot while it builds, and use some battery. That's normal. " +
+                "It's best to plug in and leave the phone somewhere it can cool.", 12f, Ui.TEXT).apply { setPadding(dp(12f), 0, 0, 0) },
+                LinearLayout.LayoutParams(0, -2, 1f))
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16f) })
 
         val card = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; background = Ui.panel(activity, 14f) }
         card.addView(Ui.infoRow(activity, "Platform", "Windows PC"))
