@@ -18,6 +18,8 @@ add_library(kiln_core STATIC
     src/recomp.cpp
     src/config.cpp
     src/ios_recomp.cpp
+    src/pe64.cpp
+    src/gm.cpp
 )
 # Testing switches (KILN_* environment variables, see include/kiln/debug_switches.h): desktop builds only.
 if(NOT ANDROID)
@@ -34,6 +36,10 @@ if(KILN_BUILD_TOOLS AND NOT ANDROID)
     target_link_libraries(kiln-recomp PRIVATE kiln_core)
     add_executable(kiln-ios-recomp tools/kiln_ios_recomp.cpp)
     target_link_libraries(kiln-ios-recomp PRIVATE kiln_core)
+    add_executable(kiln-survey64 tools/kiln_survey64.cpp)
+    target_link_libraries(kiln-survey64 PRIVATE kiln_core)
+    add_executable(kiln-gm-dis tools/kiln_gm_dis.cpp)
+    target_link_libraries(kiln-gm-dis PRIVATE kiln_core)
 endif()
 
 # ---------------------------------------------------------------- runtime (Win32 / D3D9 replacement)
