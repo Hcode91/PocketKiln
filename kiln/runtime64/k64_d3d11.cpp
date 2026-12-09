@@ -28,6 +28,18 @@ int screen_height();
 static constexpr uint64_t S_OK = 0, E_NOINTERFACE = 0x80004002u, E_INVALIDARG = 0x80070057u, E_FAIL = 0x80004005u;
 static constexpr uint64_t DXGI_ERROR_NOT_FOUND = 0x887A0002u;
 
+// ================================================================ diagnostics
+// The first GL errors, with the call that raised them, and a frame summary for the first frames: enough to tell a
+// driver that rejects something from one that draws fine but presents nothing.
+static int g_gl_errors = 0, g_draws = 0, g_frame_no = 0;
+static void gl_check(const char* what) {
+    if (g_gl_errors >= 25) return;
+    for (GLenum e; (e = glGetError()) != GL_NO_ERROR;) {
+        if (g_gl_errors++ < 25) log("GL error %#x after %s (frame %d)", e, what, g_frame_no);
+    }
+}
+
+
 // ================================================================ objects
 struct D3DObj {
     uint64_t com = 0;
@@ -306,6 +318,7 @@ static uint64_t new_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t bi
     auto* t = new Texture;
     t->w = w; t->h = h; t->format = format; t->bind = bind; t->usage = usage; t->mips = mips;
     if (!make_texture(t)) { delete t; return 0; }
+    gl_check("CreateTexture2D");
     return wrap(t, vt_texture);
 }
 
@@ -547,7 +560,11 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
     InputLayout* il = host<InputLayout>(g_st.layout);
     if (!vs) return false;
     Program* pr = program_for(vs, ps, bgra_mask(vs, il));
-    if (!pr->ok) return false;
+    if (!pr->ok) {
+        static int n = 0;
+        if (n++ < 5) log("draw skipped: shader program not usable");
+        return false;
+    }
     glUseProgram(pr->gl);
     bind_targets();
     apply_state();
@@ -632,10 +649,15 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     GLenum t = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
     if (instances > 1) glDrawElementsInstanced(topology(), (GLsizei)count, t, (const void*)off, (GLsizei)instances);
     else glDrawElements(topology(), (GLsizei)count, t, (const void*)off);
+    ++g_draws;
+    gl_check("DrawIndexed");
 }
 
 // ================================================================ ID3D11DeviceContext
-FN(Ctx_Draw) { uint32_t n = (uint32_t)A(1), s = (uint32_t)A(2); if (n && prepare(s, n, 0, 1)) glDrawArrays(topology(), (GLint)s, (GLsizei)n); }
+FN(Ctx_Draw) {
+    uint32_t n = (uint32_t)A(1), s = (uint32_t)A(2);
+    if (n && prepare(s, n, 0, 1)) { glDrawArrays(topology(), (GLint)s, (GLsizei)n); ++g_draws; gl_check("Draw"); }
+}
 FN(Ctx_DrawIndexed) { draw_indexed((uint32_t)A(1), (uint32_t)A(2), (int32_t)A(3), 1); }
 FN(Ctx_DrawInstanced) {
     uint32_t n = (uint32_t)A(1), inst = (uint32_t)A(2), s = (uint32_t)A(3);
@@ -711,6 +733,7 @@ FN(Ctx_ClearRenderTargetView) {
     clear_target(v->tex(), nullptr);
     glColorMask(1, 1, 1, 1);
     glClearBufferfv(GL_COLOR, 0, col);
+    gl_check("ClearRenderTargetView");
 }
 FN(Ctx_ClearDepthStencilView) {
     DSV* v = host<DSV>(A(1));
@@ -1107,10 +1130,24 @@ FN(Sc_Present) {
         glClearColor(0, 0, 0, 1);
         glColorMask(1, 1, 1, 1);
         glClear(GL_COLOR_BUFFER_BIT);
+        // what the game drew, for the first frames: a few pixels of the back buffer and the draw count
+        if (g_frame_no == 30 || g_frame_no == 120 || g_frame_no == 300 || g_frame_no == 900) {
+            uint8_t px[5][4] = {};
+            int xs[5] = {(int)bb->w / 2, (int)bb->w / 4, (int)bb->w * 3 / 4, (int)bb->w / 2, (int)bb->w / 2};
+            int ys[5] = {(int)bb->h / 2, (int)bb->h / 2, (int)bb->h / 2, (int)bb->h / 4, (int)bb->h * 3 / 4};
+            for (int k = 0; k < 5; ++k) glReadPixels(xs[k], ys[k], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[k]);
+            log("frame %d: %d draws, back buffer %ux%u, surface %dx%d, pixels %02x%02x%02x %02x%02x%02x %02x%02x%02x %02x%02x%02x %02x%02x%02x, read fb %#x",
+                g_frame_no, g_draws, bb->w, bb->h, sw, sh, px[0][0], px[0][1], px[0][2], px[1][0], px[1][1], px[1][2], px[2][0], px[2][1],
+                px[2][2], px[3][0], px[3][1], px[3][2], px[4][0], px[4][1], px[4][2], glCheckFramebufferStatus(GL_READ_FRAMEBUFFER));
+            gl_check("reading the back buffer");
+        }
         glBlitFramebuffer(0, 0, (GLint)bb->w, (GLint)bb->h, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        gl_check("Present (blit to the screen)");
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         kplat::gl_swap();
         kplat::on_frame(sc->frame++);
+        ++g_frame_no;
+        g_draws = 0;
     }
     user32_frame();
     ret(c, S_OK);
