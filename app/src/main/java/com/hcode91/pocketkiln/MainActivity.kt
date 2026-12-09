@@ -2,20 +2,36 @@ package com.hcode91.pocketkiln
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Intent
-import android.graphics.Typeface
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
-import android.widget.Button
-import android.widget.CheckBox
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
@@ -24,34 +40,442 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
+/** The library: a grid of supported games, a sheet per game, and the build screen. */
 class MainActivity : Activity() {
 
     private val io = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var catalog: List<GameConfig>
-    private lateinit var library: LinearLayout
-    private lateinit var status: TextView
-    private lateinit var progress: ProgressBar
+    private lateinit var grid: LinearLayout
+    private lateinit var countLabel: TextView
+    private lateinit var busyBar: LinearLayout
+    private lateinit var busyText: TextView
+    private lateinit var accessBanner: View
+    private lateinit var searchBox: EditText
+    private var filter = ""
+    private var sheet: Dialog? = null
+    private var buildScreen: BuildScreen? = null
+
+    private fun dp(v: Float) = Ui.dpi(this, v)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
         catalog = GameCatalog.load(this)
-        library = findViewById(R.id.library)
-        status = findViewById(R.id.status)
-        progress = findViewById(R.id.progress)
-        findViewById<Button>(R.id.add_game).setOnClickListener {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_TREE)
-        }
-        findViewById<TextView>(R.id.supported).text =
-            "Supported: " + catalog.joinToString { it.title }
-        findViewById<Button>(R.id.share_log).setOnClickListener { LogReport.share(this, io) }
-        findViewById<Button>(R.id.file_access).setOnClickListener {
-            startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
-        }
+        window.statusBarColor = Ui.BG_TOP
+        window.navigationBarColor = Ui.BG_BOTTOM
+        setContentView(buildLayout())
         refreshLibrary()
         if (savedInstanceState == null) launchFromIntent(intent)
     }
+
+    // ---------------------------------------------------------------- layout
+
+    private fun buildLayout(): View {
+        val root = FrameLayout(this).apply { background = Ui.background(); fitsSystemWindows = true }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16f), dp(8f), dp(16f), dp(96f))
+        }
+
+        // top bar: menu, logo, search
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bar.addView(Ui.iconButton(this, R.drawable.ic_menu) { showMenu() })
+        val logo = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        logo.addView(Ui.icon(this, R.drawable.ic_cube, Ui.ACCENT, 28f))
+        logo.addView(Ui.text(this, "PocketKiln", 20f, Ui.TEXT, bold = true).apply { setPadding(dp(8f), 0, 0, 0) })
+        bar.addView(logo, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(Ui.iconButton(this, R.drawable.ic_search) { toggleSearch() })
+        col.addView(bar, LinearLayout.LayoutParams(-1, dp(56f)))
+
+        searchBox = EditText(this).apply {
+            hint = "Search games"
+            setHintTextColor(Ui.TEXT_DIM)
+            setTextColor(Ui.TEXT)
+            textSize = 15f
+            isSingleLine = true
+            background = Ui.panel(this@MainActivity, 12f)
+            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+            visibility = View.GONE
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) { filter = s?.toString().orEmpty(); refreshLibrary() }
+            })
+        }
+        col.addView(searchBox, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12f) })
+
+        accessBanner = banner(R.drawable.ic_warning, Ui.WARN,
+            "PocketKiln reads your game's files directly. Allow file access first.", "Allow") {
+            startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+        }
+        col.addView(accessBanner, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12f) })
+
+        busyText = Ui.text(this, "", 14f, Ui.TEXT)
+        busyBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Ui.panel(this@MainActivity, 12f)
+            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+            addView(ProgressBar(this@MainActivity).apply { indeterminateTintList = ColorStateList.valueOf(Ui.ACCENT) },
+                LinearLayout.LayoutParams(dp(22f), dp(22f)).apply { rightMargin = dp(12f) })
+            addView(busyText, LinearLayout.LayoutParams(0, -2, 1f))
+            visibility = View.GONE
+        }
+        col.addView(busyBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12f) })
+
+        // platform selector (one platform for now)
+        val platform = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Ui.panel(this@MainActivity, 12f)
+            setPadding(dp(14f), dp(12f), dp(10f), dp(12f))
+            addView(Ui.icon(this@MainActivity, R.drawable.ic_pc, Ui.ACCENT, 22f))
+            addView(Ui.text(this@MainActivity, "Windows PC", 15f, Ui.TEXT, bold = true).apply { setPadding(dp(12f), 0, 0, 0) },
+                LinearLayout.LayoutParams(0, -2, 1f))
+            addView(Ui.icon(this@MainActivity, R.drawable.ic_expand, Ui.TEXT_DIM, 22f))
+            isClickable = true
+            setOnClickListener { showPlatforms() }
+        }
+        col.addView(platform, LinearLayout.LayoutParams(-1, -2))
+        countLabel = Ui.text(this, "", 13f, Ui.TEXT_DIM).apply { setPadding(dp(2f), dp(10f), 0, dp(10f)) }
+        col.addView(countLabel)
+
+        grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(grid)
+
+        root.addView(ScrollView(this).apply { addView(col); isFillViewport = true })
+
+        // add-game button
+        val fab = ImageView(this).apply {
+            setImageResource(R.drawable.ic_add)
+            imageTintList = ColorStateList.valueOf(Color.rgb(4, 20, 40))
+            val p = dp(16f)
+            setPadding(p, p, p, p)
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Ui.ACCENT) }
+            elevation = Ui.dp(this@MainActivity, 8f)
+            contentDescription = "Add game folder"
+            setOnClickListener { pickFolder() }
+        }
+        root.addView(fab, FrameLayout.LayoutParams(dp(60f), dp(60f), Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0, 0, dp(22f), dp(28f))
+        })
+        return root
+    }
+
+    private fun banner(icon: Int, tint: Int, msg: String, action: String, onClick: () -> Unit) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = Ui.panel(this@MainActivity, 12f)
+        setPadding(dp(14f), dp(12f), dp(10f), dp(12f))
+        addView(Ui.icon(this@MainActivity, icon, tint, 22f))
+        addView(Ui.text(this@MainActivity, msg, 13f, Ui.TEXT).apply { setPadding(dp(12f), 0, dp(8f), 0) }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(Ui.text(this@MainActivity, action, 14f, Ui.ACCENT, bold = true).apply {
+            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+            setOnClickListener { onClick() }
+        })
+    }
+
+    private fun toggleSearch() {
+        val show = searchBox.visibility != View.VISIBLE
+        searchBox.visibility = if (show) View.VISIBLE else View.GONE
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        if (show) { searchBox.requestFocus(); imm.showSoftInput(searchBox, 0) } else {
+            searchBox.setText("")
+            imm.hideSoftInputFromWindow(searchBox.windowToken, 0)
+        }
+    }
+
+    // ---------------------------------------------------------------- library grid
+
+    private enum class State { NOT_ADDED, BUILD, REBUILD, READY }
+
+    private fun state(cfg: GameConfig): State {
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        return when {
+            !prefs.contains("tree_${cfg.id}") -> State.NOT_ADDED
+            gameLibrary(cfg) != null -> State.READY
+            GameBuilder.needsRebuild(gameDir(cfg.id)) -> State.REBUILD
+            else -> State.BUILD
+        }
+    }
+
+    private fun name(cfg: GameConfig) = cfg.title.substringBefore(" (").trim()
+    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { "PC" }
+
+    private fun stateText(s: State) = when (s) {
+        State.NOT_ADDED -> "Not added"
+        State.BUILD -> "Ready to build"
+        State.REBUILD -> "Needs rebuilding"
+        State.READY -> "Ready to play"
+    }
+
+    private fun refreshLibrary() {
+        grid.removeAllViews()
+        val games = catalog.filter { filter.isBlank() || it.title.contains(filter, ignoreCase = true) }
+        countLabel.text = "${catalog.size} ${if (catalog.size == 1) "game" else "games"} supported"
+        games.chunked(2).forEach { pair ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            pair.forEachIndexed { i, cfg ->
+                row.addView(tile(cfg), LinearLayout.LayoutParams(0, -2, 1f).apply { if (i == 0) rightMargin = dp(12f) })
+            }
+            if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
+            grid.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16f) })
+        }
+        if (games.isEmpty()) grid.addView(Ui.text(this, "No games match \"$filter\".", 14f, Ui.TEXT_DIM))
+        for (cfg in catalog) Covers.fetch(this, cfg) { refreshLibrary() }
+    }
+
+    /** The cover in a rounded 2:3 frame, or a placeholder until it has downloaded. */
+    private fun cover(cfg: GameConfig, radius: Float): FrameLayout {
+        val frame = object : FrameLayout(this) {
+            override fun onMeasure(w: Int, h: Int) {
+                val width = MeasureSpec.getSize(w)
+                super.onMeasure(w, MeasureSpec.makeMeasureSpec(width * 3 / 2, MeasureSpec.EXACTLY))
+            }
+        }
+        frame.background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Ui.PANEL_HI, Ui.PANEL)).apply {
+            cornerRadius = Ui.dp(this@MainActivity, radius)
+        }
+        frame.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(v: View, o: Outline) = o.setRoundRect(0, 0, v.width, v.height, Ui.dp(this@MainActivity, radius))
+        }
+        frame.clipToOutline = true
+        val bmp = Covers.get(this, cfg.id)
+        if (bmp != null) {
+            frame.addView(ImageView(this).apply { setImageBitmap(bmp); scaleType = ImageView.ScaleType.CENTER_CROP }, FrameLayout.LayoutParams(-1, -1))
+        } else {
+            frame.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(8f), 0, dp(8f), 0)
+                addView(Ui.icon(this@MainActivity, R.drawable.ic_cube, Ui.ACCENT, 40f))
+                addView(Ui.text(this@MainActivity, name(cfg), 13f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER; setPadding(0, dp(8f), 0, 0) })
+            }, FrameLayout.LayoutParams(-1, -1))
+        }
+        return frame
+    }
+
+    private fun tile(cfg: GameConfig): View {
+        val s = state(cfg)
+        val t = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            setOnClickListener { showSheet(cfg) }
+        }
+        val c = cover(cfg, 14f)
+        // status chip on the cover
+        val (chipText, chipColor) = when (s) {
+            State.READY -> "Ready" to Ui.GOOD
+            State.BUILD -> "Build" to Ui.ACCENT
+            State.REBUILD -> "Rebuild" to Ui.WARN
+            State.NOT_ADDED -> "Add" to Ui.TEXT_DIM
+        }
+        c.addView(Ui.text(this, chipText, 11f, chipColor, bold = true).apply {
+            background = Ui.panel(this@MainActivity, 10f, Color.argb(200, 8, 12, 26), chipColor)
+            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dp(8f), dp(8f), 0, 0) })
+        if (s == State.NOT_ADDED) c.alpha = 0.55f
+        t.addView(c, LinearLayout.LayoutParams(-1, -2))
+        t.addView(Ui.text(this, name(cfg), 14f, Ui.TEXT, bold = true).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2f), dp(8f), 0, 0)
+        })
+        t.addView(Ui.text(this, "${edition(cfg)} · ${stateText(s)}", 12f, Ui.TEXT_DIM).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2f), dp(2f), 0, 0)
+        })
+        return t
+    }
+
+    // ---------------------------------------------------------------- game sheet
+
+    private fun bottomSheet(content: View): Dialog {
+        val d = Dialog(this)
+        d.setContentView(content)
+        d.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setDimAmount(0.6f)
+        }
+        return d
+    }
+
+    private fun sheetPanel() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Ui.PANEL)
+            val r = Ui.dp(this@MainActivity, 24f)
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            setStroke(dp(1f), Ui.STROKE)
+        }
+        setPadding(dp(20f), dp(12f), dp(20f), dp(28f))
+        // grab handle
+        addView(View(this@MainActivity).apply { background = Ui.panel(this@MainActivity, 3f, Ui.STROKE, Ui.STROKE) },
+            LinearLayout.LayoutParams(dp(40f), dp(5f)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(12f) })
+    }
+
+    private fun showSheet(cfg: GameConfig) {
+        sheet?.dismiss()
+        val s = state(cfg)
+        val p = sheetPanel()
+        val d = bottomSheet(ScrollView(this).apply { addView(p) })
+
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        head.addView(cover(cfg, 10f), LinearLayout.LayoutParams(dp(76f), -2))
+        val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16f), dp(4f), dp(4f), 0) }
+        info.addView(Ui.text(this, name(cfg), 19f, Ui.TEXT, bold = true))
+        info.addView(Ui.text(this, "${edition(cfg)} · Windows PC", 13f, Ui.TEXT_DIM).apply { setPadding(0, dp(4f), 0, 0) })
+        val (statusIcon, statusColor) = when (s) {
+            State.READY -> R.drawable.ic_check_circle to Ui.GOOD
+            State.BUILD -> R.drawable.ic_check_circle to Ui.ACCENT
+            State.REBUILD -> R.drawable.ic_warning to Ui.WARN
+            State.NOT_ADDED -> R.drawable.ic_info to Ui.TEXT_DIM
+        }
+        info.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12f), 0, 0)
+            addView(Ui.icon(this@MainActivity, statusIcon, statusColor, 18f))
+            addView(Ui.text(this@MainActivity, stateText(s), 14f, statusColor, bold = true).apply { setPadding(dp(6f), 0, 0, 0) })
+        })
+        if (s == State.REBUILD) info.addView(Ui.text(this, "PocketKiln was updated in a way that needs the game building again.", 12f, Ui.TEXT_DIM).apply {
+            setPadding(0, dp(6f), 0, 0)
+        })
+        head.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(Ui.iconButton(this, R.drawable.ic_close, Ui.TEXT_DIM) { d.dismiss() })
+        p.addView(head)
+
+        val gap = { LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) } }
+        val first = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) }
+        when (s) {
+            State.NOT_ADDED -> p.addView(Ui.button(this, "Add Game Folder", R.drawable.ic_folder, true) { d.dismiss(); pickFolder() }, first)
+            State.BUILD, State.REBUILD -> {
+                p.addView(Ui.button(this, if (s == State.REBUILD) "Rebuild Game" else "Build Game", R.drawable.ic_build, true) {
+                    d.dismiss(); startBuild(cfg)
+                }, first)
+                p.addView(Ui.text(this, "Turns your copy into native code for this phone. It takes several minutes and only needs doing once.",
+                    12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
+            }
+            State.READY -> p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
+        }
+        if (s != State.NOT_ADDED) p.addView(Ui.button(this, "Change Game Folder", R.drawable.ic_folder, false) { d.dismiss(); pickFolder() }, gap())
+
+        if (s != State.NOT_ADDED) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            if (cfg.achievements.isNotEmpty()) {
+                val save = File(gameDir(cfg.id), "save")
+                row.addView(Ui.button(this, "${Achievements.unlocked(save).size}/${cfg.achievements.size}", R.drawable.ic_star, false) {
+                    Achievements.showList(this, cfg, save) { refreshLibrary() }
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12f) })
+            }
+            val report = File(gameDir(cfg.id), "report.json")
+            if (report.exists()) row.addView(Ui.button(this, "Report", R.drawable.ic_report, false) { showReport(cfg, report.readText()) },
+                LinearLayout.LayoutParams(0, -2, 1f))
+            if (row.childCount > 0) p.addView(row, gap())
+        }
+
+        if (s == State.READY) {
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
+                prefs.edit().putBoolean("perf_${cfg.id}", it).apply()
+            })
+            for ((id, label) in cfg.cheats) p.addView(toggle("Cheat: $label", prefs.getBoolean("cheat_${cfg.id}_$id", false)) {
+                prefs.edit().putBoolean("cheat_${cfg.id}_$id", it).apply()
+            })
+        }
+        sheet = d
+        d.setOnDismissListener { if (sheet === d) sheet = null }
+        d.show()
+    }
+
+    private fun toggle(label: String, on: Boolean, changed: (Boolean) -> Unit) = Switch(this).apply {
+        text = label
+        textSize = 15f
+        setTextColor(Ui.TEXT)
+        isChecked = on
+        thumbTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(Ui.ACCENT, Ui.TEXT_DIM))
+        trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(Ui.ACCENT_DIM, Ui.STROKE))
+        setPadding(dp(4f), dp(10f), dp(4f), dp(10f))
+        setOnCheckedChangeListener { _, v -> changed(v) }
+    }
+
+    // ---------------------------------------------------------------- menus
+
+    private fun menuItem(icon: Int, label: String, onClick: () -> Unit) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(8f), dp(14f), dp(8f), dp(14f))
+        addView(Ui.icon(this@MainActivity, icon, Ui.ACCENT, 22f))
+        addView(Ui.text(this@MainActivity, label, 16f, Ui.TEXT).apply { setPadding(dp(16f), 0, 0, 0) })
+        isClickable = true
+        setOnClickListener { onClick() }
+    }
+
+    private fun showMenu() {
+        val p = sheetPanel()
+        val d = bottomSheet(p)
+        p.addView(menuItem(R.drawable.ic_folder, "Add game folder") { d.dismiss(); pickFolder() })
+        p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
+        if (!Environment.isExternalStorageManager()) p.addView(menuItem(R.drawable.ic_warning, "Allow file access") {
+            d.dismiss()
+            startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+        })
+        p.addView(menuItem(R.drawable.ic_info, "About PocketKiln") { d.dismiss(); showAbout() })
+        d.show()
+    }
+
+    private fun showAbout() {
+        val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: ""
+        AlertDialog.Builder(this).setTitle("PocketKiln $version")
+            .setMessage("Turns PC games you own into native Android code, on your phone.\n\n" +
+                "No game files or game code come with the app: games are built from your own copy and stay on this phone.\n\n" +
+                "Not affiliated with SEGA, Valve or any game publisher.\n\n" +
+                "Open source (MIT): github.com/Hcode91/PocketKiln\n" +
+                "Includes clang and lld (LLVM, Apache-2.0 with LLVM exception) and Zydis (MIT).")
+            .setPositiveButton("OK", null).show()
+    }
+
+    private fun showPlatforms() {
+        val p = sheetPanel()
+        val d = bottomSheet(p)
+        p.addView(Ui.text(this, "Platform", 18f, Ui.TEXT, bold = true).apply { setPadding(dp(8f), 0, 0, dp(8f)) })
+        p.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8f), dp(14f), dp(8f), dp(14f))
+            addView(Ui.icon(this@MainActivity, R.drawable.ic_pc, Ui.ACCENT, 22f))
+            addView(Ui.text(this@MainActivity, "Windows PC (32-bit)", 16f, Ui.TEXT).apply { setPadding(dp(16f), 0, 0, 0) },
+                LinearLayout.LayoutParams(0, -2, 1f))
+            addView(Ui.icon(this@MainActivity, R.drawable.ic_check_circle, Ui.ACCENT, 20f))
+            setOnClickListener { d.dismiss() }
+        })
+        p.addView(Ui.text(this, "More platforms are on the way.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(8f), dp(6f), 0, 0) })
+        d.show()
+    }
+
+    // ---------------------------------------------------------------- build
+
+    private fun startBuild(cfg: GameConfig) {
+        if (buildScreen != null) return
+        val screen = BuildScreen(this, name(cfg), onCancel = { GameBuilder.cancel() }, onPlay = { play(cfg) }, onShareLog = { LogReport.share(this, io) })
+        buildScreen = screen
+        screen.setOnDismissListener { buildScreen = null; refreshLibrary() }
+        screen.show()
+        io.execute {
+            val result = runCatching {
+                GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg)) { text, pct -> ui.post { screen.update(text, pct) } }
+            }
+            ui.post {
+                result.onSuccess { screen.finished(it) }
+                    .onFailure { e -> if (e.message == "Cancelled") screen.dismiss() else screen.failed(e.message ?: e.toString()) }
+                refreshLibrary()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- adding a game
+
+    private fun pickFolder() = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_TREE)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -76,9 +500,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        findViewById<Button>(R.id.file_access).visibility =
-            if (Environment.isExternalStorageManager()) View.GONE else View.VISIBLE
-        refreshLibrary()
+        accessBanner.visibility = if (Environment.isExternalStorageManager()) View.GONE else View.VISIBLE
+        if (buildScreen == null) refreshLibrary()
     }
 
     @Deprecated("Deprecated in Java")
@@ -162,45 +585,13 @@ class MainActivity : Activity() {
         return f
     }
 
-    private fun confirmBuild(cfg: GameConfig) {
-        AlertDialog.Builder(this).setTitle("Build ${cfg.title}")
-            .setMessage("PocketKiln will turn your copy of the game into native code for this phone. " +
-                "It takes roughly 5 to 15 minutes and only needs doing once (and again after some PocketKiln updates).\n\n" +
-                "Keep PocketKiln open while it builds.")
-            .setPositiveButton("Build") { _, _ -> startBuild(cfg) }
-            .setNegativeButton("Not now", null).show()
-    }
-
-    private fun startBuild(cfg: GameConfig) {
-        setBusy("Getting ready to build…")
-        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        io.execute {
-            val result = runCatching {
-                GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg)) { text, pct -> post("$text · $pct%") }
-            }
-            ui.post {
-                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                setIdle()
-                refreshLibrary()
-                result.onSuccess { msg ->
-                    AlertDialog.Builder(this).setTitle("${cfg.title} is ready").setMessage("$msg Tap Play to start.")
-                        .setPositiveButton("Play") { _, _ -> play(cfg) }.setNegativeButton("Later", null).show()
-                }.onFailure { e ->
-                    AlertDialog.Builder(this).setTitle("Build failed")
-                        .setMessage("${e.message}\n\nIf this keeps happening, tap Share log and send it.")
-                        .setPositiveButton("OK", null).show()
-                }
-            }
-        }
-    }
-
     private fun play(cfg: GameConfig) {
         val lib = gameLibrary(cfg) ?: return
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        val path = getSharedPreferences(PREFS, MODE_PRIVATE).getString("path_${cfg.id}", "") ?: ""
+        val path = prefs.getString("path_${cfg.id}", "") ?: ""
         if (!Environment.isExternalStorageManager()) {
             AlertDialog.Builder(this).setTitle("File access needed")
-                .setMessage("PocketKiln reads the game's files directly from your storage. Tap \"Allow file access\" first.")
+                .setMessage("PocketKiln reads the game's files directly from your storage. Tap \"Allow\" on the banner first.")
                 .setPositiveButton("OK", null).show()
             return
         }
@@ -243,90 +634,17 @@ class MainActivity : Activity() {
     /** Must be called on the io thread. */
     private fun runAnalysis(cfg: GameConfig) {
         val dir = gameDir(cfg.id)
-        post("Analysing ${cfg.title}…")
+        post("Reading ${name(cfg)}…")
         val t0 = System.currentTimeMillis()
         val json = Kiln.analyse(File(dir, cfg.exe).path, dir.path) { phase, done, total ->
-            post("Analysing: $phase $done/$total")
+            post("Reading ${name(cfg)}: $phase $done/$total")
         }
         val secs = (System.currentTimeMillis() - t0) / 1000.0
         File(dir, "analysed_in.txt").writeText("%.2f".format(secs))
         ui.post {
             setIdle()
             refreshLibrary()
-            if (gameLibrary(cfg) == null && !json.contains("\"error\"")) confirmBuild(cfg) else showReport(cfg, json)
-        }
-    }
-
-    private fun refreshLibrary() {
-        library.removeAllViews()
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        val added = catalog.filter { prefs.contains("tree_${it.id}") }
-        if (added.isEmpty()) {
-            library.addView(TextView(this).apply {
-                text = "No games yet. Tap \"Add game folder\" and pick your game's install folder."
-                setPadding(0, 24, 0, 24)
-            })
-            return
-        }
-        for (cfg in added) {
-            val report = File(gameDir(cfg.id), "report.json")
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(32, 24, 32, 24)
-                setBackgroundResource(R.drawable.card)
-            }
-            card.addView(TextView(this).apply {
-                text = cfg.title
-                textSize = 18f
-                setTypeface(typeface, Typeface.BOLD)
-            })
-            val summary = if (report.exists()) runCatching {
-                val j = JSONObject(report.readText())
-                "Stage 1 (analysis) done · ${j.getInt("functions")} functions · ${j.getString("coverage_percent")}% code mapped"
-            }.getOrDefault("Report unreadable") else "Not analysed yet"
-            card.addView(TextView(this).apply { text = summary; setPadding(0, 8, 0, 8) })
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(Button(this).apply {
-                text = "Analyse again"
-                setOnClickListener { setBusy("Analysing…"); io.execute { runAnalysis(cfg) } }
-            })
-            if (report.exists()) row.addView(Button(this).apply {
-                text = "View report"
-                setOnClickListener { showReport(cfg, report.readText()) }
-            })
-            if (gameLibrary(cfg) != null) row.addView(Button(this).apply {
-                text = "Play"
-                setOnClickListener { play(cfg) }
-            }) else row.addView(Button(this).apply {
-                text = if (GameBuilder.needsRebuild(gameDir(cfg.id))) "Rebuild game" else "Build game"
-                setOnClickListener { confirmBuild(cfg) }
-            })
-            card.addView(row)
-            if (gameLibrary(cfg) == null && GameBuilder.needsRebuild(gameDir(cfg.id))) card.addView(TextView(this).apply {
-                text = "PocketKiln was updated in a way that needs the game building again."
-                setPadding(0, 8, 0, 0)
-            })
-            if (cfg.achievements.isNotEmpty()) {
-                val save = File(gameDir(cfg.id), "save")
-                card.addView(Button(this).apply {
-                    text = "★ Achievements  ${Achievements.unlocked(save).size} / ${cfg.achievements.size}"
-                    setOnClickListener { Achievements.showList(this@MainActivity, cfg, save) { refreshLibrary() } }
-                })
-            }
-            if (gameLibrary(cfg) != null) {
-                // testing options, remembered per game
-                card.addView(CheckBox(this).apply {
-                    text = "Show FPS and frame timing"
-                    isChecked = prefs.getBoolean("perf_${cfg.id}", true)
-                    setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("perf_${cfg.id}", on).apply() }
-                })
-                for ((id, name) in cfg.cheats) card.addView(CheckBox(this).apply {
-                    text = "Cheat: $name"
-                    isChecked = prefs.getBoolean("cheat_${cfg.id}_$id", false)
-                    setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("cheat_${cfg.id}_$id", on).apply() }
-                })
-            }
-            library.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = 24 })
+            if (json.contains("\"error\"")) showReport(cfg, json) else showSheet(cfg)
         }
     }
 
@@ -348,26 +666,131 @@ class MainActivity : Activity() {
                 if (t.exists()) appendLine("Time: ${t.readText()}s")
             }
         }.getOrDefault(json)
-        AlertDialog.Builder(this).setTitle(cfg.title).setMessage(text)
+        AlertDialog.Builder(this).setTitle(name(cfg)).setMessage(text)
             .setPositiveButton("OK", null).show()
     }
 
-    private fun post(msg: String) = ui.post { status.text = msg }
+    private fun post(msg: String) = ui.post { busyText.text = msg }
 
     private fun setBusy(msg: String) {
-        status.text = msg
-        progress.visibility = View.VISIBLE
-        findViewById<Button>(R.id.add_game).isEnabled = false
+        busyText.text = msg
+        busyBar.visibility = View.VISIBLE
     }
 
     private fun setIdle() {
-        status.text = ""
-        progress.visibility = View.GONE
-        findViewById<Button>(R.id.add_game).isEnabled = true
+        busyText.text = ""
+        busyBar.visibility = View.GONE
     }
 
     companion object {
         private const val REQ_TREE = 1
-        private const val PREFS = "library"
+        const val PREFS = "library"
+    }
+}
+
+/**
+ * The build screen: the progress ring with the turning cube, a progress bar, what's being built and
+ * where it goes, and Cancel (which becomes Play when the build is done).
+ */
+class BuildScreen(
+    private val activity: Activity,
+    private val game: String,
+    private val onCancel: () -> Unit,
+    private val onPlay: () -> Unit,
+    private val onShareLog: () -> Unit,
+) : Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar) {
+    private fun dp(v: Float) = Ui.dpi(activity, v)
+    private val ring = RingView(activity)
+    private val title = Ui.text(activity, "Building game…", 20f, Ui.TEXT, bold = true).apply { gravity = Gravity.CENTER }
+    private val step = Ui.text(activity, "Getting ready", 13f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER }
+    private val percent = Ui.text(activity, "0%", 14f, Ui.TEXT, bold = true)
+    private val barFill = View(activity).apply { background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(Ui.ACCENT_DIM, Ui.ACCENT)).apply { cornerRadius = Ui.dp(activity, 4f) } }
+    private val barTrack = FrameLayout(activity).apply { background = Ui.panel(activity, 4f, Ui.PANEL_HI, Ui.PANEL_HI); addView(barFill, FrameLayout.LayoutParams(0, -1)) }
+    private val actions = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    private var running = true
+
+    init {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.background()
+            fitsSystemWindows = true
+            setPadding(dp(16f), dp(8f), dp(16f), dp(24f))
+        }
+        val bar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bar.addView(Ui.iconButton(activity, R.drawable.ic_back) { askClose() })
+        bar.addView(Ui.text(activity, "Build", 19f, Ui.TEXT, bold = true).apply { setPadding(dp(8f), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(Ui.iconButton(activity, R.drawable.ic_close, Ui.ACCENT) { askClose() })
+        root.addView(bar, LinearLayout.LayoutParams(-1, dp(56f)))
+
+        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        body.addView(ring, LinearLayout.LayoutParams(dp(230f), dp(230f)).apply { topMargin = dp(12f); bottomMargin = dp(16f) })
+        body.addView(title, LinearLayout.LayoutParams(-1, -2))
+        body.addView(Ui.text(activity, game, 14f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER; setPadding(0, dp(4f), 0, dp(20f)) }, LinearLayout.LayoutParams(-1, -2))
+        val progressRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        progressRow.addView(barTrack, LinearLayout.LayoutParams(0, dp(8f), 1f).apply { rightMargin = dp(12f) })
+        progressRow.addView(percent)
+        body.addView(progressRow, LinearLayout.LayoutParams(-1, -2))
+        body.addView(step, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10f) })
+        body.addView(Ui.text(activity, "Keep PocketKiln open while it builds.", 12f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER; setPadding(0, dp(4f), 0, 0) },
+            LinearLayout.LayoutParams(-1, -2))
+
+        val card = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; background = Ui.panel(activity, 14f) }
+        card.addView(Ui.infoRow(activity, "Platform", "Windows PC"))
+        card.addView(Ui.divider(activity))
+        card.addView(Ui.infoRow(activity, "Game", game))
+        card.addView(Ui.divider(activity))
+        card.addView(Ui.infoRow(activity, "Output", "Native ARM64, on this phone"))
+        body.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24f) })
+        body.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) })
+        actions.addView(Ui.button(activity, "Cancel", 0, false) { askClose() })
+
+        root.addView(ScrollView(activity).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(root)
+        setCancelable(false)
+        window?.apply {
+            addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            statusBarColor = Ui.BG_TOP
+            navigationBarColor = Ui.BG_BOTTOM
+        }
+        setOnKeyListener { _, keyCode, e ->
+            if (keyCode == android.view.KeyEvent.KEYCODE_BACK && e.action == android.view.KeyEvent.ACTION_UP) { askClose(); true } else false
+        }
+    }
+
+    fun update(text: String, pct: Int) {
+        if (!running) return
+        step.text = text
+        percent.text = "$pct%"
+        ring.progress = pct / 100f
+        barTrack.post { barFill.layoutParams = barFill.layoutParams.apply { width = barTrack.width * pct / 100 }; barFill.requestLayout() }
+    }
+
+    fun finished(summary: String) {
+        running = false
+        update("Done", 100)
+        running = false
+        title.text = "Ready to play"
+        step.text = summary
+        actions.removeAllViews()
+        actions.addView(Ui.button(activity, "Play", R.drawable.ic_play, true) { dismiss(); onPlay() })
+        actions.addView(Ui.button(activity, "Back to library", 0, false) { dismiss() }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) })
+    }
+
+    fun failed(message: String) {
+        running = false
+        title.text = "Build failed"
+        step.text = message.take(600)
+        step.setTextColor(Ui.WARN)
+        actions.removeAllViews()
+        actions.addView(Ui.button(activity, "Share log", R.drawable.ic_share, true) { onShareLog() })
+        actions.addView(Ui.button(activity, "Close", 0, false) { dismiss() }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) })
+    }
+
+    private fun askClose() {
+        if (!running) { dismiss(); return }
+        AlertDialog.Builder(activity).setTitle("Stop building?")
+            .setMessage("The build will stop and you'll need to start it again later.")
+            .setPositiveButton("Stop") { _, _ -> step.text = "Stopping…"; onCancel() }
+            .setNegativeButton("Keep building", null).show()
     }
 }

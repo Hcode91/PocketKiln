@@ -33,11 +33,23 @@ object GameBuilder {
 
     class Failed(message: String) : Exception(message)
 
+    @Volatile private var cancelled = false
+    private val running = HashSet<Process>()
+
+    /** Stops a build in progress: running compiles are ended and [build] throws "Cancelled". */
+    fun cancel() {
+        cancelled = true
+        synchronized(running) { running.forEach { it.destroyForcibly() } }
+    }
+
+    private fun checkCancelled() { if (cancelled) throw Failed("Cancelled") }
+
     /**
      * Runs the whole build; [progress] gets a line of text and a percentage. Returns a short summary,
      * or throws [Failed] with a message for the player. Call off the main thread.
      */
     fun build(ctx: Context, cfg: GameConfig, gameDir: File, configFile: File, progress: (String, Int) -> Unit): String {
+        cancelled = false
         val t0 = System.currentTimeMillis()
         val native = ctx.applicationInfo.nativeLibraryDir
         val clang = File(native, "libkilnclang.so")
@@ -57,6 +69,7 @@ object GameBuilder {
             val pct = if (total > 0) (done * 100 / total).toInt() else 0
             progress(if (phase.startsWith("analys", true)) "Reading the game's code" else "Writing it as C", 1 + pct / 12)
         }
+        checkCancelled()
         if (err.isNotEmpty()) throw Failed(err)
         val sources = gen.listFiles { f -> f.name.endsWith(".c") }!!.sortedByDescending { it.length() }
         if (sources.isEmpty()) throw Failed("The recompiler produced no code.")
@@ -75,8 +88,10 @@ object GameBuilder {
         val jobs: List<Future<File>> = sources.map { src ->
             pool.submit<File> {
                 val need = (src.length() * 60 / (1024 * 1024)).toInt().coerceIn(150, budgetMb)
+                checkCancelled()
                 memory.acquire(need)
                 try {
+                    checkCancelled()
                     val obj = File(objDir, src.name.removeSuffix(".c") + ".o")
                     val args = mutableListOf(clang.path, "--target=aarch64-linux-android26", "-O2", "-fPIC",
                         // atomics inline: the helper library clang would otherwise call isn't linked
@@ -94,9 +109,13 @@ object GameBuilder {
         }
         val objs = try {
             jobs.map { j -> runCatching { j.get() }.getOrElse { e -> throw (e.cause as? Failed) ?: Failed(e.cause?.message ?: e.toString()) } }
+        } catch (e: Failed) {
+            if (cancelled) work.deleteRecursively()
+            throw if (cancelled) Failed("Cancelled") else e
         } finally {
             pool.shutdownNow()
         }
+        checkCancelled()
 
         // 3. link against the runtime in libpocketkiln.so (and the system's libm for sin/cos)
         progress("Linking", 96)
@@ -125,9 +144,13 @@ object GameBuilder {
     private fun run(args: List<String>, env: Map<String, String>, dir: File, what: String) {
         val pb = ProcessBuilder(args).directory(dir).redirectErrorStream(true)
         pb.environment().putAll(env)
+        checkCancelled()
         val p = pb.start()
-        val output = p.inputStream.bufferedReader().readText()
+        synchronized(running) { running.add(p) }
+        val output = try { p.inputStream.bufferedReader().readText() } catch (e: java.io.IOException) { "" }
         val code = p.waitFor()
+        synchronized(running) { running.remove(p) }
+        checkCancelled()
         if (code != 0) {
             Log.e(TAG, "build: $what failed ($code): ${output.takeLast(3000)}")
             throw Failed("$what failed:\n${output.takeLast(1500).ifBlank { "exit code $code" }}")

@@ -42,7 +42,7 @@ object GameCatalog {
                         achievements = j.optJSONObject("achievements")?.optJSONArray("list")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc")) } }
                         } ?: emptyList(),
-                        steamApp = j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
+                        steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
                     )
                 }.getOrNull()
             }
