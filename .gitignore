@@ -29,3 +29,4 @@ kout*/
 *.a
 *.o
 *.apk
+tools/android/__pycache__/

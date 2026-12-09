@@ -1,0 +1,575 @@
+// PocketKiln 64-bit runtime - Direct3D shader bytecode (shader model 4/5) to GLSL ES 3.00.
+//
+// Registers are typeless in the bytecode, so temporaries are kept as ivec4 holding the raw bits and every float
+// operation reads and writes them through intBitsToFloat / floatBitsToInt (free on the GPU, and it keeps integer
+// and comparison-mask values exact). Inputs, outputs and constant buffers are float.
+//
+// Coordinate conventions: the vertex shader negates clip-space y and remaps z from [0,1] to [-1,1], so that
+// everything rendered into a framebuffer object has row 0 at the top, like Direct3D (and like uploaded textures).
+// SPDX-License-Identifier: MIT
+#include "k64_dxbc.h"
+
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <set>
+
+namespace k64 {
+
+namespace {
+
+enum Ty { F, I };
+
+struct Operand {
+    uint32_t type = 0;           // D3D10_SB_OPERAND_TYPE
+    int ncomp = 0;               // 0, 1 or 4
+    int sel = 0;                 // 0 mask, 1 swizzle, 2 select1
+    uint8_t mask = 0xF;
+    uint8_t swz[4] = {0, 1, 2, 3};
+    int dims = 0;
+    uint32_t idx[3] = {};
+    std::string rel[3];          // relative index expressions (int), empty if none
+    uint32_t imm[4] = {};
+    int mod = 0;                 // 1 neg, 2 abs, 3 -abs
+};
+
+const char* const C = "xyzw";
+
+std::string fmt_float(uint32_t bits) {
+    float f;
+    std::memcpy(&f, &bits, 4);
+    char b[64];
+    if (f != f || f - f != 0.0f) { std::snprintf(b, sizeof b, "intBitsToFloat(%d)", (int32_t)bits); return b; }
+    std::snprintf(b, sizeof b, "%.9g", f);
+    float back;
+    std::sscanf(b, "%f", &back);
+    uint32_t bb;
+    std::memcpy(&bb, &back, 4);
+    if (bb != bits) { std::snprintf(b, sizeof b, "intBitsToFloat(%d)", (int32_t)bits); return b; }
+    std::string s = b;
+    if (s.find_first_of(".eEn") == std::string::npos) s += ".0";
+    return s;
+}
+std::string fmt_int(uint32_t bits) {
+    if (bits == 0x80000000u) return "(-2147483647-1)";
+    return std::to_string((int32_t)bits);
+}
+std::string vtype(Ty t, int n) {
+    if (n == 1) return t == F ? "float" : "int";
+    return std::string(t == F ? "vec" : "ivec") + char('0' + n);
+}
+int popcount4(uint8_t m) { return (m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) + ((m >> 3) & 1); }
+
+struct Translator {
+    const uint32_t* t;
+    size_t n, p = 0;
+    bool vs = false;
+    std::string err;
+    std::string body;
+    int indent = 1;
+    int temps = 0;
+    std::map<int, int> indexable;    // x# -> size
+    std::vector<uint32_t> icb;
+    std::set<int> in_regs;
+    std::map<int, int> res_dim;      // t# -> dimension
+    std::set<std::pair<int, int>> pairs;
+    uint32_t cb_size[16] = {};
+    bool uses_depth_out = false;
+    uint32_t bgra = 0;
+    const char* stage = "p";
+
+    void fail(const std::string& m) { if (err.empty()) err = m; }
+    void line(const std::string& s) { body += std::string(indent * 4, ' ') + s + "\n"; }
+
+    Operand operand() {
+        Operand o;
+        if (p >= n) { fail("truncated operand"); return o; }
+        uint32_t tok = t[p++];
+        int nc = tok & 3;
+        o.ncomp = nc == 0 ? 0 : nc == 1 ? 1 : 4;
+        if (nc == 2) {
+            o.sel = (tok >> 2) & 3;
+            if (o.sel == 0) o.mask = (tok >> 4) & 0xF;
+            else if (o.sel == 1) for (int k = 0; k < 4; ++k) o.swz[k] = (tok >> (4 + 2 * k)) & 3;
+            else { int c = (tok >> 4) & 3; for (int k = 0; k < 4; ++k) o.swz[k] = (uint8_t)c; }
+        } else if (nc == 1) {
+            for (int k = 0; k < 4; ++k) o.swz[k] = 0;
+            o.mask = 1;
+        }
+        o.type = (tok >> 12) & 0xFF;
+        o.dims = (tok >> 20) & 3;
+        uint32_t rep[3] = {(tok >> 22) & 7, (tok >> 25) & 7, (tok >> 28) & 7};
+        bool ext = tok >> 31;
+        while (ext && p < n) {
+            uint32_t e = t[p++];
+            if ((e & 0x3F) == 1) o.mod = (e >> 6) & 0xFF;
+            ext = e >> 31;
+        }
+        if (o.type == 4) {   // immediate32
+            for (int k = 0; k < o.ncomp; ++k) o.imm[k] = t[p++];
+            if (o.ncomp == 1) for (int k = 1; k < 4; ++k) o.imm[k] = o.imm[0];
+            return o;
+        }
+        if (o.type == 5) { fail("64-bit immediates"); p += o.ncomp * 2; return o; }
+        for (int d = 0; d < o.dims; ++d) {
+            switch (rep[d]) {
+            case 0: o.idx[d] = t[p++]; break;
+            case 2: { Operand r = operand(); o.rel[d] = src_n(r, 1, I); break; }
+            case 3: { o.idx[d] = t[p++]; Operand r = operand(); o.rel[d] = src_n(r, 1, I); break; }
+            default: fail("64-bit operand index"); break;
+            }
+        }
+        return o;
+    }
+
+    std::string index(const Operand& o, int d) {
+        if (o.rel[d].empty()) return std::to_string(o.idx[d]);
+        if (o.idx[d] == 0) return "(" + o.rel[d] + ")";
+        return "(" + o.rel[d] + " + " + std::to_string(o.idx[d]) + ")";
+    }
+
+    // raw register expression and its natural type
+    std::string reg(const Operand& o, Ty& nat) {
+        switch (o.type) {
+        case 0: nat = I; return "r" + std::to_string(o.idx[0]);
+        case 1: nat = F; return "v" + std::to_string(o.idx[0]);
+        case 2: nat = F; return "o" + std::to_string(o.idx[0]);
+        case 3: nat = I; return "x" + std::to_string(o.idx[0]) + "[" + index(o, 1) + "]";
+        case 8: {
+            nat = F;
+            uint32_t slot = o.idx[0];
+            if (slot < 16 && o.rel[1].empty() && cb_size[slot] < o.idx[1] + 1) cb_size[slot] = o.idx[1] + 1;
+            return std::string(stage) + "_cb" + std::to_string(slot) + "[" + index(o, 1) + "]";
+        }
+        case 9: nat = I; return "icb[" + index(o, 0) + "]";
+        case 12: nat = F; uses_depth_out = true; return "k_depth";
+        default: fail("operand type " + std::to_string(o.type)); nat = F; return "0";
+        }
+    }
+
+    // comps: which source components to read, n of them
+    std::string read(const Operand& o, const uint8_t* comps, int n, Ty want) {
+        std::string e;
+        if (o.type == 4) {
+            if (n == 1) e = want == F ? fmt_float(o.imm[comps[0]]) : fmt_int(o.imm[comps[0]]);
+            else {
+                e = vtype(want, n) + "(";
+                for (int k = 0; k < n; ++k) e += (k ? ", " : "") + (want == F ? fmt_float(o.imm[comps[k]]) : fmt_int(o.imm[comps[k]]));
+                e += ")";
+            }
+        } else {
+            Ty nat;
+            std::string r = reg(o, nat);
+            std::string sw = ".";
+            for (int k = 0; k < n; ++k) sw += C[comps[k]];
+            e = r + sw;
+            if (nat != want) e = (want == F ? "intBitsToFloat(" : "floatBitsToInt(") + e + ")";
+        }
+        if (o.mod & 2) e = "abs(" + e + ")";
+        if (o.mod & 1) e = "(-" + e + ")";
+        return e;
+    }
+    // source read for a destination mask: component k of the mask takes swizzle[k]
+    std::string src(const Operand& o, uint8_t dmask, Ty want) {
+        uint8_t comps[4];
+        int n = 0;
+        for (int k = 0; k < 4; ++k) if (dmask & (1 << k)) comps[n++] = o.swz[k];
+        if (!n) { comps[0] = o.swz[0]; n = 1; }
+        return read(o, comps, n, want);
+    }
+    // first n swizzled components
+    std::string src_n(const Operand& o, int n, Ty want) { return read(o, o.swz, n, want); }
+
+    std::string mask_str(uint8_t m) {
+        std::string s = ".";
+        for (int k = 0; k < 4; ++k) if (m & (1 << k)) s += C[k];
+        return s;
+    }
+    void write(const Operand& d, Ty ty, std::string e, bool sat) {
+        if (d.type == 13) return;   // null
+        if (sat && ty == F) {
+            int n = popcount4(d.mask);
+            e = "clamp(" + e + ", " + vtype(F, n) + "(0.0), " + vtype(F, n) + "(1.0))";
+        }
+        Ty nat;
+        std::string r = reg(d, nat);
+        if (d.type == 12) { line(r + " = " + (ty == F ? e : "intBitsToFloat(" + e + ")") + ";"); return; }
+        if (nat != ty) e = (nat == F ? "intBitsToFloat(" : "floatBitsToInt(") + e + ")";
+        line(r + mask_str(d.mask) + " = " + e + ";");
+    }
+    // component k of an expression with n components
+    static std::string comp(const std::string& e, int n, int k) { return n == 1 ? e : "(" + e + ")." + C[k]; }
+
+    bool translate_body() {
+        while (p < n && err.empty()) {
+            uint32_t tok = t[p];
+            uint32_t op = tok & 0x7FF;
+            size_t len = (tok >> 24) & 0x7F;
+            if (op == 53) {   // customdata
+                uint32_t cls = tok >> 11;
+                len = t[p + 1];
+                if (cls == 3) icb.assign(t + p + 2, t + p + len);
+                p += len;
+                continue;
+            }
+            if (!len) { fail("zero-length instruction"); break; }
+            size_t next = p + len;
+            ++p;
+            bool ext = tok >> 31;
+            while (ext && p < n) ext = t[p++] >> 31;
+            bool sat = tok & (1 << 13);
+            bool nz = tok & (1 << 18);
+            instr(op, tok, sat, nz);
+            p = next;
+        }
+        return err.empty();
+    }
+
+    void un(Ty ty, const char* f, bool sat) {
+        Operand d = operand(), a = operand();
+        int n = popcount4(d.mask);
+        write(d, ty, std::string(f) + "(" + src(a, d.mask, ty) + ")", sat);
+        (void)n;
+    }
+    void bin(Ty ty, const char* opr, bool sat, bool fn = false) {
+        Operand d = operand(), a = operand(), b = operand();
+        std::string x = src(a, d.mask, ty), y = src(b, d.mask, ty);
+        write(d, ty, fn ? std::string(opr) + "(" + x + ", " + y + ")" : "(" + x + " " + opr + " " + y + ")", sat);
+    }
+    void cmp(Ty ty, const char* vf, const char* sop) {
+        Operand d = operand(), a = operand(), b = operand();
+        int nn = popcount4(d.mask);
+        std::string x = src(a, d.mask, ty), y = src(b, d.mask, ty);
+        std::string e = nn == 1 ? "(-int(" + x + " " + sop + " " + y + "))"
+                                : "(-" + vtype(I, nn) + "(" + vf + "(" + x + ", " + y + ")))";
+        write(d, I, e, false);
+    }
+    void ucmp(const char* vf, const char* sop) {
+        Operand d = operand(), a = operand(), b = operand();
+        int nn = popcount4(d.mask);
+        std::string ut = nn == 1 ? "uint" : "uvec" + std::to_string(nn);
+        std::string x = ut + "(" + src(a, d.mask, I) + ")", y = ut + "(" + src(b, d.mask, I) + ")";
+        std::string e = nn == 1 ? "(-int(" + x + " " + sop + " " + y + "))"
+                                : "(-" + vtype(I, nn) + "(" + vf + "(" + x + ", " + y + ")))";
+        write(d, I, e, false);
+    }
+    void dot(int k, bool sat) {
+        Operand d = operand(), a = operand(), b = operand();
+        int nn = popcount4(d.mask);
+        std::string e = "dot(" + src_n(a, k, F) + ", " + src_n(b, k, F) + ")";
+        if (nn > 1) e = vtype(F, nn) + "(" + e + ")";
+        write(d, F, e, sat);
+    }
+    std::string test(bool nz) {
+        Operand c = operand();
+        return "(" + src_n(c, 1, I) + (nz ? " != 0)" : " == 0)");
+    }
+    void sample(uint32_t op, bool sat) {
+        Operand d = operand(), coord = operand(), res = operand(), smp = operand();
+        int ti = (int)res.idx[0], si = (int)smp.idx[0];
+        pairs.insert({ti, si});
+        std::string tex = std::string(stage) + "_t" + std::to_string(ti) + "_s" + std::to_string(si);
+        int dim = res_dim.count(ti) ? res_dim[ti] : 3;
+        int cn = dim == 3 ? 2 : dim == 4 || dim == 5 || dim == 7 ? 3 : 2;   // 2D, 3D, cube
+        std::string uv = src_n(coord, cn, F);
+        std::string e;
+        if (op == 69) e = "texture(" + tex + ", " + uv + ")";
+        else if (op == 72) { Operand l = operand(); e = "textureLod(" + tex + ", " + uv + ", " + src_n(l, 1, F) + ")"; }
+        else if (op == 74) { Operand b = operand(); e = "texture(" + tex + ", " + uv + ", " + src_n(b, 1, F) + ")"; }
+        else if (op == 73) {
+            Operand dx = operand(), dy = operand();
+            e = "textureGrad(" + tex + ", " + uv + ", " + src_n(dx, cn, F) + ", " + src_n(dy, cn, F) + ")";
+        }
+        // the resource's swizzle picks the components of the fetched value
+        std::string sw = ".";
+        for (int k = 0; k < 4; ++k) if (d.mask & (1 << k)) sw += C[res.swz[k]];
+        write(d, F, e + sw, sat);
+    }
+
+    void instr(uint32_t op, uint32_t tok, bool sat, bool nz) {
+        switch (op) {
+        // ---- declarations
+        case 106: break;   // dcl_globalFlags
+        case 104: temps = (int)t[p]; break;
+        case 105: { uint32_t r = t[p], sz = t[p + 1]; indexable[(int)r] = (int)sz; break; }
+        case 89: {
+            Operand o = operand();
+            if (o.idx[0] < 16 && cb_size[o.idx[0]] < o.idx[1]) cb_size[o.idx[0]] = o.idx[1];
+            break;
+        }
+        case 90: break;    // dcl_sampler
+        case 88: { int dim = (tok >> 11) & 0x1F; Operand o = operand(); res_dim[(int)o.idx[0]] = dim; break; }
+        case 95: case 96: case 97: case 98: case 99: case 100: {
+            Operand o = operand();
+            if (o.type == 1) in_regs.insert((int)o.idx[0]);
+            break;
+        }
+        case 101: case 102: case 103: break;
+        // ---- float arithmetic
+        case 0: bin(F, "+", sat); break;
+        case 56: bin(F, "*", sat); break;
+        case 14: bin(F, "/", sat); break;
+        case 51: bin(F, "min", sat, true); break;
+        case 52: bin(F, "max", sat, true); break;
+        case 50: {
+            Operand d = operand(), a = operand(), b = operand(), c = operand();
+            write(d, F, "(" + src(a, d.mask, F) + " * " + src(b, d.mask, F) + " + " + src(c, d.mask, F) + ")", sat);
+            break;
+        }
+        case 15: dot(2, sat); break;
+        case 16: dot(3, sat); break;
+        case 17: dot(4, sat); break;
+        case 26: un(F, "fract", sat); break;
+        case 75: un(F, "sqrt", sat); break;
+        case 68: un(F, "inversesqrt", sat); break;
+        case 25: un(F, "exp2", sat); break;
+        case 47: un(F, "log2", sat); break;
+        case 64: un(F, "roundEven", sat); break;
+        case 65: un(F, "floor", sat); break;
+        case 66: un(F, "ceil", sat); break;
+        case 67: un(F, "trunc", sat); break;
+        case 11: un(F, "dFdx", sat); break;
+        case 12: un(F, "(-dFdy)", sat); break;   // screen y runs the other way in GL
+        case 77: {
+            Operand ds = operand(), dc = operand(), a = operand();
+            if (ds.type != 13) write(ds, F, "sin(" + src(a, ds.mask, F) + ")", sat);
+            if (dc.type != 13) write(dc, F, "cos(" + src(a, dc.mask, F) + ")", sat);
+            break;
+        }
+        case 54: {   // mov keeps bits unless a modifier or saturate makes it a float operation
+            Operand d = operand(), a = operand();
+            Ty ty = (sat || a.mod) ? F : I;
+            if (d.type == 2 || d.type == 12) ty = F;
+            write(d, ty, src(a, d.mask, ty), sat);
+            break;
+        }
+        case 55: {   // movc
+            Operand d = operand(), c = operand(), a = operand(), b = operand();
+            int nn = popcount4(d.mask);
+            std::string cc = src(c, d.mask, I), x = src(a, d.mask, I), y = src(b, d.mask, I);
+            std::string e;
+            if (nn == 1) e = "(" + cc + " != 0 ? " + x + " : " + y + ")";
+            else {
+                e = vtype(I, nn) + "(";
+                for (int k = 0; k < nn; ++k)
+                    e += (k ? ", " : "") + comp(cc, nn, k) + " != 0 ? " + comp(x, nn, k) + " : " + comp(y, nn, k);
+                e += ")";
+            }
+            write(d, I, e, false);
+            if (sat) fail("movc_sat");
+            break;
+        }
+        // ---- comparisons
+        case 24: cmp(F, "equal", "=="); break;
+        case 57: cmp(F, "notEqual", "!="); break;
+        case 49: cmp(F, "lessThan", "<"); break;
+        case 29: cmp(F, "greaterThanEqual", ">="); break;
+        case 32: cmp(I, "equal", "=="); break;
+        case 39: cmp(I, "notEqual", "!="); break;
+        case 34: cmp(I, "lessThan", "<"); break;
+        case 33: cmp(I, "greaterThanEqual", ">="); break;
+        case 79: ucmp("lessThan", "<"); break;
+        case 80: ucmp("greaterThanEqual", ">="); break;
+        // ---- integer
+        case 30: bin(I, "+", false); break;
+        case 1: bin(I, "&", false); break;
+        case 60: bin(I, "|", false); break;
+        case 87: bin(I, "^", false); break;
+        case 36: bin(I, "max", false, true); break;
+        case 37: bin(I, "min", false, true); break;
+        case 59: un(I, "~", false); break;
+        case 40: un(I, "-", false); break;
+        case 35: {
+            Operand d = operand(), a = operand(), b = operand(), c = operand();
+            write(d, I, "(" + src(a, d.mask, I) + " * " + src(b, d.mask, I) + " + " + src(c, d.mask, I) + ")", false);
+            break;
+        }
+        case 38: case 81: {   // imul/umul: only the low half is supported
+            Operand hi = operand(), d = operand(), a = operand(), b = operand();
+            if (hi.type != 13) fail("imul high result");
+            write(d, I, "(" + src(a, d.mask, I) + " * " + src(b, d.mask, I) + ")", false);
+            break;
+        }
+        case 41: case 42: case 85: {
+            Operand d = operand(), a = operand(), b = operand();
+            int nn = popcount4(d.mask);
+            std::string x = src(a, d.mask, I), y = "(" + src(b, d.mask, I) + " & " + (nn == 1 ? "31" : vtype(I, nn) + "(31)") + ")";
+            std::string e;
+            if (op == 41) e = "(" + x + " << " + y + ")";
+            else if (op == 42) e = "(" + x + " >> " + y + ")";
+            else {
+                std::string ut = nn == 1 ? "uint" : "uvec" + std::to_string(nn);
+                e = vtype(I, nn) + "(" + ut + "(" + x + ") >> " + ut + "(" + y + "))";
+            }
+            write(d, I, e, false);
+            break;
+        }
+        case 43: { Operand d = operand(), a = operand(); write(d, F, vtype(F, popcount4(d.mask)) + "(" + src(a, d.mask, I) + ")", sat); break; }
+        case 86: {
+            Operand d = operand(), a = operand();
+            int nn = popcount4(d.mask);
+            write(d, F, vtype(F, nn) + "(" + (nn == 1 ? std::string("uint") : "uvec" + std::to_string(nn)) + "(" + src(a, d.mask, I) + "))", sat);
+            break;
+        }
+        case 27: { Operand d = operand(), a = operand(); write(d, I, vtype(I, popcount4(d.mask)) + "(" + src(a, d.mask, F) + ")", false); break; }
+        case 28: {
+            Operand d = operand(), a = operand();
+            int nn = popcount4(d.mask);
+            write(d, I, vtype(I, nn) + "(" + (nn == 1 ? std::string("uint") : "uvec" + std::to_string(nn)) + "(" + src(a, d.mask, F) + "))", false);
+            break;
+        }
+        // ---- textures
+        case 69: case 72: case 73: case 74: sample(op, sat); break;
+        // ---- flow control
+        case 13: line("if " + test(nz) + " discard;"); break;
+        case 31: line("if " + test(nz) + " {"); ++indent; break;
+        case 18: --indent; line("} else {"); ++indent; break;
+        case 21: --indent; line("}"); break;
+        case 48: line("while (true) {"); ++indent; break;
+        case 22: --indent; line("}"); break;
+        case 2: line("break;"); break;
+        case 3: line("if " + test(nz) + " break;"); break;
+        case 7: line("continue;"); break;
+        case 8: line("if " + test(nz) + " continue;"); break;
+        case 62: line("{ k_out(); return; }"); break;
+        case 63: line("if " + test(nz) + " { k_out(); return; }"); break;
+        case 58: break;    // nop
+        default: fail("opcode " + std::to_string(op)); break;
+        }
+    }
+};
+
+struct Chunk { const uint8_t* data; uint32_t size; };
+
+bool chunk(const uint8_t* blob, size_t size, const char* fourcc, Chunk& out) {
+    if (size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return false;
+    uint32_t count;
+    std::memcpy(&count, blob + 28, 4);
+    for (uint32_t i = 0; i < count && 32 + 4 * i + 4 <= size; ++i) {
+        uint32_t off;
+        std::memcpy(&off, blob + 32 + 4 * i, 4);
+        if (off + 8 > size) continue;
+        uint32_t len;
+        std::memcpy(&len, blob + off + 4, 4);
+        if (std::memcmp(blob + off, fourcc, 4) == 0 && off + 8 + len <= size) { out = {blob + off + 8, len}; return true; }
+    }
+    return false;
+}
+
+void signature(const Chunk& c, std::vector<DxbcSigElem>& out) {
+    uint32_t count;
+    std::memcpy(&count, c.data, 4);
+    for (uint32_t i = 0; i < count && 8 + 24 * (i + 1) <= c.size; ++i) {
+        const uint8_t* e = c.data + 8 + 24 * i;
+        uint32_t name_off, w[4];
+        std::memcpy(&name_off, e, 4);
+        std::memcpy(w, e + 4, 16);
+        DxbcSigElem s;
+        for (size_t k = name_off; k < c.size && c.data[k]; ++k) s.name += (char)std::toupper(c.data[k]);
+        s.index = w[0];
+        s.sysval = w[1];
+        s.reg = w[3];
+        s.mask = e[20];
+        out.push_back(s);
+    }
+}
+
+} // namespace
+
+std::string dxbc_varying(const DxbcSigElem& e) {
+    std::string s = "k_";
+    for (char ch : e.name) s += (char)std::tolower((unsigned char)ch);
+    return s + std::to_string(e.index);
+}
+
+bool dxbc_translate(const uint8_t* blob, size_t size, DxbcShader& out, uint32_t bgra_inputs) {
+    Chunk code, isg, osg;
+    if (!chunk(blob, size, "SHDR", code) && !chunk(blob, size, "SHEX", code)) { out.error = "no shader code"; return false; }
+    if (chunk(blob, size, "ISGN", isg)) signature(isg, out.inputs);
+    if (chunk(blob, size, "OSGN", osg)) signature(osg, out.outputs);
+    Translator tr;
+    tr.t = (const uint32_t*)code.data;
+    tr.n = code.size / 4;
+    uint32_t ver = tr.t[0];
+    out.vertex = (ver >> 16) == 1;
+    if ((ver >> 16) > 1) { out.error = "only vertex and pixel shaders are supported"; return false; }
+    tr.vs = out.vertex;
+    tr.stage = out.vertex ? "v" : "p";
+    tr.bgra = bgra_inputs;
+    tr.n = std::min<size_t>(tr.n, tr.t[1]);
+    tr.p = 2;
+    if (!tr.translate_body()) { out.error = tr.err; return false; }
+
+    std::string s = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+    for (int k = 0; k < 16; ++k) {
+        out.cb_size[k] = tr.cb_size[k];
+        if (tr.cb_size[k]) s += "uniform vec4 " + std::string(tr.stage) + "_cb" + std::to_string(k) + "[" + std::to_string(tr.cb_size[k]) + "];\n";
+    }
+    for (auto& [ti, si] : tr.pairs) {
+        int dim = tr.res_dim.count(ti) ? tr.res_dim[ti] : 3;
+        const char* st = dim == 5 ? "sampler3D" : dim == 7 ? "samplerCube" : "sampler2D";
+        s += std::string("uniform ") + st + " " + tr.stage + "_t" + std::to_string(ti) + "_s" + std::to_string(si) + ";\n";
+        out.tex_samplers.push_back({ti, si});
+    }
+    if (!tr.icb.empty()) {
+        size_t cnt = tr.icb.size() / 4;
+        s += "const ivec4 icb[" + std::to_string(cnt) + "] = ivec4[](";
+        for (size_t k = 0; k < cnt; ++k) {
+            s += k ? ", " : "";
+            s += "ivec4(" + fmt_int(tr.icb[4 * k]) + ", " + fmt_int(tr.icb[4 * k + 1]) + ", " + fmt_int(tr.icb[4 * k + 2]) + ", " + fmt_int(tr.icb[4 * k + 3]) + ")";
+        }
+        s += ");\n";
+    }
+
+    std::string pre, outfn = "void k_out() {\n";
+    int max_out = -1;
+    for (auto& e : out.outputs) if (e.reg != 0xFFFFFFFFu) max_out = std::max<int>(max_out, (int)e.reg);
+    if (out.vertex) {
+        for (int r : tr.in_regs) {
+            s += "layout(location = " + std::to_string(r) + ") in vec4 k_in" + std::to_string(r) + ";\n";
+            pre += "    vec4 v" + std::to_string(r) + " = k_in" + std::to_string(r) + (bgra_inputs >> r & 1 ? ".zyxw" : "") + ";\n";
+        }
+        for (int r = 0; r <= max_out; ++r) s += "vec4 o" + std::to_string(r) + " = vec4(0.0);\n";
+        for (auto& e : out.outputs) {
+            std::string o = "o" + std::to_string(e.reg);
+            if (e.sysval == 1) {
+                outfn += "    gl_Position = vec4(" + o + ".x, -" + o + ".y, " + o + ".z * 2.0 - " + o + ".w, " + o + ".w);\n";
+                continue;
+            }
+            int cnt = popcount4(e.mask);
+            if (!cnt) continue;
+            s += "out " + vtype(F, cnt) + " " + dxbc_varying(e) + ";\n";
+            outfn += "    " + dxbc_varying(e) + " = " + o + tr.mask_str(e.mask) + ";\n";
+        }
+    } else {
+        int max_in = -1;
+        for (auto& e : out.inputs) max_in = std::max<int>(max_in, (int)e.reg);
+        for (int r : tr.in_regs) max_in = std::max(max_in, r);
+        for (int r = 0; r <= max_in; ++r) pre += "    vec4 v" + std::to_string(r) + " = vec4(0.0);\n";
+        for (auto& e : out.inputs) {
+            std::string v = "v" + std::to_string(e.reg);
+            if (e.sysval == 1) { pre += "    " + v + " = gl_FragCoord;\n"; continue; }
+            if (e.sysval == 9) { pre += "    " + v + ".x = intBitsToFloat(gl_FrontFacing ? -1 : 0);\n"; continue; }
+            int cnt = popcount4(e.mask);
+            if (!cnt) continue;
+            s += "in " + vtype(F, cnt) + " " + dxbc_varying(e) + ";\n";
+            pre += "    " + v + tr.mask_str(e.mask) + " = " + dxbc_varying(e) + ";\n";
+        }
+        for (auto& e : out.outputs) {
+            if (e.reg == 0xFFFFFFFFu) continue;
+            s += "layout(location = " + std::to_string(e.reg) + ") out vec4 o" + std::to_string(e.reg) + ";\n";
+        }
+        if (tr.uses_depth_out) { s += "float k_depth = 0.0;\n"; outfn += "    gl_FragDepth = k_depth;\n"; }
+    }
+    outfn += "}\n";
+    s += outfn;
+    s += "void main() {\n" + pre;
+    for (int r = 0; r < tr.temps; ++r) s += "    ivec4 r" + std::to_string(r) + " = ivec4(0);\n";
+    for (auto& [x, sz] : tr.indexable) s += "    ivec4 x" + std::to_string(x) + "[" + std::to_string(sz) + "];\n";
+    s += tr.body;
+    s += "    k_out();\n}\n";
+    out.glsl = s;
+    return true;
+}
+
+} // namespace k64

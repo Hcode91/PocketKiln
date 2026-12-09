@@ -1,0 +1,16 @@
+// PocketKiln - desktop test runner for a recompiled 64-bit game.
+// Usage: kiln-run64 <game.exe> <game_dir> <save_dir>
+// SPDX-License-Identifier: MIT
+#include "../runtime64/k64_host.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+// the desktop platform layer's test hook for the 32-bit runtime's menu taps; 64-bit games have none yet
+extern "C" int kiln_menu_tap(float, float) { return 0; }
+
+int main(int argc, char** argv) {
+    if (argc < 4) { std::fprintf(stderr, "usage: %s <game.exe> <game_dir> <save_dir>\n", argv[0]); return 2; }
+    if (const char* l = std::getenv("KILN_LOG")) k64::log_set_file(l);
+    return k64::run_game(argv[1], argv[2], argv[3]);
+}

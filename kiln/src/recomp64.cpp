@@ -326,6 +326,22 @@ void Func::find_table(uint64_t jmp_va) {
         t = base + rva;
         return p_.code(t);
     };
+    // the function (from .pdata) holding the jump: every real target lies inside it
+    // (a function can be split into chunks, each with its own .pdata entry naming the primary one)
+    const auto& fs = p_.pe.functions();
+    auto entry_of = [&](uint64_t va) -> const Pe64Function* {
+        uint32_t rva = (uint32_t)(va - base);
+        auto it = std::upper_bound(fs.begin(), fs.end(), rva, [](uint32_t r, const Pe64Function& f) { return r < f.begin; });
+        return it != fs.begin() && rva < std::prev(it)->end ? &*std::prev(it) : nullptr;
+    };
+    auto root = [](const Pe64Function* f) { return f->parent ? f->parent : f->begin; };
+    const Pe64Function* home = entry_of(jmp_va);
+    uint64_t fhi = home ? 1 : 0;
+    auto inside = [&](uint64_t t) {
+        if (!home) return true;
+        const Pe64Function* f = entry_of(t);
+        return f && root(f) == root(home);
+    };
     uint64_t n = 0;
     if (bytes) {
         uint64_t btab = base + (uint64_t)bytes->o[1].mem.disp.value;
@@ -336,15 +352,28 @@ void Func::find_table(uint64_t jmp_va) {
             if (!q) return;
             n = std::max<uint64_t>(n, *q + 1ull);
         }
-    } else if (bound >= 0 && bound < 4096) {
+    } else if (bound >= 0 && bound < 4096 && !fhi) {
         n = (uint64_t)bound + 1;
     } else {
         n = 4096;   // no bound found: entries up to the first that isn't code
     }
     for (uint64_t k = 0; k < n; ++k) {
         uint64_t t;
-        if (!entry(k, t)) { if (bound < 0 && !bytes) break; return; }
+        if (!entry(k, t) || !inside(t)) {
+            if (bytes) return;
+            // the bound check may be far from the jump (or the one found isn't it): the table ends where
+            // its entries stop pointing into this function
+            break;
+        }
         targets.push_back(t);
+    }
+    if (!bytes && bound >= 0 && targets.size() == (uint64_t)bound + 1 && fhi) {
+        // the bound found may belong to other code: keep reading while entries still point into the function
+        for (uint64_t k = targets.size(); k < 4096; ++k) {
+            uint64_t t;
+            if (!entry(k, t) || !inside(t)) break;
+            targets.push_back(t);
+        }
     }
     if (!targets.empty()) p_.tables[jmp_va] = targets;
 }
@@ -380,6 +409,11 @@ void Func::discover(std::vector<uint64_t>& calls, uint64_t& bad) {
                         for (uint64_t t : it->second) work.push_back(t);
                 }
                 break;
+            }
+            // a code address taken with lea is a function pointer (callbacks, initializer tables)
+            if (m == ZYDIS_MNEMONIC_LEA) {
+                uint64_t a;
+                if (rip_abs(in, in.o[1], a) && p_.code(a)) calls.push_back(a);
             }
             if (m == ZYDIS_MNEMONIC_CALL) {
                 if (in.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) calls.push_back(target_of(in, 0));
@@ -1071,7 +1105,11 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
     // function pointers in data (vtables, callbacks): aligned qwords pointing at a known function start, or at
     // code that starts after padding (leaf functions have no .pdata entry)
     std::set<uint64_t> pdata_starts;
-    for (const auto& f : pe.functions()) pdata_starts.insert(base + f.begin);
+    std::map<uint64_t, uint64_t> pdata_ranges;   // begin -> end of every .pdata entry (chunks too)
+    for (const auto& f : pe.functions()) {
+        if (!f.parent) pdata_starts.insert(base + f.begin);
+        pdata_ranges[base + f.begin] = base + f.end;
+    }
     for (const auto& s : pe.sections()) {
         if (s.executable()) continue;
         uint64_t lo = base + s.rva, hi = lo + std::min(s.vsize, s.raw_size);
@@ -1080,8 +1118,10 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
             std::memcpy(&v, pe.ptr_va(a), 8);
             if (v < p.text_lo || v >= p.text_hi || !p.code(v)) continue;
             if (pdata_starts.count(v)) { add(v); continue; }
-            const uint8_t* prev = pe.ptr_va(v - 1);
-            if ((v & 15) == 0 || (prev && (*prev == 0xCC || *prev == 0xC3 || *prev == 0x90))) add(v);
+            // functions without a .pdata entry are leaves (no stack frame); they sit between listed ones
+            auto it = pdata_ranges.upper_bound(v);
+            bool in_listed = it != pdata_ranges.begin() && v < std::prev(it)->second;
+            if (!in_listed) add(v);
         }
     }
 

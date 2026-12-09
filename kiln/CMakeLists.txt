@@ -79,6 +79,30 @@ if(KILN_BUILD_RUNTIME)
     endif()
     target_link_libraries(kiln_runtime PUBLIC kiln_core Zydis)
 
+    # 64-bit Windows games: the runtime the recompiled x86-64 code runs on
+    add_library(kiln_runtime64 STATIC
+        runtime64/k64_core.cpp
+        runtime64/k64_cpu.cpp
+        runtime64/k64_kernel32.cpp
+        runtime64/k64_user32.cpp
+        runtime64/k64_misc.cpp
+        runtime64/k64_d3d11.cpp
+        runtime64/k64_dxbc.cpp
+        runtime64/k64_audio.cpp
+    )
+    target_include_directories(kiln_runtime64 PUBLIC runtime64 runtime include)
+    if(KILN_GL_INCLUDE)
+        target_include_directories(kiln_runtime64 PUBLIC ${KILN_GL_INCLUDE})
+    endif()
+    target_link_libraries(kiln_runtime64 PUBLIC kiln_core Zydis)
+    set(KILN_GAME64_LIB "" CACHE FILEPATH "Static library with a recompiled 64-bit game (k64_*.o)")
+    if(KILN_GAME64_LIB AND NOT ANDROID)
+        find_library(EGL_LIB64 NAMES EGL libEGL.so.1 PATHS /usr/lib/x86_64-linux-gnu)
+        find_library(GLES_LIB64 NAMES GLESv2 libGLESv2.so.2 PATHS /usr/lib/x86_64-linux-gnu)
+        add_executable(kiln-run64 host/kiln_run64.cpp host/platform_host.cpp)
+        target_link_libraries(kiln-run64 PRIVATE -Wl,--start-group kiln_runtime64 kiln_core Zydis Zycore ${KILN_GAME64_LIB} -Wl,--end-group ${EGL_LIB64} ${GLES_LIB64} pthread m)
+    endif()
+
     # Desktop test runner: links a game library produced by kiln-recomp + clang
     set(KILN_GAME_LIB "" CACHE FILEPATH "Static library with the recompiled game (k_*.o)")
     if(KILN_GAME_LIB AND NOT ANDROID)
