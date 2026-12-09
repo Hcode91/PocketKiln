@@ -119,17 +119,16 @@ typedef struct KSehRec {
     const uint32_t* conts; /* continuation addresses inside this function */
     uint32_t n, entry_esp, target;
 } KSehRec;
+/* The list head is a thread-local in the runtime, reached through these functions: game code built on the phone
+ * uses emulated TLS, which can't link to the runtime's own thread-local variables. */
 #ifdef __cplusplus
 extern "C" {
 #endif
-extern __thread KSehRec* kiln_seh_head;
+void kiln_seh_push(KCpu* c, KSehRec* r, const uint32_t* k, uint32_t n);
+void kiln_seh_pop(KSehRec* r);
 #ifdef __cplusplus
 }
 #endif
-static inline void kiln_seh_push(KCpu* c, KSehRec* r, const uint32_t* k, uint32_t n) {
-    r->prev = kiln_seh_head; r->conts = k; r->n = n; r->entry_esp = c->esp; r->target = 0; kiln_seh_head = r;
-}
-static inline void kiln_seh_pop(KSehRec* r) { kiln_seh_head = r->prev; }
 
 /* Optional function-entry ring buffer for debugging (define KILN_TRACE_FUNCS when compiling game code) */
 extern __thread uint32_t kiln_ring[4096];

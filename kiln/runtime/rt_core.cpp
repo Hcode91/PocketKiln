@@ -518,7 +518,11 @@ using namespace krt;
 
 extern "C" void kiln_call(KCpu* c, uint32_t t) { dispatch(c, t, "call"); }
 // ------------------------------------------------------------------ exception continuations
-extern "C" { __thread KSehRec* kiln_seh_head = nullptr; }
+static thread_local KSehRec* kiln_seh_head = nullptr;
+extern "C" void kiln_seh_push(KCpu* c, KSehRec* r, const uint32_t* k, uint32_t n) {
+    r->prev = kiln_seh_head; r->conts = k; r->n = n; r->entry_esp = c->esp; r->target = 0; kiln_seh_head = r;
+}
+extern "C" void kiln_seh_pop(KSehRec* r) { kiln_seh_head = r->prev; }
 #if defined(__ANDROID__) && defined(__aarch64__)
 // game code built on the phone declares the jump buffer itself (kiln_rt.h, KILN_FREESTANDING)
 static_assert(sizeof(long[33]) == sizeof(sigjmp_buf), "bionic's sigjmp_buf changed size; update kiln_rt.h");
