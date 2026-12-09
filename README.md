@@ -10,8 +10,7 @@ Recompiled games stay in the app's private storage and launch from the app's lib
 > and none will ever be accepted.** You must supply your own legally owned copy.
 > Recompiled games are for your personal use only. Don't share them.
 
-> **Alpha.** Building the game on your phone (stage 4 below) isn't finished yet, so
-> downloaded builds can't play a game on their own yet. Everything else is in place.
+> **Alpha.** Expect rough edges. Bug reports with the in-app log are welcome.
 
 ## Status
 
@@ -20,12 +19,24 @@ Recompiled games stay in the app's private storage and launch from the app's lib
 | 1. Analyse | Map every function, switch table, vtable and API call in the game | ✅ working |
 | 2. Recompile | Translate x86 code (integer, x87 FPU, MMX, SSE/SSE2) to C | ✅ working |
 | 3. Runtime | Win32 + Direct3D 9 on OpenGL ES 3, DirectSound mixer → AAudio, XInput ← touch/gamepad | ✅ working on Android |
-| 4. On-device compile | Compile the generated C to ARM64 on the phone with a bundled compiler | ⏳ in progress |
+| 4. On-device compile | Compile the generated C to ARM64 on the phone with a bundled compiler | ✅ working |
 | 5. Play | Launch from the library, a home-screen shortcut or another app | ✅ working |
 
 **Sonic Adventure DX (Steam)** plays well in testing on a Galaxy S23, including the
 intro movie, menus, sound and achievements, at 60 fps most of the time with drops in
 the busiest scenes.
+
+## Getting started
+
+1. Install the APK from the Releases page (it's large, about 75 MB, because it carries a
+   compiler for the phone).
+2. Tap **Add game folder** and pick your game's install folder, for example the Steam
+   folder `Sonic Adventure DX` copied to your phone's internal storage. PocketKiln checks
+   it's a supported version.
+3. Tap **Build game**. PocketKiln turns your copy into native code for your phone, which
+   takes several minutes. Keep the app open while it builds. You only do this once per
+   game, and again after updates that change how games are built (the app tells you).
+4. Tap **Play**.
 
 ## Features
 
