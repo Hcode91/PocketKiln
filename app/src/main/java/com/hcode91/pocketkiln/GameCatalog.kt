@@ -52,6 +52,8 @@ object GameCatalog {
             .mapNotNull { name ->
                 runCatching {
                     val j = JSONObject(assets.open(name).bufferedReader().use { it.readText() })
+                    // games still being brought up on the desktop runner aren't listed in the app yet
+                    if (j.optBoolean("in_progress")) return@runCatching null
                     GameConfig(
                         id = j.getString("id"),
                         title = j.getString("title"),
