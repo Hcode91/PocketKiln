@@ -410,6 +410,7 @@ std::string Func::emit_vec(const Insn& i, Recomp64Stats& st) {
         return -1;
     };
     int dst = vidx(0), src = vidx(1), src2 = vidx(2);
+    (void)src2;
     uint32_t imm = 0;
     for (int k = 0; k < nv; ++k)
         if (i.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) imm = (uint32_t)i.o[k].imm.value.u;
@@ -610,11 +611,39 @@ std::string Func::emit_vec(const Insn& i, Recomp64Stats& st) {
     default:
         break;
     }
-runtime:
+runtime: {
+    // operands for k64_vec: dst, and the two sources a and b. xmm 0-15, GPR 100+i (32-bit) or 200+i (64-bit),
+    // -2 memory, -1 none. SSE two-operand forms read the destination as their first source; a VEX form with
+    // a single source register passes it as both.
     st.via_runtime[ZydisMnemonicGetString(m)]++;
+    auto code = [&](int k) -> int {
+        const auto& o = i.o[k];
+        if (o.type == ZYDIS_OPERAND_TYPE_MEMORY) return -2;
+        if (o.type != ZYDIS_OPERAND_TYPE_REGISTER) return -1;
+        int x = xmm(o.reg.value);
+        if (x >= 0) return x;
+        int g, b;
+        bool h;
+        if (gpr(o.reg.value, g, b, h)) return (b == 64 ? 200 : 100) + g;
+        return -1;
+    };
+    std::vector<int> srcs;
+    bool has_imm = false;
+    for (int k = 1; k < nv; ++k) {
+        if (i.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) { has_imm = true; continue; }
+        srcs.push_back(code(k));
+    }
+    int d = nv >= 1 ? code(0) : -1;
+    int va_ = -1, vb = -1;
+    if (srcs.empty()) va_ = d;
+    else if (srcs.size() == 1) { vb = srcs[0]; va_ = vex ? srcs[0] : d; }
+    else { va_ = srcs[0]; vb = srcs[1]; }
     int mem_bits = mk >= 0 ? i.o[mk].size : 0;
-    return fmt("k64_vec(c,%s,%d,%d,%d,%d,%s,%d,%uu,%d);", hx(i.va).c_str(), (int)m, dst, src, src2, mk >= 0 ? "ea" : "0",
-               mk >= 0 ? mk : -1, imm, mem_bits);
+    std::string call = fmt("k64_vec(c,%s,%d,%d,%d,%d,%s,%d,%uu,%d);", hx(i.va).c_str(), (int)m, d, va_, vb, mk >= 0 ? "ea" : "0",
+                           has_imm ? 1 : 0, imm, mem_bits);
+    if (m == ZYDIS_MNEMONIC_PTEST || m == ZYDIS_MNEMONIC_VPTEST) call += "K64FLOAD();";   // the helper sets the flags
+    return call;
+}
 }
 
 // ------------------------------------------------------------------ main instruction emitter

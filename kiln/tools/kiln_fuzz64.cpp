@@ -116,6 +116,10 @@ int main(int argc, char** argv) {
             c.reads_rsp = false;
             std::string key = ZydisMnemonicGetString(in.mnemonic);
             // popf can set the trap flag from random stack data; privileged and I/O instructions fault anyway
+            if (in.mnemonic == ZYDIS_MNEMONIC_RSQRTSS || in.mnemonic == ZYDIS_MNEMONIC_RSQRTPS || in.mnemonic == ZYDIS_MNEMONIC_RCPSS ||
+                in.mnemonic == ZYDIS_MNEMONIC_RCPPS || in.meta.isa_ext == ZYDIS_ISA_EXT_AVX || in.meta.isa_ext == ZYDIS_ISA_EXT_AVX2 ||
+                in.mnemonic == ZYDIS_MNEMONIC_PCMPISTRI || in.mnemonic == ZYDIS_MNEMONIC_PCMPISTRM || in.mnemonic == ZYDIS_MNEMONIC_FEMMS)
+                continue;   // approximations, and extensions the CPU we report doesn't have
             if (in.mnemonic == ZYDIS_MNEMONIC_XGETBV || in.mnemonic == ZYDIS_MNEMONIC_LDMXCSR || in.mnemonic == ZYDIS_MNEMONIC_VLDMXCSR)
                 continue;   // deliberate differences: no AVX state reported; random MXCSR values fault
             if (in.mnemonic == ZYDIS_MNEMONIC_MOV && (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(ops[0].reg.value) == ZYDIS_REGCLASS_SEGMENT ||
@@ -177,7 +181,7 @@ int main(int argc, char** argv) {
             if (body.empty()) continue;
             // only self-contained translations: no runtime helpers other than faults
             bool helper = false;
-            for (const char* h : {"k64_vec(", "k64_x87(", "k64_rep_", "k64_lods(", "k64_cpuid(", "k64_rdtsc(", "k64_call(", "k64_jump(", "k64_import("})
+            for (const char* h : {"k64_x87(", "k64_cpuid(", "k64_rdtsc(", "k64_call(", "k64_jump(", "k64_import("})
                 if (body.find(h) != std::string::npos) helper = true;
             if (helper) continue;
             src += body;
