@@ -27,6 +27,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+          # Gradle's downloads kept between runs: fewer requests to Maven Central, which sometimes answers "too many"
+          cache: gradle
 
       - name: Install NDK and CMake (runner's preinstalled SDK)
         run: |
@@ -59,14 +61,23 @@ jobs:
           sudo apt-get install -y -q ninja-build > /dev/null
           tools/android/build_openal.sh "$ANDROID_HOME/ndk/27.2.12479018" build-openal app/toolchain-libs/arm64-v8a
 
+      # restored and saved as separate steps, so a build that fails later still keeps the (long) Godot build
       - name: Godot engine build (cached)
-        uses: actions/cache@v4
+        id: godot-cache
+        uses: actions/cache/restore@v4
         with:
           path: build-godot
           key: godot-4.7.2-android-arm64-pathoverrides-1
 
       - name: Godot's Android engine, allowed to run games from the app's storage
         run: tools/android/build_godot.sh "$ANDROID_HOME" build-godot app/godot-libs/arm64-v8a
+
+      - name: Keep the Godot engine build
+        if: steps.godot-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build-godot
+          key: godot-4.7.2-android-arm64-pathoverrides-1
 
       - name: iPhone recompiler self-test
         run: |
