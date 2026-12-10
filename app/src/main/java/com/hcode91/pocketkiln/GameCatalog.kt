@@ -17,6 +17,8 @@ data class GameConfig(
     /** The supported version in words, for telling someone with another version which one they need. */
     val version: String = "",
     val notes: String,
+    /** Under the game's Online play switch (empty: the game has none). */
+    val onlineNote: String = "",
     /** id -> display name of the memory cheats the game config defines */
     val cheats: Map<String, String> = emptyMap(),
     /** The game's achievements, in the game's own order. */
@@ -81,6 +83,7 @@ object GameCatalog {
                         sha1 = j.getString("sha1").lowercase(),
                         version = j.optString("version"),
                         notes = j.optString("notes"),
+                        onlineNote = j.optJSONObject("online_play")?.optString("note").orEmpty(),
                         cheats = j.optJSONObject("cheats")?.let { o ->
                             o.keys().asSequence().associateWith { k -> o.getJSONObject(k).optString("name", k) }
                         } ?: emptyMap(),

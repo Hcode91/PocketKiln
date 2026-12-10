@@ -142,7 +142,8 @@ static void ini_set(const std::string& path, const std::string& section, const s
 // The save folder's copy of a settings file the runtime changes (path relative to the game folder), made from the
 // game's own (or, first run, from <from>, the default file the game makes it from) if there isn't one yet. With a mod
 // on, a file in the exe's folder is the mod's copy. "" if there's none to start from.
-static std::string saved_settings(const kiln::GameConfig& gc, const std::string& file, const std::string& from) {
+// A settings file's path in the game folder (with a mod on, a file in the exe's folder is the mod's copy).
+static std::string settings_rel(const kiln::GameConfig& gc, const std::string& file) {
     std::string rel = file;
     for (auto& ch : rel) if (ch == '\\') ch = '/';
     if (!gc.work_dir.empty()) {
@@ -151,6 +152,10 @@ static std::string saved_settings(const kiln::GameConfig& gc, const std::string&
         exe_dir = exe_dir.substr(0, exe_dir.find_last_of('/') + 1);
         if (!exe_dir.empty() && rel.compare(0, exe_dir.size(), exe_dir) == 0) rel = gc.work_dir + "/" + rel.substr(exe_dir.size());
     }
+    return rel;
+}
+static std::string saved_settings(const kiln::GameConfig& gc, const std::string& file, const std::string& from) {
+    std::string rel = settings_rel(gc, file);
     std::string dst = g_proc.save_dir + "/" + rel;
     struct stat st;
     if (stat(dst.c_str(), &st) == 0) return dst;
@@ -197,6 +202,23 @@ static void ini_replace(const kiln::GameConfig& gc) {
     }
 }
 
+static bool same_file(std::string a, std::string b) {
+    for (auto* t : {&a, &b}) for (auto& ch : *t) { if (ch == '\\') ch = '/'; ch = (char)tolower((unsigned char)ch); }
+    return a == b;
+}
+static bool online_original(const kiln::GameConfig& gc, const std::string& file) {
+    if (!gc.online) return false;
+    for (const auto& f : gc.online_original_files) if (same_file(f, file)) return true;
+    return false;
+}
+// Online play: the save folder's copies of the files servers check go, so the game reads its own unchanged ones.
+static void online_play(const kiln::GameConfig& gc) {
+    for (const auto& f : gc.online_original_files) {
+        std::string dst = g_proc.save_dir + "/" + settings_rel(gc, f);
+        if (unlink(dst.c_str()) == 0) log("online play: %s back to the game's own", f.c_str());
+    }
+}
+
 static void fill_screen(const kiln::GameConfig& gc) {
     int dw = 0, dh = 0;
     if (!kplat::display_size(&dw, &dh)) { log("fill screen: display size not known"); return; }
@@ -209,6 +231,7 @@ static void fill_screen(const kiln::GameConfig& gc) {
     if (w * 3 <= h * 4) { log("fill screen: the display is %dx%d, no wider than 4:3", dw, dh); return; }
     g_fill_w = w; g_fill_h = h;
     for (const auto& e : gc.fill_ini) {
+        if (online_original(gc, e.file)) continue;   // online play: left as the game has it
         std::string v = e.value, out;
         for (size_t i = 0; i < v.size();) {
             if (v.compare(i, 3, "{w}") == 0) { out += std::to_string(w); i += 3; continue; }
@@ -341,6 +364,7 @@ int kiln_start(const KilnStartInfo& si) {
             for (auto& ch : p) { if (ch == '\\') ch = '/'; ch = (char)tolower((unsigned char)ch); }
             g_proc.skip_files.push_back(p);
         }
+        if (gc.online) online_play(gc);
         if (gc.fill_height && !gc.fill_ini.empty()) fill_screen(gc);
         if (!gc.ini_replace.empty()) ini_replace(gc);
         if (!gc.host_aliases.empty()) winsock_host_aliases(gc.host_aliases);

@@ -536,6 +536,12 @@ class MainActivity : Activity() {
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
                 prefs.edit().putBoolean("perf_${cfg.id}", it).apply()
             })
+            if (cfg.onlineNote.isNotEmpty()) {
+                p.addView(toggle("Online play", prefs.getBoolean(onlineKey(cfg), false)) {
+                    prefs.edit().putBoolean(onlineKey(cfg), it).apply()
+                })
+                p.addView(Ui.text(this, cfg.onlineNote, 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            }
             for ((id, label) in cfg.cheats) p.addView(toggle("Cheat: $label", prefs.getBoolean("cheat_${cfg.id}_$id", false)) {
                 prefs.edit().putBoolean("cheat_${cfg.id}_$id", it).apply()
             })
@@ -544,6 +550,9 @@ class MainActivity : Activity() {
         d.setOnDismissListener { if (sheet === d) sheet = null }
         d.show()
     }
+
+    /** The Online play switch: one for a game and its expansions. */
+    private fun onlineKey(cfg: GameConfig) = "online_${cfg.parent.ifEmpty { cfg.id }}"
 
     private fun toggle(label: String, on: Boolean, changed: (Boolean) -> Unit) = Switch(this).apply {
         text = label
@@ -1217,9 +1226,13 @@ class MainActivity : Activity() {
     /** Opens the game screen; [fresh]: the game isn't running yet (so its log starts afresh). */
     private fun launchPc(cfg: GameConfig, lib: File, path: String, prefs: android.content.SharedPreferences, fresh: Boolean) {
         val cfgFile = configFile(cfg)
-        // a folder mod that's on: the game starts inside it
-        Mods.workDir(filesDir, cfg, File(path))?.let { w ->
-            runCatching { cfgFile.writeText(JSONObject(cfgFile.readText()).put("work_dir", w).toString()) }
+        runCatching {
+            val j = JSONObject(cfgFile.readText())
+            // a folder mod that's on: the game starts inside it
+            Mods.workDir(filesDir, cfg, File(path))?.let { w -> j.put("work_dir", w) }
+            // Online play: the settings files online servers check are left as the game has them
+            if (cfg.onlineNote.isNotEmpty() && prefs.getBoolean(onlineKey(cfg), false)) j.put("online", true)
+            cfgFile.writeText(j.toString())
         }
         startActivity(Intent(this, GameActivity::class.java)
             .putExtra("gameId", cfg.id)

@@ -45,6 +45,11 @@ struct GameConfig {
     // host names looked up as others ("swat4.master.gamespy.com" -> a community master server's address), like
     // lines in a Windows hosts file: for online services whose own servers are gone
     std::map<std::string, std::string> host_aliases;
+    // "online_play": { "original_files": [...] }: settings files online servers check against their own copy. With
+    // "online" on (set by the app, the game page's Online play switch) these are left as the game has them: the
+    // runtime's changes to them (fill_screen) are skipped and its earlier changed copies dropped.
+    std::vector<std::string> online_original_files;
+    bool online = false;
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);
