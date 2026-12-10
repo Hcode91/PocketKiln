@@ -12,32 +12,16 @@
       "key": "mouse_l"
     },
     {
-      "label": "Cmd",
-      "key": "mouse_r"
-    },
-    {
-      "label": "Use",
-      "key": "F"
-    },
-    {
-      "label": "Reload",
-      "key": "R"
-    },
-    {
-      "label": "Space",
-      "key": "space"
-    },
-    {
       "label": "Crouch",
       "key": "C"
     },
     {
-      "label": "Lean L",
-      "key": "Q"
+      "label": "Light",
+      "key": "V"
     },
     {
-      "label": "Lean R",
-      "key": "E"
+      "label": "Map",
+      "key": "M"
     }
   ],
   "fps_more": [
@@ -70,16 +54,40 @@
       "key": "7"
     },
     {
+      "label": "8",
+      "key": "8"
+    },
+    {
+      "label": "Use",
+      "key": "F"
+    },
+    {
+      "label": "Reload",
+      "key": "R"
+    },
+    {
+      "label": "Cmd",
+      "key": "mouse_r"
+    },
+    {
+      "label": "Space",
+      "key": "space"
+    },
+    {
+      "label": "Lean L",
+      "key": "Q"
+    },
+    {
+      "label": "Lean R",
+      "key": "E"
+    },
+    {
       "label": "Zoom",
       "key": "Z"
     },
     {
       "label": "Run",
       "key": "shift"
-    },
-    {
-      "label": "Light",
-      "key": "V"
     },
     {
       "label": "Mode",
@@ -106,14 +114,6 @@
       "key": "wheel_down"
     },
     {
-      "label": "Middle",
-      "key": "mouse_m"
-    },
-    {
-      "label": "Map",
-      "key": "M"
-    },
-    {
       "label": "Red Cam",
       "key": "insert"
     },
@@ -124,44 +124,76 @@
     {
       "label": "Cam Off",
       "key": "end"
+    },
+    {
+      "label": "9",
+      "key": "9"
+    },
+    {
+      "label": "0",
+      "key": "0"
     }
   ],
+  "fps_gestures": {
+    "tap": "F",
+    "hold": "mouse_r",
+    "two_tap": "R",
+    "two_double_tap": "space",
+    "lean_left": "Q",
+    "lean_right": "E",
+    "pinch": "Z",
+    "flick": "C",
+    "three_swipe": "tab",
+    "run": "shift"
+  },
   "controls": [
     {
       "do": "Left thumb (stick appears where you touch)",
-      "does": "Move (W / A / S / D)"
+      "does": "Move; push to the edge to run"
     },
     {
-      "do": "Drag on the right half",
+      "do": "Drag with one finger",
       "does": "Look around; in menus, move the pointer"
     },
     {
-      "do": "Quick tap on the right half",
-      "does": "Click (pick a menu item)"
+      "do": "Tap",
+      "does": "Shout for compliance, open doors, restrain (F); in menus, click where you tap"
     },
     {
-      "do": "Fire (hold, drag to aim)",
-      "does": "Fire"
+      "do": "Press and hold, drag, lift",
+      "does": "Open the team command menu, pick an order, give it"
     },
     {
-      "do": "Cmd",
-      "does": "Open the command menu for your team (right mouse); drag to pick, tap to give the order"
+      "do": "Two-finger tap / double tap",
+      "does": "Reload / default team command (Space)"
     },
     {
-      "do": "Use",
-      "does": "Shout for compliance, open doors, restrain, collect evidence (F)"
+      "do": "Two fingers: slide sideways",
+      "does": "Lean left or right while held"
     },
     {
-      "do": "Space",
-      "does": "Give your team the default command"
+      "do": "Pinch",
+      "does": "Zoom"
     },
     {
-      "do": "Reload / Crouch / Lean L / Lean R",
-      "does": "R / C / Q / E"
+      "do": "Two-finger flick up or down",
+      "does": "Crouch"
+    },
+    {
+      "do": "Three-finger swipe sideways",
+      "does": "Switch team"
+    },
+    {
+      "do": "Two fingers up or down (menus)",
+      "does": "Scroll"
+    },
+    {
+      "do": "Fire (hold, drag to aim) / Crouch / Light / Map",
+      "does": "Left mouse / C / flashlight / objectives"
     },
     {
       "do": "More (top right)",
-      "does": "Opens a panel: weapons and equipment 1-7 (or command menu items), Zoom, Run, flashlight, fire mode, next weapon, switch team, command menu back and scroll, middle mouse, objectives, team cameras"
+      "does": "All the other keys: weapons and equipment 1-0, use, reload, command menu, lean, zoom, run, fire mode, next weapon, team, team cameras"
     },
     {
       "do": "Esc (top centre)",
@@ -203,5 +235,77 @@
     "vorbisfile.dll",
     "Window.dll",
     "WinDrv.dll"
-  ]
+  ],
+  "skip_files": [
+    "Content/Movies/Nvidia.bik",
+    "Content/Movies/SierraLogo.bik",
+    "Content/Movies/Sweat.bik"
+  ],
+  "fill_screen": {
+    "height": 768,
+    "max_width": 1592,
+    "ini": [
+      {
+        "file": "Content/System/Swat4.ini",
+        "section": "FirstRun",
+        "key": "FirstRun",
+        "value": "220",
+        "from": "Content/System/Default.ini"
+      },
+      {
+        "file": "Content/System/Swat4.ini",
+        "section": "FirstRun",
+        "key": "BestGuessDefaultResolutionX",
+        "value": "{w}",
+        "from": "Content/System/Default.ini"
+      },
+      {
+        "file": "Content/System/Swat4.ini",
+        "section": "FirstRun",
+        "key": "BestGuessDefaultResolutionY",
+        "value": "{h}",
+        "from": "Content/System/Default.ini"
+      },
+      {
+        "file": "Content/System/Swat4.ini",
+        "section": "WinDrv.WindowsClient",
+        "key": "FullscreenViewportX",
+        "value": "{w}",
+        "from": "Content/System/Default.ini"
+      },
+      {
+        "file": "Content/System/Swat4.ini",
+        "section": "WinDrv.WindowsClient",
+        "key": "FullscreenViewportY",
+        "value": "{h}",
+        "from": "Content/System/Default.ini"
+      },
+      {
+        "file": "Content/System/Swat4.ini",
+        "section": "WinDrv.WindowsClient",
+        "key": "WindowedViewportX",
+        "value": "{w}",
+        "from": "Content/System/Default.ini"
+      },
+      {
+        "file": "Content/System/Swat4.ini",
+        "section": "WinDrv.WindowsClient",
+        "key": "WindowedViewportY",
+        "value": "{h}",
+        "from": "Content/System/Default.ini"
+      },
+      {
+        "file": "Content/System/SwatGame.ini",
+        "section": "Engine.PlayerController",
+        "key": "DesiredFOV",
+        "value": "{fov:85}"
+      },
+      {
+        "file": "Content/System/SwatGame.ini",
+        "section": "Engine.PlayerController",
+        "key": "DefaultFOV",
+        "value": "{fov:85}"
+      }
+    ]
+  }
 }

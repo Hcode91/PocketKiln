@@ -287,6 +287,11 @@ static uint32_t open_file(const std::string& name, uint32_t access, uint32_t dis
     }
     std::string hp = host_path(name, write || create);
     if (hp.empty()) { set_last_error(2); return 0xFFFFFFFFu; }
+    if (!g_proc.skip_files.empty() && !write) {
+        std::string l = hp;
+        for (auto& ch : l) ch = (char)tolower((unsigned char)ch);
+        for (const auto& s : g_proc.skip_files) if (l == s) { set_last_error(2); return 0xFFFFFFFFu; }
+    }
     hp = black_border(name, hp, write || create);
     if (write && hp.rfind(g_proc.save_dir, 0) != 0) {
         // copy-on-write from the game dir into the save dir

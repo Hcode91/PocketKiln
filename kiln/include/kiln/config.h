@@ -28,6 +28,15 @@ struct GameConfig {
     // Achievements: the game's table of achievement records (SetAchievement is handed a pointer into it)
     // and the number of achievements; their names live in the app.
     uint32_t ach_array = 0, ach_stride = 0, ach_count = 0;
+    // Game files treated as missing (paths in the game folder), e.g. logo movies the game skips when they're gone
+    std::vector<std::string> skip_files;
+    // Filling the screen: the height the game renders at, and the settings (in the game's ini files, written to the
+    // save folder's copies at each start) that give it the screen's shape. Values may use {w}, {h} (the resolution)
+    // and {fov:N} (a 4:3 horizontal field of view N widened to the screen's shape).
+    struct IniSet { std::string file, section, key, value, from; };  // from: the file the game makes it from, if it isn't there yet
+    uint32_t fill_max_width = 0;   // if wider, narrower and shorter instead (same shape)
+    uint32_t fill_height = 0;
+    std::vector<IniSet> fill_ini;
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);

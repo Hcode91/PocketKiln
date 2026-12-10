@@ -82,6 +82,8 @@ object Kiln {
     /** Mouse motion in screen pixels (added up until the game reads it). */
     @JvmStatic
     external fun mouseMove(dx: Int, dy: Int)
+    /** Puts the cursor at a point of the screen (pixels of the game's view), for tapping menus. */
+    @JvmStatic external fun mouseTo(x: Float, y: Float)
 
     /** Mouse button 0 left, 1 right, 2 middle. */
     @JvmStatic
@@ -92,6 +94,9 @@ object Kiln {
 
     @JvmStatic
     external fun setPaused(paused: Boolean)
+
+    /** The game shows its mouse cursor (a menu), rather than hiding it for gameplay. */
+    @JvmStatic external fun cursorShown(): Boolean
 
     /** 1 on title screens, menus and movies, 0 in gameplay, -1 if the game's config doesn't say. */
     @JvmStatic

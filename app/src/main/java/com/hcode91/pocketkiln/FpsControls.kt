@@ -4,28 +4,36 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 
 /**
- * Touch controls for PC games played with a keyboard and mouse ("fps" layout):
- *  - left half: a movement stick that appears where the thumb lands and holds W / A / S / D
- *  - right half: drag to move the mouse (look around, or move the cursor in menus); a quick tap clicks
- *  - buttons on the right hold the mouse buttons or keys while pressed; dragging a finger that holds
- *    Fire also moves the mouse, so you can aim while firing
- *  - Esc top centre, and "More" top right: a panel of the game's other keys (weapons, zoom, run...), each held
- *    while pressed, which stays open until More is tapped again
- * Which keys the buttons press comes from the game's config ("fps_buttons", "fps_more"), with SWAT 4's as the default.
+ * Touch controls for PC games played with a keyboard and mouse ("fps" layout), mostly gestures:
+ *  - left thumb: a movement stick that appears where it lands and holds W / A / S / D; pushed to the edge it also
+ *    switches running on (the game's run toggle) until you ease off
+ *  - one finger elsewhere: drag to look (in menus, to move the pointer); a quick tap uses / interacts (in menus,
+ *    clicks where you tap); press and hold opens the command menu, drag to an order and lift to give it
+ *  - two fingers: tap to reload, double tap for the default team command, slide sideways to lean, pinch to zoom,
+ *    flick up or down to crouch; in menus, slide up or down to scroll
+ *  - three fingers: swipe sideways to switch team
+ *  - a few buttons for what has to be held or reached quickly (Fire, Crouch, flashlight, map); dragging a finger
+ *    that holds Fire also aims
+ *  - Esc top centre, and "More" top right: a panel with all of the game's other keys, open until More is tapped again
+ * Which keys all this sends comes from the game's config ("fps_buttons", "fps_more", "fps_gestures"), with SWAT 4's
+ * as the default. Menus are told apart from gameplay by whether the game shows its mouse cursor.
  */
 class FpsControls(
     context: Context,
     buttonSpec: List<Pair<String, String>> = emptyList(),
     moreSpec: List<Pair<String, String>> = emptyList(),
+    private val gestureSpec: Map<String, String> = emptyMap(),
 ) : View(context) {
-    /** key: a Windows virtual-key code, or MOUSE_L / MOUSE_R for the mouse buttons */
-    private data class Btn(val label: String, val key: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
+    /** key: a Windows virtual-key code, or one of the MOUSE_ / WHEEL_ / MORE codes */
+    private class Btn(val label: String, val key: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
 
     private val buttons: List<Btn> = (buttonSpec.ifEmpty { DEFAULT }).map { (label, key) -> Btn(label, keyCode(key), colourFor(key)) }
     private val esc = Btn("Esc", 0x1B, 0x8A8A8A)
@@ -33,8 +41,20 @@ class FpsControls(
     private val moreBtn = Btn("More", MORE, 0x8A8A8A)
     private val all = buttons + esc + moreBtn
     private var panelOpen = false
-    private val panel = android.graphics.RectF()
+    private val panel = RectF()
     private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 10, 12, 16) }
+
+    private fun gesture(name: String) = keyCode((DEFAULT_GESTURES + gestureSpec)[name] ?: "")
+    private val keyTap = gesture("tap")
+    private val keyHold = gesture("hold")
+    private val keyTwoTap = gesture("two_tap")
+    private val keyTwoDouble = gesture("two_double_tap")
+    private val keyLeanL = gesture("lean_left")
+    private val keyLeanR = gesture("lean_right")
+    private val keyPinch = gesture("pinch")
+    private val keyFlick = gesture("flick")
+    private val keyThree = gesture("three_swipe")
+    private val keyRun = gesture("run")
 
     private var unit = 0f
     private var stickR = 0f
@@ -44,14 +64,20 @@ class FpsControls(
     private var stickX = 0f
     private var stickY = 0f
     private val wasd = BooleanArray(4) // W A S D
+    private var running = false
 
-    private var lookPointer = -1
-    private var lookLx = 0f
-    private var lookLy = 0f
-    private var lookStartX = 0f
-    private var lookStartY = 0f
-    private var lookDownAt = 0L
-    private var lookMoved = false
+    // fingers that aren't on a button or the stick: looking, and the gestures
+    private class Finger(val x0: Float, val y0: Float, val t0: Long) { var x = x0; var y = y0; var lx = x0; var ly = y0 }
+    private val free = LinkedHashMap<Int, Finger>()
+    private var moved = false          // the single finger has dragged
+    private var holdOpen = false       // press-and-hold opened the command menu
+    private var group = 0              // the most fingers down at once in this touch
+    private var groupStart = 0L
+    private var g0x = 0f; private var g0y = 0f; private var g0d = 0f   // two/three fingers: start centre and spread
+    private var groupActed = false     // the gesture did something (so lifting isn't a tap)
+    private var leanKey = 0
+    private var lastTwoTapAt = 0L
+    private var scrollRem = 0f
     private var remX = 0f
     private var remY = 0f
 
@@ -65,11 +91,23 @@ class FpsControls(
     private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.argb(170, 255, 255, 255) }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 255, 255); textAlign = Paint.Align.CENTER; isFakeBoldText = true }
 
+    private val longPress = Runnable {
+        // still one finger, not moved: in gameplay, open the command menu
+        if (free.size == 1 && group == 1 && !moved && !inMenu()) {
+            tapKey(keyHold)
+            holdOpen = true
+            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        }
+    }
+    private val pendingTwoTap = Runnable { tapKey(keyTwoTap) }
+
+    private fun inMenu() = runCatching { Kiln.cursorShown() }.getOrDefault(false)
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         unit = min(w, h) / 10f
         stickR = unit * 1.5f
         rim.strokeWidth = unit * 0.05f
-        // a fan of buttons in the bottom right corner: the first (Fire) biggest, in the corner
+        // the buttons fan out from the bottom right corner: the first (Fire) biggest, in the corner
         val spots = listOf(
             Triple(1.9f, 1.9f, 1.05f), Triple(4.3f, 1.3f, 0.75f), Triple(1.6f, 4.3f, 0.75f),
             Triple(3.8f, 3.5f, 0.65f), Triple(6.1f, 1.1f, 0.6f), Triple(1.3f, 6.2f, 0.6f),
@@ -82,7 +120,7 @@ class FpsControls(
         esc.apply { r = unit * 0.5f; cx = w / 2f; cy = unit * 0.8f }
         moreBtn.apply { r = unit * 0.5f; cx = w - unit * 1.0f; cy = unit * 0.8f }
         // the panel: rows of small buttons across the top, under Esc and More
-        val cols = minOf(more.size, 7).coerceAtLeast(1)
+        val cols = minOf(more.size, 8).coerceAtLeast(1)
         val rows = (more.size + cols - 1) / cols
         val r = unit * 0.5f
         val step = r * 2.5f
@@ -117,16 +155,25 @@ class FpsControls(
     private fun hit(x: Float, y: Float): Btn? =
         (if (panelOpen) more + all else all).firstOrNull { hypot(x - it.cx, y - it.cy) <= it.r * 1.15f }
 
-    private fun press(b: Btn, down: Boolean) {
-        when (b.key) {
+    /** Presses or lets go of a key or mouse button (a button's or a gesture's). */
+    private fun press(key: Int, down: Boolean) {
+        when (key) {
+            0 -> {}
             MOUSE_L -> Kiln.mouseButton(0, down)
             MOUSE_R -> Kiln.mouseButton(1, down)
             MOUSE_M -> Kiln.mouseButton(2, down)
             WHEEL_UP -> if (down) Kiln.mouseWheel(1)
             WHEEL_DOWN -> if (down) Kiln.mouseWheel(-1)
             MORE -> if (down) panelOpen = !panelOpen
-            else -> Kiln.setKey(b.key, down)
+            else -> Kiln.setKey(key, down)
         }
+    }
+
+    /** A quick press and release, long enough for the game to see it in a frame. */
+    private fun tapKey(key: Int) {
+        if (key == 0) return
+        press(key, true)
+        postDelayed({ press(key, false) }, 70)
     }
 
     private fun moveMouse(dx: Float, dy: Float) {
@@ -147,11 +194,126 @@ class FpsControls(
         stickX = dx; stickY = dy
         val want = booleanArrayOf(dy < -DEAD, dx < -DEAD, dy > DEAD, dx > DEAD)
         for (k in 0..3) if (want[k] != wasd[k]) { wasd[k] = want[k]; Kiln.setKey(WASD[k], want[k]) }
+        // pushed to the edge: run; eased back: walk
+        if (keyRun != 0 && !inMenu()) {
+            if (!running && m > 0.95f) { running = true; tapKey(keyRun) }
+            else if (running && m < 0.6f) { running = false; tapKey(keyRun) }
+        }
     }
 
     private fun releaseStick() {
         stickPointer = -1; stickX = 0f; stickY = 0f
         for (k in 0..3) if (wasd[k]) { wasd[k] = false; Kiln.setKey(WASD[k], false) }
+        if (running) { running = false; tapKey(keyRun) }
+    }
+
+    private fun centre(): Pair<Float, Float> {
+        var sx = 0f; var sy = 0f
+        for (f in free.values) { sx += f.x; sy += f.y }
+        return sx / free.size to sy / free.size
+    }
+
+    private fun spread(): Float {
+        val f = free.values.toList()
+        return if (f.size < 2) 0f else hypot(f[0].x - f[1].x, f[0].y - f[1].y)
+    }
+
+    private fun freeDown(id: Int, x: Float, y: Float, t: Long) {
+        free[id] = Finger(x, y, t)
+        if (free.size == 1) {
+            group = 1; groupStart = t; moved = false; holdOpen = false; groupActed = false
+            postDelayed(longPress, LONG_MS)
+        } else {
+            removeCallbacks(longPress)
+            if (free.size > group) {
+                group = free.size
+                val (cx, cy) = centre()
+                g0x = cx; g0y = cy; g0d = spread(); groupActed = false; scrollRem = 0f
+            }
+        }
+    }
+
+    private fun freeMove(ev: MotionEvent) {
+        for (i in 0 until ev.pointerCount) free[ev.getPointerId(i)]?.let { it.x = ev.getX(i); it.y = ev.getY(i) }
+        if (group == 1 && free.size == 1) {
+            val f = free.values.first()
+            if (!moved && hypot(f.x - f.x0, f.y - f.y0) > unit * 0.25f) { moved = true; removeCallbacks(longPress) }
+            if (moved || holdOpen) moveMouse(f.x - f.lx, f.y - f.ly)
+        } else if (group >= 2 && free.size >= 2) {
+            val (cx, cy) = centre()
+            val dx = cx - g0x; val dy = cy - g0y
+            val menu = inMenu()
+            if (group == 2 && menu) {
+                // menus: two fingers up and down scroll
+                scrollRem += (cy - centreLast().second)
+                while (abs(scrollRem) > unit * 0.5f) {
+                    Kiln.mouseWheel(if (scrollRem > 0) 1 else -1)
+                    scrollRem -= if (scrollRem > 0) unit * 0.5f else -unit * 0.5f
+                    groupActed = true
+                }
+            } else if (group == 2) {
+                // sideways: lean, held while the fingers stay over
+                val want = when {
+                    dx < -unit * 0.6f && abs(dx) > abs(dy) -> keyLeanL
+                    dx > unit * 0.6f && abs(dx) > abs(dy) -> keyLeanR
+                    abs(dx) < unit * 0.3f -> 0
+                    else -> leanKey
+                }
+                if (want != leanKey) {
+                    if (leanKey != 0) press(leanKey, false)
+                    if (want != 0) press(want, true)
+                    leanKey = want
+                    groupActed = true
+                }
+                // pinch: zoom (each pinch toggles it once)
+                val d = spread()
+                if (!groupActed && g0d > 0 && (d / g0d > 1.35f || d / g0d < 0.74f)) { tapKey(keyPinch); groupActed = true }
+                // flick up or down: crouch
+                if (!groupActed && abs(dy) > unit * 1.2f && abs(dy) > abs(dx) * 1.5f &&
+                    ev.eventTime - groupStart < FLICK_MS) { tapKey(keyFlick); groupActed = true }
+            } else if (group == 3 && !groupActed && abs(dx) > unit * 1.2f && abs(dx) > abs(dy)) {
+                tapKey(keyThree); groupActed = true
+            }
+        }
+        for (f in free.values) { f.lx = f.x; f.ly = f.y }
+    }
+
+    private fun centreLast(): Pair<Float, Float> {
+        var sx = 0f; var sy = 0f
+        for (f in free.values) { sx += f.lx; sy += f.ly }
+        return sx / free.size to sy / free.size
+    }
+
+    private fun freeUp(id: Int, t: Long, cancel: Boolean) {
+        val f = free.remove(id) ?: return
+        if (free.isNotEmpty()) return
+        // the last finger of the touch is up
+        removeCallbacks(longPress)
+        if (leanKey != 0) { press(leanKey, false); leanKey = 0 }
+        if (cancel) { holdOpen = false; return }
+        val quick = t - groupStart < TAP_MS
+        when {
+            group == 1 && holdOpen -> {   // give the order under the pointer
+                tapKey(MOUSE_L)
+                holdOpen = false
+            }
+            group == 1 && !moved && quick -> {
+                if (inMenu()) {   // click where the finger is
+                    Kiln.mouseTo(f.x0, f.y0)
+                    tapKey(MOUSE_L)
+                } else tapKey(keyTap)
+            }
+            group == 2 && !groupActed && t - groupStart < TAP_MS * 2 && !inMenu() -> {
+                if (t - lastTwoTapAt < DOUBLE_MS) {   // a double tap: the other command instead
+                    removeCallbacks(pendingTwoTap)
+                    tapKey(keyTwoDouble)
+                    lastTwoTapAt = 0
+                } else {
+                    lastTwoTapAt = t
+                    postDelayed(pendingTwoTap, DOUBLE_MS)
+                }
+            }
+        }
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
@@ -163,12 +325,11 @@ class FpsControls(
                 val b = hit(x, y)
                 if (b != null) {
                     held[id] = b; heldLast[id] = x to y
-                    press(b, true)
+                    press(b.key, true)
                 } else if (x < width / 2f && stickPointer < 0) {
                     stickPointer = id; stickOx = x; stickOy = y; setStick(x, y)
-                } else if (lookPointer < 0) {
-                    lookPointer = id; lookLx = x; lookLy = y; lookStartX = x; lookStartY = y
-                    lookDownAt = ev.eventTime; lookMoved = false
+                } else {
+                    freeDown(id, x, y, ev.eventTime)
                 }
                 invalidate()
             }
@@ -176,35 +337,23 @@ class FpsControls(
                 for (i in 0 until ev.pointerCount) {
                     val id = ev.getPointerId(i)
                     val x = ev.getX(i); val y = ev.getY(i)
-                    when {
-                        id == stickPointer -> setStick(x, y)
-                        id == lookPointer -> {
-                            if (!lookMoved && hypot(x - lookStartX, y - lookStartY) > unit * 0.25f) lookMoved = true
-                            moveMouse(x - lookLx, y - lookLy)
-                            lookLx = x; lookLy = y
-                        }
-                        held[id]?.key == MOUSE_L -> {   // aim while firing
-                            heldLast[id]?.let { (lx, ly) -> moveMouse(x - lx, y - ly) }
-                            heldLast[id] = x to y
-                        }
+                    if (id == stickPointer) setStick(x, y)
+                    else if (held[id]?.key == MOUSE_L) {   // aim while firing
+                        heldLast[id]?.let { (lx, ly) -> moveMouse(x - lx, y - ly) }
+                        heldLast[id] = x to y
                     }
                 }
+                if (free.isNotEmpty()) freeMove(ev)
                 invalidate()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
                 val cancel = ev.actionMasked == MotionEvent.ACTION_CANCEL
                 val ids = if (cancel) (0 until ev.pointerCount).map { ev.getPointerId(it) } else listOf(ev.getPointerId(ev.actionIndex))
                 for (id in ids) {
-                    held.remove(id)?.let { press(it, false) }
+                    held.remove(id)?.let { press(it.key, false) }
                     heldLast.remove(id)
                     if (id == stickPointer) releaseStick()
-                    if (id == lookPointer) {
-                        lookPointer = -1
-                        if (!cancel && !lookMoved && ev.eventTime - lookDownAt < TAP_MS) {
-                            Kiln.mouseButton(0, true)
-                            postDelayed({ Kiln.mouseButton(0, false) }, 60)
-                        }
-                    }
+                    freeUp(id, ev.eventTime, cancel)
                 }
                 invalidate()
             }
@@ -221,25 +370,29 @@ class FpsControls(
         private const val MORE = -6
         private const val DEAD = 0.35f
         private const val TAP_MS = 250L
+        private const val LONG_MS = 450L
+        private const val DOUBLE_MS = 320L
+        private const val FLICK_MS = 400L
         private const val SENSITIVITY = 1.6f
         private val WASD = intArrayOf(0x57, 0x41, 0x53, 0x44)
-        // SWAT 4: Fire, Command (right button opens the command menu), Use / comply (F), Reload (R),
-        // Crouch (C), default command (Space), lean left / right (Q / E)
-        private val DEFAULT = listOf(
-            "Fire" to "mouse_l", "Cmd" to "mouse_r", "Use" to "F", "Reload" to "R",
-            "Space" to "space", "Crouch" to "C", "Lean L" to "Q", "Lean R" to "E",
-        )
-
-        // SWAT 4's other keys (its DefUser.ini): weapons and equipment (number keys; with the command menu open they
-        // pick its items), zoom, running, flashlight, fire mode, team / command menu, objectives, team cameras
+        // SWAT 4 (its DefUser.ini): what has to be held or reached fast
+        private val DEFAULT = listOf("Fire" to "mouse_l", "Crouch" to "C", "Light" to "V", "Map" to "M")
+        // everything else, in the More panel: weapons and equipment (number keys; with the command menu open they
+        // pick its items), the actions the gestures also do, zoom, run, fire mode, team, command menu, cameras
         private val DEFAULT_MORE = listOf(
-            "1" to "1", "2" to "2", "3" to "3", "4" to "4", "5" to "5", "6" to "6", "7" to "7",
-            "Zoom" to "Z", "Run" to "shift", "Light" to "V", "Mode" to "X", "Next Wpn" to "0xBF", "Team" to "tab", "Back" to "backspace",
-            "Scroll ▲" to "wheel_up", "Scroll ▼" to "wheel_down", "Middle" to "mouse_m", "Map" to "M", "Red Cam" to "insert", "Blue Cam" to "home", "Cam Off" to "end",
+            "1" to "1", "2" to "2", "3" to "3", "4" to "4", "5" to "5", "6" to "6", "7" to "7", "8" to "8",
+            "Use" to "F", "Reload" to "R", "Cmd" to "mouse_r", "Space" to "space", "Lean L" to "Q", "Lean R" to "E", "Zoom" to "Z", "Run" to "shift",
+            "Mode" to "X", "Next Wpn" to "0xBF", "Team" to "tab", "Back" to "backspace", "Scroll ▲" to "wheel_up", "Scroll ▼" to "wheel_down", "Red Cam" to "insert", "Blue Cam" to "home",
+            "Cam Off" to "end", "9" to "9", "0" to "0",
+        )
+        private val DEFAULT_GESTURES = mapOf(
+            "tap" to "F", "hold" to "mouse_r", "two_tap" to "R", "two_double_tap" to "space", "lean_left" to "Q",
+            "lean_right" to "E", "pinch" to "Z", "flick" to "C", "three_swipe" to "tab", "run" to "shift",
         )
 
-        /** "mouse_l", "mouse_r", "mouse_m", "wheel_up", "wheel_down", a letter or digit, or a key name. */
+        /** "mouse_l", "mouse_r", "mouse_m", "wheel_up", "wheel_down", a letter or digit, a key name or "0x.." (0: none). */
         fun keyCode(k: String): Int = when (val s = k.trim().lowercase()) {
+            "" -> 0
             "mouse_l" -> MOUSE_L
             "mouse_r" -> MOUSE_R
             "mouse_m" -> MOUSE_M

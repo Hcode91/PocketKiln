@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "rt_host.h"
 #include "platform.h"
+#include "kiln/debug_switches.h"
 
 #include <deque>
 #include <map>
@@ -148,6 +149,7 @@ static void PostQuitMessage(KCpu* c) {
 static void FindWindowA(KCpu* c) { ret(c, 2, 0); }
 static std::mutex g_mouse_mu;
 static double g_cur_x = -1, g_cur_y = -1;
+extern std::atomic<int> g_bb_w, g_bb_h;   // rt_d3d9.cpp: the back buffer, shown fitted to the screen
 static MouseMotion g_motion;   // not yet read as raw motion
 static int g_wheel_msgs = 0;
 static uint32_t g_buttons_now = 0;
@@ -158,6 +160,16 @@ static void mouse_pump() {
     g_buttons_now = m.buttons;
     int w = g_win_w > 0 ? g_win_w : 640, h = g_win_h > 0 ? g_win_h : 480;
     if (g_cur_x < 0) { g_cur_x = w / 2; g_cur_y = h / 2; }
+    if (m.abs) {
+        // a tap: the screen point -> the back buffer as it's fitted to the screen -> the window
+        float sw = (float)kplat::surface_width(), sh = (float)kplat::surface_height();
+        float bw = (float)g_bb_w.load(), bh = (float)g_bb_h.load();
+        if (sw > 0 && sh > 0 && bw > 0 && bh > 0) {
+            float s = std::min(sw / bw, sh / bh);
+            g_cur_x = (m.ax - (sw - bw * s) / 2) / s * w / bw;
+            g_cur_y = (m.ay - (sh - bh * s) / 2) / s * h / bh;
+        }
+    }
     g_cur_x = std::min(std::max(g_cur_x + m.dx, 0.0), (double)(w - 1));
     g_cur_y = std::min(std::max(g_cur_y + m.dy, 0.0), (double)(h - 1));
     g_motion.dx += m.dx; g_motion.dy += m.dy; g_motion.wheel += m.wheel;
@@ -201,7 +213,57 @@ static void MessageBoxA(KCpu* c) {
 }
 static void RegisterDeviceNotificationA(KCpu* c) { ret(c, 3, 0x30001); }
 static void UnregisterDeviceNotification(KCpu* c) { ret(c, 1, 1); }
-static void ShowCursor(KCpu* c) { ret(c, 1, A(0) ? 1 : 0xFFFFFFFFu); }
+// The cursor's state as the game sets it. Unreal Engine games hide and confine the cursor in gameplay and
+// show it in their menus, which tells the touch controls whether a tap means a click.
+static std::atomic<int> g_show_count{0};
+static std::atomic<bool> g_clipped{false}, g_captured{false};
+static void cursor_log(const char* what, uint32_t v) {
+    static const bool on = kiln_switch("KILN_CURSORLOG") != nullptr;
+    extern std::atomic<uint32_t> g_presents;
+    if (on) log("cursor: %s %X (shown %d, clipped %d, captured %d) frame %u", what, v, g_show_count.load(), (int)g_clipped, (int)g_captured, g_presents.load());
+}
+static void ShowCursor(KCpu* c) {
+    int n = A(0) ? ++g_show_count : --g_show_count;
+    cursor_log("ShowCursor", A(0));
+    ret(c, 1, (uint32_t)n);
+}
+static void ClipCursor(KCpu* c) { g_clipped = A(0) != 0; cursor_log("ClipCursor", A(0)); ret(c, 1, 1); }
+static void SetCapture(KCpu* c) { g_captured = true; cursor_log("SetCapture", A(0)); ret(c, 1, 0); }
+static void ReleaseCapture(KCpu* c) { g_captured = false; cursor_log("ReleaseCapture", 0); ret(c, 0, 1); }
+static void SetCursor(KCpu* c) { cursor_log("SetCursor", A(0)); ret(c, 1, 0); }
+// Whether the game shows the cursor (a menu) rather than hiding it (gameplay).
+// the Windows pointer is shown, or the game draws its own (rt_d3d9.cpp)
+extern "C" int kiln_soft_cursor();
+extern "C" int kiln_cursor_shown() { return g_show_count.load() >= 0 || kiln_soft_cursor() ? 1 : 0; }
+// MapVirtualKey: key codes <-> scan codes and the characters of letter and digit keys (games show key names with it)
+static uint32_t map_vk(uint32_t code, uint32_t type) {
+    static const uint8_t scan_letters[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                                             0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C};
+    switch (type) {
+    case 0:   // key code -> scan code
+        if (code >= 'A' && code <= 'Z') return scan_letters[code - 'A'];
+        if (code >= '1' && code <= '9') return code - '1' + 2;
+        if (code == '0') return 11;
+        if (code == 0x20) return 0x39;
+        if (code == 0x0D) return 0x1C;
+        if (code == 0x1B) return 1;
+        if (code == 0x10) return 0x2A;
+        if (code == 0x11) return 0x1D;
+        if (code == 0x09) return 0x0F;
+        return 0;
+    case 1:   // scan code -> key code
+        for (int k = 0; k < 26; ++k) if (scan_letters[k] == code) return 'A' + k;
+        if (code >= 2 && code <= 10) return '1' + code - 2;
+        if (code == 11) return '0';
+        return 0;
+    case 2:   // key code -> character
+        if ((code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == 0x20) return code;
+        return 0;
+    }
+    return 0;
+}
+static void MapVirtualKeyA(KCpu* c) { ret(c, 2, map_vk(A(0), A(1))); }
+static void MapVirtualKeyW(KCpu* c) { ret(c, 2, map_vk(A(0), A(1))); }
 static void ShowWindow(KCpu* c) { ret(c, 2, 0); }
 static void UpdateWindow(KCpu* c) { ret(c, 1, 1); }
 static void SetForegroundWindow(KCpu* c) { ret(c, 1, 1); }
@@ -578,13 +640,11 @@ void register_user32_more() {
     // the rest only need an answer: (name, arguments, value)
     static const struct { const char* n; int a; uint32_t v; } stubs[] = {
         {"IsWindowEnabled", 1, 1}, {"IsIconic", 1, 0}, {"IsZoomed", 1, 0}, {"EnableWindow", 2, 0}, {"GetWindow", 2, 0},
-        {"GetTopWindow", 1, 0}, {"GetDesktopWindow", 0, 0x10014}, {"GetCapture", 0, 0}, {"SetCapture", 1, 0},
-        {"ReleaseCapture", 0, 1}, {"ClipCursor", 1, 1}, {"GetCursor", 0, 0}, {"SetCursor", 1, 0},
+        {"GetTopWindow", 1, 0}, {"GetDesktopWindow", 0, 0x10014}, {"GetCapture", 0, 0}, {"GetCursor", 0, 0},
         {"LoadImageA", 6, 0x20003}, {"GetDC", 1, 0x40001}, {"ReleaseDC", 2, 1}, {"EndPaint", 2, 1}, {"InvalidateRect", 3, 1},
         {"ValidateRect", 2, 1}, {"GetUpdateRect", 3, 0}, {"WindowFromPoint", 2, 0}, {"AttachThreadInput", 3, 1},
         {"FindWindowExA", 4, 0}, {"FindWindowExW", 4, 0}, {"EnumChildWindows", 3, 0}, {"SetParent", 2, 0},
-        {"GetDlgItem", 2, 0}, {"GetDlgCtrlID", 1, 0}, {"SetTimer", 4, 1}, {"KillTimer", 2, 1}, {"SetKeyboardState", 1, 1},
-        {"MapVirtualKeyW", 2, 0}, {"MessageBeep", 1, 1}, {"ChangeDisplaySettingsA", 2, 0}, {"GetSysColor", 1, 0x808080},
+        {"GetDlgItem", 2, 0}, {"GetDlgCtrlID", 1, 0}, {"SetTimer", 4, 1}, {"KillTimer", 2, 1}, {"SetKeyboardState", 1, 1}, {"MessageBeep", 1, 1}, {"ChangeDisplaySettingsA", 2, 0}, {"GetSysColor", 1, 0x808080},
         {"GetSysColorBrush", 1, 0x50001}, {"UnregisterHotKey", 2, 1}, {"UnregisterClassA", 2, 1}, {"GetClassLongA", 2, 0},
         {"DrawTextA", 5, 16}, {"DrawTextW", 5, 16}, {"DrawTextExA", 6, 16}, {"DrawTextExW", 6, 16}, {"FillRect", 3, 1},
         {"FrameRect", 3, 1}, {"DrawEdge", 4, 1}, {"DrawFocusRect", 2, 1},
@@ -607,7 +667,8 @@ void register_user32() {
     R(RegisterClassA); R(CreateWindowExA); R(DefWindowProcA); R(CallWindowProcA); R(SendMessageA); R(SetWindowLongA);
     R(PeekMessageA); R(TranslateMessage); R(DispatchMessageA); R(PostQuitMessage); R(FindWindowA); R(GetCursorPos);
     R(GetWindowRect); R(LoadCursorA); R(LoadIconA); R(MessageBoxA); R(RegisterDeviceNotificationA);
-    R(UnregisterDeviceNotification); R(ShowCursor); R(ShowWindow); R(UpdateWindow); R(SetForegroundWindow);
+    R(UnregisterDeviceNotification); R(ShowCursor); R(ClipCursor); R(SetCapture); R(ReleaseCapture); R(SetCursor);
+    R(MapVirtualKeyA); R(MapVirtualKeyW); R(ShowWindow); R(UpdateWindow); R(SetForegroundWindow);
     R(SetWindowPos); R(SystemParametersInfoA); R(GetKeyboardState); R(GetKeyboardLayout); R(GetKeyNameTextW);
     R(MapVirtualKeyExW); R(SetRect); R(wsprintfA); R(GetKeyState); R(GetSystemMetrics); R(SetCursorPos);
 #undef R

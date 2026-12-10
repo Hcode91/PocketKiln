@@ -118,8 +118,11 @@ struct Process {
     uint32_t cmdline_a = 0, cmdline_w = 0;
     uint32_t peb = 0;
     uint32_t main_hwnd = 0;
+    std::vector<std::string> skip_files;   // host paths (lower case) of game files treated as missing
 };
 extern Process g_proc;
+// the resolution the game was set to fill the screen with (0 if none), offered among the display modes
+extern uint32_t g_fill_w, g_fill_h;
 
 // last error (per thread)
 void set_last_error(uint32_t e);

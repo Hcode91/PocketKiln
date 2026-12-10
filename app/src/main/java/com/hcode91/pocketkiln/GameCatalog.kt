@@ -38,6 +38,8 @@ data class GameConfig(
     val fpsButtons: List<Pair<String, String>> = emptyList(),
     /** "fps" layout: the keys in the More panel, the same way */
     val fpsMore: List<Pair<String, String>> = emptyList(),
+    /** "fps" layout: the keys the gestures send ("tap", "hold", "two_tap", "pinch"... see FpsControls) */
+    val fpsGestures: Map<String, String> = emptyMap(),
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -92,6 +94,9 @@ object GameCatalog {
                         fpsButtons = j.optJSONArray("fps_buttons")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
                         } ?: emptyList(),
+                        fpsGestures = j.optJSONObject("fps_gestures")?.let { o ->
+                            o.keys().asSequence().associateWith { o.getString(it) }
+                        } ?: emptyMap(),
                         fpsMore = j.optJSONArray("fps_more")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
                         } ?: emptyList(),

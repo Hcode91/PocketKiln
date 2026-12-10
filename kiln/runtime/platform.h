@@ -26,8 +26,11 @@ Pad pad();
 bool key_down(int vk);        // Windows virtual key
 // Mouse: motion since the last call (screen pixels; touch drags on the phone), wheel clicks (+ = up) and the
 // buttons held (bit 0 left, 1 right, 2 middle)
-struct Mouse { int dx = 0, dy = 0, wheel = 0; uint32_t buttons = 0; };
+// A touch can also put the cursor at a point of the screen (abs: ax, ay in screen pixels), for tapping menus.
+struct Mouse { int dx = 0, dy = 0, wheel = 0; uint32_t buttons = 0; bool abs = false; float ax = 0, ay = 0; };
 Mouse mouse_take();
+// The display the game is shown on (pixels, landscape), or false if not known. May wait briefly for the window.
+bool display_size(int* w, int* h);
 bool quit_requested();
 
 // Audio: interleaved stereo int16

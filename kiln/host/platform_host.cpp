@@ -114,6 +114,9 @@ void poll() {
         if (!e.used && e.what == "mdx") g_mouse.dx += e.down;
         if (!e.used && e.what == "mdy") g_mouse.dy += e.down;
         if (!e.used && e.what == "mw") g_mouse.wheel += e.down;
+        // max / may: put the pointer at that screen pixel, as a tap on the phone does
+        if (!e.used && e.what == "max") { g_mouse.abs = true; g_mouse.ax = (float)e.down; }
+        if (!e.used && e.what == "may") { g_mouse.abs = true; g_mouse.ay = (float)e.down; }
         e.used = true;
         if (e.what.size() == 3 && e.what.rfind("mb", 0) == 0) {
             int b = e.what[2] - '0';
@@ -128,9 +131,14 @@ void poll() {
     }
 }
 Pad pad() { return g_pad; }
-Mouse mouse_take() { Mouse m = g_mouse; g_mouse.dx = g_mouse.dy = g_mouse.wheel = 0; return m; }
+Mouse mouse_take() { Mouse m = g_mouse; g_mouse.dx = g_mouse.dy = g_mouse.wheel = 0; g_mouse.abs = false; return m; }
 bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
 bool quit_requested() { return false; }
+// KILN_DISPLAY=<w>x<h>: the display size to report (the phone's, for testing a game that fills the screen)
+bool display_size(int* w, int* h) {
+    const char* e = getenv("KILN_DISPLAY");
+    return e && sscanf(e, "%dx%d", w, h) == 2 && *w > 0 && *h > 0;
+}
 
 void audio_init(int) { g_audio_t0 = now(); }
 // KILN_WAV=<file>: also save the mixed output as a 44.1 kHz stereo WAV (header fixed up as it grows)

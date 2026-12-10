@@ -7,7 +7,10 @@
 #include "kiln/pe.h"
 #include "kiln/config.h"
 #include "kiln/modules.h"
+#include <cmath>
+#include <cstdio>
 #include <functional>
+#include "platform.h"
 #include <unordered_map>
 
 #include <sys/stat.h>
@@ -79,6 +82,116 @@ void game_module_attach(const GameModuleInfo& mi, KCpu* c) {
 
 using namespace krt;
 
+uint32_t krt::g_fill_w = 0, krt::g_fill_h = 0;
+
+// Sets the game's ini files (the save folder's copies) to the screen's shape: see GameConfig::fill_ini.
+static void ini_set(const std::string& path, const std::string& section, const std::string& key, const std::string& value) {
+    std::string text;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+        fclose(f);
+    }
+    const std::string nl = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+    auto lower = [](std::string s) { for (auto& ch : s) ch = (char)tolower((unsigned char)ch); return s; };
+    auto trim = [](const std::string& s) {
+        size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
+        return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+    std::vector<std::string> lines;
+    for (size_t i = 0; i <= text.size();) {
+        size_t j = text.find('\n', i);
+        if (j == std::string::npos) { if (i < text.size()) lines.push_back(text.substr(i)); break; }
+        lines.push_back(text.substr(i, j - i));
+        i = j + 1;
+    }
+    const std::string want = "[" + lower(section) + "]", lkey = lower(key);
+    int sec = -1, end = (int)lines.size();
+    for (int k = 0; k < (int)lines.size(); ++k) {
+        std::string t = lower(trim(lines[k]));
+        if (sec < 0) { if (t == want) sec = k; continue; }
+        if (!t.empty() && t[0] == '[') { end = k; break; }
+        size_t eq = t.find('=');
+        if (eq != std::string::npos && trim(t.substr(0, eq)) == lkey) {
+            lines[k] = key + "=" + value + (lines[k].size() && lines[k].back() == '\r' ? "\r" : "");
+            sec = -2;
+            break;
+        }
+    }
+    if (sec == -1) { lines.push_back(""); lines.push_back("[" + section + "]"); lines.push_back(key + "=" + value); }
+    else if (sec >= 0) {
+        int at = end;
+        while (at > sec + 1 && trim(lines[at - 1]).empty()) --at;   // after the section's last setting
+        lines.insert(lines.begin() + at, key + "=" + value + (nl == "\r\n" ? "\r" : ""));
+    }
+    std::string out;
+    for (size_t k = 0; k < lines.size(); ++k) {
+        std::string l = lines[k];
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        out += l;
+        if (k + 1 < lines.size() || !text.empty()) out += nl;
+    }
+    if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(out.data(), 1, out.size(), f); fclose(f); }
+}
+
+static void fill_screen(const kiln::GameConfig& gc) {
+    int dw = 0, dh = 0;
+    if (!kplat::display_size(&dw, &dh)) { log("fill screen: display size not known"); return; }
+    uint32_t h = gc.fill_height;
+    uint32_t w = (uint32_t)((double)h * dw / dh / 2 + 0.5) * 2;
+    if (gc.fill_max_width && w > gc.fill_max_width) {
+        w = gc.fill_max_width & ~1u;
+        h = (uint32_t)((double)w * dh / dw + 0.5);
+    }
+    if (w * 3 <= h * 4) { log("fill screen: the display is %dx%d, no wider than 4:3", dw, dh); return; }
+    g_fill_w = w; g_fill_h = h;
+    for (const auto& e : gc.fill_ini) {
+        std::string v = e.value, out;
+        for (size_t i = 0; i < v.size();) {
+            if (v.compare(i, 3, "{w}") == 0) { out += std::to_string(w); i += 3; continue; }
+            if (v.compare(i, 3, "{h}") == 0) { out += std::to_string(h); i += 3; continue; }
+            if (v.compare(i, 5, "{fov:") == 0) {
+                size_t j = v.find('}', i);
+                double base = atof(v.substr(i + 5, j - i - 5).c_str());
+                double fov = 2 * atan(tan(base * M_PI / 360) * ((double)w / h) / (4.0 / 3.0)) * 180 / M_PI;
+                char b[32];
+                snprintf(b, sizeof b, "%.6f", fov);
+                out += b;
+                i = j + 1;
+                continue;
+            }
+            out += v[i++];
+        }
+        std::string rel = e.file;
+        for (auto& ch : rel) if (ch == '\\') ch = '/';
+        std::string dst = g_proc.save_dir + "/" + rel;
+        struct stat st;
+        if (stat(dst.c_str(), &st) != 0) {
+            // start from the game's own copy, or (first run) from the default file the game makes it from
+            auto game_file = [](const std::string& f) {
+                std::string win = "C:\\Game\\" + f;
+                for (auto& ch : win) if (ch == '/') ch = '\\';
+                return host_path(win);
+            };
+            std::string src = game_file(e.file);
+            if (src.empty() && !e.from.empty()) src = game_file(e.from);
+            if (src.empty()) { log("fill screen: %s not found", e.file.c_str()); continue; }
+            for (size_t k = g_proc.save_dir.size() + 1; (k = dst.find('/', k)) != std::string::npos; ++k)
+                mkdir(dst.substr(0, k).c_str(), 0755);
+            FILE* in = fopen(src.c_str(), "rb");
+            FILE* o = fopen(dst.c_str(), "wb");
+            char buf[65536];
+            size_t n;
+            while (in && o && (n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, o);
+            if (in) fclose(in);
+            if (o) fclose(o);
+        }
+        ini_set(dst, e.section, e.key, out);
+    }
+    log("fill screen: %ux%u for a %dx%d display", w, h, dw, dh);
+}
+
 int kiln_start(const KilnStartInfo& si) {
     g_trace_imports = si.trace_imports;
     g_perf_overlay = si.perf_overlay != 0;
@@ -120,6 +233,14 @@ int kiln_start(const KilnStartInfo& si) {
         if (b != std::string::npos) exe_dir_win += "\\" + rel.substr(0, b);
     }
     set_current_dir(exe_dir_win);
+    if (have_config) {
+        for (const auto& f : gc.skip_files) {
+            std::string p = si.game_dir + "/" + f;
+            for (auto& ch : p) { if (ch == '\\') ch = '/'; ch = (char)tolower((unsigned char)ch); }
+            g_proc.skip_files.push_back(p);
+        }
+        if (gc.fill_height && !gc.fill_ini.empty()) fill_screen(gc);
+    }
 
     // map the images
     for (auto& m : mods) {

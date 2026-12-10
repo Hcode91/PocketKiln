@@ -3,6 +3,7 @@
 #include "rt_host.h"
 #include "platform.h"
 
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 
@@ -200,8 +201,18 @@ struct DIDevice {
     uint32_t seq = 0;
     uint32_t buttons = 0;
     uint8_t keys[256] = {};
+    uint32_t coop = 0;
+    bool acquired = false;
 };
 static DIDevice* didev(uint32_t obj) { return (DIDevice*)com_host(obj); }
+static void di_note(const char* what, DIDevice* d) {
+    static bool on = getenv("KILN_CURSORLOG") != nullptr;
+    extern std::atomic<uint32_t> g_presents;
+    if (on) log("dinput: %s %s (coop %X, acquired %d) frame %u", d->mouse ? "mouse" : "keyboard", what, d->coop, (int)d->acquired, g_presents.load());
+}
+static void DIDev_SetCooperativeLevel(KCpu* c) { DIDevice* d = didev(A(0)); d->coop = A(2); di_note("SetCooperativeLevel", d); ret(c, 3, 0); }
+static void DIDev_Acquire(KCpu* c) { DIDevice* d = didev(A(0)); d->acquired = true; di_note("Acquire", d); ret(c, 1, 0); }
+static void DIDev_Unacquire(KCpu* c) { DIDevice* d = didev(A(0)); d->acquired = false; di_note("Unacquire", d); ret(c, 1, 0); }
 static void DI_CreateDevice(KCpu* c) {
     DIDevice* d = new DIDevice();
     // GUID_SysMouse {6F1D2B60-...}, GUID_SysKeyboard {6F1D2B61-...}
@@ -481,10 +492,10 @@ void register_misc() {
                      {"EnumDevicesBySemantics", 6, nullptr}, {"ConfigureDevices", 5, nullptr}};
     g_didev.methods = {{"QueryInterface", 3, unknown_qi}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
                        {"GetCapabilities", 2, nullptr}, {"EnumObjects", 4, nullptr}, {"GetProperty", 3, nullptr},
-                       {"SetProperty", 3, nullptr}, {"Acquire", 1, nullptr}, {"Unacquire", 1, nullptr},
+                       {"SetProperty", 3, nullptr}, {"Acquire", 1, DIDev_Acquire}, {"Unacquire", 1, DIDev_Unacquire},
                        {"GetDeviceState", 3, DIDev_GetDeviceState}, {"GetDeviceData", 5, DIDev_GetDeviceData},
                        {"SetDataFormat", 2, nullptr}, {"SetEventNotification", 2, nullptr},
-                       {"SetCooperativeLevel", 3, nullptr}, {"GetObjectInfo", 4, nullptr}, {"GetDeviceInfo", 2, nullptr},
+                       {"SetCooperativeLevel", 3, DIDev_SetCooperativeLevel}, {"GetObjectInfo", 4, nullptr}, {"GetDeviceInfo", 2, nullptr},
                        {"RunControlPanel", 3, nullptr}, {"Initialize", 4, nullptr}, {"CreateEffect", 5, nullptr, 0x80004001u},
                        {"EnumEffects", 4, nullptr}, {"GetEffectInfo", 3, nullptr}, {"GetForceFeedbackState", 2, nullptr},
                        {"SendForceFeedbackCommand", 2, nullptr}, {"EnumCreatedEffectObjects", 4, nullptr},

@@ -15,6 +15,7 @@ void android_set_window(ANativeWindow* w);
 void android_set_pad(uint32_t buttons, int lx, int ly, int rx, int ry, int lt, int rt);
 void android_set_key(int vk, bool down);
 void android_mouse_move(int dx, int dy);
+void android_mouse_to(float x, float y);
 void android_mouse_button(int i, bool down);
 void android_mouse_wheel(int clicks);
 void android_quit();
@@ -98,11 +99,16 @@ Java_com_hcode91_pocketkiln_Kiln_setKey(JNIEnv*, jclass, jint vk, jboolean down)
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_mouseMove(JNIEnv*, jclass, jint dx, jint dy) { kplat::android_mouse_move(dx, dy); }
 extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_mouseTo(JNIEnv*, jclass, jfloat x, jfloat y) { kplat::android_mouse_to(x, y); }
+extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_mouseButton(JNIEnv*, jclass, jint i, jboolean down) { kplat::android_mouse_button(i, down); }
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_mouseWheel(JNIEnv*, jclass, jint clicks) { kplat::android_mouse_wheel(clicks); }
 
 extern "C" int kiln_in_menu();
+extern "C" int kiln_cursor_shown();
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_hcode91_pocketkiln_Kiln_cursorShown(JNIEnv*, jclass) { return kiln_cursor_shown() ? JNI_TRUE : JNI_FALSE; }
 extern "C" int kiln_menu_tap(float, float);
 extern "C" int kiln_is_paused();
 extern "C" int kiln_poll_achievement();

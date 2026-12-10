@@ -1390,11 +1390,13 @@ static void D3D9_GetAdapterIdentifier(KCpu* c) {
     ret(c, 4, 0);
 }
 static const uint32_t k_modes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1366, 768}, {1600, 900}, {1920, 1080}};
-static void D3D9_GetAdapterModeCount(KCpu* c) { ret(c, 3, 8); }
+// plus the resolution the game was set to fill the screen with, if any
+static uint32_t mode_count() { return 8 + (g_fill_w ? 1 : 0); }
+static void D3D9_GetAdapterModeCount(KCpu* c) { ret(c, 3, mode_count()); }
 static void D3D9_EnumAdapterModes(KCpu* c) {
     uint32_t m = A(3), p = A(4);
-    if (m >= 8) { ret(c, 5, D3DERR_INVALIDCALL); return; }
-    wr32(p, k_modes[m][0]); wr32(p + 4, k_modes[m][1]); wr32(p + 8, 60); wr32(p + 12, F_X8R8G8B8);
+    if (m >= mode_count()) { ret(c, 5, D3DERR_INVALIDCALL); return; }
+    wr32(p, m < 8 ? k_modes[m][0] : g_fill_w); wr32(p + 4, m < 8 ? k_modes[m][1] : g_fill_h); wr32(p + 8, 60); wr32(p + 12, F_X8R8G8B8);
     ret(c, 5, 0);
 }
 static void D3D9_GetAdapterDisplayMode(KCpu* c) {
@@ -2027,7 +2029,18 @@ struct MenuQuad { float x0, y0, x1, y1; const void* tex; uint32_t col; };
 static std::vector<MenuQuad> g_mq_build, g_mq_last;
 static std::mutex g_mq_mu;
 static bool g_mq_on = false;  // set per frame: game is in a menu
+// A pointer the game draws itself (Unreal games hide the Windows one): the frame's last draw is one small picture,
+// its whole texture, a few frames running. Touch controls take that as "a menu is up".
+static uint32_t g_soft_cursor_at = ~0u;   // g_draw_count when a pointer-like picture was drawn
+static int g_soft_cursor_frames = 0;
+static std::atomic<bool> g_soft_cursor{false};
+extern "C" int kiln_soft_cursor() { return g_soft_cursor.load() ? 1 : 0; }
 static void menu_quads_frame_end() {
+    if (g_soft_cursor_at == g_draw_count) ++g_soft_cursor_frames; else g_soft_cursor_frames = 0;
+    g_soft_cursor_at = ~0u;
+    bool on = g_soft_cursor_frames >= 3;
+    if (on != g_soft_cursor.load() && kiln_switch("KILN_CURSORLOG")) krt::log("cursor: game-drawn pointer %s, frame %u", on ? "on" : "off", g_presents.load());
+    g_soft_cursor = on;
     {
         std::lock_guard<std::mutex> lk(g_mq_mu);
         g_mq_last.swap(g_mq_build);
@@ -2045,7 +2058,9 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride) 
     if (!nv || !stride) return;
     bool logit = spec && (std::string(",") + spec + ",").find("," + std::to_string(g_dbg_frame) + ",") != std::string::npos;
     bool record = g_mq_on && nv == 4;
-    if (!logit && !record) return;
+    Tex* ct = d->tex[0];
+    bool cursorish = (nv == 4 || nv == 6) && ct && ct->levels == 1 && ct->w <= 64 && ct->h <= 64;
+    if (!logit && !record && !cursorish) return;
     VDecl* decl = d->decl ? d->decl : (d->fvf ? fvf_to_decl(d, d->fvf) : nullptr);
     if (!decl) return;
     int pos = -1, col = -1;
@@ -2094,6 +2109,20 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride) 
     }
     uint32_t cv = 0;
     if (col >= 0) memcpy(&cv, v + col, 4);
+    if (cursorish) {
+        // the whole texture, at about its own size
+        int tc = -1;
+        for (auto& e : decl->elems) if (e.usage == 5 && e.index == 0 && e.type == 1) tc = e.offset;
+        float u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
+        for (uint32_t i = 0; tc >= 0 && i < nv; ++i) {
+            float uv[2]; memcpy(uv, v + i * stride + tc, 8);
+            u0 = std::min(u0, uv[0]); v0 = std::min(v0, uv[1]); u1 = std::max(u1, uv[0]); v1 = std::max(v1, uv[1]);
+        }
+        float w = x1 - x0, h = y1 - y0;
+        if (tc >= 0 && u0 > -0.02f && v0 > -0.02f && u0 < 0.02f && v0 < 0.02f && u1 > 0.98f && v1 > 0.98f && u1 < 1.02f && v1 < 1.02f &&
+            w >= ct->w * 0.5f && h >= ct->h * 0.5f && w <= ct->w * 4.0f && h <= ct->h * 4.0f)
+            g_soft_cursor_at = g_draw_count;
+    }
     if (logit) {
         // texture coordinates (set 0) range, and the texture's size, levels and format
         int tc = -1;

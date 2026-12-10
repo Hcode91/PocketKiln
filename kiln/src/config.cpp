@@ -105,6 +105,19 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     out.id = s("id"); out.title = s("title"); out.platform = s("platform"); out.exe = s("exe"); out.sha1 = s("sha1");
     if (const J* e = root.get("extra_entries")) for (auto& x : e->a) out.extra_entries.push_back(num(x));
     if (const J* m = root.get("modules")) for (auto& x : m->a) if (x.t == J::STR) out.modules.push_back(x.s);
+    if (const J* m = root.get("skip_files")) for (auto& x : m->a) if (x.t == J::STR) out.skip_files.push_back(x.s);
+    // "fill_screen": { "height": 768, "ini": [ { "file": "...", "section": "...", "key": "...", "value": "{w}", "from": "<default file>" } ] }
+    if (const J* f = root.get("fill_screen")) {
+        if (const J* h = f->get("height")) out.fill_height = num(*h);
+        if (const J* m = f->get("max_width")) out.fill_max_width = num(*m);
+        if (const J* l = f->get("ini"))
+            for (auto& x : l->a) {
+                GameConfig::IniSet e;
+                auto g = [&](const char* k) { const J* v = x.get(k); return v && v->t == J::STR ? v->s : std::string(); };
+                e.file = g("file"); e.section = g("section"); e.key = g("key"); e.value = g("value"); e.from = g("from");
+                if (!e.file.empty() && !e.section.empty() && !e.key.empty()) out.fill_ini.push_back(e);
+            }
+    }
     if (const J* h = root.get("hle")) for (auto& [k, v] : h->o) out.hle[(uint32_t)strtoul(k.c_str(), nullptr, 0)] = v.s;
     if (const J* t = root.get("tasks")) for (auto& [k, v] : t->o) out.tasks[k] = num(v);
     // "touch": { "mode_addr": "0x...", "play_modes": [4, 5] }

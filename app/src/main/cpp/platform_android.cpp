@@ -9,6 +9,7 @@
 #include <android/native_window.h>
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -43,6 +44,9 @@ void android_set_pad(uint32_t buttons, int lx, int ly, int rx, int ry, int lt, i
 }
 void android_set_key(int vk, bool down) { if (vk >= 0 && vk < 256) g_keys[vk] = down; }
 void android_mouse_move(int dx, int dy) { g_mdx += dx; g_mdy += dy; }
+static std::atomic<bool> g_mabs{false};
+static std::atomic<float> g_max{0}, g_may{0};
+void android_mouse_to(float x, float y) { g_max = x; g_may = y; g_mabs = true; }
 void android_mouse_button(int i, bool down) {
     if (i < 0 || i > 2) return;
     if (down) g_mbuttons |= 1u << i; else g_mbuttons &= ~(1u << i);
@@ -118,9 +122,20 @@ Mouse mouse_take() {
     m.dy = g_mdy.exchange(0);
     m.wheel = g_mwheel.exchange(0);
     m.buttons = g_mbuttons;
+    if (g_mabs.exchange(false)) { m.abs = true; m.ax = g_max; m.ay = g_may; }
     return m;
 }
 bool quit_requested() { return g_quit; }
+bool display_size(int* w, int* h) {
+    std::unique_lock<std::mutex> lk(g_win_mu);
+    g_win_cv.wait_for(lk, std::chrono::seconds(3), [] { return g_window != nullptr || g_quit; });
+    if (!g_window) return false;
+    int a = ANativeWindow_getWidth(g_window), b = ANativeWindow_getHeight(g_window);
+    if (a <= 0 || b <= 0) return false;
+    *w = std::max(a, b);
+    *h = std::min(a, b);
+    return true;
+}
 
 // --- audio (AAudio, blocking writes pace the mixer) ---
 static AAudioStream* g_stream = nullptr;
