@@ -1408,6 +1408,7 @@ static void D3D9_CheckDeviceType(KCpu* c) { ret(c, 6, 0); }
 static void D3D9_CheckDeviceFormat(KCpu* c) {
     uint32_t fmt = A(6);
     bool ok = fmt != F_P8 && fmt != 0;
+    if (kiln_switch("KILN_TEXLOG")) log("CheckDeviceFormat usage %X type %u format %u -> %s", A(4), A(5), fmt, ok ? "yes" : "no");
     ret(c, 7, ok ? 0 : D3DERR_NOTAVAILABLE);
 }
 static void D3D9_CheckDeviceMultiSampleType(KCpu* c) { if (A(6)) wr32(A(6), 1); ret(c, 7, A(5) == 0 ? 0 : D3DERR_NOTAVAILABLE); }
@@ -1755,6 +1756,8 @@ static void Dev_GetRasterStatus(KCpu* c) { wr32(A(2), 0); wr32(A(2) + 4, 0); ret
 static void Dev_CreateTexture(KCpu* c) {
     DEV;
     uint32_t o = tex_new(d, 0, A(1), A(2), 1, A(3), A(4), A(5), A(6));
+    // KILN_TEXLOG: the textures the game makes (size, levels, usage, format, pool)
+    if (kiln_switch("KILN_TEXLOG")) log("texture %ux%u levels %u usage %X format %u pool %u", A(1), A(2), A(3), A(4), A(5), A(6));
     wr32(A(7), o);
     ret(c, 9, 0);
 }

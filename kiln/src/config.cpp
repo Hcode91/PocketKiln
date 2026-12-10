@@ -105,6 +105,14 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     out.id = s("id"); out.title = s("title"); out.platform = s("platform"); out.exe = s("exe"); out.sha1 = s("sha1");
     if (const J* e = root.get("extra_entries")) for (auto& x : e->a) out.extra_entries.push_back(num(x));
     if (const J* m = root.get("modules")) for (auto& x : m->a) if (x.t == J::STR) out.modules.push_back(x.s);
+    // "ini_replace": [ { "file": "...", "from": "...", "to": "..." } ]
+    if (const J* r = root.get("ini_replace"))
+        for (auto& x : r->a) {
+            GameConfig::IniReplace e;
+            auto g = [&](const char* k) { const J* v = x.get(k); return v && v->t == J::STR ? v->s : std::string(); };
+            e.file = g("file"); e.from = g("from"); e.to = g("to");
+            if (!e.file.empty() && !e.from.empty()) out.ini_replace.push_back(e);
+        }
     if (const J* w = root.get("work_dir")) if (w->t == J::STR) out.work_dir = w->s;
     if (const J* m = root.get("skip_files")) for (auto& x : m->a) if (x.t == J::STR) out.skip_files.push_back(x.s);
     // "fill_screen": { "height": 768, "ini": [ { "file": "...", "section": "...", "key": "...", "value": "{w}", "from": "<default file>" } ] }

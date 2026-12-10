@@ -239,7 +239,6 @@
   ],
   "fill_screen": {
     "height": 768,
-    "max_width": 1592,
     "ini": [
       {
         "file": "Content/System/Swat4.ini",
@@ -303,5 +302,12 @@
         "value": "{fov:85}"
       }
     ]
-  }
+  },
+  "ini_replace": [
+    {
+      "file": "Content/System/GuiBase.ini",
+      "from": "1600x1200",
+      "to": "1280x1024"
+    }
+  ]
 }

@@ -139,6 +139,64 @@ static void ini_set(const std::string& path, const std::string& section, const s
     if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(out.data(), 1, out.size(), f); fclose(f); }
 }
 
+// The save folder's copy of a settings file the runtime changes (path relative to the game folder), made from the
+// game's own (or, first run, from <from>, the default file the game makes it from) if there isn't one yet. With a mod
+// on, a file in the exe's folder is the mod's copy. "" if there's none to start from.
+static std::string saved_settings(const kiln::GameConfig& gc, const std::string& file, const std::string& from) {
+    std::string rel = file;
+    for (auto& ch : rel) if (ch == '\\') ch = '/';
+    if (!gc.work_dir.empty()) {
+        std::string exe_dir = g_proc.exe_rel;
+        for (auto& ch : exe_dir) if (ch == '\\') ch = '/';
+        exe_dir = exe_dir.substr(0, exe_dir.find_last_of('/') + 1);
+        if (!exe_dir.empty() && rel.compare(0, exe_dir.size(), exe_dir) == 0) rel = gc.work_dir + "/" + rel.substr(exe_dir.size());
+    }
+    std::string dst = g_proc.save_dir + "/" + rel;
+    struct stat st;
+    if (stat(dst.c_str(), &st) == 0) return dst;
+    auto game_file = [](const std::string& f) {
+        std::string win = "C:\\Game\\" + f;
+        for (auto& ch : win) if (ch == '/') ch = '\\';
+        return host_path(win);
+    };
+    std::string src = game_file(rel);
+    if (src.empty() && !from.empty()) src = game_file(from);
+    if (src.empty()) { log("settings: %s not found", rel.c_str()); return ""; }
+    for (size_t k = g_proc.save_dir.size() + 1; (k = dst.find('/', k)) != std::string::npos; ++k)
+        mkdir(dst.substr(0, k).c_str(), 0755);
+    FILE* in = fopen(src.c_str(), "rb");
+    FILE* o = fopen(dst.c_str(), "wb");
+    char buf[65536];
+    size_t n;
+    while (in && o && (n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, o);
+    if (in) fclose(in);
+    if (o) fclose(o);
+    return dst;
+}
+
+// GameConfig::ini_replace: text replaced in settings files at each start (SWAT 4: its largest fonts, which don't draw
+// here, swapped for the next size down)
+static void ini_replace(const kiln::GameConfig& gc) {
+    for (const auto& e : gc.ini_replace) {
+        std::string dst = saved_settings(gc, e.file, "");
+        if (dst.empty()) continue;
+        std::string text;
+        {
+            FILE* f = fopen(dst.c_str(), "rb");
+            if (!f) continue;
+            char buf[65536];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+            fclose(f);
+        }
+        size_t count = 0;
+        for (size_t at = 0; (at = text.find(e.from, at)) != std::string::npos; at += e.to.size(), ++count) text.replace(at, e.from.size(), e.to);
+        if (!count) continue;
+        if (FILE* f = fopen(dst.c_str(), "wb")) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
+        log("settings: %s: \"%s\" -> \"%s\" (%zu)", e.file.c_str(), e.from.c_str(), e.to.c_str(), count);
+    }
+}
+
 static void fill_screen(const kiln::GameConfig& gc) {
     int dw = 0, dh = 0;
     if (!kplat::display_size(&dw, &dh)) { log("fill screen: display size not known"); return; }
@@ -167,37 +225,8 @@ static void fill_screen(const kiln::GameConfig& gc) {
             }
             out += v[i++];
         }
-        std::string rel = e.file;
-        for (auto& ch : rel) if (ch == '\\') ch = '/';
-        // with a mod, the settings in the exe's folder are the mod's copies
-        if (!gc.work_dir.empty()) {
-            std::string exe_dir = g_proc.exe_rel;
-            for (auto& ch : exe_dir) if (ch == '\\') ch = '/';
-            exe_dir = exe_dir.substr(0, exe_dir.find_last_of('/') + 1);
-            if (!exe_dir.empty() && rel.compare(0, exe_dir.size(), exe_dir) == 0) rel = gc.work_dir + "/" + rel.substr(exe_dir.size());
-        }
-        std::string dst = g_proc.save_dir + "/" + rel;
-        struct stat st;
-        if (stat(dst.c_str(), &st) != 0) {
-            // start from the game's own copy, or (first run) from the default file the game makes it from
-            auto game_file = [](const std::string& f) {
-                std::string win = "C:\\Game\\" + f;
-                for (auto& ch : win) if (ch == '/') ch = '\\';
-                return host_path(win);
-            };
-            std::string src = game_file(rel);
-            if (src.empty() && !e.from.empty()) src = game_file(e.from);
-            if (src.empty()) { log("fill screen: %s not found", rel.c_str()); continue; }
-            for (size_t k = g_proc.save_dir.size() + 1; (k = dst.find('/', k)) != std::string::npos; ++k)
-                mkdir(dst.substr(0, k).c_str(), 0755);
-            FILE* in = fopen(src.c_str(), "rb");
-            FILE* o = fopen(dst.c_str(), "wb");
-            char buf[65536];
-            size_t n;
-            while (in && o && (n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, o);
-            if (in) fclose(in);
-            if (o) fclose(o);
-        }
+        std::string dst = saved_settings(gc, e.file, e.from);
+        if (dst.empty()) continue;
         ini_set(dst, e.section, e.key, out);
     }
     log("fill screen: %ux%u for a %dx%d display", w, h, dw, dh);
@@ -313,6 +342,7 @@ int kiln_start(const KilnStartInfo& si) {
             g_proc.skip_files.push_back(p);
         }
         if (gc.fill_height && !gc.fill_ini.empty()) fill_screen(gc);
+        if (!gc.ini_replace.empty()) ini_replace(gc);
     }
 
     // map the images

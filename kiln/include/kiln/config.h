@@ -39,6 +39,9 @@ struct GameConfig {
     uint32_t fill_max_width = 0;   // if wider, narrower and shorter instead (same shape)
     uint32_t fill_height = 0;
     std::vector<IniSet> fill_ini;
+    // text replaced in a game's settings file at each start (in the save folder's copy): "file", "from", "to"
+    struct IniReplace { std::string file, from, to; };
+    std::vector<IniReplace> ini_replace;
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);
