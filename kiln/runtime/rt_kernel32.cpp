@@ -105,6 +105,41 @@ static std::string resolve_ci(const std::string& root, const std::string& rel, b
     return cur;
 }
 
+// The game folder is never written (writes go to the save folder), so its listings are read once and kept: a game
+// that probes many paths for each file it loads (Unreal Engine 2 tries every package path) would otherwise list a
+// folder for every miss, which is slow on the phone's shared storage.
+static std::unordered_map<std::string, std::unordered_map<std::string, std::string>> g_game_dirs;
+static const std::unordered_map<std::string, std::string>& game_listing(const std::string& dir) {
+    auto it = g_game_dirs.find(dir);
+    if (it != g_game_dirs.end()) return it->second;
+    std::unordered_map<std::string, std::string> names;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            std::string n = e->d_name;
+            if (n == "." || n == "..") continue;
+            names.emplace(to_lower(n), n);
+        }
+        closedir(d);
+    }
+    return g_game_dirs.emplace(dir, std::move(names)).first->second;
+}
+static std::string resolve_game(const std::string& root, const std::string& rel) {
+    std::string cur = root;
+    size_t i = 0;
+    while (i <= rel.size()) {
+        size_t j = rel.find('/', i);
+        if (j == std::string::npos) j = rel.size();
+        std::string seg = rel.substr(i, j - i);
+        i = j + 1;
+        if (seg.empty()) continue;
+        const auto& names = game_listing(cur);
+        auto f = names.find(to_lower(seg));
+        if (f == names.end()) return "";
+        cur += "/" + f->second;
+    }
+    return cur;
+}
+
 std::string host_path(const std::string& winpath, bool for_create) {
     std::lock_guard<std::mutex> lk(g_fs_mu);
     std::string rel = win_rel(winpath);
@@ -124,8 +159,7 @@ std::string host_path(const std::string& winpath, bool for_create) {
         }
         return g_proc.save_dir + "/" + rel;
     }
-    std::string g = resolve_ci(g_proc.game_dir, rel, false);
-    return g;
+    return resolve_game(g_proc.game_dir, rel);
 }
 
 // ------------------------------------------------------------------ handles: files
@@ -289,7 +323,14 @@ static void CreateFileW(KCpu* c) {
     uint32_t h = open_file(n, A(1), A(4));
     static const char* trace_after = kiln_switch("KILN_TRACE_AFTER");
     if (trace_after && n.find(trace_after) != std::string::npos) g_trace_imports = 1;
-    if (g_trace_imports || h == 0xFFFFFFFFu) log("CreateFileW(\"%s\") -> %X", n.c_str(), h);
+    if (g_trace_imports) log("CreateFileW(\"%s\") -> %X", n.c_str(), h);
+    else if (h == 0xFFFFFFFFu) {
+        // games that search several folders for each file miss thousands of times while loading: log the first ones
+        static std::atomic<int> misses{0};
+        int k = ++misses;
+        if (k <= 300) log("CreateFileW(\"%s\") -> %X", n.c_str(), h);
+        if (k == 300) log("(more files not found: not logged)");
+    }
     ret(c, 7, h);
 }
 static FileObj* fobj(uint32_t h) { return dynamic_cast<FileObj*>(handle_get(h)); }
@@ -573,7 +614,10 @@ static uint32_t load_module(const std::string& n) {
     // of native code for each package it loads: one that is neither the game's nor a system DLL the
     // runtime provides doesn't exist, as on Windows.
     if (game_has_modules() && !runtime_has_dll(l)) {
-        log("LoadLibrary(%s): not found", l.c_str());
+        static std::atomic<int> misses{0};
+        int k = ++misses;
+        if (k <= 100 || g_trace_imports) log("LoadLibrary(%s): not found", l.c_str());
+        if (k == 100) log("(more DLLs not found: not logged)");
         set_last_error(126);
         return 0;
     }
