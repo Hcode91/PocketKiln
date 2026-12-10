@@ -2,18 +2,28 @@ package com.hcode91.pocketkiln
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.PowerManager
 import android.util.Log
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Builds a game on the phone: the recompiler turns the game's code (a PC .exe or an iPhone app) into C, the bundled clang compiles
  * each file to ARM64 and lld links them into libkiln_game.so in the game's folder, next to build.json
  * (which runtime it was built for). Nothing leaves the phone.
+ *
+ * Compiled files are kept between builds (in files/build/<game>/obj), each with a fingerprint of everything that went
+ * into it: its C, the headers it includes, the compiler, the flags and the runtime it was built for. A file is only
+ * reused when its fingerprint matches, so a rebuild after an app update that didn't change the game's code just links,
+ * and a paused or interrupted build carries on from the files it had finished.
  */
 object GameBuilder {
     private const val TAG = "PocketKiln"
@@ -38,15 +48,34 @@ object GameBuilder {
     class Failed(message: String) : Exception(message)
 
     @Volatile private var cancelled = false
+    @Volatile private var pausing = false
     private val running = HashSet<Process>()
 
-    /** Stops a build in progress: running compiles are ended and [build] throws "Cancelled". */
-    fun cancel() {
+    /** Stops a build in progress: running compiles are ended and [build] throws "Paused" (finished files are kept for
+     *  the next build) or "Cancelled". */
+    fun cancel(pause: Boolean = false) {
+        pausing = pause
         cancelled = true
         synchronized(running) { running.forEach { it.destroyForcibly() } }
     }
 
-    private fun checkCancelled() { if (cancelled) throw Failed("Cancelled") }
+    private fun checkCancelled() { if (cancelled) throw Failed(if (pausing) "Paused" else "Cancelled") }
+
+    /** Where a game's build keeps its work: the generated C while building, and the compiled files between builds. */
+    fun workDir(ctx: Context, id: String) = File(ctx.filesDir, "build/$id")
+
+    /** How far a build that was paused or interrupted had got (percent), or null if none is waiting to carry on. */
+    fun unfinished(ctx: Context, id: String): Int? =
+        File(workDir(ctx, id), "progress").takeIf { it.exists() }?.let { runCatching { it.readText().trim().toInt() }.getOrDefault(0) }
+
+    /** Compiled files are kept from an earlier build. */
+    fun hasKeptFiles(ctx: Context, id: String) = File(workDir(ctx, id), "obj").list()?.isNotEmpty() == true
+
+    /** Throws away everything kept from earlier builds, so the next build starts from scratch. */
+    fun clean(ctx: Context, id: String) {
+        workDir(ctx, id).deleteRecursively()
+        File(ctx.cacheDir, "build/$id").deleteRecursively()
+    }
 
     /**
      * Runs the whole build of a PC game; [progress] gets a line of text and a percentage. Returns a short
@@ -128,17 +157,44 @@ object GameBuilder {
         optimise: (String) -> String = { "-O2" },
     ): String {
         cancelled = false
+        pausing = false
         val t0 = System.currentTimeMillis()
         val native = ctx.applicationInfo.nativeLibraryDir
         val clang = File(native, "libkilnclang.so")
         val lld = File(native, "libkilnlld.so")
         if (!clang.exists() || !lld.exists()) throw Failed("This copy of PocketKiln doesn't include the compiler.")
 
-        val work = File(ctx.cacheDir, "build/${cfg.id}")
-        work.deleteRecursively()
-        val gen = File(work, "gen").apply { mkdirs() }
+        File(ctx.cacheDir, "build/${cfg.id}").deleteRecursively()   // where builds used to work (the system may clear it)
+        val work = workDir(ctx, cfg.id).apply { mkdirs() }
+        val progressFile = File(work, "progress")
+        progressFile.writeText((unfinished(ctx, cfg.id) ?: 0).toString())
+        val gen = File(work, "gen").apply { deleteRecursively(); mkdirs() }
+        val tmp = File(work, "tmp").apply { deleteRecursively(); mkdirs() }
         val objDir = File(work, "obj").apply { mkdirs() }
+        objDir.listFiles { f -> f.name.endsWith(".tmp") }?.forEach { it.delete() }
+        var lastPct = -1
+        val report = { text: String, pct: Int ->
+            progress(text, pct)
+            if (pct / 5 != lastPct / 5) { lastPct = pct; runCatching { progressFile.writeText(pct.toString()) } }
+        }
+        try {
+            return buildIn(ctx, cfg, gameDir, report, recompile, flags, hidden, linkWith, system, runtime, optimise,
+                t0, native, clang, lld, work, gen, tmp, objDir)
+        } catch (e: Failed) {
+            if (cancelled && !pausing) workDir(ctx, cfg.id).deleteRecursively()
+            throw e
+        } finally {
+            gen.deleteRecursively()   // the C is written again by each build: it's big, so it isn't kept
+            tmp.deleteRecursively()
+        }
+    }
 
+    private fun buildIn(
+        ctx: Context, cfg: GameConfig, gameDir: File, progress: (String, Int) -> Unit,
+        recompile: (File) -> String, flags: List<String>, hidden: (String) -> Boolean,
+        linkWith: List<String>, system: Boolean, runtime: String, optimise: (String) -> String,
+        t0: Long, native: String, clang: File, lld: File, work: File, gen: File, tmp: File, objDir: File,
+    ): String {
         // 1. the game's code as C
         progress("Reading the game's code", 1)
         val err = recompile(gen)
@@ -147,47 +203,79 @@ object GameBuilder {
         val sources = gen.listFiles { f -> f.name.endsWith(".c") }!!.sortedByDescending { it.length() }
         if (sources.isEmpty()) throw Failed("The recompiler produced no code.")
 
-        // 2. compile: biggest files first, as many at once as cores and free memory allow
+        // 2. compile: biggest files first, as many at once as cores, free memory and the phone's temperature allow,
+        //    reusing files compiled by an earlier build when nothing that went into them has changed
         val cores = Runtime.getRuntime().availableProcessors()
+        val maxJobs = cores.coerceIn(1, 8)
         val mem = ActivityManager.MemoryInfo().also { (ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(it) }
         // a compile needs roughly 60x its C file in memory (900 MB for SADX's largest); budget from what's free
         val budgetMb = (mem.availMem / (1024 * 1024) * 3 / 4).toInt().coerceAtLeast(600)
         val memory = Semaphore(budgetMb)
-        val pool = Executors.newFixedThreadPool(cores.coerceIn(1, 8))
+        val pool = Executors.newFixedThreadPool(maxJobs)
         val done = AtomicInteger(0)
-        val env = mapOf("LD_LIBRARY_PATH" to native, "TMPDIR" to work.path)
+        val kept = AtomicInteger(0)
+        val env = mapOf("LD_LIBRARY_PATH" to native, "TMPDIR" to tmp.path)
+        val thermal = Thermal(ctx, maxJobs)
         Log.i(TAG, "build ${cfg.id}: ${sources.size} files, $cores cores, ${budgetMb} MB for compiling")
-        progress("Compiling (0 of ${sources.size})", 10)
+        progress("Checking what's already compiled", 10)
+        val compilerId = compilerId(ctx, clang)
+        val headers = HeaderHashes(gen)
+        val status = {
+            val n = done.get()
+            val k = kept.get()
+            val warm = if (thermal.slowed) " · phone is warm, building slower" else ""
+            progress("Compiling ($n of ${sources.size}${if (k > 0) ", $k kept from before" else ""})$warm", 10 + 85 * n / sources.size)
+        }
         val jobs: List<Future<File>> = sources.map { src ->
             pool.submit<File> {
-                val need = (src.length() * (if (optimise(src.name) == "-O0") 10 else 60) / (1024 * 1024)).toInt().coerceIn(150, budgetMb)
                 checkCancelled()
-                memory.acquire(need)
+                val obj = File(objDir, src.name.removeSuffix(".c") + ".o")
+                val fpFile = File(objDir, src.name.removeSuffix(".c") + ".fp")
+                val args = mutableListOf(clang.path, "--target=aarch64-linux-android26", optimise(src.name), "-fPIC")
+                if (hidden(src.name)) args += "-fvisibility=hidden"
+                args += flags
+                val fp = sha1Hex(listOf(runtime, compilerId, args.drop(1).joinToString(" "), fileHash(src), headers.forSource(src)).joinToString("\n"))
+                if (obj.exists() && fpFile.exists() && runCatching { fpFile.readText() }.getOrNull() == fp) {
+                    kept.incrementAndGet()
+                    done.incrementAndGet()
+                    status()
+                    return@submit obj
+                }
+                fpFile.delete()   // no fingerprint unless the new file is complete
+                val need = (src.length() * (if (optimise(src.name) == "-O0") 10 else 60) / (1024 * 1024)).toInt().coerceIn(150, budgetMb)
+                thermal.enter { checkCancelled(); status() }
                 try {
-                    checkCancelled()
-                    val obj = File(objDir, src.name.removeSuffix(".c") + ".o")
-                    val args = mutableListOf(clang.path, "--target=aarch64-linux-android26", optimise(src.name), "-fPIC")
-                    if (hidden(src.name)) args += "-fvisibility=hidden"
-                    args += flags
-                    args += listOf("-w", "-I", gen.path, "-c", src.path, "-o", obj.path)
-                    run(args, env, work, "Compiling ${src.name}")
-                    val n = done.incrementAndGet()
-                    progress("Compiling ($n of ${sources.size})", 10 + 85 * n / sources.size)
-                    obj
+                    memory.acquire(need)
+                    try {
+                        checkCancelled()
+                        val part = File(objDir, obj.name + ".tmp")
+                        run(args + listOf("-w", "-I", gen.path, "-c", src.path, "-o", part.path), env, tmp, "Compiling ${src.name}")
+                        if (!part.renameTo(obj)) throw Failed("Couldn't save ${obj.name}.")
+                        val fpPart = File(objDir, fpFile.name + ".tmp")
+                        fpPart.writeText(fp)
+                        fpPart.renameTo(fpFile)
+                        done.incrementAndGet()
+                        status()
+                        obj
+                    } finally {
+                        memory.release(need)
+                    }
                 } finally {
-                    memory.release(need)
+                    thermal.leave()
                 }
             }
         }
         val objs = try {
             jobs.map { j -> runCatching { j.get() }.getOrElse { e -> throw (e.cause as? Failed) ?: Failed(e.cause?.message ?: e.toString()) } }
         } catch (e: Failed) {
-            if (cancelled) work.deleteRecursively()
-            throw if (cancelled) Failed("Cancelled") else e
+            throw if (cancelled) Failed(if (pausing) "Paused" else "Cancelled") else e
         } finally {
             pool.shutdownNow()
         }
         checkCancelled()
+        // files from an older build that this one no longer has
+        val current = sources.map { it.name.removeSuffix(".c") }.toSet()
+        objDir.listFiles()?.forEach { f -> if (f.name.substringBeforeLast('.') !in current) f.delete() }
 
         // 3. link against the player
         progress("Linking", 96)
@@ -198,20 +286,103 @@ object GameBuilder {
         link += objs.map { it.path }
         link += linkWith.map { File(native, it).path }
         if (system) listOf("/system/lib64/libm.so", "/system/lib64/libc.so").filter { File(it).exists() }.forEach { link += it }
-        run(link, env, work, "Linking")
+        run(link, env, tmp, "Linking")
         if (!out.renameTo(File(gameDir, LIB_NAME))) throw Failed("Couldn't save the built game.")
         val secs = (System.currentTimeMillis() - t0) / 1000
         File(gameDir, "build.json").writeText(JSONObject()
             .put("runtime", runtime)
             .put("app", runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "")
             .put("files", sources.size)
+            .put("kept", kept.get())
             .put("seconds", secs)
             .put("built", System.currentTimeMillis() / 1000)
             .toString(1))
-        work.deleteRecursively()
+        File(work, "progress").delete()
         progress("Done", 100)
-        Log.i(TAG, "build ${cfg.id}: done in ${secs}s")
-        return "Built in ${secs / 60} min ${secs % 60} s."
+        Log.i(TAG, "build ${cfg.id}: done in ${secs}s (${kept.get()} of ${sources.size} files kept from before)")
+        return "Built in ${secs / 60} min ${secs % 60} s." +
+            if (kept.get() > 0) " ${kept.get()} of ${sources.size} files were already compiled." else ""
+    }
+
+    /** Limits how many compiles run at once by the phone's temperature: all cores while it's cool, fewer as it heats up. */
+    private class Thermal(ctx: Context, private val maxJobs: Int) {
+        private val pm = ctx.getSystemService(PowerManager::class.java)
+        private val lock = ReentrantLock()
+        private val changed = lock.newCondition()
+        private var active = 0
+        @Volatile var slowed = false
+
+        private fun allowed(): Int {
+            val n = when (pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) {
+                PowerManager.THERMAL_STATUS_NONE, PowerManager.THERMAL_STATUS_LIGHT -> maxJobs
+                PowerManager.THERMAL_STATUS_MODERATE -> minOf(3, maxJobs)
+                PowerManager.THERMAL_STATUS_SEVERE -> minOf(2, maxJobs)
+                else -> 1
+            }
+            slowed = n < maxJobs
+            return n
+        }
+
+        /** Waits for a free slot; [waiting] runs about once a second meanwhile (and may throw to give up). */
+        fun enter(waiting: () -> Unit) = lock.withLock {
+            while (active >= allowed()) {
+                changed.await(1, TimeUnit.SECONDS)
+                waiting()
+            }
+            active++
+        }
+
+        fun leave() = lock.withLock { active--; changed.signalAll() }
+    }
+
+    /** Fingerprints of the generated headers, each including the headers it includes in turn. */
+    private class HeaderHashes(private val dir: File) {
+        private val memo = HashMap<String, String>()
+        private val include = Regex("^\\s*#\\s*include\\s*\"([^\"]+)\"", RegexOption.MULTILINE)
+
+        private fun includes(text: String) = include.findAll(text).map { it.groupValues[1] }.toList()
+
+        @Synchronized private fun header(name: String, seen: MutableSet<String>): String {
+            memo[name]?.let { return it }
+            val f = File(dir, name)
+            if (!f.exists() || !seen.add(name)) return "$name:-"
+            val text = f.readText()
+            val h = sha1Hex(name + "\n" + text + "\n" + includes(text).sorted().joinToString("\n") { header(it, seen) })
+            memo[name] = h
+            return h
+        }
+
+        /** The headers a source file includes, as one fingerprint. */
+        fun forSource(src: File): String {
+            val names = src.bufferedReader().useLines { lines ->
+                lines.take(200).mapNotNull { include.find(it)?.groupValues?.get(1) }.toList()
+            }
+            return names.sorted().joinToString(",") { header(it, HashSet()) }
+        }
+    }
+
+    /** The compiler as it is in this copy of the app: clang itself, the sizes of its libraries (LLVM...) and the package
+     *  versions they came from, so a different compiler never reuses files the old one made. */
+    private fun compilerId(ctx: Context, clang: File): String {
+        val libs = clang.parentFile?.listFiles { f -> f.name.startsWith("libtx_") }?.sortedBy { it.name }
+            ?.joinToString(",") { "${it.name}:${it.length()}" } ?: ""
+        val versions = runCatching { ctx.assets.open("licenses/toolchain_versions.txt").bufferedReader().readText() }.getOrDefault("")
+        return sha1Hex(fileHash(clang) + "\n" + libs + "\n" + versions)
+    }
+
+    private fun sha1Hex(s: String) = MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+
+    private fun fileHash(f: File): String {
+        val md = MessageDigest.getInstance("SHA-1")
+        f.inputStream().use { input ->
+            val buf = ByteArray(1 shl 16)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     @Volatile private var diagnosed = false

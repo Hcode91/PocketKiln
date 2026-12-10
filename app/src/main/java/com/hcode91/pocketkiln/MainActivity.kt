@@ -198,12 +198,14 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- library grid
 
-    private enum class State { NOT_ADDED, BUILD, REBUILD, READY }
+    private enum class State { NOT_ADDED, BUILD, REBUILD, READY, BUILDING, PAUSED }
 
     private fun state(cfg: GameConfig): State {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         return when {
             !prefs.contains("tree_${cfg.id}") -> State.NOT_ADDED
+            BuildManager.isBuilding(cfg.id) -> State.BUILDING
+            GameBuilder.unfinished(this, cfg.id) != null -> State.PAUSED
             gameLibrary(cfg) != null -> State.READY
             GameBuilder.needsRebuild(gameDir(cfg.id), cfg) -> State.REBUILD
             else -> State.BUILD
@@ -219,6 +221,8 @@ class MainActivity : Activity() {
         State.BUILD -> "Ready to build"
         State.REBUILD -> "Needs rebuilding"
         State.READY -> "Ready to play"
+        State.BUILDING -> "Building…"
+        State.PAUSED -> "Build paused"
     }
 
     private fun refreshLibrary() {
@@ -290,6 +294,8 @@ class MainActivity : Activity() {
             State.BUILD -> "Build" to Ui.ACCENT
             State.REBUILD -> "Rebuild" to Ui.WARN
             State.NOT_ADDED -> "Add" to Ui.TEXT_DIM
+            State.BUILDING -> "Building" to Ui.ACCENT
+            State.PAUSED -> "Paused" to Ui.WARN
         }
         c.addView(Ui.text(this, chipText, 11f, chipColor, bold = true).apply {
             background = Ui.panel(this@MainActivity, 10f, Color.argb(200, 8, 12, 26), chipColor)
@@ -350,6 +356,8 @@ class MainActivity : Activity() {
             State.BUILD -> R.drawable.ic_check_circle to Ui.ACCENT
             State.REBUILD -> R.drawable.ic_warning to Ui.WARN
             State.NOT_ADDED -> R.drawable.ic_info to Ui.TEXT_DIM
+            State.BUILDING -> R.drawable.ic_build to Ui.ACCENT
+            State.PAUSED -> R.drawable.ic_warning to Ui.WARN
         }
         info.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -385,6 +393,30 @@ class MainActivity : Activity() {
                     12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
             }
             State.READY -> p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
+            State.BUILDING -> {
+                p.addView(Ui.button(this, "View Build", R.drawable.ic_build, true) { d.dismiss(); showBuildScreen(cfg) }, first)
+                p.addView(Ui.text(this, "Building in the background (${BuildManager.current?.pct ?: 0}%). The notification shows how it's going.",
+                    12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
+            }
+            State.PAUSED -> {
+                p.addView(Ui.button(this, "Resume Build", R.drawable.ic_build, true) { d.dismiss(); startBuild(cfg) }, first)
+                p.addView(Ui.text(this, "Stopped at ${GameBuilder.unfinished(this, cfg.id) ?: 0}%. The parts already compiled are kept, so it carries on from there.",
+                    12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
+                if (gameLibrary(cfg) != null) p.addView(Ui.button(this, "Play (earlier build)", R.drawable.ic_play, false) { d.dismiss(); play(cfg) }, gap())
+            }
+        }
+        // start again without anything kept from earlier builds, in case a kept file is ever to blame for a problem
+        if (s != State.NOT_ADDED && s != State.BUILDING && (GameBuilder.hasKeptFiles(this, cfg.id) || s == State.READY)) {
+            p.addView(Ui.button(this, "Clean Rebuild", R.drawable.ic_build, false) {
+                AlertDialog.Builder(this).setTitle("Clean rebuild?")
+                    .setMessage("This throws away the compiled parts kept from earlier builds and builds the whole game again from scratch. " +
+                        "It takes as long as the first build. Only needed if something seems wrong with the game.")
+                    .setPositiveButton("Rebuild") { _, _ ->
+                        if (BuildManager.busy) { busyAlert(); return@setPositiveButton }
+                        d.dismiss(); GameBuilder.clean(this, cfg.id); startBuild(cfg)
+                    }
+                    .setNegativeButton("Cancel", null).show()
+            }, gap())
         }
         if (s != State.NOT_ADDED) p.addView(Ui.button(this, if (cfg.isIphone) "Change .ipa" else "Change Game Folder", R.drawable.ic_folder, false) {
             d.dismiss(); pickGame(cfg.isIphone)
@@ -534,25 +566,55 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- build
 
     private fun startBuild(cfg: GameConfig) {
-        if (buildScreen != null) return
-        val screen = BuildScreen(this, name(cfg), platformName(cfg), onCancel = { GameBuilder.cancel() }, onPlay = { play(cfg) }, onShareLog = { LogReport.share(this, io) })
-        buildScreen = screen
-        screen.setOnDismissListener { buildScreen = null; refreshLibrary() }
-        screen.show()
-        io.execute {
-            val result = runCatching {
-                val progress = { text: String, pct: Int -> ui.post { screen.update(text, pct) }; Unit }
-                if (cfg.isIphone) GameBuilder.buildIos(this, cfg, gameDir(cfg.id), iosExe(cfg), progress)
-                else if (cfg.isWin64) GameBuilder.build64(this, cfg, gameDir(cfg.id), File(gameDir(cfg.id), cfg.exe), gameMakerData(cfg), progress)
-                else if (cfg.hasModules) GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg), progress, gameFolderExe(cfg))
-                else GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg), progress)
-            }
-            ui.post {
-                result.onSuccess { screen.finished(it) }
-                    .onFailure { e -> if (e.message == "Cancelled") screen.dismiss() else screen.failed(e.message ?: e.toString()) }
-                refreshLibrary()
-            }
+        if (BuildManager.busy) {
+            if (BuildManager.current?.id == cfg.id) showBuildScreen(cfg) else busyAlert()
+            return
         }
+        askForNotifications()
+        // everything the build needs, worked out now: it runs in the background service, after this screen may be gone
+        val app = applicationContext
+        val dir = gameDir(cfg.id)
+        val task: ((String, Int) -> Unit) -> String = when {
+            cfg.isIphone -> { val exe = iosExe(cfg); { progress -> GameBuilder.buildIos(app, cfg, dir, exe, progress) } }
+            cfg.isWin64 -> { val exe = File(dir, cfg.exe); val data = gameMakerData(cfg); { progress -> GameBuilder.build64(app, cfg, dir, exe, data, progress) } }
+            cfg.hasModules -> { val c = configFile(cfg); val exe = gameFolderExe(cfg); { progress -> GameBuilder.build(app, cfg, dir, c, progress, exe) } }
+            else -> { val c = configFile(cfg); { progress -> GameBuilder.build(app, cfg, dir, c, progress) } }
+        }
+        if (BuildManager.start(app, cfg.id, name(cfg), task)) showBuildScreen(cfg)
+    }
+
+    /** The build screen for the build that's running (or just finished); closing it leaves the build running. */
+    private fun showBuildScreen(cfg: GameConfig) {
+        if (buildScreen != null) return
+        val screen = BuildScreen(this, name(cfg), platformName(cfg), onPause = { BuildManager.pause() }, onPlay = { play(cfg) },
+            onShareLog = { LogReport.share(this, io) })
+        buildScreen = screen
+        val listener: (BuildManager.Status) -> Unit = { st -> if (st.id == cfg.id) screen.showStatus(st) }
+        BuildManager.listen(listener)
+        screen.setOnDismissListener { BuildManager.unlisten(listener); buildScreen = null; refreshLibrary() }
+        screen.show()
+        BuildManager.current?.takeIf { it.id == cfg.id }?.let { screen.showStatus(it) }
+    }
+
+    private fun busyAlert() {
+        AlertDialog.Builder(this).setTitle("Another game is building")
+            .setMessage("${BuildManager.current?.title ?: "A game"} is building. Wait for it to finish, or pause it, before building another.")
+            .setPositiveButton("OK", null).show()
+    }
+
+    /** Finished builds and their progress are shown as notifications; ask once (Android 13+). */
+    private fun askForNotifications() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean("asked_notifications", false)) return
+        prefs.edit().putBoolean("asked_notifications", true).apply()
+        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
+    }
+
+    // the library follows builds that start, finish or pause while it's open
+    private val buildWatcher: (BuildManager.Status) -> Unit = { st ->
+        if (st.state != BuildManager.State.RUNNING && buildScreen == null) refreshLibrary()
     }
 
     // ---------------------------------------------------------------- adding a game
@@ -588,7 +650,13 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         accessBanner.visibility = if (Environment.isExternalStorageManager()) View.GONE else View.VISIBLE
+        BuildManager.listen(buildWatcher)
         if (buildScreen == null) refreshLibrary()
+    }
+
+    override fun onPause() {
+        BuildManager.unlisten(buildWatcher)
+        super.onPause()
     }
 
     @Deprecated("Deprecated in Java")
@@ -1036,6 +1104,7 @@ class MainActivity : Activity() {
         private const val REQ_TREE = 1
         private const val REQ_IPA = 2
         private const val REQ_GOG = 3
+        private const val REQ_NOTIFY = 4
         const val PREFS = "library"
     }
 }
@@ -1048,7 +1117,7 @@ class BuildScreen(
     private val activity: Activity,
     private val game: String,
     private val platform: String,
-    private val onCancel: () -> Unit,
+    private val onPause: () -> Unit,
     private val onPlay: () -> Unit,
     private val onShareLog: () -> Unit,
 ) : Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar) {
@@ -1084,7 +1153,7 @@ class BuildScreen(
         progressRow.addView(percent)
         body.addView(progressRow, LinearLayout.LayoutParams(-1, -2))
         body.addView(step, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10f) })
-        body.addView(Ui.text(activity, "Keep PocketKiln open while it builds.", 12f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER; setPadding(0, dp(4f), 0, 0) },
+        body.addView(Ui.text(activity, "You can leave this screen or the app: it keeps building, and the notification shows how it's going.", 12f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER; setPadding(0, dp(4f), 0, 0) },
             LinearLayout.LayoutParams(-1, -2))
         // building uses every core for minutes: say so before anyone worries
         body.addView(LinearLayout(activity).apply {
@@ -1094,7 +1163,7 @@ class BuildScreen(
             setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
             addView(Ui.icon(activity, R.drawable.ic_warning, Ui.WARN, 20f))
             addView(Ui.text(activity, "Your phone will probably get warm or hot while it builds, and use some battery. That's normal. " +
-                "It's best to plug in and leave the phone somewhere it can cool.", 12f, Ui.TEXT).apply { setPadding(dp(12f), 0, 0, 0) },
+                "It's best to plug in and leave the phone somewhere it can cool. If it gets hot, PocketKiln builds more slowly.", 12f, Ui.TEXT).apply { setPadding(dp(12f), 0, 0, 0) },
                 LinearLayout.LayoutParams(0, -2, 1f))
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16f) })
 
@@ -1106,7 +1175,7 @@ class BuildScreen(
         card.addView(Ui.infoRow(activity, "Output", "Native ARM64, on this phone"))
         body.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24f) })
         body.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) })
-        actions.addView(Ui.button(activity, "Cancel", 0, false) { askClose() })
+        showRunningActions()
 
         root.addView(ScrollView(activity).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
@@ -1121,6 +1190,35 @@ class BuildScreen(
         }
     }
 
+    private fun showRunningActions() {
+        actions.removeAllViews()
+        actions.addView(Ui.button(activity, "Build in Background", 0, true) { dismiss() })
+        actions.addView(Ui.button(activity, "Pause", 0, false) { onPause() }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) })
+    }
+
+    /** Shows where the build is: progress while it runs, or how it ended. */
+    fun showStatus(st: BuildManager.Status) {
+        when (st.state) {
+            BuildManager.State.RUNNING -> update(st.text, st.pct)
+            BuildManager.State.PAUSING -> {
+                step.text = "Pausing…"
+                actions.removeAllViews()
+            }
+            BuildManager.State.DONE -> if (running) finished(st.message)
+            BuildManager.State.FAILED -> if (running) failed(st.message)
+            BuildManager.State.PAUSED -> if (running) paused()
+            BuildManager.State.CANCELLED -> dismiss()
+        }
+    }
+
+    fun paused() {
+        running = false
+        title.text = "Build paused"
+        step.text = "The parts already compiled are kept. Tap Resume Build on the game's page to carry on."
+        actions.removeAllViews()
+        actions.addView(Ui.button(activity, "Close", 0, true) { dismiss() })
+    }
+
     fun update(text: String, pct: Int) {
         if (!running) return
         step.text = text
@@ -1130,7 +1228,6 @@ class BuildScreen(
     }
 
     fun finished(summary: String) {
-        running = false
         update("Done", 100)
         running = false
         title.text = "Ready to play"
@@ -1150,11 +1247,7 @@ class BuildScreen(
         actions.addView(Ui.button(activity, "Close", 0, false) { dismiss() }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) })
     }
 
-    private fun askClose() {
-        if (!running) { dismiss(); return }
-        AlertDialog.Builder(activity).setTitle("Stop building?")
-            .setMessage("The build will stop and you'll need to start it again later.")
-            .setPositiveButton("Stop") { _, _ -> step.text = "Stopping…"; onCancel() }
-            .setNegativeButton("Keep building", null).show()
-    }
+    // closing the screen leaves the build running in the background
+    private fun askClose() = dismiss()
+
 }
