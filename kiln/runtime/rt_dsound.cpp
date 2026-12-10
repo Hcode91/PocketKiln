@@ -242,11 +242,17 @@ static void DSB_Release(KCpu* c) {
     }
 }
 
+// Recording (a microphone, for voice chat): there's none. Create says so (DSERR_NODRIVER), enumerating lists nothing.
+static void DirectSoundCaptureCreate(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 3, 0x88780078u); }
+static void DirectSoundCaptureEnumerate(KCpu* c) { ret(c, 2, 0); }
+
 #undef A
 
 void register_audio_input() {
     reg_import("dsound.dll", "#11", DirectSoundCreate8);
     reg_import("dsound.dll", "DirectSoundCreate8", DirectSoundCreate8);
+    for (const char* n : {"#6", "DirectSoundCaptureCreate", "#12", "DirectSoundCaptureCreate8"}) reg_import("dsound.dll", n, DirectSoundCaptureCreate);
+    for (const char* n : {"#7", "DirectSoundCaptureEnumerateA", "#8", "DirectSoundCaptureEnumerateW"}) reg_import("dsound.dll", n, DirectSoundCaptureEnumerate);
     g_ds.methods = {{"QueryInterface", 3, DS_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
                     {"CreateSoundBuffer", 4, DS_CreateSoundBuffer}, {"GetCaps", 2, DS_GetCaps},
                     {"DuplicateSoundBuffer", 3, DS_DuplicateSoundBuffer}, {"SetCooperativeLevel", 3, nullptr},

@@ -289,6 +289,18 @@ static void DIDev_GetDeviceData(KCpu* c) {
     wr32(inout, n);
     ret(c, 5, 0);
 }
+// waveOut: no playback here (games' sound goes through DirectSound or OpenAL), but a device exists. SWAT 4's
+// expansion quits with "No sound device was found" unless it can query and open one. Opening gives a handle,
+// and a buffer written to it counts as played at once (WHDR_DONE), so nothing waits on it.
+static void waveOutOpen(KCpu* c) {
+    uint32_t flags = A(5);
+    log("waveOutOpen(device %d, flags %X)", (int)A(1), flags);
+    if (!(flags & 1) && A(0)) wr32(A(0), 0x00070001);   // not just a query: the handle
+    ret(c, 6, 0);
+}
+static void waveOutPrepareHeader(KCpu* c) { if (A(1)) wr32(A(1) + 16, rd32(A(1) + 16) | 2u); ret(c, 3, 0); }     // WHDR_PREPARED
+static void waveOutUnprepareHeader(KCpu* c) { if (A(1)) wr32(A(1) + 16, rd32(A(1) + 16) & ~2u); ret(c, 3, 0); }
+static void waveOutWrite(KCpu* c) { if (A(1)) wr32(A(1) + 16, rd32(A(1) + 16) | 1u); ret(c, 3, 0); }             // WHDR_DONE
 static void DirectInput8Create(KCpu* c) { wr32(A(3), com_new(g_di8, nullptr)); ret(c, 5, 0); }
 
 static void unknown_qi(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, 0x80004002u); }
@@ -416,10 +428,9 @@ void register_misc_more() {
         {"advapi32.dll", "RegDeleteKeyA", 2, 2}, {"advapi32.dll", "RegDeleteValueA", 2, 2}, {"advapi32.dll", "CryptReleaseContext", 2, 1},
         // WINMM
         {"winmm.dll", "timeBeginPeriod", 1, 0}, {"winmm.dll", "timeEndPeriod", 1, 0}, {"winmm.dll", "timeSetEvent", 5, 0},
-        {"winmm.dll", "timeKillEvent", 1, 0}, {"winmm.dll", "waveOutOpen", 6, 6}, {"winmm.dll", "waveOutClose", 1, 0},
+        {"winmm.dll", "timeKillEvent", 1, 0}, {"winmm.dll", "waveOutClose", 1, 0},
         {"winmm.dll", "waveOutPause", 1, 0}, {"winmm.dll", "waveOutRestart", 1, 0}, {"winmm.dll", "waveOutReset", 1, 0},
-        {"winmm.dll", "waveOutPrepareHeader", 3, 0}, {"winmm.dll", "waveOutUnprepareHeader", 3, 0},
-        {"winmm.dll", "waveOutWrite", 3, 0}, {"winmm.dll", "waveOutSetVolume", 2, 0},
+        {"winmm.dll", "waveOutSetVolume", 2, 0},
         // GDI: drawing on window DCs does nothing (the game draws with Direct3D)
         {"gdi32.dll", "BitBlt", 9, 1}, {"gdi32.dll", "CreateBitmap", 5, 0x50010}, {"gdi32.dll", "CreateCompatibleBitmap", 3, 0x50011},
         {"gdi32.dll", "CreateCompatibleDC", 1, 0x40002}, {"gdi32.dll", "CreateDCA", 4, 0x40003}, {"gdi32.dll", "CreateDIBSection", 6, 0},
@@ -485,6 +496,10 @@ void register_misc() {
     reg_import("xinput1_3.dll", "XInputSetState", XInputSetState);
     reg_import("xinput1_3.dll", "XInputGetCapabilities", XInputGetCapabilities);
     reg_import("dinput8.dll", "DirectInput8Create", DirectInput8Create);
+    reg_import("winmm.dll", "waveOutOpen", waveOutOpen);
+    reg_import("winmm.dll", "waveOutPrepareHeader", waveOutPrepareHeader);
+    reg_import("winmm.dll", "waveOutUnprepareHeader", waveOutUnprepareHeader);
+    reg_import("winmm.dll", "waveOutWrite", waveOutWrite);
 
     g_di8.methods = {{"QueryInterface", 3, unknown_qi}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
                      {"CreateDevice", 4, DI_CreateDevice}, {"EnumDevices", 5, nullptr}, {"GetDeviceStatus", 2, nullptr},

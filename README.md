@@ -28,6 +28,11 @@ Recompiled games stay in the app's private storage and launch from the app's lib
 intro movie, menus, sound and achievements, at 60 fps most of the time with drops in
 the busiest scenes.
 
+**SWAT 4 (GOG Gold Edition)** (new in 0.12.0): the base game, and from 0.13.0 its expansion
+The Stetchkov Syndicate, each from the GOG installer. Unreal Engine 2 games split over many DLLs:
+the exe and its engine and game DLLs are recompiled together. They fill the screen at the phone's
+shape with a wider view, and have gesture touch controls.
+
 **iPhone games** (new in 0.7.0): Marble Blast Mobile, Glyder 2 (iPad) and Battlefield: Bad
 Company 2 from your own `.ipa` files. These were first tested natively in
 [PocketPear](https://github.com/Hcode91/PocketPear)'s Compile to Native, whose recompiler and

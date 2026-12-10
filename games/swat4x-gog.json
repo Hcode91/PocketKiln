@@ -1,0 +1,319 @@
+{
+  "id": "swat4x-gog",
+  "title": "SWAT 4: The Stetchkov Syndicate (GOG)",
+  "platform": "win32-x86",
+  "exe": "ContentExpansion/System/Swat4X.exe",
+  "sha1": "e71a8f0ed71cb9937972965df5840799caa35341",
+  "version": "the GOG version: SWAT 4 Gold Edition 1.1 (it includes The Stetchkov Syndicate)",
+  "notes": "The expansion in the GOG Gold Edition (1.1, setup 54515): its own exe and engine and game DLLs (25 of them differ from the base game's), recompiled together like the base game's.",
+  "touch_layout": "fps",
+  "fps_buttons": [
+    {
+      "label": "Fire",
+      "key": "mouse_l"
+    },
+    {
+      "label": "Crouch",
+      "key": "C"
+    },
+    {
+      "label": "Light",
+      "key": "V"
+    },
+    {
+      "label": "Map",
+      "key": "M"
+    },
+    {
+      "label": "Melee",
+      "key": "B"
+    }
+  ],
+  "fps_more": [
+    {
+      "label": "1",
+      "key": "1"
+    },
+    {
+      "label": "2",
+      "key": "2"
+    },
+    {
+      "label": "3",
+      "key": "3"
+    },
+    {
+      "label": "4",
+      "key": "4"
+    },
+    {
+      "label": "5",
+      "key": "5"
+    },
+    {
+      "label": "6",
+      "key": "6"
+    },
+    {
+      "label": "7",
+      "key": "7"
+    },
+    {
+      "label": "8",
+      "key": "8"
+    },
+    {
+      "label": "Use",
+      "key": "F"
+    },
+    {
+      "label": "Reload",
+      "key": "R"
+    },
+    {
+      "label": "Cmd",
+      "key": "mouse_r"
+    },
+    {
+      "label": "Space",
+      "key": "space"
+    },
+    {
+      "label": "Lean L",
+      "key": "Q"
+    },
+    {
+      "label": "Lean R",
+      "key": "E"
+    },
+    {
+      "label": "Zoom",
+      "key": "Z"
+    },
+    {
+      "label": "Walk",
+      "key": "shift"
+    },
+    {
+      "label": "Zulu",
+      "key": "ctrl"
+    },
+    {
+      "label": "Mode",
+      "key": "X"
+    },
+    {
+      "label": "Next Wpn",
+      "key": "0xBF"
+    },
+    {
+      "label": "Team",
+      "key": "tab"
+    },
+    {
+      "label": "Back",
+      "key": "backspace"
+    },
+    {
+      "label": "Scroll ▲",
+      "key": "wheel_up"
+    },
+    {
+      "label": "Scroll ▼",
+      "key": "wheel_down"
+    },
+    {
+      "label": "Red Cam",
+      "key": "insert"
+    },
+    {
+      "label": "Blue Cam",
+      "key": "home"
+    },
+    {
+      "label": "Cam Off",
+      "key": "end"
+    },
+    {
+      "label": "9",
+      "key": "9"
+    },
+    {
+      "label": "0",
+      "key": "0"
+    },
+    {
+      "label": "Lightstick",
+      "key": "L"
+    }
+  ],
+  "fps_gestures": {
+    "tap": "F",
+    "hold": "mouse_r",
+    "two_tap": "R",
+    "two_double_tap": "space",
+    "lean_left": "Q",
+    "lean_right": "E",
+    "pinch": "Z",
+    "flick": "C",
+    "three_swipe": "tab"
+  },
+  "controls": [
+    {
+      "do": "Stick (bottom left)",
+      "does": "Move (you run by default)"
+    },
+    {
+      "do": "Drag with one finger",
+      "does": "Look around; in menus, move the pointer"
+    },
+    {
+      "do": "Tap",
+      "does": "Shout for compliance, open doors, restrain (F); in menus, click where you tap"
+    },
+    {
+      "do": "Press and hold, drag, lift",
+      "does": "Open the team command menu, pick an order, give it"
+    },
+    {
+      "do": "Two-finger tap / double tap",
+      "does": "Reload / default team command (Space)"
+    },
+    {
+      "do": "Two fingers: slide sideways",
+      "does": "Lean left or right while held"
+    },
+    {
+      "do": "Pinch",
+      "does": "Zoom"
+    },
+    {
+      "do": "Two-finger flick up or down",
+      "does": "Crouch"
+    },
+    {
+      "do": "Three-finger swipe sideways",
+      "does": "Switch team"
+    },
+    {
+      "do": "Two fingers up or down (menus)",
+      "does": "Scroll"
+    },
+    {
+      "do": "Fire (hold, drag to aim) / Crouch / Light / Map / Melee",
+      "does": "Left mouse / C / flashlight / objectives / melee (B)"
+    },
+    {
+      "do": "More (top right)",
+      "does": "All the other keys: weapons and equipment 1-0, use, reload, command menu, lean, zoom, walk, fire mode, next weapon, team, team cameras, hold for Zulu (Ctrl), lightstick (L)"
+    },
+    {
+      "do": "Esc (top centre)",
+      "does": "The game's menu"
+    }
+  ],
+  "modules": [
+    "AICommon.dll",
+    "ALAudio.dll",
+    "binkw32.dll",
+    "Core.dll",
+    "D3DDrv.dll",
+    "DefOpenAL32.dll",
+    "Editor.dll",
+    "Engine.dll",
+    "GUI.dll",
+    "IFC23.dll",
+    "IGEffectsSystem.dll",
+    "IGSoundEffectsSubsystem.dll",
+    "IGVisualEffectsSubsystem.dll",
+    "IpDrv.dll",
+    "IrrSupport.dll",
+    "m4d.dll",
+    "msvcp71.dll",
+    "msvcr71.dll",
+    "ogg.dll",
+    "RenderUtilities.dll",
+    "RTCShader.dll",
+    "RWOSupport.dll",
+    "ScriptCompiler.dll",
+    "Scripting.dll",
+    "SwatAIAwareness.dll",
+    "SwatAICommon.dll",
+    "SwatEquipment.dll",
+    "SwatGame.dll",
+    "SwatGui.dll",
+    "Tyrion.dll",
+    "UnrealEdPerforce.dll",
+    "vorbis.dll",
+    "vorbisfile.dll",
+    "Window.dll",
+    "WinDrv.dll"
+  ],
+  "fill_screen": {
+    "height": 768,
+    "max_width": 1592,
+    "ini": [
+      {
+        "file": "ContentExpansion/System/Swat4X.ini",
+        "section": "FirstRun",
+        "key": "FirstRun",
+        "value": "220",
+        "from": "ContentExpansion/System/Default.ini"
+      },
+      {
+        "file": "ContentExpansion/System/Swat4X.ini",
+        "section": "FirstRun",
+        "key": "BestGuessDefaultResolutionX",
+        "value": "{w}",
+        "from": "ContentExpansion/System/Default.ini"
+      },
+      {
+        "file": "ContentExpansion/System/Swat4X.ini",
+        "section": "FirstRun",
+        "key": "BestGuessDefaultResolutionY",
+        "value": "{h}",
+        "from": "ContentExpansion/System/Default.ini"
+      },
+      {
+        "file": "ContentExpansion/System/Swat4X.ini",
+        "section": "WinDrv.WindowsClient",
+        "key": "FullscreenViewportX",
+        "value": "{w}",
+        "from": "ContentExpansion/System/Default.ini"
+      },
+      {
+        "file": "ContentExpansion/System/Swat4X.ini",
+        "section": "WinDrv.WindowsClient",
+        "key": "FullscreenViewportY",
+        "value": "{h}",
+        "from": "ContentExpansion/System/Default.ini"
+      },
+      {
+        "file": "ContentExpansion/System/Swat4X.ini",
+        "section": "WinDrv.WindowsClient",
+        "key": "WindowedViewportX",
+        "value": "{w}",
+        "from": "ContentExpansion/System/Default.ini"
+      },
+      {
+        "file": "ContentExpansion/System/Swat4X.ini",
+        "section": "WinDrv.WindowsClient",
+        "key": "WindowedViewportY",
+        "value": "{h}",
+        "from": "ContentExpansion/System/Default.ini"
+      },
+      {
+        "file": "ContentExpansion/System/SwatGame.ini",
+        "section": "Engine.PlayerController",
+        "key": "DesiredFOV",
+        "value": "{fov:85}"
+      },
+      {
+        "file": "ContentExpansion/System/SwatGame.ini",
+        "section": "Engine.PlayerController",
+        "key": "DefaultFOV",
+        "value": "{fov:85}"
+      }
+    ]
+  }
+}
