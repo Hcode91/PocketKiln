@@ -107,6 +107,9 @@ Java_com_hcode91_pocketkiln_Kiln_mouseWheel(JNIEnv*, jclass, jint clicks) { kpla
 
 extern "C" int kiln_in_menu();
 extern "C" int kiln_cursor_shown();
+extern "C" int kiln_pointer_seen();
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_hcode91_pocketkiln_Kiln_pointerSeen(JNIEnv*, jclass) { return kiln_pointer_seen() ? JNI_TRUE : JNI_FALSE; }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_hcode91_pocketkiln_Kiln_cursorShown(JNIEnv*, jclass) { return kiln_cursor_shown() ? JNI_TRUE : JNI_FALSE; }
 extern "C" int kiln_menu_tap(float, float);

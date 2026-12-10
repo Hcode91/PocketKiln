@@ -53,6 +53,7 @@ class FpsControls(
     private val keyPinch = gesture("pinch")
     private val keyFlick = gesture("flick")
     private val keyThree = gesture("three_swipe")
+    private val keyIntroTap = gesture("intro_tap")   // before the first menu (skips the logos and movies)
 
     private var unit = 0f
     private var stickR = 0f
@@ -300,7 +301,9 @@ class FpsControls(
                 holdOpen = false
             }
             group == 1 && !moved && quick -> {
-                if (inMenu()) {   // click where the finger is
+                if (keyIntroTap != 0 && !runCatching { Kiln.pointerSeen() }.getOrDefault(true)) {
+                    tapKey(keyIntroTap)   // the logos and movies before the first menu
+                } else if (inMenu()) {   // click where the finger is
                     Kiln.mouseTo(f.x0, f.y0)
                     tapKey(MOUSE_L)
                 } else tapKey(keyTap)

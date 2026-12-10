@@ -174,11 +174,23 @@ extern std::atomic<int> g_bb_w, g_bb_h;   // rt_d3d9.cpp: the back buffer, shown
 static MouseMotion g_motion;   // not yet read as raw motion
 static int g_wheel_msgs = 0;
 static uint32_t g_buttons_now = 0;
+static uint32_t g_btn_seen = 0, g_btn_hold_until = 0, g_btn_pop_frame = ~0u;
+static std::deque<uint32_t> g_btn_queue;
 static void mouse_pump() {
     kplat::Mouse m = kplat::mouse_take();
     std::lock_guard<std::mutex> lk(g_mouse_mu);
     g_wheel_msgs += m.wheel;
-    g_buttons_now = m.buttons;
+    // A tap jumps the pointer and clicks at once, but games see where the pointer is once a frame (menus highlight the
+    // item under it then), so a click in the same frame lands on the item it was over before. After a jump, button
+    // changes wait a few frames, then come one per frame in the order they happened.
+    uint32_t frame = g_presents.load();
+    if (m.abs) g_btn_hold_until = frame + 3;
+    if (m.buttons != g_btn_seen) { g_btn_seen = m.buttons; g_btn_queue.push_back(m.buttons); }
+    if (!g_btn_queue.empty() && (int32_t)(frame - g_btn_hold_until) >= 0 && frame != g_btn_pop_frame) {
+        g_buttons_now = g_btn_queue.front();
+        g_btn_queue.pop_front();
+        g_btn_pop_frame = g_btn_queue.empty() ? frame - 1 : frame;   // a lone change goes through at once
+    }
     int w = g_win_w > 0 ? g_win_w : 640, h = g_win_h > 0 ? g_win_h : 480;
     if (g_cur_x < 0) { g_cur_x = w / 2; g_cur_y = h / 2; }
     if (m.abs) {
@@ -194,7 +206,7 @@ static void mouse_pump() {
     g_cur_x = std::min(std::max(g_cur_x + m.dx, 0.0), (double)(w - 1));
     g_cur_y = std::min(std::max(g_cur_y + m.dy, 0.0), (double)(h - 1));
     g_motion.dx += m.dx; g_motion.dy += m.dy; g_motion.wheel += m.wheel;
-    g_motion.buttons = m.buttons;
+    g_motion.buttons = g_buttons_now;
 }
 MouseMotion mouse_take_motion() {
     mouse_pump();
@@ -257,11 +269,11 @@ extern "C" int kiln_soft_cursor();
 // Once a game has drawn its own pointer (Unreal games, in their menus), only that says whether a menu is up: such a
 // game hides the Windows pointer, but it can be shown again by the window being activated (leaving and coming back
 // to the app), which would make gameplay look like a menu to the touch controls.
+static std::atomic<bool> g_drew_own{false};
 extern "C" int kiln_cursor_shown() {
-    static std::atomic<bool> drew_own{false};
     bool soft = kiln_soft_cursor() != 0;
-    if (soft) drew_own = true;
-    bool os = !drew_own && g_show_count.load() >= 0;
+    if (soft) g_drew_own = true;
+    bool os = !g_drew_own && g_show_count.load() >= 0;
     int v = soft || os ? 1 : 0;
     // in the log (Share log): when the touch controls switch between menu and gameplay, and why
     static std::atomic<int> last{-1};
@@ -271,6 +283,8 @@ extern "C" int kiln_cursor_shown() {
     }
     return v;
 }
+// Whether the game has drawn its own pointer yet (an Unreal game hasn't before its first menu: logos, intro movies).
+extern "C" int kiln_pointer_seen() { return g_drew_own.load() || kiln_soft_cursor() ? 1 : 0; }
 // MapVirtualKey: key codes <-> scan codes and the characters of letter and digit keys (games show key names with it)
 static uint32_t map_vk(uint32_t code, uint32_t type) {
     static const uint8_t scan_letters[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
@@ -622,6 +636,15 @@ static void SetWindowPosAny(KCpu* c) {
     ret(c, 7, 1);
 }
 static void MoveWindow(KCpu* c) { resize(A(0), (int32_t)A(1), (int32_t)A(2), (int32_t)A(3), (int32_t)A(4), true, true); ret(c, 6, 1); }
+// A full-screen Direct3D device covers the screen at the mode it set, so its window is that size: games take mouse
+// positions in that window as back buffer pixels. Only the size is recorded (no WM_SIZE), as nothing else changes.
+void window_fit_mode(uint32_t h, int cx, int cy) {
+    if (!h) h = g_hwnd;
+    Win* w = win(h);
+    if (!w || cx <= 0 || cy <= 0) return;
+    w->x = 0; w->y = 0; w->w = cx; w->h = cy;
+    if (h == g_hwnd) { g_win_w = cx; g_win_h = cy; }
+}
 static void AdjustWindowRect(KCpu* c) { ret(c, 3, 1); }     // no borders
 static void AdjustWindowRectEx(KCpu* c) { ret(c, 4, 1); }
 static void ClientToScreen(KCpu* c) { ret(c, 2, 1); }       // windows sit at the screen's corner

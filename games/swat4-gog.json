@@ -138,6 +138,7 @@
   ],
   "fps_gestures": {
     "tap": "F",
+    "intro_tap": "mouse_l",
     "hold": "mouse_r",
     "two_tap": "R",
     "two_double_tap": "space",
@@ -158,7 +159,7 @@
     },
     {
       "do": "Tap",
-      "does": "Shout for compliance, open doors, restrain (F); in menus, click where you tap"
+      "does": "Shout for compliance, open doors, restrain (F); in menus, click where you tap; during the intro, skip it"
     },
     {
       "do": "Press and hold, drag, lift",

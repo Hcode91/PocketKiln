@@ -227,6 +227,7 @@ struct Stream { Buf* buf = nullptr; uint32_t offset = 0, stride = 0; };
 struct Device {
     uint32_t obj = 0;
     uint32_t d3d9 = 0;
+    uint32_t focus_wnd = 0;   // CreateDevice's focus window
     uint32_t pp[14] = {};
     Surf* backbuffer = nullptr;
     Surf* autodepth = nullptr;
@@ -1474,6 +1475,8 @@ static void D3D9_CreateDevice(KCpu* c) {
     d->pp[0] = w; d->pp[1] = h;
     for (int k = 0; k < 14; ++k) wr32(pp + 4 * k, d->pp[k]);
     d->d3d9 = A(0);
+    d->focus_wnd = A(3);
+    if (!d->pp[8]) window_fit_mode(d->pp[7] ? d->pp[7] : d->focus_wnd, (int)w, (int)h);   // full screen
     glGenVertexArrays(1, &d->vao);
     ring_init(g_vring, GL_ARRAY_BUFFER, 4u << 20);
     glBindVertexArray(d->vao);
@@ -1550,6 +1553,7 @@ static void Dev_Reset(KCpu* c) {
     d->ds = d->autodepth;
     d->viewport[0] = d->viewport[1] = 0; d->viewport[2] = d->pp[0]; d->viewport[3] = d->pp[1];
     init_default_states(d);
+    if (!d->pp[8]) window_fit_mode(d->pp[7] ? d->pp[7] : d->focus_wnd, (int)d->pp[0], (int)d->pp[1]);   // full screen
     ret(c, 2, 0);
 }
 

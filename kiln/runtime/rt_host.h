@@ -159,6 +159,7 @@ void register_misc();
 void register_d3d9();
 void register_audio_input();
 void register_winsock();
+void window_fit_mode(uint32_t hwnd, int w, int h);   // rt_user32.cpp
 void winsock_host_aliases(const std::map<std::string, std::string>& a);
 
 // time

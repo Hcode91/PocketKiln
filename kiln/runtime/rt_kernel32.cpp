@@ -362,7 +362,8 @@ static void CreateFileW(KCpu* c) {
     uint32_t h = open_file(n, A(1), A(4));
     static const char* trace_after = kiln_switch("KILN_TRACE_AFTER");
     if (trace_after && n.find(trace_after) != std::string::npos) g_trace_imports = 1;
-    if (g_trace_imports) log("CreateFileW(\"%s\") -> %X", n.c_str(), h);
+    static const bool file_log = kiln_switch("KILN_FILELOG") != nullptr;
+    if (g_trace_imports || file_log) log("CreateFileW(\"%s\") -> %X", n.c_str(), h);
     else if (h == 0xFFFFFFFFu) {
         // games that search several folders for each file miss thousands of times while loading: log the first ones
         static std::atomic<int> misses{0};
