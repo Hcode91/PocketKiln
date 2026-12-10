@@ -18,7 +18,13 @@
       "section": "COMPONENTS",
       "key": "VIDEOGUID",
       "value": "504B4C4E-0001-4B49-4C4E-504F434B4554"
+    },
+    {
+      "file": "Config.ini",
+      "section": "COMPONENTS",
+      "key": "VIDEOMODE",
+      "value": "3"
     }
   ],
-  "ini_set_note": "GTR2 runs its set-up program instead of the game if Config.ini's video adapter isn't the one it finds: PocketKiln's renderer's fixed adapter ID"
+  "ini_set_note": "GTR2 runs its set-up program instead of the game if Config.ini's video adapter isn't the one it finds: PocketKiln's renderer's fixed adapter ID. VIDEOMODE is an index into the renderer's mode list (3: 1280x720); the one from a PC's Config.ini can be past its end"
 }

@@ -54,7 +54,9 @@ static std::string win_rel(const std::string& in) {
     std::string p = in;
     for (auto& ch : p) if (ch == '/') ch = '\\';
     std::string full;
-    if (p.size() >= 2 && p[1] == ':') full = p;
+    if (p.size() >= 3 && p[1] == ':' && p[2] == '\\') full = p;
+    // "C:" or "C:name" (no slash after the drive) is relative to the current directory
+    else if (p.size() >= 2 && p[1] == ':') full = g_cwd_win + (p.size() > 2 ? "\\" + p.substr(2) : "");
     else if (!p.empty() && p[0] == '\\') full = "C:" + p;
     else full = g_cwd_win + "\\" + p;
     // split and resolve . and ..
@@ -495,7 +497,11 @@ static FindObj* find_first(std::string pat) {
         if (hd.empty()) continue;
         if (DIR* d = opendir(hd.c_str())) {
             while (dirent* e = readdir(d)) {
-                if (!wild_match(mask.c_str(), e->d_name)) continue;
+                // as on Windows, a mask ending in ".*" also matches names without a dot ("*.*" is everything)
+                bool any_ext = mask.size() >= 2 && mask.compare(mask.size() - 2, 2, ".*") == 0;
+                if (!wild_match(mask.c_str(), e->d_name) &&
+                    !(any_ext && !strchr(e->d_name, '.') && wild_match(mask.substr(0, mask.size() - 2).c_str(), e->d_name)))
+                    continue;
                 struct stat st{};
                 stat((hd + "/" + e->d_name).c_str(), &st);
                 seen[e->d_name] = {S_ISDIR(st.st_mode), (uint64_t)st.st_size};
@@ -509,6 +515,8 @@ static FindObj* find_first(std::string pat) {
 }
 static void FindFirstFileA(KCpu* c) {
     FindObj* f = find_first(gstr(A(0)));
+    static const bool file_log = kiln_switch("KILN_FILELOG") != nullptr;
+    if (file_log) log("FindFirstFileA(\"%s\") in %s: %zu found", gstr(A(0)).c_str(), g_cwd_win.c_str(), f ? f->names.size() : (size_t)0);
     if (!f) { ret(c, 2, 0xFFFFFFFFu); return; }
     fill_find(A(1), f);
     ret(c, 2, handle_new(f));
@@ -540,6 +548,8 @@ static void SetCurrentDirectoryA(KCpu* c) {
     std::string rel = win_rel(gstr(A(0)));
     std::string full = "C:\\Game";
     if (!rel.empty()) { full += "\\"; for (char ch : rel) full += ch == '/' ? '\\' : ch; }
+    static const bool file_log = kiln_switch("KILN_FILELOG") != nullptr;
+    if (file_log) log("SetCurrentDirectoryA(\"%s\") -> %s", gstr(A(0)).c_str(), full.c_str());
     g_cwd_win = full;
     ret(c, 1, 1);
 }

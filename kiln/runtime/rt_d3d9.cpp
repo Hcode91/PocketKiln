@@ -1390,8 +1390,9 @@ static void D3D9_GetAdapterIdentifier(KCpu* c) {
     wr32(p + 1064, 0x10DE); wr32(p + 1068, 0x0402);
     // DeviceIdentifier: fixed, so a game that saves which adapter it was set up for finds the same one each time
     // (GTR2 compares it with its Config.ini's VIDEOGUID: 504B4C4E-0001-4B49-4C4E-504F434B4554)
-    wr32(p + 1072, 0x504B4C4E); wr16(p + 1076, 0x0001); wr16(p + 1078, 0x4B49);
-    { static const uint8_t d4[8] = {0x4C, 0x4E, 0x50, 0x4F, 0x43, 0x4B, 0x45, 0x54}; for (int k = 0; k < 8; ++k) wr8(p + 1080 + k, d4[k]); }
+    // (layout: VendorId 1064, DeviceId 1068, SubSysId 1072, Revision 1076, DeviceIdentifier 1080, WHQLLevel 1096)
+    wr32(p + 1080, 0x504B4C4E); wr16(p + 1084, 0x0001); wr16(p + 1086, 0x4B49);
+    { static const uint8_t d4[8] = {0x4C, 0x4E, 0x50, 0x4F, 0x43, 0x4B, 0x45, 0x54}; for (int k = 0; k < 8; ++k) wr8(p + 1088 + k, d4[k]); }
     ret(c, 4, 0);
 }
 static const uint32_t k_modes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1366, 768}, {1600, 900}, {1920, 1080}};
