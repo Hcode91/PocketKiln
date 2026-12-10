@@ -16,12 +16,30 @@ namespace krt {
 
 #define A(n) arg(c, n)
 
-struct Msg { uint32_t hwnd, msg, wp, lp; };
+// A queued message, and the thread it's for: as on Windows, a window's messages go to the thread that made the
+// window, and a thread message to the thread that posted it (an unset thread: whichever thread asks first). With one
+// queue for all, a game's other threads waiting in GetMessage (SWAT 4 has one) took the game window's key presses.
+struct Msg { uint32_t hwnd, msg, wp, lp; std::thread::id to{}; };
 static std::map<std::string, uint32_t> g_classes;   // class name (lower) -> wndproc
 static uint32_t g_hwnd = 0x00010010;
 static uint32_t g_wndproc = 0;
 static std::deque<Msg> g_msgs;
 static std::mutex g_msg_mu;
+static std::map<uint32_t, std::thread::id> g_owner;   // window -> the thread that made it (under g_msg_mu)
+// queues a message for a window (or, hwnd 0, for this thread); call with g_msg_mu held
+static void queue_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    std::thread::id to;
+    if (hwnd == 0) to = std::this_thread::get_id();
+    else if (auto o = g_owner.find(hwnd); o != g_owner.end()) to = o->second;
+    g_msgs.push_back({hwnd, msg, wp, lp, to});
+}
+// this thread's next message (or one for no thread in particular); call with g_msg_mu held
+static std::deque<Msg>::iterator next_msg() {
+    const std::thread::id me = std::this_thread::get_id(), none{};
+    for (auto it = g_msgs.begin(); it != g_msgs.end(); ++it)
+        if (it->to == me || it->to == none) return it;
+    return g_msgs.end();
+}
 static bool g_quit = false;
 static bool g_prev_keys[256];
 static int g_win_w = 640, g_win_h = 480;
@@ -51,6 +69,7 @@ static void CreateWindowExA(KCpu* c) {
     g_win_w = (int)A(6) > 0 ? (int)A(6) : 640;
     g_win_h = (int)A(7) > 0 ? (int)A(7) : 480;
     g_proc.main_hwnd = g_hwnd;
+    { std::lock_guard<std::mutex> lk(g_msg_mu); g_owner[g_hwnd] = std::this_thread::get_id(); }
     log("CreateWindowExA(class=%s, title=\"%s\", %dx%d) -> %08X", n.c_str(), A(2) ? gstr(A(2)).c_str() : "", g_win_w, g_win_h, g_hwnd);
     // WM_CREATE with a minimal CREATESTRUCT
     uint32_t cs = galloc(48, true);
@@ -66,7 +85,7 @@ static void DefWindowProcA(KCpu* c) {
     uint32_t r = 0;
     if (msg == 0x0010) { // WM_CLOSE
         std::lock_guard<std::mutex> lk(g_msg_mu);
-        g_msgs.push_back({g_hwnd, 0x0002, 0, 0});
+        queue_msg(g_hwnd, 0x0002, 0, 0);
     }
     ret(c, 4, r);
 }
@@ -95,16 +114,16 @@ static void pump_input() {
         uint32_t mk = (b & 1 ? 1u : 0u) | (b & 2 ? 2u : 0u) | (b & 4 ? 0x10u : 0u);
         uint32_t lp = ((uint32_t)(y & 0xFFFF) << 16) | (uint32_t)(x & 0xFFFF);
         std::lock_guard<std::mutex> lk(g_msg_mu);
-        if (x != g_msg_mx || y != g_msg_my) { g_msgs.push_back({g_hwnd, 0x0200, mk, lp}); g_msg_mx = x; g_msg_my = y; }
+        if (x != g_msg_mx || y != g_msg_my) { queue_msg(g_hwnd, 0x0200, mk, lp); g_msg_mx = x; g_msg_my = y; }
         static const uint32_t down_msg[3] = {0x0201, 0x0204, 0x0207};
         for (int i = 0; i < 3; ++i)
-            if (((b ^ g_msg_mbuttons) >> i) & 1) g_msgs.push_back({g_hwnd, (b >> i) & 1 ? down_msg[i] : down_msg[i] + 1, mk, lp});
+            if (((b ^ g_msg_mbuttons) >> i) & 1) queue_msg(g_hwnd, (b >> i) & 1 ? down_msg[i] : down_msg[i] + 1, mk, lp);
         g_msg_mbuttons = b;
-        if (int w = mouse_take_wheel_msgs()) g_msgs.push_back({g_hwnd, 0x020A, mk | ((uint32_t)(int16_t)(w * 120) << 16), lp});
+        if (int w = mouse_take_wheel_msgs()) queue_msg(g_hwnd, 0x020A, mk | ((uint32_t)(int16_t)(w * 120) << 16), lp);
     }
     if (kplat::quit_requested() && !g_quit) {
         std::lock_guard<std::mutex> lk(g_msg_mu);
-        g_msgs.push_back({g_hwnd, 0x0010, 0, 0}); // WM_CLOSE
+        queue_msg(g_hwnd, 0x0010, 0, 0); // WM_CLOSE
         g_quit = true;
     }
     for (int vk = 1; vk < 256; ++vk) {
@@ -112,7 +131,7 @@ static void pump_input() {
         if (d != g_prev_keys[vk]) {
             g_prev_keys[vk] = d;
             std::lock_guard<std::mutex> lk(g_msg_mu);
-            g_msgs.push_back({g_hwnd, d ? 0x0100u : 0x0101u, (uint32_t)vk, d ? 1u : 0xC0000001u});
+            queue_msg(g_hwnd, d ? 0x0100u : 0x0101u, (uint32_t)vk, d ? 1u : 0xC0000001u);
         }
     }
 }
@@ -124,10 +143,11 @@ static void PeekMessageA(KCpu* c) {
     bool have = false;
     {
         std::lock_guard<std::mutex> lk(g_msg_mu);
-        if (!g_msgs.empty()) {
-            m = g_msgs.front();
+        auto it = next_msg();
+        if (it != g_msgs.end()) {
+            m = *it;
             have = true;
-            if (remove & 1) g_msgs.pop_front();
+            if (remove & 1) g_msgs.erase(it);
         }
     }
     if (!have) { ret(c, 5, 0); return; }
@@ -143,7 +163,7 @@ static void DispatchMessageA(KCpu* c) {
 }
 static void PostQuitMessage(KCpu* c) {
     std::lock_guard<std::mutex> lk(g_msg_mu);
-    g_msgs.push_back({0, 0x0012, A(0), 0});
+    queue_msg(0, 0x0012, A(0), 0);
     ret(c, 1, 0);
 }
 static void FindWindowA(KCpu* c) { ret(c, 2, 0); }
@@ -429,6 +449,7 @@ static void create_window(KCpu* c, bool wide) {
     w.x = x == (int32_t)0x80000000 ? 0 : x; w.y = y == (int32_t)0x80000000 ? 0 : y;
     w.w = cx == (int32_t)0x80000000 || cx <= 0 ? 640 : cx; w.h = cy == (int32_t)0x80000000 || cy <= 0 ? 480 : cy;
     g_wins[h] = w;
+    { std::lock_guard<std::mutex> lk(g_msg_mu); g_owner[h] = std::this_thread::get_id(); }
     std::string title = name ? (wide ? gwstr_utf8(name) : gstr(name)) : "";
     log("CreateWindowEx%s(class=%s, \"%s\", style %08X, %dx%d, parent %X) -> %08X", wide ? "W" : "A", key.c_str(), title.c_str(), style, w.w, w.h, w.parent, h);
     // CREATESTRUCT
@@ -470,7 +491,7 @@ static void DefWindowProcW(KCpu* c) {
     if (msg == 0x0081) r = 1;   // WM_NCCREATE
     else if (msg == 0x0010) {   // WM_CLOSE: destroy
         std::lock_guard<std::mutex> lk(g_msg_mu);
-        g_msgs.push_back({A(0), 0x0002, 0, 0});
+        queue_msg(A(0), 0x0002, 0, 0);
     }
     ret(c, 4, r);
 }
@@ -539,12 +560,12 @@ static void RemovePropW(KCpu* c) { remove_prop(c, true); }
 static void SendMessageAny(KCpu* c) { ret(c, 4, call_wndproc(proc_of(A(0)), A(0), A(1), A(2), A(3))); }
 static void PostMessageAny(KCpu* c) {
     std::lock_guard<std::mutex> lk(g_msg_mu);
-    g_msgs.push_back({A(0), A(1), A(2), A(3)});
+    queue_msg(A(0), A(1), A(2), A(3));
     ret(c, 4, 1);
 }
 static void PostThreadMessageA(KCpu* c) {
     std::lock_guard<std::mutex> lk(g_msg_mu);
-    g_msgs.push_back({0, A(1), A(2), A(3)});
+    g_msgs.push_back({0, A(1), A(2), A(3)});   // for a thread named by its Windows id: whichever thread asks
     ret(c, 4, 1);
 }
 static void DispatchMessageAny(KCpu* c) {
@@ -561,7 +582,8 @@ static void GetMessageA(KCpu* c) {   // (msg, hwnd, min, max): waits for one
         bool have = false;
         {
             std::lock_guard<std::mutex> lk(g_msg_mu);
-            if (!g_msgs.empty()) { m = g_msgs.front(); g_msgs.pop_front(); have = true; }
+            auto it = next_msg();
+            if (it != g_msgs.end()) { m = *it; g_msgs.erase(it); have = true; }
         }
         if (have) {
             wr32(pmsg, m.hwnd); wr32(pmsg + 4, m.msg); wr32(pmsg + 8, m.wp); wr32(pmsg + 12, m.lp);
