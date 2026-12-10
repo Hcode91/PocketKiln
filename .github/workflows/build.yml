@@ -11,7 +11,8 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # pinned: ubuntu-latest moved to 26.04 on 10 Dec 2026, where packages can't be installed without an update first
+    runs-on: ubuntu-24.04
     permissions:
       contents: write   # to attach the APK to a release
     steps:
@@ -54,6 +55,7 @@ jobs:
 
       - name: OpenAL Soft for the iPhone player's sound
         run: |
+          sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q ninja-build > /dev/null
           tools/android/build_openal.sh "$ANDROID_HOME/ndk/27.2.12479018" build-openal app/toolchain-libs/arm64-v8a
 
