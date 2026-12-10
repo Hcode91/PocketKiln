@@ -64,7 +64,21 @@ class MainActivity : Activity() {
         get() = getSharedPreferences(PREFS, MODE_PRIVATE).getString("platform", "pc") ?: "pc"
         set(v) { getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("platform", v).apply() }
     private val iphone get() = section == "iphone"
-    private val shown get() = catalog.filter { it.section == section }
+    // games with a tile of their own: an expansion is shown under its base game
+    private val shown get() = catalog.filter { it.section == section && !underAnother(it) }
+    private fun underAnother(cfg: GameConfig) = cfg.parent.isNotEmpty() && catalog.any { it.id == cfg.parent }
+
+    /** A game and the versions shown under its tile (its expansions): the base game first. */
+    private fun variants(cfg: GameConfig): List<GameConfig> {
+        val root = if (underAnother(cfg)) catalog.first { it.id == cfg.parent } else cfg
+        return listOf(root) + catalog.filter { it.parent == root.id }
+    }
+
+    /** The version last picked on a game's page (the base game until another is picked). */
+    private fun pickedVariant(cfg: GameConfig): GameConfig {
+        val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
+        return variants(cfg).firstOrNull { it.id == id } ?: cfg
+    }
     private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
@@ -242,7 +256,7 @@ class MainActivity : Activity() {
             grid.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16f) })
         }
         if (games.isEmpty()) grid.addView(Ui.text(this, "No games match \"$filter\".", 14f, Ui.TEXT_DIM))
-        for (cfg in list) {
+        for (cfg in list.flatMap { variants(it) }) {
             Covers.fetch(this, cfg) { refreshLibrary() }
             // the game's own icon, from the copy of its .exe kept when the folder was added
             if (!cfg.isIphone && getSharedPreferences(PREFS, MODE_PRIVATE).contains("tree_${cfg.id}"))
@@ -282,16 +296,18 @@ class MainActivity : Activity() {
     }
 
     private fun tile(cfg: GameConfig): View {
-        val s = state(cfg)
+        // a game with expansions: the tile shows the version last picked on its page
+        val v = pickedVariant(cfg)
+        val s = state(v)
         val t = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             isClickable = true
-            setOnClickListener { showSheet(cfg) }
+            setOnClickListener { showSheet(v) }
         }
         val c = cover(cfg, 14f)
         // status chip on the cover
         val (chipText, chipColor) = when (s) {
-            State.READY -> if (GameBuilder.canImprove(gameDir(cfg.id), cfg)) "Update" to Ui.ACCENT else "Ready" to Ui.GOOD
+            State.READY -> if (GameBuilder.canImprove(gameDir(v.id), v)) "Update" to Ui.ACCENT else "Ready" to Ui.GOOD
             State.BUILD -> "Build" to Ui.ACCENT
             State.REBUILD -> "Rebuild" to Ui.WARN
             State.NOT_ADDED -> "Add" to Ui.TEXT_DIM
@@ -379,6 +395,29 @@ class MainActivity : Activity() {
         head.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
         head.addView(Ui.iconButton(this, R.drawable.ic_close, Ui.TEXT_DIM) { d.dismiss() })
         p.addView(head)
+
+        // a game and its expansions: a switch between them (each is built and played on its own)
+        val vs = variants(cfg)
+        if (vs.size > 1) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            vs.forEachIndexed { i, v ->
+                val on = v.id == cfg.id
+                row.addView(Ui.text(this, v.variantName.ifEmpty { v.title }, 14f, if (on) Ui.ACCENT else Ui.TEXT_DIM, bold = on).apply {
+                    gravity = Gravity.CENTER
+                    maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                    background = Ui.panel(this@MainActivity, 12f, if (on) Ui.PANEL_HI else Ui.PANEL, if (on) Ui.ACCENT else Ui.STROKE)
+                    setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
+                    isClickable = true
+                    setOnClickListener {
+                        if (on) return@setOnClickListener
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("variant_${vs[0].id}", v.id).apply()
+                        refreshLibrary()
+                        showSheet(v)
+                    }
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i < vs.size - 1) rightMargin = dp(10f) })
+            }
+            p.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18f) })
+        }
 
         val gap = { LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) } }
         val first = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) }
@@ -567,7 +606,7 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener { d.dismiss(); section = key; refreshLibrary() }
         }
-        fun count(key: String) = catalog.count { it.section == key }.let { n -> "$n ${if (n == 1) "game" else "games"}" }
+        fun count(key: String) = catalog.count { it.section == key && !underAnother(it) }.let { n -> "$n ${if (n == 1) "game" else "games"}" }
         p.addView(row(R.drawable.ic_pc, "Windows PC (32-bit)", "${count("pc")} · from your game folder", "pc"))
         p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))

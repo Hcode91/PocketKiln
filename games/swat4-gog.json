@@ -1,6 +1,7 @@
 {
   "id": "swat4-gog",
   "title": "SWAT 4 (GOG)",
+  "variant_name": "SWAT 4",
   "platform": "win32-x86",
   "exe": "Content/System/Swat4.exe",
   "sha1": "94d1a40f8f60b6664f539cab4c38a444b7c4a1e7",

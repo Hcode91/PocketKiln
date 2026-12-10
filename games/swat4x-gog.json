@@ -1,6 +1,8 @@
 {
   "id": "swat4x-gog",
   "title": "SWAT 4: The Stetchkov Syndicate (GOG)",
+  "parent": "swat4-gog",
+  "variant_name": "The Stetchkov Syndicate",
   "platform": "win32-x86",
   "exe": "ContentExpansion/System/Swat4X.exe",
   "sha1": "e71a8f0ed71cb9937972965df5840799caa35341",

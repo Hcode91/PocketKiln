@@ -7,6 +7,10 @@ import org.json.JSONObject
 data class GameConfig(
     val id: String,
     val title: String,
+    /** Shown under another game's tile instead of its own (an expansion under its base game): that game's id. */
+    val parent: String = "",
+    /** Its name in the switch between a game and its expansions on the game page. */
+    val variantName: String = "",
     val platform: String,
     val exe: String,
     val sha1: String,
@@ -70,6 +74,8 @@ object GameCatalog {
                     GameConfig(
                         id = j.getString("id"),
                         title = j.getString("title"),
+                        parent = j.optString("parent"),
+                        variantName = j.optString("variant_name"),
                         platform = j.getString("platform"),
                         exe = j.getString("exe"),
                         sha1 = j.getString("sha1").lowercase(),
