@@ -103,6 +103,8 @@ class GameActivity : Activity() {
         if (savedInstanceState == null && !started) {
             started = true
             val i = intent
+            // which game this process runs, for the library (another process)
+            runCatching { File(filesDir, RUNNING_FILE).writeText("${i.getStringExtra("gameId") ?: ""}\n${android.os.Process.myPid()}\n") }
             val win64 = i.getBooleanExtra("win64", false)
             cfg?.achievements?.takeIf { win64 && it.isNotEmpty() && it.all { a -> a.api.isNotEmpty() } }?.let { list ->
                 Kiln.setAchievements64(list.map { it.api }.toTypedArray())
@@ -216,7 +218,7 @@ class GameActivity : Activity() {
     companion object {
         // the native game runs once per process
         private var started = false
-        /** True once a game has started in this process (it keeps running until the app is closed). */
-        val running get() = started
+        /** In the app's files: the id of the game running in the game process, and that process's pid. */
+        const val RUNNING_FILE = "running_game"
     }
 }

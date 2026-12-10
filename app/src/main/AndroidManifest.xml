@@ -42,9 +42,12 @@
                 <data android:scheme="pocketkiln" android:host="play" />
             </intent-filter>
         </activity>
+        <!-- PC games, in a process of their own: a game can't be stopped from inside its process, so switching
+             games ends this process and starts a fresh one -->
         <activity
             android:name=".GameActivity"
             android:exported="false"
+            android:process=":game"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />

@@ -65,6 +65,9 @@ class FpsControls(
     private var stickY = 0f
     private val wasd = BooleanArray(4) // W A S D
     private var running = false
+    private var stickAt = 0L          // when the stick finger landed
+    private var stickFar = 0f         // how far it has gone from where it landed (px)
+    private var menuShown = false     // the menu state last drawn
 
     // fingers that aren't on a button or the stick: looking, and the gestures
     private class Finger(val x0: Float, val y0: Float, val t0: Long) { var x = x0; var y = y0; var lx = x0; var ly = y0 }
@@ -103,6 +106,16 @@ class FpsControls(
 
     private fun inMenu() = runCatching { Kiln.cursorShown() }.getOrDefault(false)
 
+    // menus come and go without a touch: redraw when that changes (the stick's resting circle hides in menus)
+    private val menuWatch = object : Runnable {
+        override fun run() {
+            if (inMenu() != menuShown) invalidate()
+            postDelayed(this, 300)
+        }
+    }
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); post(menuWatch) }
+    override fun onDetachedFromWindow() { removeCallbacks(menuWatch); super.onDetachedFromWindow() }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         unit = min(w, h) / 10f
         stickR = unit * 1.5f
@@ -133,10 +146,11 @@ class FpsControls(
     }
 
     override fun onDraw(canvas: Canvas) {
+        menuShown = inMenu()
         if (stickPointer >= 0) {
             canvas.drawCircle(stickOx, stickOy, stickR, fill)
             canvas.drawCircle(stickOx + stickX * stickR, stickOy + stickY * stickR, stickR * 0.42f, knob)
-        } else {
+        } else if (!menuShown) {
             canvas.drawCircle(unit * 2.6f, height - unit * 2.6f, stickR, ghost)
         }
         val down = held.values.toSet()
@@ -187,6 +201,7 @@ class FpsControls(
     }
 
     private fun setStick(x: Float, y: Float) {
+        stickFar = maxOf(stickFar, hypot(x - stickOx, y - stickOy))
         var dx = (x - stickOx) / stickR
         var dy = (y - stickOy) / stickR
         val m = hypot(dx, dy)
@@ -201,7 +216,9 @@ class FpsControls(
         }
     }
 
-    private fun releaseStick() {
+    private fun releaseStick(t: Long) {
+        // a quick tap that didn't move: the same as a tap anywhere else (use)
+        if (t - stickAt < TAP_MS && stickFar < unit * 0.25f && !inMenu()) tapKey(keyTap)
         stickPointer = -1; stickX = 0f; stickY = 0f
         for (k in 0..3) if (wasd[k]) { wasd[k] = false; Kiln.setKey(WASD[k], false) }
         if (running) { running = false; tapKey(keyRun) }
@@ -326,8 +343,8 @@ class FpsControls(
                 if (b != null) {
                     held[id] = b; heldLast[id] = x to y
                     press(b.key, true)
-                } else if (x < width / 2f && stickPointer < 0) {
-                    stickPointer = id; stickOx = x; stickOy = y; setStick(x, y)
+                } else if (x < width / 2f && stickPointer < 0 && !inMenu()) {
+                    stickPointer = id; stickOx = x; stickOy = y; stickAt = ev.eventTime; stickFar = 0f; setStick(x, y)
                 } else {
                     freeDown(id, x, y, ev.eventTime)
                 }
@@ -352,7 +369,7 @@ class FpsControls(
                 for (id in ids) {
                     held.remove(id)?.let { press(it.key, false) }
                     heldLast.remove(id)
-                    if (id == stickPointer) releaseStick()
+                    if (id == stickPointer) releaseStick(if (cancel) Long.MAX_VALUE / 2 else ev.eventTime)
                     freeUp(id, ev.eventTime, cancel)
                 }
                 invalidate()

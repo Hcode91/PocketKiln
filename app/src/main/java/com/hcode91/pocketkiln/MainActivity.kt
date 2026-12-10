@@ -1,6 +1,7 @@
 package com.hcode91.pocketkiln
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Intent
@@ -1020,6 +1021,49 @@ class MainActivity : Activity() {
                 .setPositiveButton("OK", null).show()
             return
         }
+        val running = runningPcGame()
+        if (running != null && running.first != cfg.id) {
+            // one PC game at a time: the other one has to close first
+            val other = GameCatalog.load(this).firstOrNull { it.id == running.first }?.title ?: "Another game"
+            AlertDialog.Builder(this).setTitle("$other is still running")
+                .setMessage("Close it and start ${cfg.title}? Anything not saved in $other will be lost.")
+                .setPositiveButton("Close and start") { _, _ ->
+                    android.os.Process.killProcess(running.second)
+                    File(filesDir, GameActivity.RUNNING_FILE).delete()
+                    whenGone(running.second) { launchPc(cfg, lib, path, prefs, fresh = true) }
+                }
+                .setNegativeButton("Cancel", null).show()
+            return
+        }
+        launchPc(cfg, lib, path, prefs, fresh = running == null)
+    }
+
+    /** The PC game running in the game process, if that process is alive: its id and the process's pid. */
+    private fun runningPcGame(): Pair<String, Int>? {
+        val lines = runCatching { File(filesDir, GameActivity.RUNNING_FILE).readLines() }.getOrNull() ?: return null
+        val id = lines.getOrNull(0)?.takeIf { it.isNotEmpty() } ?: return null
+        val pid = lines.getOrNull(1)?.toIntOrNull() ?: return null
+        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        val alive = am.runningAppProcesses?.any { it.pid == pid && it.processName.endsWith(":game") } == true
+        return if (alive) id to pid else null
+    }
+
+    /** Runs [then] once the process [pid] has gone (checked every 100 ms, for up to 3 s). */
+    private fun whenGone(pid: Int, then: () -> Unit) {
+        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        val h = Handler(Looper.getMainLooper())
+        var tries = 0
+        val check = object : Runnable {
+            override fun run() {
+                val alive = am.runningAppProcesses?.any { it.pid == pid } == true
+                if (alive && ++tries < 30) h.postDelayed(this, 100) else then()
+            }
+        }
+        h.postDelayed(check, 100)
+    }
+
+    /** Opens the game screen; [fresh]: the game isn't running yet (so its log starts afresh). */
+    private fun launchPc(cfg: GameConfig, lib: File, path: String, prefs: android.content.SharedPreferences, fresh: Boolean) {
         val cfgFile = configFile(cfg)
         startActivity(Intent(this, GameActivity::class.java)
             .putExtra("gameId", cfg.id)
@@ -1030,7 +1074,7 @@ class MainActivity : Activity() {
             .putExtra("saveDir", File(gameDir(cfg.id), "save").path)
             .putExtra("config", cfgFile.path)
             // A game already running keeps writing to its log, so only clear the log for a fresh start
-            .putExtra("logDir", (if (GameActivity.running) File(filesDir, "logs") else LogReport.prepareRun(this, cfg.id)).path)
+            .putExtra("logDir", (if (!fresh) File(filesDir, "logs") else LogReport.prepareRun(this, cfg.id)).path)
             .putExtra("cheats", cfg.cheats.keys.filter { prefs.getBoolean("cheat_${cfg.id}_$it", false) }.joinToString(","))
             .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true)))
     }
