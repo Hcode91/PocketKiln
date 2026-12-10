@@ -28,5 +28,36 @@
   ],
   "ini_set_note": "GTR2 runs its set-up program instead of the game if Config.ini's video adapter isn't the one it finds: PocketKiln's renderer's fixed adapter ID. VIDEOMODE is an index into the renderer's mode list (3: 1280x720); the one from a PC's Config.ini can be past its end",
   "ws2_sockets": true,
-  "ws2_sockets_note": "GTR2 runs even single-player sessions through its own network layer (HotPacket, local UDP sockets through ws2_32)"
+  "ws2_sockets_note": "GTR2 runs even single-player sessions through its own network layer (HotPacket, local UDP sockets through ws2_32)",
+  "touch_layout": "racing",
+  "controls": [
+    {
+      "do": "Left side of the screen (driving)",
+      "does": "Steer: put your thumb down and slide it left or right"
+    },
+    {
+      "do": "GAS / BRAKE (bottom right)",
+      "does": "Throttle and brake; slide between them"
+    },
+    {
+      "do": "+ / −",
+      "does": "Shift up / down (with automatic gears off)"
+    },
+    {
+      "do": "Esc (top centre)",
+      "does": "Back to the pit monitor, or the game's menu"
+    },
+    {
+      "do": "View (top right)",
+      "does": "Next camera"
+    },
+    {
+      "do": "In menus",
+      "does": "Tap to click, drag to move the pointer, two fingers up or down to scroll"
+    },
+    {
+      "do": "Controller",
+      "does": "Works as well: left stick steers, up to accelerate, down to brake, A / B shift (the game's settings for an Xbox 360 pad)"
+    }
+  ]
 }

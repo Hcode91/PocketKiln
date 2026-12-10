@@ -198,12 +198,20 @@ static int vk_from_dik(int dik) {
     default: return 0;
     }
 }
+// The game controller DirectInput lists: the phone's controller (or on-screen controls), laid out as the Xbox 360
+// controller's DirectInput driver does, so a game's ready-made settings for that pad fit: left stick X/Y, right
+// stick Rx/Ry, both triggers on Z (RT towards the top, LT towards the bottom), buttons A B X Y LB RB Back Start
+// LS RS, the d-pad as POV 0.
+static constexpr uint32_t kPadGuid1 = 0x504B4B50u;   // instance and product GUID: {504B4B50-0000-4B49-4C4E-504F434B4554}
 static ComClass g_di8{"IDirectInput8A", {}};
 static ComClass g_didev{"IDirectInputDevice8A", {}};
 // A device: the system keyboard (GetDeviceState: 256 key bytes) or the system mouse (motion since the last read,
 // buttons), with buffered events for GetDeviceData built from what changed between reads.
 struct DIDevice {
     bool mouse = false;
+    bool pad = false;                                 // the game controller (see di_pad_state)
+    int32_t rmin[8] = {0, 0, 0, 0, 0, 0, 0, 0};       // axis ranges (DIPROP_RANGE): X Y Z Rx Ry Rz Slider0 Slider1
+    int32_t rmax[8] = {65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535};
     std::vector<std::pair<uint32_t, uint32_t>> queue;   // (offset, data)
     uint32_t seq = 0;
     uint32_t buttons = 0;
@@ -224,7 +232,8 @@ static void DI_CreateDevice(KCpu* c) {
     DIDevice* d = new DIDevice();
     // GUID_SysMouse {6F1D2B60-...}, GUID_SysKeyboard {6F1D2B61-...}
     d->mouse = A(1) && rd32(A(1)) == 0x6F1D2B60u;
-    log("DirectInput device: %s (%08X)", d->mouse ? "mouse" : "keyboard", A(1) ? rd32(A(1)) : 0);
+    d->pad = A(1) && rd32(A(1)) == kPadGuid1;
+    log("DirectInput device: %s (%08X)", d->pad ? "game controller" : d->mouse ? "mouse" : "keyboard", A(1) ? rd32(A(1)) : 0);
     wr32(A(2), com_new(g_didev, d));
     ret(c, 4, 0);
 }
@@ -249,11 +258,37 @@ static MouseMotion di_gather(DIDevice* d) {
     if (d->queue.size() > 256) d->queue.erase(d->queue.begin(), d->queue.begin() + (long)(d->queue.size() - 256));
     return m;
 }
+// DIJOYSTATE (80 bytes) / DIJOYSTATE2 (272): lX lY lZ lRx lRy lRz rglSlider[2] rgdwPOV[4] rgbButtons[32] ...
+static void di_pad_state(DIDevice* d, uint32_t data, uint32_t size) {
+    kplat::Pad p = kplat::pad();
+    { uint32_t b = p.buttons; menu_touch_inject(&b, &p.lx, &p.ly); p.buttons = (uint16_t)b; }
+    auto axis = [&](int k, double v) {   // v in -1..1, 0 = centre
+        double t = (std::max(-1.0, std::min(1.0, v)) + 1.0) / 2.0;
+        return (uint32_t)(int32_t)std::lround(d->rmin[k] + t * ((double)d->rmax[k] - d->rmin[k]));
+    };
+    if (size < 80) return;
+    wr32(data, axis(0, p.lx / 32767.0));
+    wr32(data + 4, axis(1, -p.ly / 32767.0));
+    wr32(data + 8, axis(2, (p.lt - p.rt) / 255.0));   // as the Xbox 360 driver: RT up from the centre, LT down
+    wr32(data + 12, axis(3, p.rx / 32767.0));
+    wr32(data + 16, axis(4, -p.ry / 32767.0));
+    wr32(data + 20, axis(5, 0));
+    wr32(data + 24, axis(6, 0));
+    wr32(data + 28, axis(7, 0));
+    bool up = p.buttons & 1, down = p.buttons & 2, left = p.buttons & 4, right = p.buttons & 8;
+    int pov = up ? (right ? 4500 : left ? 31500 : 0) : down ? (right ? 13500 : left ? 22500 : 18000) : right ? 9000 : left ? 27000 : -1;
+    wr32(data + 32, (uint32_t)pov);
+    for (int k = 1; k < 4; ++k) wr32(data + 32 + 4 * k, 0xFFFFFFFFu);
+    static const uint16_t bits[10] = {0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0x20, 0x10, 0x40, 0x80};
+    for (int k = 0; k < 10; ++k) wr8(data + 48 + k, (p.buttons & bits[k]) ? 0x80 : 0);
+}
 static void DIDev_GetDeviceState(KCpu* c) {
     DIDevice* d = didev(A(0));
     uint32_t size = A(1), data = A(2);
     memset(KMEM + data, 0, size);
-    if (d && d->mouse) {
+    if (d && d->pad) {
+        di_pad_state(d, data, size);
+    } else if (d && d->mouse) {
         // DIMOUSESTATE(2): lX, lY, lZ, then button bytes
         MouseMotion m = di_gather(d);
         d->queue.clear();   // a state read takes the motion
@@ -274,6 +309,7 @@ static void DIDev_GetDeviceData(KCpu* c) {
     DIDevice* d = didev(A(0));
     uint32_t cb = A(1), out = A(2), inout = A(3), flags = A(4);
     if (!d || !inout) { ret(c, 5, 0); return; }
+    if (d->pad) { wr32(inout, 0); ret(c, 5, 0); return; }   // no buffered events: games poll the state
     di_gather(d);
     uint32_t want = rd32(inout), n = 0;
     if (!out) {   // flush (or count)
@@ -305,6 +341,17 @@ static void di_put_guid(uint32_t p, uint32_t d1) {
     wr32(p, d1);
     memcpy(KMEM + p + 4, rest, 12);
 }
+static void di_fill_pad_instance(uint32_t p) {
+    uint32_t size = rd32(p) ? rd32(p) : 580;
+    memset(KMEM + p + 4, 0, std::min<uint32_t>(size, 580) - 4);
+    static const uint8_t g[16] = {0x50, 0x4B, 0x4B, 0x50, 0x00, 0x00, 0x49, 0x4B, 0x4C, 0x4E, 0x50, 0x4F, 0x43, 0x4B, 0x45, 0x54};
+    memcpy(KMEM + p + 4, g, 16);
+    memcpy(KMEM + p + 20, g, 16);
+    wr32(p + 36, 0x0215u);   // DI8DEVTYPE_GAMEPAD, standard subtype
+    gputs(p + 40, "Controller (XBOX 360 For Windows)");
+    gputs(p + 300, "Controller (XBOX 360 For Windows)");
+    if (size >= 580) { wr16(p + 576, 1); wr16(p + 578, 5); }   // HID generic desktop: game pad
+}
 static void di_fill_instance(uint32_t p, bool mouse) {
     uint32_t size = rd32(p) ? rd32(p) : 580;
     memset(KMEM + p + 4, 0, std::min<uint32_t>(size, 580) - 4);
@@ -329,6 +376,78 @@ static void DIDev_QueryInterface(KCpu* c) {
     if (out) wr32(out, A(0));
     ret(c, 3, 0);
 }
+// The pad's objects: what EnumObjects lists and what DIPROP_RANGE's offsets / ids name
+struct PadObj { uint32_t guid1; uint32_t ofs, type; const char* name; int axis; };
+static const PadObj k_pad_objs[] = {
+    {0xA36D02E0u, 0, 0x00000002u, "X Axis", 0}, {0xA36D02E1u, 4, 0x00000102u, "Y Axis", 1},
+    {0xA36D02E2u, 8, 0x00000202u, "Z Axis", 2}, {0xA36D02F4u, 12, 0x00000302u, "X Rotation", 3},
+    {0xA36D02F5u, 16, 0x00000402u, "Y Rotation", 4},
+    {0xA36D02F2u, 32, 0x00000010u, "Hat Switch", -1},
+    {0xA36D02F0u, 48, 0x00000004u, "Button 0", -1}, {0xA36D02F0u, 49, 0x00000104u, "Button 1", -1},
+    {0xA36D02F0u, 50, 0x00000204u, "Button 2", -1}, {0xA36D02F0u, 51, 0x00000304u, "Button 3", -1},
+    {0xA36D02F0u, 52, 0x00000404u, "Button 4", -1}, {0xA36D02F0u, 53, 0x00000504u, "Button 5", -1},
+    {0xA36D02F0u, 54, 0x00000604u, "Button 6", -1}, {0xA36D02F0u, 55, 0x00000704u, "Button 7", -1},
+    {0xA36D02F0u, 56, 0x00000804u, "Button 8", -1}, {0xA36D02F0u, 57, 0x00000904u, "Button 9", -1},
+};
+// EnumObjects(this, callback(const DIDEVICEOBJECTINSTANCEA*, pvRef), pvRef, dwFlags)
+static void DIDev_EnumObjects(KCpu* c) {
+    DIDevice* d = didev(A(0));
+    uint32_t cb = A(1), ref = A(2), flags = A(3);
+    if (!d || !d->pad) { ret(c, 4, 0); return; }
+    uint32_t o = galloc(316, true);
+    for (const PadObj& k : k_pad_objs) {
+        bool is_axis = (k.type & 3) != 0, is_button = (k.type & 0xC) != 0, is_pov = (k.type & 0x10) != 0;
+        uint32_t want = flags & 0xFF;
+        if (want && !((want & 3) && is_axis) && !((want & 0xC) && is_button) && !((want & 0x10) && is_pov)) continue;
+        memset(KMEM + o, 0, 316);
+        wr32(o, 316);
+        wr32(o + 4, k.guid1);
+        static const uint8_t rest[12] = {0xF3, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00};
+        memcpy(KMEM + o + 8, rest, 12);
+        wr32(o + 20, k.ofs);
+        wr32(o + 24, k.type);
+        wr32(o + 28, is_axis ? 0x100u : 0u);   // DIDOI_ASPECTPOSITION
+        gputs(o + 32, k.name);
+        if (call_guest(cpu_current(), cb, {o, ref}) == 0) break;
+    }
+    gfree(o);
+    ret(c, 4, 0);
+}
+// the pad axis a DIPROPHEADER names (dwObj, dwHow): -1 for the whole device
+static int di_prop_axis(uint32_t hdr) {
+    uint32_t obj = rd32(hdr + 8), how = rd32(hdr + 12);
+    if (how == 0) return -1;   // DIPH_DEVICE
+    for (const PadObj& k : k_pad_objs)
+        if (k.axis >= 0 && (how == 1 ? k.ofs == obj : (k.type & 0xFFFF03u) == (obj & 0xFFFF03u))) return k.axis;
+    if (how == 1 && (obj == 20 || obj == 24 || obj == 28)) return obj == 20 ? 5 : obj == 24 ? 6 : 7;
+    return -2;
+}
+// SetProperty(this, rguidProp, pdiph): DIPROP_RANGE (4) sets axis ranges; the rest (buffer size, dead zone...) are taken
+static void DIDev_SetProperty(KCpu* c) {
+    DIDevice* d = didev(A(0));
+    uint32_t prop = A(1), hdr = A(2);
+    if (d && d->pad && prop == 4 && hdr) {
+        int ax = di_prop_axis(hdr);
+        int32_t lo = (int32_t)rd32(hdr + 16), hi = (int32_t)rd32(hdr + 20);
+        for (int k = 0; k < 8; ++k) if (ax == -1 || ax == k) { d->rmin[k] = lo; d->rmax[k] = hi; }
+    }
+    ret(c, 3, 0);
+}
+static void DIDev_GetProperty(KCpu* c) {
+    DIDevice* d = didev(A(0));
+    uint32_t prop = A(1), hdr = A(2);
+    if (d && hdr && prop == 4) {   // DIPROP_RANGE
+        int ax = di_prop_axis(hdr);
+        int k = ax < 0 ? 0 : ax;
+        wr32(hdr + 16, (uint32_t)d->rmin[k]); wr32(hdr + 20, (uint32_t)d->rmax[k]);
+        ret(c, 3, 0);
+        return;
+    }
+    if (hdr && prop == 1) { wr32(hdr + 16, 0); ret(c, 3, 0); return; }   // DIPROP_BUFFERSIZE
+    ret(c, 3, 0x80070002u);   // DIERR_NOTFOUND
+}
+static void DIDev_Poll(KCpu* c) { ret(c, 1, 0); }
+
 // EnumDevices(this, dwDevType, lpCallback, pvRef, dwFlags): callback(const DIDEVICEINSTANCEA*, pvRef) per device
 static void DI_EnumDevices(KCpu* c) {
     uint32_t type = A(1), cb = A(2), ref = A(3);
@@ -337,12 +456,13 @@ static void DI_EnumDevices(KCpu* c) {
     // DI8DEVCLASS_ALL 0, DEVICE 1, POINTER 2, KEYBOARD 3, GAMECTRL 4; or a DI8DEVTYPE_* (0x11-0x1D)
     bool want_mouse = cls == 0 || cls == 2 || cls == 0x12;
     bool want_keyboard = cls == 0 || cls == 3 || cls == 0x13;
+    bool want_pad = cls == 0 || cls == 4 || cls == 0x14 || cls == 0x15 || cls == 0x16;
     uint32_t inst = galloc(580, true);
-    for (int k = 0; k < 2; ++k) {
-        bool mouse = k == 1;
-        if (mouse ? !want_mouse : !want_keyboard) continue;
+    for (int k = 0; k < 3; ++k) {
+        if (k == 0 ? !want_keyboard : k == 1 ? !want_mouse : !want_pad) continue;
         wr32(inst, 580);
-        di_fill_instance(inst, mouse);
+        if (k == 2) di_fill_pad_instance(inst);
+        else di_fill_instance(inst, k == 1);
         if (call_guest(cpu_current(), cb, {inst, ref}) == 0) break;   // DIENUM_STOP
     }
     gfree(inst);
@@ -350,7 +470,7 @@ static void DI_EnumDevices(KCpu* c) {
 }
 static void DIDev_GetDeviceInfo(KCpu* c) {
     DIDevice* d = didev(A(0));
-    if (A(1)) di_fill_instance(A(1), d && d->mouse);
+    if (A(1)) { if (d && d->pad) di_fill_pad_instance(A(1)); else di_fill_instance(A(1), d && d->mouse); }
     ret(c, 2, 0);
 }
 // DIDEVCAPS: dwSize, dwFlags, dwDevType, dwAxes, dwButtons, dwPOVs, ...
@@ -360,10 +480,11 @@ static void DIDev_GetCapabilities(KCpu* c) {
     if (p) {
         uint32_t size = rd32(p) ? rd32(p) : 44;
         memset(KMEM + p + 4, 0, std::min<uint32_t>(size, 44) - 4);
-        wr32(p + 4, 1);   // DIDC_ATTACHED
-        wr32(p + 8, d && d->mouse ? 0x0112u : 0x0413u);
-        wr32(p + 12, d && d->mouse ? 3 : 0);
-        wr32(p + 16, d && d->mouse ? 3 : 128);
+        wr32(p + 4, d && d->pad ? 5u : 1u);   // DIDC_ATTACHED (| DIDC_POLLEDDEVICE for the pad)
+        wr32(p + 8, d && d->pad ? 0x0215u : d && d->mouse ? 0x0112u : 0x0413u);
+        wr32(p + 12, d && d->pad ? 5 : d && d->mouse ? 3 : 0);
+        wr32(p + 16, d && d->pad ? 10 : d && d->mouse ? 3 : 128);
+        wr32(p + 20, d && d->pad ? 1 : 0);   // POVs
     }
     ret(c, 2, 0);
 }
@@ -658,15 +779,15 @@ void register_misc() {
                      {"RunControlPanel", 3, nullptr}, {"Initialize", 3, nullptr}, {"FindDevice", 4, nullptr},
                      {"EnumDevicesBySemantics", 6, nullptr}, {"ConfigureDevices", 5, nullptr}};
     g_didev.methods = {{"QueryInterface", 3, DIDev_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
-                       {"GetCapabilities", 2, DIDev_GetCapabilities}, {"EnumObjects", 4, nullptr}, {"GetProperty", 3, nullptr},
-                       {"SetProperty", 3, nullptr}, {"Acquire", 1, DIDev_Acquire}, {"Unacquire", 1, DIDev_Unacquire},
+                       {"GetCapabilities", 2, DIDev_GetCapabilities}, {"EnumObjects", 4, DIDev_EnumObjects}, {"GetProperty", 3, DIDev_GetProperty},
+                       {"SetProperty", 3, DIDev_SetProperty}, {"Acquire", 1, DIDev_Acquire}, {"Unacquire", 1, DIDev_Unacquire},
                        {"GetDeviceState", 3, DIDev_GetDeviceState}, {"GetDeviceData", 5, DIDev_GetDeviceData},
                        {"SetDataFormat", 2, nullptr}, {"SetEventNotification", 2, nullptr},
                        {"SetCooperativeLevel", 3, DIDev_SetCooperativeLevel}, {"GetObjectInfo", 4, nullptr}, {"GetDeviceInfo", 2, DIDev_GetDeviceInfo},
                        {"RunControlPanel", 3, nullptr}, {"Initialize", 4, nullptr}, {"CreateEffect", 5, nullptr, 0x80004001u},
                        {"EnumEffects", 4, nullptr}, {"GetEffectInfo", 3, nullptr}, {"GetForceFeedbackState", 2, nullptr},
                        {"SendForceFeedbackCommand", 2, nullptr}, {"EnumCreatedEffectObjects", 4, nullptr},
-                       {"Escape", 2, nullptr}, {"Poll", 1, nullptr}, {"SendDeviceData", 5, nullptr},
+                       {"Escape", 2, nullptr}, {"Poll", 1, DIDev_Poll}, {"SendDeviceData", 5, nullptr},
                        {"EnumEffectsInFile", 5, nullptr}, {"WriteEffectToFile", 5, nullptr}, {"BuildActionMap", 4, nullptr},
                        {"SetActionMap", 4, nullptr}, {"GetImageInfo", 2, nullptr}};
     register_misc_more();

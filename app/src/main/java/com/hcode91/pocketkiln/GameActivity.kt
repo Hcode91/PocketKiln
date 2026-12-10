@@ -65,6 +65,7 @@ class GameActivity : Activity() {
         })
         cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
         controls = if (cfg?.touchLayout == "fps") FpsControls(this, cfg?.fpsButtons ?: emptyList(), cfg?.fpsMore ?: emptyList(), cfg?.fpsGestures ?: emptyMap())
+        else if (cfg?.touchLayout == "racing") RacingControls(this) { b, x, y -> touchButtons = b; touchLx = x; touchLy = y; push() }
         else TouchControls(this, { b, x, y -> touchButtons = b; touchLx = x; touchLy = y; push() },
             { vk, down -> Kiln.setKey(vk, down) }, cfg?.touchLayout ?: "sadx")
         root.addView(surface)
