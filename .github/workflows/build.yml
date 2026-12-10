@@ -113,11 +113,15 @@ jobs:
         run: ./gradlew assembleRelease --no-daemon
 
       - name: Check the APK has the Godot engine built here (not the Maven one)
+        # (the packaging strips the library, so its bytes differ from the build: the Maven copy is told apart by the
+        # message it gives when refusing a game outside the APK, which the build here doesn't have)
         run: |
-          want=$(sha1sum app/godot-libs/arm64-v8a/libgodot_android.so | cut -d' ' -f1)
-          got=$(unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/libgodot_android.so | sha1sum | cut -d' ' -f1)
-          echo "built $want, in the APK $got"
-          [ "$want" = "$got" ]
+          unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/libgodot_android.so > "$RUNNER_TEMP/godot.so"
+          ls -l "$RUNNER_TEMP/godot.so" app/godot-libs/arm64-v8a/libgodot_android.so
+          if grep -q "compiled without support for path overrides" "$RUNNER_TEMP/godot.so"; then
+            echo "::error::The APK has the Maven Godot engine, not the one built with path overrides"
+            exit 1
+          fi
 
       - name: Remove the key file
         if: always()
