@@ -1,20 +1,13 @@
-import java.security.MessageDigest
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
 
-// The recompilers (kiln/src and kiln/include, without the installer reader, which doesn't affect game code)
-fun recompilerId(): String {
-    val root = rootProject.file("kiln")
-    val md = MessageDigest.getInstance("SHA-1")
-    listOf("src", "include").flatMap { d -> root.resolve(d).walkTopDown().filter { it.isFile }.toList() }
-        .filter { !it.name.startsWith("inno") }
-        .sortedBy { it.relativeTo(root).invariantSeparatorsPath }
-        .forEach { f -> md.update(f.relativeTo(root).invariantSeparatorsPath.toByteArray()); md.update(f.readBytes()) }
-    return md.digest().take(8).joinToString("") { "%02x".format(it) }
-}
+// The recompilers' version: bump it by hand only when a change makes the code they write better (faster, fixed),
+// so games built before it are offered an optional rebuild. Changes that don't alter the written code, or that
+// are in the runtime (which every game picks up without a rebuild), leave it alone.
+// 1: direct calls between a game's DLLs (Dec 2026)
+val recompilerVersion = 1
 
 android {
     namespace = "com.hcode91.pocketkiln"
@@ -27,9 +20,9 @@ android {
         targetSdk = 35
         versionCode = 43
         versionName = "0.12.0-alpha"
-        // Fingerprint of the recompilers' sources: a game built by an older recompiler can be rebuilt for the
-        // improvements (optional; the runtime decides whether an old build still runs at all).
-        buildConfigField("String", "RECOMP_ID", "\"${recompilerId()}\"")
+        // A game built by an older recompiler can be rebuilt for the improvements (optional; the runtime decides
+        // whether an old build still runs at all).
+        buildConfigField("int", "RECOMP_VERSION", "$recompilerVersion")
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }

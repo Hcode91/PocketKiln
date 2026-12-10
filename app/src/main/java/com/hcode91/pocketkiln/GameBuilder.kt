@@ -45,8 +45,11 @@ object GameBuilder {
     /** The game runs, but was built by an older recompiler: building it again would bring in the improvements. */
     fun canImprove(gameDir: File, cfg: GameConfig): Boolean {
         if (builtFor(gameDir, cfg) == null) return false
-        val recomp = runCatching { JSONObject(File(gameDir, "build.json").readText()).optString("recomp") }.getOrNull()
-        return recomp != BuildConfig.RECOMP_ID
+        val recomp = runCatching { JSONObject(File(gameDir, "build.json").readText()).optString("recomp") }.getOrNull() ?: return false
+        // "v<n>": the recompiler version it was built with. Builds from before versions were kept (no value, or a
+        // fingerprint) count as version 1.
+        val built = if (recomp.startsWith("v")) recomp.drop(1).toIntOrNull() ?: 1 else 1
+        return built < BuildConfig.RECOMP_VERSION
     }
 
     /** A library built here exists but for an older runtime: the game needs building again. */
@@ -306,7 +309,7 @@ object GameBuilder {
         val secs = (System.currentTimeMillis() - t0) / 1000
         File(gameDir, "build.json").writeText(JSONObject()
             .put("runtime", runtime)
-            .put("recomp", BuildConfig.RECOMP_ID)
+            .put("recomp", "v${BuildConfig.RECOMP_VERSION}")
             .put("app", runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "")
             .put("files", sources.size)
             .put("kept", kept.get())
