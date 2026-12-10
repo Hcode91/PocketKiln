@@ -15,13 +15,16 @@ if [ ! -d "$WORK/vkd3d" ]; then
     git -c advice.detachedHead=false clone -q --depth 1 -b $TAG https://gitlab.winehq.org/wine/vkd3d.git "$WORK/vkd3d"
     (cd "$WORK/vkd3d" && ./autogen.sh > /dev/null 2>&1)
 fi
+# widl: wine64-tools installs it as widl-stable (plain "widl" only comes with the full wine package)
+WIDL=$(command -v widl || command -v widl-stable || { [ -x /usr/lib/wine/widl ] && echo /usr/lib/wine/widl; } || true)
+[ -n "$WIDL" ] || { echo "widl not found (install wine64-tools)"; exit 1; }
 B="$WORK/vkd3d-android"
 if [ ! -f "$B/.libs/libvkd3d-shader.so" ]; then
     mkdir -p "$B" "$WORK/inc"
     ln -sfn /usr/include/spirv "$WORK/inc/spirv"
     (cd "$B" && "$WORK/vkd3d/configure" --host=aarch64-linux-android \
         CC="$TC/aarch64-linux-android26-clang" AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" STRIP="$TC/llvm-strip" \
-        CFLAGS="-O2" CPPFLAGS="-I$WORK/inc" LDFLAGS="-Wl,-z,max-page-size=16384" \
+        WIDL="$WIDL" CFLAGS="-O2" CPPFLAGS="-I$WORK/inc" LDFLAGS="-Wl,-z,max-page-size=16384" \
         --disable-doxygen-doc --disable-tests --disable-demos --without-ncurses --without-xcb --without-spirv-tools \
         --without-opengl > configure.log 2>&1) || { tail -30 "$B/configure.log"; exit 1; }
     # headers generated from IDL and grammar files first (the library target doesn't depend on them)
