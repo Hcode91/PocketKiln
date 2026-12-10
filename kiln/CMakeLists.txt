@@ -81,9 +81,11 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_d3d9.cpp
         runtime/rt_d3d9_shader.cpp
         runtime/rt_d3dx9.cpp
+        runtime/rt_d3dx9_shader.cpp
         runtime/rt_start.cpp
     )
     target_include_directories(kiln_runtime PUBLIC runtime include)
+    target_include_directories(kiln_runtime PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../third_party/vkd3d/include)
     if(KILN_GL_INCLUDE)
         target_include_directories(kiln_runtime PUBLIC ${KILN_GL_INCLUDE})
     endif()

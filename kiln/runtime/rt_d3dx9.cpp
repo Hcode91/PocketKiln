@@ -1,4 +1,5 @@
-// PocketKiln runtime - the parts of D3DX9 (d3dx9_43.dll) the game uses.
+// PocketKiln runtime - the parts of D3DX9 (d3dx9_43.dll; the other d3dx9_NN.dll use the same) the games use.
+// Shader compiling and assembling are in rt_d3dx9_shader.cpp.
 // SPDX-License-Identifier: MIT
 #include "kiln/debug_switches.h"
 #include "rt_host.h"
@@ -48,8 +49,8 @@ static int find_const(CTable* t, uint32_t h) {
     return -1;
 }
 
-static void D3DXGetShaderConstantTable(KCpu* c) {
-    uint32_t fn = A(0), out = A(1);
+// An ID3DXConstantTable for the shader byte code at guest `fn` (from its CTAB comment, if any)
+uint32_t d3dx_constant_table(uint32_t fn) {
     uint32_t ver = rd32(fn);
     CTable* t = new CTable();
     t->pixel = (ver >> 16) == 0xFFFF;
@@ -88,7 +89,10 @@ static void D3DXGetShaderConstantTable(KCpu* c) {
         }
         break;
     }
-    wr32(out, com_new(c_ctab, t));
+    return com_new(c_ctab, t);
+}
+static void D3DXGetShaderConstantTable(KCpu* c) {
+    wr32(A(1), d3dx_constant_table(A(0)));
     ret(c, 2, 0);
 }
 
@@ -341,7 +345,6 @@ static void D3DXFilterTexture(KCpu* c) {
     call_guest(cpu_current(), rd32(vt + 4 * 16), {tex}); // GenerateMipSubLevels
     ret(c, 4, 0);
 }
-static void D3DXLoadSurfaceFromSurface(KCpu* c) { ret(c, 8, 0); }
 static void D3DXSaveSurfaceToFileA(KCpu* c) { ret(c, 5, 0); }
 static void D3DXSaveTextureToFileA(KCpu* c) { ret(c, 4, 0); }
 
@@ -399,6 +402,378 @@ static void D3DXMatrixInverse(KCpu* c) {
     ret(c, 3, A(0));
 }
 
+// ------------------------------------------------------------------ images: info, loading into surfaces, filling
+struct DdsInfo { uint32_t w = 0, h = 0, depth = 1, mips = 1, fmt = 0, data = 0; bool cube = false, volume = false; };
+static bool dds_parse(const uint8_t* p, uint32_t size, DdsInfo& d) {
+    if (size < 128 || memcmp(p, "DDS ", 4) != 0) return false;
+    auto u = [&](uint32_t o) { return *(const uint32_t*)(p + o); };
+    d.h = u(12); d.w = u(16); d.depth = std::max(1u, u(24)); d.mips = std::max(1u, u(28));
+    d.fmt = ddsfmt_to_d3d(u(80), u(84), u(88), u(92), u(104));
+    d.cube = (u(112) & 0x200) != 0;
+    d.volume = (u(112) & 0x200000) != 0;
+    d.data = 128;
+    return true;
+}
+// D3DXIMAGE_FILEFORMAT from the first bytes
+static uint32_t image_file_format(const uint8_t* p, uint32_t size) {
+    if (size >= 4 && memcmp(p, "DDS ", 4) == 0) return 4;
+    if (size >= 2 && p[0] == 'B' && p[1] == 'M') return 0;
+    if (size >= 3 && p[0] == 0xFF && p[1] == 0xD8) return 1;
+    if (size >= 4 && p[0] == 0x89 && p[1] == 'P') return 3;
+    return 2;   // TGA (no magic number)
+}
+static bool image_info(const uint8_t* p, uint32_t size, uint32_t info) {
+    DdsInfo d;
+    if (dds_parse(p, size, d)) {
+        wr32(info, d.w); wr32(info + 4, d.h); wr32(info + 8, d.depth); wr32(info + 12, d.mips); wr32(info + 16, d.fmt);
+        wr32(info + 20, d.cube ? 5u : d.volume ? 4u : 3u); wr32(info + 24, 4);
+        return true;
+    }
+    int w = 0, h = 0, n = 0;
+    if (!stbi_info_from_memory(p, (int)size, &w, &h, &n)) return false;
+    wr32(info, (uint32_t)w); wr32(info + 4, (uint32_t)h); wr32(info + 8, 1); wr32(info + 12, 1);
+    wr32(info + 16, n == 4 || n == 2 ? 21u : 22u); wr32(info + 20, 3); wr32(info + 24, image_file_format(p, size));
+    return true;
+}
+// D3DXGetImageInfoFromFileInMemory(pSrcData, SrcDataSize, pSrcInfo)
+static void D3DXGetImageInfoFromFileInMemory(KCpu* c) {
+    bool ok = A(2) && image_info(KMEM + A(0), A(1), A(2));
+    ret(c, 3, ok || !A(2) ? 0 : 0x88760B59u);
+}
+static bool read_game_file(const std::string& win, std::vector<uint8_t>& out) {
+    std::string host = host_path(win);
+    FILE* f = host.empty() ? nullptr : fopen(host.c_str(), "rb");
+    if (!f) return false;
+    uint8_t buf[65536];
+    size_t n;
+    out.clear();
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    fclose(f);
+    return true;
+}
+// D3DXGetImageInfoFromFileA(pSrcFile, pSrcInfo)
+static void D3DXGetImageInfoFromFileA(KCpu* c) {
+    std::vector<uint8_t> data;
+    if (!read_game_file(gstr(A(0), 1024), data)) { ret(c, 2, 0x88760B59u); return; }
+    uint32_t tmp = galloc((uint32_t)data.size() + 1);
+    memcpy(KMEM + tmp, data.data(), data.size());
+    bool ok = image_info(KMEM + tmp, (uint32_t)data.size(), A(1));
+    gfree(tmp);
+    ret(c, 2, ok ? 0 : 0x88760B59u);
+}
+
+// An image's top level as RGBA8 (DDS of any format the runtime reads, or BMP/TGA/PNG/JPG)
+static bool decode_rgba(const uint8_t* p, uint32_t size, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
+    DdsInfo d;
+    if (dds_parse(p, size, d)) {
+        uint32_t pitch = d3d9_format_pitch(d.fmt, d.w);
+        uint32_t rows = d3d9_format_is_dxt(d.fmt) ? std::max(1u, (d.h + 3) / 4) : d.h;
+        if (d.data + (uint64_t)pitch * rows > size) return false;
+        d3d9_to_rgba(d.fmt, p + d.data, d.w, d.h, pitch, rgba);
+        w = d.w; h = d.h;
+        return true;
+    }
+    int iw = 0, ih = 0, n = 0;
+    stbi_uc* img = stbi_load_from_memory(p, (int)size, &iw, &ih, &n, 4);
+    if (!img) return false;
+    rgba.assign(img, img + (size_t)iw * ih * 4);
+    stbi_image_free(img);
+    w = (uint32_t)iw; h = (uint32_t)ih;
+    return true;
+}
+
+// D3DXLoadSurfaceFromFileInMemory(pDestSurface, pDestPalette, pDestRect, pSrcData, SrcDataSize, pSrcRect, Filter, ColorKey, pSrcInfo)
+static void D3DXLoadSurfaceFromFileInMemory(KCpu* c) {
+    uint32_t surf = A(0), drect = A(2), data = A(3), size = A(4), srect = A(5), key = A(7), info = A(8);
+    const uint8_t* p = KMEM + data;
+    if (info && !image_info(p, size, info)) { ret(c, 9, 0x88760B59u); return; }
+    uint32_t vt = rd32(surf);
+    KCpu* cpu = cpu_current();
+    uint32_t desc = galloc(32, true), lr = galloc(8, true);
+    call_guest(cpu, rd32(vt + 4 * 12), {surf, desc});   // GetDesc
+    uint32_t fmt = rd32(desc), sw = rd32(desc + 24), sh = rd32(desc + 28);
+    uint32_t dx0 = 0, dy0 = 0, dx1 = sw, dy1 = sh;
+    if (drect) { dx0 = rd32(drect); dy0 = rd32(drect + 4); dx1 = rd32(drect + 8); dy1 = rd32(drect + 12); }
+    uint32_t dw = dx1 > dx0 ? dx1 - dx0 : 0, dh = dy1 > dy0 ? dy1 - dy0 : 0;
+    uint32_t hr = 0;
+    DdsInfo dds;
+    bool raw = !srect && !key && dds_parse(p, size, dds) && dds.fmt == fmt && dds.w == dw && dds.h == dh;
+    std::vector<uint8_t> rgba, scaled;
+    uint32_t iw = 0, ih = 0;
+    if (!raw && !decode_rgba(p, size, rgba, iw, ih)) hr = 0x88760B59u;
+    if (!hr && call_guest(cpu, rd32(vt + 4 * 13), {surf, lr, drect, 0}) != 0) hr = 0x8876086Cu;   // LockRect
+    if (!hr) {
+        uint32_t pitch = rd32(lr), bits = rd32(lr + 4);
+        if (raw) {
+            uint32_t row = d3d9_format_pitch(fmt, dw);
+            uint32_t rows = d3d9_format_is_dxt(fmt) ? std::max(1u, (dh + 3) / 4) : dh;
+            if (dds.data + (uint64_t)row * rows <= size)
+                for (uint32_t y = 0; y < rows; ++y) memcpy(KMEM + bits + (size_t)y * pitch, p + dds.data + (size_t)y * row, row);
+        } else {
+            uint32_t sx0 = 0, sy0 = 0, sx1 = iw, sy1 = ih;
+            if (srect) { sx0 = rd32(srect); sy0 = rd32(srect + 4); sx1 = rd32(srect + 8); sy1 = rd32(srect + 12); }
+            sx1 = std::min(sx1, iw); sy1 = std::min(sy1, ih);
+            uint32_t cw = sx1 > sx0 ? sx1 - sx0 : 1, ch = sy1 > sy0 ? sy1 - sy0 : 1;
+            scaled.resize((size_t)dw * dh * 4);
+            for (uint32_t y = 0; y < dh; ++y)
+                for (uint32_t x = 0; x < dw; ++x) {
+                    uint32_t ux = std::min(iw - 1, sx0 + (uint32_t)((uint64_t)x * cw / dw)), uy = std::min(ih - 1, sy0 + (uint32_t)((uint64_t)y * ch / dh));
+                    uint8_t* o = &scaled[((size_t)y * dw + x) * 4];
+                    memcpy(o, &rgba[((size_t)uy * iw + ux) * 4], 4);
+                    if (key) {
+                        uint32_t argb = (uint32_t)o[3] << 24 | (uint32_t)o[0] << 16 | (uint32_t)o[1] << 8 | o[2];
+                        if (argb == key) o[0] = o[1] = o[2] = o[3] = 0;
+                    }
+                }
+            if (!d3d9_from_rgba(fmt, scaled.data(), dw, dh, KMEM + bits, pitch)) {
+                log("D3DXLoadSurfaceFromFileInMemory: can't write format %u", fmt);
+                hr = 0x8876086Cu;
+            }
+        }
+        call_guest(cpu, rd32(vt + 4 * 14), {surf});   // UnlockRect
+    }
+    gfree(desc); gfree(lr);
+    ret(c, 9, hr);
+}
+
+// D3DXLoadSurfaceFromSurface(pDestSurface, pDestPalette, pDestRect, pSrcSurface, pSrcPalette, pSrcRect, Filter, ColorKey)
+static void D3DXLoadSurfaceFromSurface(KCpu* c) {
+    uint32_t dst = A(0), drect = A(2), src = A(3), srect = A(5), key = A(7);
+    KCpu* cpu = cpu_current();
+    uint32_t dvt = rd32(dst), svt = rd32(src);
+    uint32_t desc = galloc(32, true), lr = galloc(8, true);
+    call_guest(cpu, rd32(svt + 4 * 12), {src, desc});
+    uint32_t sfmt = rd32(desc), sw = rd32(desc + 24), sh = rd32(desc + 28);
+    call_guest(cpu, rd32(dvt + 4 * 12), {dst, desc});
+    uint32_t dfmt = rd32(desc), dw0 = rd32(desc + 24), dh0 = rd32(desc + 28);
+    uint32_t sx0 = 0, sy0 = 0, sx1 = sw, sy1 = sh, dx0 = 0, dy0 = 0, dx1 = dw0, dy1 = dh0;
+    if (srect) { sx0 = rd32(srect); sy0 = rd32(srect + 4); sx1 = std::min(sw, rd32(srect + 8)); sy1 = std::min(sh, rd32(srect + 12)); }
+    if (drect) { dx0 = rd32(drect); dy0 = rd32(drect + 4); dx1 = rd32(drect + 8); dy1 = rd32(drect + 12); }
+    uint32_t cw = sx1 > sx0 ? sx1 - sx0 : 0, ch = sy1 > sy0 ? sy1 - sy0 : 0, dw = dx1 > dx0 ? dx1 - dx0 : 0, dh = dy1 > dy0 ? dy1 - dy0 : 0;
+    uint32_t hr = 0;
+    std::vector<uint8_t> rgba, out;
+    if (!cw || !ch || !dw || !dh) hr = 0x8876086Cu;
+    else if (call_guest(cpu, rd32(svt + 4 * 13), {src, lr, 0, 0x10}) != 0) hr = 0x8876086Cu;   // LockRect, read-only
+    else {
+        d3d9_to_rgba(sfmt, KMEM + rd32(lr + 4), sw, sh, rd32(lr), rgba);
+        call_guest(cpu, rd32(svt + 4 * 14), {src});
+        out.resize((size_t)dw * dh * 4);
+        for (uint32_t y = 0; y < dh; ++y)
+            for (uint32_t x = 0; x < dw; ++x) {
+                uint32_t ux = sx0 + (uint32_t)((uint64_t)x * cw / dw), uy = sy0 + (uint32_t)((uint64_t)y * ch / dh);
+                uint8_t* o = &out[((size_t)y * dw + x) * 4];
+                memcpy(o, &rgba[((size_t)uy * sw + ux) * 4], 4);
+                if (key) {
+                    uint32_t argb = (uint32_t)o[3] << 24 | (uint32_t)o[0] << 16 | (uint32_t)o[1] << 8 | o[2];
+                    if (argb == key) o[0] = o[1] = o[2] = o[3] = 0;
+                }
+            }
+        if (call_guest(cpu, rd32(dvt + 4 * 13), {dst, lr, drect, 0}) != 0) hr = 0x8876086Cu;
+        else {
+            if (!d3d9_from_rgba(dfmt, out.data(), dw, dh, KMEM + rd32(lr + 4), rd32(lr))) {
+                log("D3DXLoadSurfaceFromSurface: can't write format %u", dfmt);
+                hr = 0x8876086Cu;
+            }
+            call_guest(cpu, rd32(dvt + 4 * 14), {dst});
+        }
+    }
+    gfree(desc); gfree(lr);
+    ret(c, 8, hr);
+}
+
+static uint16_t half_from(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000;
+    int e = (int)((u >> 23) & 0xFF) - 127 + 15;
+    uint32_t m = u & 0x7FFFFF;
+    if (e <= 0) return (uint16_t)sign;
+    if (e >= 31) return (uint16_t)(sign | 0x7C00);
+    return (uint16_t)(sign | (uint32_t)e << 10 | (m >> 13));
+}
+// Writes one level's texels (RGBA floats) in format fmt
+static bool write_float_texels(uint32_t fmt, const std::vector<float>& v, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pitch) {
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const float* t = &v[((size_t)y * w + x) * 4];
+            uint8_t* d = dst + (size_t)y * pitch;
+            switch (fmt) {
+            case 114: memcpy(d + 4 * x, t, 4); break;                                   // R32F
+            case 115: memcpy(d + 8 * x, t, 8); break;                                   // G32R32F
+            case 116: memcpy(d + 16 * x, t, 16); break;                                 // A32B32G32R32F
+            case 111: { uint16_t hv = half_from(t[0]); memcpy(d + 2 * x, &hv, 2); break; }   // R16F
+            case 112: for (int k = 0; k < 2; ++k) { uint16_t hv = half_from(t[k]); memcpy(d + 4 * x + 2 * k, &hv, 2); } break;
+            case 113: for (int k = 0; k < 4; ++k) { uint16_t hv = half_from(t[k]); memcpy(d + 8 * x + 2 * k, &hv, 2); } break;
+            default: return false;
+            }
+        }
+    return true;
+}
+static void write_texels(uint32_t fmt, const std::vector<float>& v, uint32_t w, uint32_t h, uint32_t bits, uint32_t pitch) {
+    if (write_float_texels(fmt, v, w, h, KMEM + bits, pitch)) return;
+    std::vector<uint8_t> rgba(v.size());
+    for (size_t k = 0; k < v.size(); ++k) rgba[k] = (uint8_t)std::lround(std::min(1.0f, std::max(0.0f, v[k])) * 255.0f);
+    if (!d3d9_from_rgba(fmt, rgba.data(), w, h, KMEM + bits, pitch)) log("D3DXFillTexture: can't write format %u", fmt);
+}
+
+// D3DXFillTexture(pTexture, pFunction, pData): pFunction(D3DXVECTOR4* out, const D3DXVECTOR2* coord, const D3DXVECTOR2* texel_size, pData)
+static void D3DXFillTexture(KCpu* c) {
+    uint32_t tex = A(0), fn = A(1), data = A(2);
+    KCpu* cpu = cpu_current();
+    uint32_t vt = rd32(tex);
+    uint32_t levels = call_guest(cpu, rd32(vt + 4 * 13), {tex});   // GetLevelCount
+    uint32_t desc = galloc(32, true), lr = galloc(8, true), args = galloc(32, true);
+    for (uint32_t l = 0; l < levels; ++l) {
+        call_guest(cpu, rd32(vt + 4 * 17), {tex, l, desc});   // GetLevelDesc
+        uint32_t fmt = rd32(desc), w = rd32(desc + 24), h = rd32(desc + 28);
+        std::vector<float> v((size_t)w * h * 4);
+        float size[2] = {1.0f / (float)w, 1.0f / (float)h};
+        memcpy(KMEM + args + 24, size, 8);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                float co[2] = {((float)x + 0.5f) / (float)w, ((float)y + 0.5f) / (float)h};
+                memcpy(KMEM + args + 16, co, 8);
+                memset(KMEM + args, 0, 16);
+                call_guest(cpu, fn, {args, args + 16, args + 24, data});
+                memcpy(&v[((size_t)y * w + x) * 4], KMEM + args, 16);
+            }
+        if (call_guest(cpu, rd32(vt + 4 * 19), {tex, l, lr, 0, 0}) == 0) {   // LockRect
+            write_texels(fmt, v, w, h, rd32(lr + 4), rd32(lr));
+            call_guest(cpu, rd32(vt + 4 * 20), {tex, l});
+        }
+    }
+    gfree(desc); gfree(lr); gfree(args);
+    ret(c, 3, 0);
+}
+// D3DXFillCubeTexture(pCubeTexture, pFunction, pData): pFunction(D3DXVECTOR4* out, const D3DXVECTOR3* dir, const D3DXVECTOR3* texel_size, pData)
+static void D3DXFillCubeTexture(KCpu* c) {
+    uint32_t tex = A(0), fn = A(1), data = A(2);
+    KCpu* cpu = cpu_current();
+    uint32_t vt = rd32(tex);
+    uint32_t levels = call_guest(cpu, rd32(vt + 4 * 13), {tex});
+    uint32_t desc = galloc(32, true), lr = galloc(8, true), args = galloc(48, true);
+    for (uint32_t l = 0; l < levels; ++l) {
+        call_guest(cpu, rd32(vt + 4 * 17), {tex, l, desc});
+        uint32_t fmt = rd32(desc), n = rd32(desc + 24);
+        float size[3] = {2.0f / (float)n, 2.0f / (float)n, 0.0f};
+        memcpy(KMEM + args + 32, size, 12);
+        for (uint32_t face = 0; face < 6; ++face) {
+            std::vector<float> v((size_t)n * n * 4);
+            for (uint32_t y = 0; y < n; ++y)
+                for (uint32_t x = 0; x < n; ++x) {
+                    float u = ((float)x + 0.5f) / (float)n * 2.0f - 1.0f, w = ((float)y + 0.5f) / (float)n * 2.0f - 1.0f, d[3];
+                    switch (face) {
+                    case 0: d[0] = 1; d[1] = -w; d[2] = -u; break;
+                    case 1: d[0] = -1; d[1] = -w; d[2] = u; break;
+                    case 2: d[0] = u; d[1] = 1; d[2] = w; break;
+                    case 3: d[0] = u; d[1] = -1; d[2] = -w; break;
+                    case 4: d[0] = u; d[1] = -w; d[2] = 1; break;
+                    default: d[0] = -u; d[1] = -w; d[2] = -1; break;
+                    }
+                    memcpy(KMEM + args + 16, d, 12);
+                    memset(KMEM + args, 0, 16);
+                    call_guest(cpu, fn, {args, args + 16, args + 32, data});
+                    memcpy(&v[((size_t)y * n + x) * 4], KMEM + args, 16);
+                }
+            if (call_guest(cpu, rd32(vt + 4 * 19), {tex, face, l, lr, 0, 0}) == 0) {
+                write_texels(fmt, v, n, n, rd32(lr + 4), rd32(lr));
+                call_guest(cpu, rd32(vt + 4 * 20), {tex, face, l});
+            }
+        }
+    }
+    gfree(desc); gfree(lr); gfree(args);
+    ret(c, 3, 0);
+}
+
+// ------------------------------------------------------------------ more maths
+static void get3(uint32_t p, float v[3]) { memcpy(v, KMEM + p, 12); }
+static void norm3(float v[3]) {
+    float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (l > 0) for (int k = 0; k < 3; ++k) v[k] /= l;
+}
+static void cross3(const float a[3], const float b[3], float o[3]) {
+    o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
+}
+static float dot3(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+// D3DXMatrixLookAtLH(pOut, pEye, pAt, pUp)
+static void D3DXMatrixLookAtLH(KCpu* c) {
+    float eye[3], at[3], up[3], z[3], x[3], y[3];
+    get3(A(1), eye); get3(A(2), at); get3(A(3), up);
+    for (int k = 0; k < 3; ++k) z[k] = at[k] - eye[k];
+    norm3(z);
+    cross3(up, z, x); norm3(x);
+    cross3(z, x, y);
+    float m[16] = {x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot3(x, eye), -dot3(y, eye), -dot3(z, eye), 1};
+    memcpy(KMEM + A(0), m, 64);
+    ret(c, 4, A(0));
+}
+// D3DXMatrixOrthoLH(pOut, w, h, zn, zf)
+static void D3DXMatrixOrthoLH(KCpu* c) {
+    float w = argf(c, 1), h = argf(c, 2), zn = argf(c, 3), zf = argf(c, 4);
+    float m[16] = {2 / w, 0, 0, 0, 0, 2 / h, 0, 0, 0, 0, 1 / (zf - zn), 0, 0, 0, zn / (zn - zf), 1};
+    memcpy(KMEM + A(0), m, 64);
+    ret(c, 5, A(0));
+}
+// D3DXMatrixPerspectiveOffCenterLH(pOut, l, r, b, t, zn, zf)
+static void D3DXMatrixPerspectiveOffCenterLH(KCpu* c) {
+    float l = argf(c, 1), r = argf(c, 2), b = argf(c, 3), t = argf(c, 4), zn = argf(c, 5), zf = argf(c, 6);
+    float m[16] = {2 * zn / (r - l), 0, 0, 0, 0, 2 * zn / (t - b), 0, 0,
+                   (l + r) / (l - r), (t + b) / (b - t), zf / (zf - zn), 1, 0, 0, zn * zf / (zn - zf), 0};
+    memcpy(KMEM + A(0), m, 64);
+    ret(c, 7, A(0));
+}
+// D3DXMatrixReflect(pOut, pPlane): reflection about the (normalised) plane
+static void D3DXMatrixReflect(KCpu* c) {
+    float p[4];
+    memcpy(p, KMEM + A(1), 16);
+    float l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+    if (l > 0) for (int k = 0; k < 4; ++k) p[k] /= l;
+    float a = p[0], b = p[1], cc = p[2], d = p[3];
+    float m[16] = {1 - 2 * a * a, -2 * a * b, -2 * a * cc, 0, -2 * b * a, 1 - 2 * b * b, -2 * b * cc, 0,
+                   -2 * cc * a, -2 * cc * b, 1 - 2 * cc * cc, 0, -2 * d * a, -2 * d * b, -2 * d * cc, 1};
+    memcpy(KMEM + A(0), m, 64);
+    ret(c, 2, A(0));
+}
+// D3DXPlaneTransform(pOut, pPlane, pM): the plane as a row vector times M (M is the inverse transpose)
+static void D3DXPlaneTransform(KCpu* c) {
+    float p[4], m[16], o[4];
+    memcpy(p, KMEM + A(1), 16);
+    memcpy(m, KMEM + A(2), 64);
+    for (int k = 0; k < 4; ++k) o[k] = p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + p[3] * m[12 + k];
+    memcpy(KMEM + A(0), o, 16);
+    ret(c, 3, A(0));
+}
+// D3DXVec2Normalize(pOut, pV)
+static void D3DXVec2Normalize(KCpu* c) {
+    float v[2];
+    memcpy(v, KMEM + A(1), 8);
+    float l = std::sqrt(v[0] * v[0] + v[1] * v[1]);
+    if (l > 0) { v[0] /= l; v[1] /= l; } else v[0] = v[1] = 0;
+    memcpy(KMEM + A(0), v, 8);
+    ret(c, 2, A(0));
+}
+// D3DXVec3Normalize(pOut, pV)
+static void D3DXVec3Normalize(KCpu* c) {
+    float v[3];
+    get3(A(1), v);
+    float l = std::sqrt(dot3(v, v));
+    if (l > 0) for (int k = 0; k < 3; ++k) v[k] /= l;
+    else v[0] = v[1] = v[2] = 0;
+    memcpy(KMEM + A(0), v, 12);
+    ret(c, 2, A(0));
+}
+// D3DXVec3Hermite(pOut, pV1, pT1, pV2, pT2, s)
+static void D3DXVec3Hermite(KCpu* c) {
+    float v1[3], t1[3], v2[3], t2[3], o[3], s = argf(c, 5);
+    get3(A(1), v1); get3(A(2), t1); get3(A(3), v2); get3(A(4), t2);
+    float s2 = s * s, s3 = s2 * s;
+    float h1 = 2 * s3 - 3 * s2 + 1, h2 = s3 - 2 * s2 + s, h3 = -2 * s3 + 3 * s2, h4 = s3 - s2;
+    for (int k = 0; k < 3; ++k) o[k] = h1 * v1[k] + h2 * t1[k] + h3 * v2[k] + h4 * t2[k];
+    memcpy(KMEM + A(0), o, 12);
+    ret(c, 6, A(0));
+}
+
 static void unknown_qi(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, 0x80004002u); }
 
 #undef A
@@ -409,6 +784,10 @@ void register_d3dx9() {
     R(D3DXCreateVolumeTextureFromFileInMemoryEx); R(D3DXCreateTexture); R(D3DXCreateCubeTexture); R(D3DXCreateVolumeTexture);
     R(D3DXFilterTexture); R(D3DXLoadSurfaceFromSurface); R(D3DXSaveSurfaceToFileA); R(D3DXSaveTextureToFileA);
     R(D3DXVec4Transform); R(D3DXMatrixPerspectiveFovLH); R(D3DXMatrixMultiply); R(D3DXMatrixInverse);
+    R(D3DXGetImageInfoFromFileInMemory); R(D3DXGetImageInfoFromFileA); R(D3DXLoadSurfaceFromFileInMemory);
+    R(D3DXFillTexture); R(D3DXFillCubeTexture); R(D3DXMatrixLookAtLH); R(D3DXMatrixOrthoLH);
+    R(D3DXMatrixPerspectiveOffCenterLH); R(D3DXMatrixReflect); R(D3DXPlaneTransform); R(D3DXVec2Normalize);
+    R(D3DXVec3Normalize); R(D3DXVec3Hermite);
 #undef R
     c_ctab.methods = {{"QueryInterface", 3, unknown_qi}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
                       {"GetBufferPointer", 1, CT_GetBufferPointer}, {"GetBufferSize", 1, CT_GetBufferSize},

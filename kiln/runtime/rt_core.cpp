@@ -349,9 +349,18 @@ static void missing_import(KCpu* c) {
     fatal("called an unimplemented Windows function (see thunk name above)");
 }
 
-bool runtime_has_dll(const std::string& dll) {
+// The name a DLL's functions are registered under: lower case with ".dll". The D3DX 9 DLLs (d3dx9_24.dll to
+// d3dx9_43.dll) share one set, registered as d3dx9_43.dll: a game calls only functions its version has, and those
+// kept their arguments from version to version.
+static std::string import_dll_key(const std::string& dll) {
     std::string d = lower(dll);
     if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
+    if (d.size() == 12 && d.compare(0, 6, "d3dx9_") == 0 && isdigit((unsigned char)d[6]) && isdigit((unsigned char)d[7])) d = "d3dx9_43.dll";
+    return d;
+}
+
+bool runtime_has_dll(const std::string& dll) {
+    std::string d = import_dll_key(dll);
     d += "!";
     for (auto& [k, v] : g_imports) if (k.compare(0, d.size(), d) == 0) return true;
     for (auto& [k, v] : g_import_stubs) if (k.compare(0, d.size(), d) == 0) return true;
@@ -359,16 +368,14 @@ bool runtime_has_dll(const std::string& dll) {
 }
 
 bool import_is_failing_stub(const std::string& dll, const std::string& name) {
-    std::string d = lower(dll);
-    if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
+    std::string d = import_dll_key(dll);
     if (g_imports.count(d + "!" + name)) return false;
     auto s = g_import_stubs.find(d + "!" + name);
     return s != g_import_stubs.end() && (s->second.second & 0x80000000u);
 }
 
 uint32_t resolve_import_optional(const std::string& dll, const std::string& name) {
-    std::string d = lower(dll);
-    if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
+    std::string d = import_dll_key(dll);
     auto it = g_imports.find(d + "!" + name);
     if (it == g_imports.end()) {
         auto s = g_import_stubs.find(d + "!" + name);
@@ -378,8 +385,7 @@ uint32_t resolve_import_optional(const std::string& dll, const std::string& name
 }
 
 uint32_t resolve_import(const std::string& dll, const std::string& name) {
-    std::string d = lower(dll);
-    if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
+    std::string d = import_dll_key(dll);
     auto it = g_imports.find(d + "!" + name);
     if (it != g_imports.end()) return reg_thunk(dll + "!" + name, it->second);
     auto s = g_import_stubs.find(d + "!" + name);

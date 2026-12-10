@@ -10,6 +10,7 @@ components, each under its own licence:
 | libc++, zlib, zstd, libxml2, libffi, liblzma, libiconv, libandroid-glob (needed by clang, from Termux) | Apache-2.0 WITH LLVM-exception, Zlib, BSD-3-Clause, MIT, MIT, 0BSD, LGPL-2.1, BSD-3-Clause | https://github.com/termux/termux-packages |
 | AndroidX / Kotlin standard library | Apache-2.0 | https://developer.android.com, https://kotlinlang.org |
 | OpenAL Soft 1.24.1, the iPhone games' sound (a separate shared library, unmodified) | LGPL-2.1-or-later | https://github.com/kcat/openal-soft |
+| vkd3d-shader 2.2, HLSL shader compiling and preprocessing for D3DX (a separate shared library, unmodified; its API headers in `third_party/vkd3d`) | LGPL-2.1-or-later | https://gitlab.winehq.org/wine/vkd3d |
 | Khronos EGL/GLES headers (iPhone player) | MIT | https://github.com/KhronosGroup |
 | ANGLE EGL extension headers (`Platform.h`, `eglext_angle.h`, iPhone player) | BSD-3-Clause | https://chromium.googlesource.com/angle/angle |
 | stb_image and stb_image_write (Sean Barrett) | MIT or Unlicense (public domain) | https://github.com/nothings/stb |
@@ -19,9 +20,9 @@ components, each under its own licence:
 The full licence texts are in [licenses/](licenses/), and the app includes them all (About PocketKiln →
 Licences), together with the exact Termux package versions each build contains.
 
-The LGPL libraries (OpenAL Soft and libiconv) are unmodified, separate shared libraries
-(`libopenal.so`, `libtx_iconv.so`), so they can be replaced. OpenAL Soft is built from its
-1.24.1 tag (`tools/android/build_openal.sh`); libiconv's source is in termux-packages, at the
+The LGPL libraries (OpenAL Soft, vkd3d-shader and libiconv) are unmodified, separate shared libraries
+(`libopenal.so`, `libvkd3d-shader.so`, `libtx_iconv.so`), so they can be replaced. OpenAL Soft is built from its
+1.24.1 tag (`tools/android/build_openal.sh`); vkd3d-shader from its vkd3d-2.2 tag (`tools/android/build_vkd3d.sh`); libiconv's source is in termux-packages, at the
 version listed in the app.
 
 clang, lld and their libraries are unmodified Termux builds; only their file names and the names

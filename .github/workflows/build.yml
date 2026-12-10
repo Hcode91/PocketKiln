@@ -59,6 +59,17 @@ jobs:
           sudo apt-get install -y -q ninja-build > /dev/null
           tools/android/build_openal.sh "$ANDROID_HOME/ndk/27.2.12479018" build-openal app/toolchain-libs/arm64-v8a
 
+      - name: vkd3d-shader build (cached)
+        uses: actions/cache@v4
+        with:
+          path: build-vkd3d
+          key: vkd3d-2.2-ndk27.2-1
+
+      - name: vkd3d-shader for D3DX shader compiling
+        run: |
+          sudo apt-get install -y -q --no-install-recommends autoconf automake libtool bison flex spirv-headers wine64-tools > /dev/null
+          tools/android/build_vkd3d.sh "$ANDROID_HOME/ndk/27.2.12479018" build-vkd3d app/toolchain-libs/arm64-v8a
+
       - name: iPhone recompiler self-test
         run: |
           cmake -S kiln -B build-host -DCMAKE_BUILD_TYPE=Release

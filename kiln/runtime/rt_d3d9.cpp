@@ -146,6 +146,104 @@ static void to_rgba(uint32_t f, const uint8_t* src, uint32_t w, uint32_t h, uint
     }
 }
 
+// --- encode (D3DX's surface loading and texture filling)
+static uint16_t to565(const uint8_t* p) { return (uint16_t)((p[0] * 31 + 127) / 255 << 11 | (p[1] * 63 + 127) / 255 << 5 | (p[2] * 31 + 127) / 255); }
+// A DXT block from 16 RGBA pixels: end points from the colour bounding box, each pixel to the nearest of the four
+static void encode_dxt_block(uint32_t f, const uint8_t px[16][4], uint8_t* b) {
+    uint8_t lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0}, amin = 255, amax = 0;
+    for (int i = 0; i < 16; ++i) {
+        for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], px[i][k]); hi[k] = std::max(hi[k], px[i][k]); }
+        amin = std::min(amin, px[i][3]); amax = std::max(amax, px[i][3]);
+    }
+    uint8_t* cb = f == F_DXT1 ? b : b + 8;
+    uint16_t c0 = to565(hi), c1 = to565(lo);
+    bool punch = f == F_DXT1 && amin < 128;   // DXT1 with see-through pixels: three colours and transparent
+    if (punch ? c0 > c1 : c0 < c1) std::swap(c0, c1);
+    if (!punch && c0 == c1) { if (c1) --c1; else ++c0; }
+    uint8_t pal[4][4];
+    rgb565(c0, pal[0]); rgb565(c1, pal[1]);
+    for (int k = 0; k < 3; ++k) {
+        if (punch) { pal[2][k] = (uint8_t)((pal[0][k] + pal[1][k]) / 2); pal[3][k] = 0; }
+        else { pal[2][k] = (uint8_t)((2 * pal[0][k] + pal[1][k]) / 3); pal[3][k] = (uint8_t)((pal[0][k] + 2 * pal[1][k]) / 3); }
+    }
+    uint32_t idx = 0;
+    for (int i = 0; i < 16; ++i) {
+        int best = 0, bd = 1 << 30;
+        if (punch && px[i][3] < 128) best = 3;
+        else
+            for (int k = 0; k < (punch ? 3 : 4); ++k) {
+                int d = 0;
+                for (int ch = 0; ch < 3; ++ch) { int e = px[i][ch] - pal[k][ch]; d += e * e; }
+                if (d < bd) { bd = d; best = k; }
+            }
+        idx |= (uint32_t)best << (2 * i);
+    }
+    cb[0] = (uint8_t)c0; cb[1] = (uint8_t)(c0 >> 8); cb[2] = (uint8_t)c1; cb[3] = (uint8_t)(c1 >> 8);
+    cb[4] = (uint8_t)idx; cb[5] = (uint8_t)(idx >> 8); cb[6] = (uint8_t)(idx >> 16); cb[7] = (uint8_t)(idx >> 24);
+    if (f == F_DXT2 || f == F_DXT3) {
+        for (int i = 0; i < 8; ++i) b[i] = (uint8_t)((px[2 * i][3] * 15 + 127) / 255 | ((px[2 * i + 1][3] * 15 + 127) / 255) << 4);
+    } else if (f == F_DXT4 || f == F_DXT5) {
+        uint8_t a0 = amax, a1 = amin;
+        if (a0 == a1) { if (a1) --a1; else ++a0; }
+        uint8_t ap[8] = {a0, a1};
+        for (int k = 1; k < 7; ++k) ap[k + 1] = (uint8_t)(((7 - k) * a0 + k * a1) / 7);
+        uint64_t bits = 0;
+        for (int i = 0; i < 16; ++i) {
+            int best = 0, bd = 1 << 30;
+            for (int k = 0; k < 8; ++k) { int d = std::abs(px[i][3] - ap[k]); if (d < bd) { bd = d; best = k; } }
+            bits |= (uint64_t)best << (3 * i);
+        }
+        b[0] = a0; b[1] = a1;
+        for (int k = 0; k < 6; ++k) b[2 + k] = (uint8_t)(bits >> (8 * k));
+    }
+}
+// Tightly packed RGBA8 (w x h) to format f at dst (rows `pitch` bytes apart). False if f isn't one this writes.
+static bool from_rgba(uint32_t f, const uint8_t* rgba, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pitch) {
+    if (is_dxt(f)) {
+        uint32_t bs = f == F_DXT1 ? 8 : 16;
+        for (uint32_t by = 0; by < (h + 3) / 4; ++by)
+            for (uint32_t bx = 0; bx < (w + 3) / 4; ++bx) {
+                uint8_t px[16][4];
+                for (int i = 0; i < 16; ++i) {
+                    uint32_t x = std::min(w - 1, bx * 4 + (i & 3)), y = std::min(h - 1, by * 4 + (i >> 2));
+                    memcpy(px[i], rgba + ((size_t)y * w + x) * 4, 4);
+                }
+                encode_dxt_block(f, px, dst + by * pitch + bx * bs);
+            }
+        return true;
+    }
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* s = rgba + (size_t)y * w * 4;
+        uint8_t* d = dst + (size_t)y * pitch;
+        for (uint32_t x = 0; x < w; ++x, s += 4) {
+            switch (f) {
+            case F_A8R8G8B8: case F_X8R8G8B8: d[4 * x] = s[2]; d[4 * x + 1] = s[1]; d[4 * x + 2] = s[0]; d[4 * x + 3] = f == F_A8R8G8B8 ? s[3] : 255; break;
+            case F_A8B8G8R8: case F_X8B8G8R8: memcpy(d + 4 * x, s, 4); if (f == F_X8B8G8R8) d[4 * x + 3] = 255; break;
+            case F_R8G8B8: d[3 * x] = s[2]; d[3 * x + 1] = s[1]; d[3 * x + 2] = s[0]; break;
+            case F_R5G6B5: { uint16_t v = to565(s); d[2 * x] = (uint8_t)v; d[2 * x + 1] = (uint8_t)(v >> 8); break; }
+            case F_X1R5G5B5: case F_A1R5G5B5: {
+                uint16_t v = (uint16_t)((s[0] * 31 + 127) / 255 << 10 | (s[1] * 31 + 127) / 255 << 5 | (s[2] * 31 + 127) / 255 |
+                                        (f == F_X1R5G5B5 || s[3] >= 128 ? 0x8000 : 0));
+                d[2 * x] = (uint8_t)v; d[2 * x + 1] = (uint8_t)(v >> 8);
+                break;
+            }
+            case F_A4R4G4B4: case F_X4R4G4B4: {
+                uint16_t v = (uint16_t)((f == F_X4R4G4B4 ? 15 : (s[3] * 15 + 127) / 255) << 12 | (s[0] * 15 + 127) / 255 << 8 |
+                                        (s[1] * 15 + 127) / 255 << 4 | (s[2] * 15 + 127) / 255);
+                d[2 * x] = (uint8_t)v; d[2 * x + 1] = (uint8_t)(v >> 8);
+                break;
+            }
+            case F_A8: d[x] = s[3]; break;
+            case F_L8: d[x] = (uint8_t)((s[0] * 77 + s[1] * 150 + s[2] * 29) >> 8); break;
+            case F_A8L8: d[2 * x] = (uint8_t)((s[0] * 77 + s[1] * 150 + s[2] * 29) >> 8); d[2 * x + 1] = s[3]; break;
+            case F_A4L4: d[x] = (uint8_t)(((s[0] * 77 + s[1] * 150 + s[2] * 29) >> 8) * 15 / 255 | (s[3] * 15 / 255) << 4); break;
+            default: return false;
+            }
+        }
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------ host objects
 struct Device;
 struct Tex;
@@ -2479,11 +2577,14 @@ static void Surf_LockRect(KCpu* c) {
         return;
     }
     if (!s->lockmem) s->lockmem = galloc(level_bytes(s->fmt, s->w, s->h), true);
-    wr32(out, pitch_of(s->fmt, s->w));
+    uint32_t pitch = pitch_of(s->fmt, s->w);
+    wr32(out, pitch);
     wr32(out + 4, s->lockmem);
-    if (surf_rt_lockable(s)) {
-        surf_rt_readback(s);
-        if (rect) wr32(out + 4, s->lockmem + rd32(rect + 4) * pitch_of(s->fmt, s->w) + rd32(rect) * 4);
+    if (surf_rt_lockable(s)) surf_rt_readback(s);
+    if (rect) {   // point at the rectangle's first pixel (any surface: render targets and offscreen plain ones)
+        uint32_t x = rd32(rect), y = rd32(rect + 4);
+        uint32_t off = is_dxt(s->fmt) ? (y / 4) * pitch + (x / 4) * (s->fmt == F_DXT1 ? 8 : 16) : y * pitch + x * bpp(s->fmt);
+        wr32(out + 4, s->lockmem + off);
     }
     ret(c, 4, 0);
 }
@@ -2690,6 +2791,14 @@ void d3d9_set_constants(Device* d, bool pixel, int kind, uint32_t reg, const voi
 uint32_t d3d9_create_texture(Device* d, int kind, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool) {
     return tex_new(d, kind, w, h, depth, levels, usage, fmt, pool);
 }
+void d3d9_to_rgba(uint32_t f, const uint8_t* src, uint32_t w, uint32_t h, uint32_t pitch, std::vector<uint8_t>& out) {
+    to_rgba(f, src, w, h, pitch, out);
+}
+bool d3d9_from_rgba(uint32_t f, const uint8_t* rgba, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pitch) {
+    return from_rgba(f, rgba, w, h, dst, pitch);
+}
+uint32_t d3d9_format_pitch(uint32_t f, uint32_t w) { return pitch_of(f, w); }
+bool d3d9_format_is_dxt(uint32_t f) { return is_dxt(f); }
 void d3d9_texture_info(uint32_t tex, uint32_t* w, uint32_t* h, uint32_t* levels, uint32_t* fmt) {
     Tex* t = H<Tex>(tex);
     if (!t) return;
