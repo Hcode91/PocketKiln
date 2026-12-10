@@ -5,5 +5,6 @@
   "bundle_id": "com.garagegames.marbleblastmobile",
   "exe": "MarbleBlastMobile",
   "sha1": "e6165ecfa556ed23d626cdafd91ff4f96fdbfcec",
+  "version": "version 1.2 (2009)",
   "notes": "Version 1.2 (2009). Tested natively in PocketPear's Compile to Native first. Tilt to roll."
 }

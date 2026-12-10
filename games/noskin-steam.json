@@ -4,6 +4,7 @@
   "platform": "win64-x64",
   "exe": "NO-SKIN_Ver1.exe",
   "sha1": "5fbccbfc9e744863605c8132e2cff3640a4f1b16",
+  "version": "the Steam version (1.2.4.0, the current one, or 1.0.2.0)",
   "requires": [
     "data.win"
   ],

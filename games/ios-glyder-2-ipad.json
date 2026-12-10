@@ -5,5 +5,6 @@
   "bundle_id": "com.glu.glyder2-xga",
   "exe": "Glyder2",
   "sha1": "d9b1b12278a5e3067cb7b0a694afbd9a204e772e",
+  "version": "the iPad version 1.2.2 (2010)",
   "notes": "iPad version 1.2.2 (2010). Tested natively in PocketPear's Compile to Native first."
 }

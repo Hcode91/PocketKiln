@@ -10,6 +10,8 @@ data class GameConfig(
     val platform: String,
     val exe: String,
     val sha1: String,
+    /** The supported version in words, for telling someone with another version which one they need. */
+    val version: String = "",
     val notes: String,
     /** id -> display name of the memory cheats the game config defines */
     val cheats: Map<String, String> = emptyMap(),
@@ -71,6 +73,7 @@ object GameCatalog {
                         platform = j.getString("platform"),
                         exe = j.getString("exe"),
                         sha1 = j.getString("sha1").lowercase(),
+                        version = j.optString("version"),
                         notes = j.optString("notes"),
                         cheats = j.optJSONObject("cheats")?.let { o ->
                             o.keys().asSequence().associateWith { k -> o.getJSONObject(k).optString("name", k) }

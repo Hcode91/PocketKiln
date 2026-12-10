@@ -4,6 +4,7 @@
   "platform": "win32-x86",
   "exe": "Content/System/Swat4.exe",
   "sha1": "94d1a40f8f60b6664f539cab4c38a444b7c4a1e7",
+  "version": "the GOG version: SWAT 4 Gold Edition 1.1",
   "notes": "GOG Gold Edition (1.1, setup 54515). Unreal Engine 2 (Irrational's Vengeance engine): the exe and its engine and game DLLs are recompiled together, each DLL moved to its own place using its relocations. Direct3D 9 with shaders, OpenAL sound, DirectInput 8.",
   "touch_layout": "fps",
   "fps_buttons": [

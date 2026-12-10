@@ -688,21 +688,31 @@ class MainActivity : Activity() {
 
     private fun gameDir(id: String) = File(filesDir, "games/$id").apply { mkdirs() }
 
+    /** Games recognised by their files but in a version PocketKiln doesn't support: which version is needed. */
+    private fun showWrongVersion(wrong: List<Pair<GameConfig, String>>, extra: String = "") {
+        val msg = wrong.distinctBy { it.first.id }.joinToString("\n\n") { (cfg, hash) ->
+            "This is ${cfg.title}, but a different version from the one PocketKiln supports.\n\n" +
+                "You need ${cfg.version.ifEmpty { "the version listed on the game's page" }}.\n\nYour copy's SHA-1: $hash"
+        } + if (extra.isNotEmpty()) "\n\n$extra" else ""
+        AlertDialog.Builder(this).setTitle("Different version").setMessage(msg).setPositiveButton("OK", null).show()
+    }
+
     private fun importGame(tree: Uri) {
         val root = DocumentFile.fromTreeUri(this, tree) ?: return
         setBusy("Looking for a supported game…")
         io.execute {
             // the user may pick the game folder itself or its parent
             val candidates = listOf(root) + root.listFiles().filter { it.isDirectory }
-            var matched: GameConfig? = null
-            var lastHash: String? = null
+            // every supported game in the folder (a game and its expansion can share one), and the ones found in
+            // another version
+            val found = mutableListOf<GameConfig>()
+            val wrong = mutableListOf<Pair<GameConfig, String>>()
             for (dir in candidates) {
                 for (cfg in catalog.filter { !it.isIphone }) {
                     val exe = findPath(dir, cfg.exe) ?: continue
                     post("Checking ${cfg.exe.substringAfterLast('/')}…")
                     val dest = File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }
                     val hash = copyAndHash(exe.uri, dest)
-                    lastHash = hash
                     if (hash in cfg.sha1s) {
                         // other files the game needs from its folder (a GameMaker game's data.win)
                         val missing = cfg.requires.filter { dir.findFile(it) == null }
@@ -733,23 +743,20 @@ class MainActivity : Activity() {
                         prefs.edit()
                             .putString("tree_${cfg.id}", dir.uri.toString())
                             .putString("path_${cfg.id}", treePath(tree, dir) ?: "").apply()
-                        matched = cfg
-                        break
+                        found += cfg
                     } else {
                         dest.delete()
+                        wrong += cfg to hash
                     }
                 }
-                if (matched != null) break
+                if (found.isNotEmpty()) break
             }
-            val m = matched
+            val m = found.firstOrNull()
             if (m == null) {
                 ui.post {
                     setIdle()
-                    val msg = if (lastHash != null)
-                        "Found the game, but this version isn't supported yet.\n\nSHA-1: $lastHash"
-                    else
-                        "No supported game executable found in that folder."
-                    AlertDialog.Builder(this).setTitle("Not supported").setMessage(msg)
+                    if (wrong.isNotEmpty()) showWrongVersion(wrong)
+                    else AlertDialog.Builder(this).setTitle("Not supported").setMessage("No supported game found in that folder.")
                         .setPositiveButton("OK", null).show()
                 }
             } else if (m.isWin64 || m.hasModules) {
@@ -855,28 +862,28 @@ class MainActivity : Activity() {
     private fun addInstalledFolder(dir: File) {
         setBusy("Looking for a supported game…")
         io.execute {
-            var matched: GameConfig? = null
-            var lastHash: String? = null
+            // every supported game in the folder (a game and its expansion can share one)
+            val found = mutableListOf<GameConfig>()
+            val wrong = mutableListOf<Pair<GameConfig, String>>()
             for (cfg in catalog.filter { !it.isIphone }) {
                 val exe = File(dir, cfg.exe).takeIf { it.isFile } ?: continue
                 post("Checking ${exe.name}…")
                 val dest = File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }
                 val hash = copyAndHash(Uri.fromFile(exe), dest)
-                lastHash = hash
-                if (hash !in cfg.sha1s) { dest.delete(); continue }
+                if (hash !in cfg.sha1s) { dest.delete(); wrong += cfg to hash; continue }
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putString("tree_${cfg.id}", Uri.fromFile(dir).toString())
                     .putString("path_${cfg.id}", dir.path).apply()
-                matched = cfg
-                break
+                found += cfg
             }
-            val m = matched
+            val m = found.firstOrNull()
             ui.post {
                 setIdle()
                 if (m == null) {
-                    val msg = if (lastHash != null) "The game was installed to ${dir.path}, but this version isn't supported yet.\n\nSHA-1: $lastHash"
-                    else "The game was installed to ${dir.path}, but it isn't one PocketKiln supports yet."
-                    AlertDialog.Builder(this).setTitle("Not supported").setMessage(msg).setPositiveButton("OK", null).show()
+                    if (wrong.isNotEmpty()) showWrongVersion(wrong, "It was installed to ${dir.path}.")
+                    else AlertDialog.Builder(this).setTitle("Not supported")
+                        .setMessage("The game was installed to ${dir.path}, but it isn't one PocketKiln supports yet.")
+                        .setPositiveButton("OK", null).show()
                 } else {
                     section = m.section
                     refreshLibrary()
@@ -923,6 +930,8 @@ class MainActivity : Activity() {
                     ?: error("This game isn't on PocketKiln's list of iPhone games yet.")
                 post("Checking ${name(cfg)}…")
                 val sha = sha1(File(app, cfg.exe))
+                if (sha !in cfg.sha1s) error("This is ${cfg.title}, but a different version from the one PocketKiln supports.\n\n" +
+                    "You need ${cfg.version.ifEmpty { "the version listed on the game's page" }}.\n\nYour copy's SHA-1: $sha")
                 val dir = gameDir(cfg.id)
                 val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
                 dir.listFiles()?.filter { it.name.endsWith(".app") }?.forEach { it.deleteRecursively() }
@@ -945,7 +954,7 @@ class MainActivity : Activity() {
                 setIdle()
                 result.onSuccess { cfg -> section = "iphone"; refreshLibrary(); showSheet(cfg) }
                     .onFailure { e ->
-                        AlertDialog.Builder(this).setTitle("Not supported").setMessage(e.message ?: e.toString())
+                        AlertDialog.Builder(this).setTitle("Can't add this game").setMessage(e.message ?: e.toString())
                             .setPositiveButton("OK", null).show()
                     }
             }
