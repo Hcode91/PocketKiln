@@ -25,6 +25,7 @@ static uint32_t g_hwnd = 0x00010010;
 static uint32_t g_wndproc = 0;
 static std::deque<Msg> g_msgs;
 static std::mutex g_msg_mu;
+extern std::atomic<uint32_t> g_presents;   // rt_d3d9.cpp: frames shown so far
 static std::map<uint32_t, std::thread::id> g_owner;   // window -> the thread that made it (under g_msg_mu)
 // queues a message for a window (or, hwnd 0, for this thread); call with g_msg_mu held
 static void queue_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
@@ -239,7 +240,6 @@ static std::atomic<int> g_show_count{0};
 static std::atomic<bool> g_clipped{false}, g_captured{false};
 static void cursor_log(const char* what, uint32_t v) {
     static const bool on = kiln_switch("KILN_CURSORLOG") != nullptr;
-    extern std::atomic<uint32_t> g_presents;
     if (on) log("cursor: %s %X (shown %d, clipped %d, captured %d) frame %u", what, v, g_show_count.load(), (int)g_clipped, (int)g_captured, g_presents.load());
 }
 static void ShowCursor(KCpu* c) {
@@ -266,8 +266,7 @@ extern "C" int kiln_cursor_shown() {
     // in the log (Share log): when the touch controls switch between menu and gameplay, and why
     static std::atomic<int> last{-1};
     if (last.exchange(v) != v) {
-        extern std::atomic<uint32_t> g_presents;
-        log("touch: %s at frame %u (game-drawn pointer %d, Windows pointer count %d)", v ? "menu" : "gameplay", g_presents.load(),
+            log("touch: %s at frame %u (game-drawn pointer %d, Windows pointer count %d)", v ? "menu" : "gameplay", g_presents.load(),
             (int)soft, g_show_count.load());
     }
     return v;
