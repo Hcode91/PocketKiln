@@ -4,6 +4,18 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+## 0.14.0
+
+- SWAT 4: The Stetchkov Syndicate sits under SWAT 4's tile, with a switch on the game page between the two
+- Mods: a Mods section on each game's page. Add a mod from its .zip, .7z or folder and switch it on or off there;
+  off puts the original files back
+- SWAT 4: keys and buttons (crouch, stick and the rest) reach the game every time again
+- SWAT 4: menu text shows at any resolution (it was missing in the settings tabs at 1600 and wider); 8K isn't
+  supported
+- SWAT 4: menus open with one tap, and taps land in the right place after changing resolution
+- SWAT 4: tapping the screen skips the logos and intro movies
+- SWAT 4: multiplayer (experimental): host a game, or join one over LAN or by the host's IP, between phones running
+  PocketKiln. Internet servers turn it away for now
 - A changelog (this file)
 
 ## 0.13.0

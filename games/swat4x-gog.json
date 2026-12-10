@@ -213,6 +213,10 @@
     {
       "do": "Esc (top centre)",
       "does": "The game's menu"
+    },
+    {
+      "do": "Multiplayer (experimental)",
+      "does": "Host Game, or Join Game by LAN or the host's IP, between phones running PocketKiln. Internet servers turn it away for now"
     }
   ],
   "modules": [
@@ -325,12 +329,6 @@
       "to": "1280x1024"
     }
   ],
-  "online_play": {
-    "note": "Turn on before joining servers: they turn away a changed SwatGame.ini, so the view isn't widened to fill the screen while it's on.",
-    "original_files": [
-      "ContentExpansion/System/SwatGame.ini"
-    ]
-  },
   "host_aliases_note": "GameSpy's servers are gone: the in-game server list uses the swat4stats.com master server (its published hosts-file address)",
   "host_aliases": {
     "swat4.available.gamespy.com": "116.202.182.15",
