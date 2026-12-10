@@ -105,6 +105,12 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     out.id = s("id"); out.title = s("title"); out.platform = s("platform"); out.exe = s("exe"); out.sha1 = s("sha1");
     if (const J* e = root.get("extra_entries")) for (auto& x : e->a) out.extra_entries.push_back(num(x));
     if (const J* m = root.get("modules")) for (auto& x : m->a) if (x.t == J::STR) out.modules.push_back(x.s);
+    // "host_aliases": { "name": "address or other name" }
+    if (const J* h = root.get("host_aliases")) for (auto& [k, v] : h->o) if (v.t == J::STR) {
+        std::string l = k;
+        for (auto& ch : l) ch = (char)tolower((unsigned char)ch);
+        out.host_aliases[l] = v.s;
+    }
     // "ini_replace": [ { "file": "...", "from": "...", "to": "..." } ]
     if (const J* r = root.get("ini_replace"))
         for (auto& x : r->a) {

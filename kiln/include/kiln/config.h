@@ -42,6 +42,9 @@ struct GameConfig {
     // text replaced in a game's settings file at each start (in the save folder's copy): "file", "from", "to"
     struct IniReplace { std::string file, from, to; };
     std::vector<IniReplace> ini_replace;
+    // host names looked up as others ("swat4.master.gamespy.com" -> a community master server's address), like
+    // lines in a Windows hosts file: for online services whose own servers are gone
+    std::map<std::string, std::string> host_aliases;
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);

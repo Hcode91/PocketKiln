@@ -323,5 +323,14 @@
       "from": "1600x1200",
       "to": "1280x1024"
     }
-  ]
+  ],
+  "host_aliases_note": "GameSpy's servers are gone: the in-game server list uses the swat4stats.com master server (its published hosts-file address)",
+  "host_aliases": {
+    "swat4.available.gamespy.com": "116.202.182.15",
+    "swat4.master.gamespy.com": "116.202.182.15",
+    "swat4.ms15.gamespy.com": "116.202.182.15",
+    "swat4xp1.available.gamespy.com": "116.202.182.15",
+    "swat4xp1.master.gamespy.com": "116.202.182.15",
+    "swat4xp1.ms16.gamespy.com": "116.202.182.15"
+  }
 }

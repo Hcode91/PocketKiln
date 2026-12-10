@@ -344,31 +344,6 @@ static void CryptGenRandom(KCpu* c) {
     ret(c, 3, 1);
 }
 static void CryptAcquireContextA(KCpu* c) { if (A(0)) wr32(A(0), 0x70003); ret(c, 5, 1); }
-// winsock: present but offline (every socket fails)
-static void WSAStartup(KCpu* c) {
-    uint32_t p = A(1);
-    if (p) { memset(KMEM + p, 0, 400); wr16(p, 0x0202); wr16(p + 2, 0x0202); gputs(p + 4, "PocketKiln (offline)"); }
-    ret(c, 2, 0);
-}
-static void sock_fail(KCpu* c, int n, uint32_t v) { ret(c, n, v); }
-static void htonl_(KCpu* c) { ret(c, 1, __builtin_bswap32(A(0))); }
-static void htons_(KCpu* c) { ret(c, 1, __builtin_bswap16((uint16_t)A(0))); }
-static void inet_addr_(KCpu* c) {
-    unsigned a, b, d, e;
-    std::string s = gstr(A(0));
-    if (sscanf(s.c_str(), "%u.%u.%u.%u", &a, &b, &d, &e) == 4) ret(c, 1, a | b << 8 | d << 16 | e << 24);
-    else ret(c, 1, 0xFFFFFFFFu);
-}
-static void inet_ntoa_(KCpu* c) {
-    static uint32_t buf = 0;
-    if (!buf) buf = galloc(32, true);
-    uint32_t a = A(0);
-    char s[32];
-    snprintf(s, sizeof s, "%u.%u.%u.%u", a & 255, a >> 8 & 255, a >> 16 & 255, a >> 24);
-    gputs(buf, s);
-    ret(c, 1, buf);
-}
-static void gethostname_(KCpu* c) { if (A(1) >= 10) gputs(A(0), "localhost"); ret(c, 2, A(1) >= 10 ? 0 : 0xFFFFFFFFu); }
 // winmm timers: periods accepted; timer events and wave output aren't available
 static void timeGetDevCaps(KCpu* c) { if (A(0)) { wr32(A(0), 1); wr32(A(0) + 4, 1000000); } ret(c, 2, 0); }
 // COM bits
@@ -406,22 +381,7 @@ void register_misc_more() {
     reg_import("gdi32.dll", "GetDeviceCaps", GetDeviceCaps);
     reg_import("oleaut32.dll", "#8", VariantInit);
     reg_import("oleaut32.dll", "#9", VariantClear);
-    for (const char* d : {"wsock32.dll", "ws2_32.dll"}) {
-        reg_import(d, "#115", WSAStartup);
-        reg_import(d, "#8", htonl_); reg_import(d, "#14", htonl_);
-        reg_import(d, "#9", htons_); reg_import(d, "#15", htons_);
-        reg_import(d, "#10", inet_addr_); reg_import(d, "#11", inet_ntoa_);
-        reg_import(d, "#57", gethostname_);
-        // ordinal, arguments, value (sockets fail; lookups find nothing)
-        static const struct { const char* n; int a; uint32_t v; } socks[] = {
-            {"#1", 3, 0xFFFFFFFFu}, {"#2", 3, 0xFFFFFFFFu}, {"#3", 1, 0}, {"#4", 3, 0xFFFFFFFFu}, {"#5", 3, 0xFFFFFFFFu},
-            {"#6", 3, 0xFFFFFFFFu}, {"#7", 5, 0xFFFFFFFFu}, {"#12", 3, 0xFFFFFFFFu}, {"#13", 2, 0xFFFFFFFFu},
-            {"#16", 4, 0xFFFFFFFFu}, {"#17", 6, 0xFFFFFFFFu}, {"#18", 5, 0xFFFFFFFFu}, {"#19", 4, 0xFFFFFFFFu},
-            {"#20", 6, 0xFFFFFFFFu}, {"#21", 5, 0xFFFFFFFFu}, {"#22", 2, 0xFFFFFFFFu}, {"#23", 3, 0xFFFFFFFFu},
-            {"#51", 3, 0}, {"#52", 1, 0}, {"#55", 2, 0}, {"#111", 0, 10050}, {"#116", 0, 0}, {"#151", 2, 0},
-        };
-        for (auto& s : socks) reg_import_stub(d, s.n, s.a, s.v);
-    }
+    // winsock: rt_winsock.cpp
     static const struct { const char* d; const char* n; int a; uint32_t v; } stubs[] = {
         // registry writes and the rest of ADVAPI32
         {"advapi32.dll", "RegCloseKey", 1, 0}, {"advapi32.dll", "RegQueryValueExA", 6, 2}, {"advapi32.dll", "RegSetValueExA", 6, 0},

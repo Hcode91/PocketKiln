@@ -7,6 +7,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -157,6 +158,8 @@ void register_user32();
 void register_misc();
 void register_d3d9();
 void register_audio_input();
+void register_winsock();
+void winsock_host_aliases(const std::map<std::string, std::string>& a);
 
 // time
 double now_seconds();

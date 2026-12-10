@@ -343,6 +343,7 @@ int kiln_start(const KilnStartInfo& si) {
         }
         if (gc.fill_height && !gc.fill_ini.empty()) fill_screen(gc);
         if (!gc.ini_replace.empty()) ini_replace(gc);
+        if (!gc.host_aliases.empty()) winsock_host_aliases(gc.host_aliases);
     }
 
     // map the images
@@ -377,6 +378,7 @@ int kiln_start(const KilnStartInfo& si) {
     register_d3d9();
     register_d3dx9();
     register_audio_input();
+    register_winsock();
 
     // imports: another of the game's modules' exports, or host functions
     for (auto& m : mods)
