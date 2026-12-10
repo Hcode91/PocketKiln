@@ -236,11 +236,6 @@
     "Window.dll",
     "WinDrv.dll"
   ],
-  "skip_files": [
-    "Content/Movies/Nvidia.bik",
-    "Content/Movies/SierraLogo.bik",
-    "Content/Movies/Sweat.bik"
-  ],
   "fill_screen": {
     "height": 768,
     "max_width": 1592,

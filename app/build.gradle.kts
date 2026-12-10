@@ -25,8 +25,8 @@ android {
         applicationId = "com.hcode91.pocketkiln"
         minSdk = 29
         targetSdk = 35
-        versionCode = 42
-        versionName = "0.11.1-alpha"
+        versionCode = 43
+        versionName = "0.12.0-alpha"
         // Fingerprint of the recompilers' sources: a game built by an older recompiler can be rebuilt for the
         // improvements (optional; the runtime decides whether an old build still runs at all).
         buildConfigField("String", "RECOMP_ID", "\"${recompilerId()}\"")
