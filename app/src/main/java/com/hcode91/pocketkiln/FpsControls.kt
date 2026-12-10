@@ -13,8 +13,7 @@ import kotlin.math.min
 
 /**
  * Touch controls for PC games played with a keyboard and mouse ("fps" layout), mostly gestures:
- *  - left thumb: a movement stick that appears where it lands and holds W / A / S / D; pushed to the edge it also
- *    switches running on (the game's run toggle) until you ease off
+ *  - left thumb: a movement stick fixed in the bottom left corner that holds W / A / S / D; only touches on it move
  *  - one finger elsewhere: drag to look (in menus, to move the pointer); a quick tap uses / interacts (in menus,
  *    clicks where you tap); press and hold opens the command menu, drag to an order and lift to give it
  *  - two fingers: tap to reload, double tap for the default team command, slide sideways to lean, pinch to zoom,
@@ -54,7 +53,6 @@ class FpsControls(
     private val keyPinch = gesture("pinch")
     private val keyFlick = gesture("flick")
     private val keyThree = gesture("three_swipe")
-    private val keyRun = gesture("run")
 
     private var unit = 0f
     private var stickR = 0f
@@ -64,9 +62,6 @@ class FpsControls(
     private var stickX = 0f
     private var stickY = 0f
     private val wasd = BooleanArray(4) // W A S D
-    private var running = false
-    private var stickAt = 0L          // when the stick finger landed
-    private var stickFar = 0f         // how far it has gone from where it landed (px)
     private var menuShown = false     // the menu state last drawn
 
     // fingers that aren't on a button or the stick: looking, and the gestures
@@ -119,6 +114,7 @@ class FpsControls(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         unit = min(w, h) / 10f
         stickR = unit * 1.5f
+        stickOx = unit * 2.6f; stickOy = h - unit * 2.6f
         rim.strokeWidth = unit * 0.05f
         // the buttons fan out from the bottom right corner: the first (Fire) biggest, in the corner
         val spots = listOf(
@@ -147,11 +143,9 @@ class FpsControls(
 
     override fun onDraw(canvas: Canvas) {
         menuShown = inMenu()
-        if (stickPointer >= 0) {
-            canvas.drawCircle(stickOx, stickOy, stickR, fill)
-            canvas.drawCircle(stickOx + stickX * stickR, stickOy + stickY * stickR, stickR * 0.42f, knob)
-        } else if (!menuShown) {
-            canvas.drawCircle(unit * 2.6f, height - unit * 2.6f, stickR, ghost)
+        if (!menuShown) {
+            canvas.drawCircle(stickOx, stickOy, stickR, if (stickPointer >= 0) fill else ghost)
+            canvas.drawCircle(stickOx + stickX * stickR, stickOy + stickY * stickR, stickR * 0.42f, if (stickPointer >= 0) knob else fill)
         }
         val down = held.values.toSet()
         if (panelOpen) canvas.drawRoundRect(panel, unit * 0.3f, unit * 0.3f, panelPaint)
@@ -201,7 +195,6 @@ class FpsControls(
     }
 
     private fun setStick(x: Float, y: Float) {
-        stickFar = maxOf(stickFar, hypot(x - stickOx, y - stickOy))
         var dx = (x - stickOx) / stickR
         var dy = (y - stickOy) / stickR
         val m = hypot(dx, dy)
@@ -209,19 +202,11 @@ class FpsControls(
         stickX = dx; stickY = dy
         val want = booleanArrayOf(dy < -DEAD, dx < -DEAD, dy > DEAD, dx > DEAD)
         for (k in 0..3) if (want[k] != wasd[k]) { wasd[k] = want[k]; Kiln.setKey(WASD[k], want[k]) }
-        // pushed to the edge: run; eased back: walk
-        if (keyRun != 0 && !inMenu()) {
-            if (!running && m > 0.95f) { running = true; tapKey(keyRun) }
-            else if (running && m < 0.6f) { running = false; tapKey(keyRun) }
-        }
     }
 
-    private fun releaseStick(t: Long) {
-        // a quick tap that didn't move: the same as a tap anywhere else (use)
-        if (t - stickAt < TAP_MS && stickFar < unit * 0.25f && !inMenu()) tapKey(keyTap)
+    private fun releaseStick() {
         stickPointer = -1; stickX = 0f; stickY = 0f
         for (k in 0..3) if (wasd[k]) { wasd[k] = false; Kiln.setKey(WASD[k], false) }
-        if (running) { running = false; tapKey(keyRun) }
     }
 
     private fun centre(): Pair<Float, Float> {
@@ -343,8 +328,8 @@ class FpsControls(
                 if (b != null) {
                     held[id] = b; heldLast[id] = x to y
                     press(b.key, true)
-                } else if (x < width / 2f && stickPointer < 0 && !inMenu()) {
-                    stickPointer = id; stickOx = x; stickOy = y; stickAt = ev.eventTime; stickFar = 0f; setStick(x, y)
+                } else if (stickPointer < 0 && !inMenu() && hypot(x - stickOx, y - stickOy) <= stickR * 1.3f) {
+                    stickPointer = id; setStick(x, y)
                 } else {
                     freeDown(id, x, y, ev.eventTime)
                 }
@@ -369,7 +354,7 @@ class FpsControls(
                 for (id in ids) {
                     held.remove(id)?.let { press(it.key, false) }
                     heldLast.remove(id)
-                    if (id == stickPointer) releaseStick(if (cancel) Long.MAX_VALUE / 2 else ev.eventTime)
+                    if (id == stickPointer) releaseStick()
                     freeUp(id, ev.eventTime, cancel)
                 }
                 invalidate()
@@ -395,16 +380,16 @@ class FpsControls(
         // SWAT 4 (its DefUser.ini): what has to be held or reached fast
         private val DEFAULT = listOf("Fire" to "mouse_l", "Crouch" to "C", "Light" to "V", "Map" to "M")
         // everything else, in the More panel: weapons and equipment (number keys; with the command menu open they
-        // pick its items), the actions the gestures also do, zoom, run, fire mode, team, command menu, cameras
+        // pick its items), the actions the gestures also do, zoom, walk, fire mode, team, command menu, cameras
         private val DEFAULT_MORE = listOf(
             "1" to "1", "2" to "2", "3" to "3", "4" to "4", "5" to "5", "6" to "6", "7" to "7", "8" to "8",
-            "Use" to "F", "Reload" to "R", "Cmd" to "mouse_r", "Space" to "space", "Lean L" to "Q", "Lean R" to "E", "Zoom" to "Z", "Run" to "shift",
+            "Use" to "F", "Reload" to "R", "Cmd" to "mouse_r", "Space" to "space", "Lean L" to "Q", "Lean R" to "E", "Zoom" to "Z", "Walk" to "shift",
             "Mode" to "X", "Next Wpn" to "0xBF", "Team" to "tab", "Back" to "backspace", "Scroll ▲" to "wheel_up", "Scroll ▼" to "wheel_down", "Red Cam" to "insert", "Blue Cam" to "home",
             "Cam Off" to "end", "9" to "9", "0" to "0",
         )
         private val DEFAULT_GESTURES = mapOf(
             "tap" to "F", "hold" to "mouse_r", "two_tap" to "R", "two_double_tap" to "space", "lean_left" to "Q",
-            "lean_right" to "E", "pinch" to "Z", "flick" to "C", "three_swipe" to "tab", "run" to "shift",
+            "lean_right" to "E", "pinch" to "Z", "flick" to "C", "three_swipe" to "tab",
         )
 
         /** "mouse_l", "mouse_r", "mouse_m", "wheel_up", "wheel_down", a letter or digit, a key name or "0x.." (0: none). */

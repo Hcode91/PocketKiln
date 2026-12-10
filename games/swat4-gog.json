@@ -86,7 +86,7 @@
       "key": "Z"
     },
     {
-      "label": "Run",
+      "label": "Walk",
       "key": "shift"
     },
     {
@@ -143,13 +143,12 @@
     "lean_right": "E",
     "pinch": "Z",
     "flick": "C",
-    "three_swipe": "tab",
-    "run": "shift"
+    "three_swipe": "tab"
   },
   "controls": [
     {
-      "do": "Left thumb (stick appears where you touch)",
-      "does": "Move; push to the edge to run"
+      "do": "Stick (bottom left)",
+      "does": "Move (you run by default)"
     },
     {
       "do": "Drag with one finger",
@@ -193,7 +192,7 @@
     },
     {
       "do": "More (top right)",
-      "does": "All the other keys: weapons and equipment 1-0, use, reload, command menu, lean, zoom, run, fire mode, next weapon, team, team cameras"
+      "does": "All the other keys: weapons and equipment 1-0, use, reload, command menu, lean, zoom, walk, fire mode, next weapon, team, team cameras"
     },
     {
       "do": "Esc (top centre)",
