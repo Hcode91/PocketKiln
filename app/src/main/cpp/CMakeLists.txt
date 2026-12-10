@@ -51,3 +51,12 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${K64_RT})
 file(READ ${K64_RT} K64_RT_H)
 configure_file(${CMAKE_CURRENT_LIST_DIR}/k64_header.cpp.in ${CMAKE_BINARY_DIR}/k64_header.cpp @ONLY)
 target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/k64_header.cpp jni_game64.cpp)
+
+# ---------------------------------------------------------------- Godot games
+# A stand-in for the GodotSteam plugin (godot_steam_stub.cpp). Godot on Android loads a plugin library by its file
+# name from the app's own libraries, so it has GodotSteam's Android release file name.
+add_library(godotsteam_stub SHARED godot_steam_stub.cpp)
+set_target_properties(godotsteam_stub PROPERTIES OUTPUT_NAME "godotsteam.android.template_release.arm64")
+target_include_directories(godotsteam_stub PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../../../third_party/gdextension)
+target_compile_options(godotsteam_stub PRIVATE -O2 -fvisibility=hidden)
+target_link_options(godotsteam_stub PRIVATE -Wl,-z,max-page-size=16384)

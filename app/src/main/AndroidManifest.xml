@@ -59,12 +59,22 @@
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+        <!-- Godot games, on Godot's own Android engine, in a process of their own (Godot runs once per process) -->
+        <activity
+            android:name=".GodotGameActivity"
+            android:exported="false"
+            android:process=":godot"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:resizeableActivity="false"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
         <service
             android:name=".BuildService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- a FileProvider of its own class: the Godot library brings androidx's FileProvider with another authority -->
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name=".LogsProvider"
             android:authorities="${applicationId}.logs"
             android:exported="false"
             android:grantUriPermissions="true">

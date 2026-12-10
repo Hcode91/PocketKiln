@@ -109,6 +109,9 @@ dependencies {
     // mods come as .zip or .7z archives (.7z needs xz for its LZMA streams)
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
+    // Godot games run on Godot's own Android engine (MIT), at the version they were made with
+    implementation("org.godotengine:godot:4.7.2.stable")
+    implementation("androidx.fragment:fragment:1.8.6")   // GodotActivity is a FragmentActivity
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")   // the real org.json (android.jar only has stubs)
 }
