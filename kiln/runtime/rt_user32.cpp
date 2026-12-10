@@ -234,7 +234,24 @@ static void SetCursor(KCpu* c) { cursor_log("SetCursor", A(0)); ret(c, 1, 0); }
 // Whether the game shows the cursor (a menu) rather than hiding it (gameplay).
 // the Windows pointer is shown, or the game draws its own (rt_d3d9.cpp)
 extern "C" int kiln_soft_cursor();
-extern "C" int kiln_cursor_shown() { return g_show_count.load() >= 0 || kiln_soft_cursor() ? 1 : 0; }
+// Once a game has drawn its own pointer (Unreal games, in their menus), only that says whether a menu is up: such a
+// game hides the Windows pointer, but it can be shown again by the window being activated (leaving and coming back
+// to the app), which would make gameplay look like a menu to the touch controls.
+extern "C" int kiln_cursor_shown() {
+    static std::atomic<bool> drew_own{false};
+    bool soft = kiln_soft_cursor() != 0;
+    if (soft) drew_own = true;
+    bool os = !drew_own && g_show_count.load() >= 0;
+    int v = soft || os ? 1 : 0;
+    // in the log (Share log): when the touch controls switch between menu and gameplay, and why
+    static std::atomic<int> last{-1};
+    if (last.exchange(v) != v) {
+        extern std::atomic<uint32_t> g_presents;
+        log("touch: %s at frame %u (game-drawn pointer %d, Windows pointer count %d)", v ? "menu" : "gameplay", g_presents.load(),
+            (int)soft, g_show_count.load());
+    }
+    return v;
+}
 // MapVirtualKey: key codes <-> scan codes and the characters of letter and digit keys (games show key names with it)
 static uint32_t map_vk(uint32_t code, uint32_t type) {
     static const uint8_t scan_letters[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
