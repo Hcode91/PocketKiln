@@ -85,7 +85,16 @@ android {
     // the app's library folder, so the libraries must be extracted on install.
     val toolchainLibs = file("toolchain-libs")
     if (toolchainLibs.exists()) sourceSets["main"].jniLibs.srcDir(toolchainLibs)
-    packaging { jniLibs { useLegacyPackaging = true } }
+    // Godot's Android engine built from source with path overrides allowed (tools/android/build_godot.sh, run by CI):
+    // it takes the place of the Maven package's copy, which only runs games packed inside the APK.
+    val godotLibs = file("godot-libs")
+    if (godotLibs.exists()) sourceSets["main"].jniLibs.srcDir(godotLibs)
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            pickFirsts += "lib/arm64-v8a/libgodot_android.so"   // the app's own (above) comes before the library's
+        }
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -59,6 +59,15 @@ jobs:
           sudo apt-get install -y -q ninja-build > /dev/null
           tools/android/build_openal.sh "$ANDROID_HOME/ndk/27.2.12479018" build-openal app/toolchain-libs/arm64-v8a
 
+      - name: Godot engine build (cached)
+        uses: actions/cache@v4
+        with:
+          path: build-godot
+          key: godot-4.7.2-android-arm64-pathoverrides-1
+
+      - name: Godot's Android engine, allowed to run games from the app's storage
+        run: tools/android/build_godot.sh "$ANDROID_HOME" build-godot app/godot-libs/arm64-v8a
+
       - name: iPhone recompiler self-test
         run: |
           cmake -S kiln -B build-host -DCMAKE_BUILD_TYPE=Release
@@ -91,6 +100,13 @@ jobs:
 
       - name: Build APK
         run: ./gradlew assembleRelease --no-daemon
+
+      - name: Check the APK has the Godot engine built here (not the Maven one)
+        run: |
+          want=$(sha1sum app/godot-libs/arm64-v8a/libgodot_android.so | cut -d' ' -f1)
+          got=$(unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/libgodot_android.so | sha1sum | cut -d' ' -f1)
+          echo "built $want, in the APK $got"
+          [ "$want" = "$got" ]
 
       - name: Remove the key file
         if: always()
