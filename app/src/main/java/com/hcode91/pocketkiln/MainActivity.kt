@@ -907,6 +907,7 @@ class MainActivity : Activity() {
         setBusy("Unpacking the .ipa…")
         io.execute {
             val tmp = File(filesDir, "games/.import").apply { deleteRecursively(); mkdirs() }
+            var untestedNote: String? = null
             val result = runCatching {
                 var count = 0
                 ZipInputStream(contentResolver.openInputStream(uri)!!.buffered(1 shl 16)).use { zip ->
@@ -930,8 +931,9 @@ class MainActivity : Activity() {
                     ?: error("This game isn't on PocketKiln's list of iPhone games yet.")
                 post("Checking ${name(cfg)}…")
                 val sha = sha1(File(app, cfg.exe))
-                if (sha !in cfg.sha1s) error("This is ${cfg.title}, but a different version from the one PocketKiln supports.\n\n" +
-                    "You need ${cfg.version.ifEmpty { "the version listed on the game's page" }}.\n\nYour copy's SHA-1: $sha")
+                // another version is let through (iPhone games have nothing version-specific in their configs), with a note
+                if (sha !in cfg.sha1s) untestedNote = "This is a different version of ${cfg.title} from the one tested " +
+                    "(${cfg.version.ifEmpty { "see the game's page" }}). It will probably work, but if it doesn't, that version is the one to try."
                 val dir = gameDir(cfg.id)
                 val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
                 dir.listFiles()?.filter { it.name.endsWith(".app") }?.forEach { it.deleteRecursively() }
@@ -952,7 +954,10 @@ class MainActivity : Activity() {
             tmp.deleteRecursively()
             ui.post {
                 setIdle()
-                result.onSuccess { cfg -> section = "iphone"; refreshLibrary(); showSheet(cfg) }
+                result.onSuccess { cfg ->
+                    section = "iphone"; refreshLibrary(); showSheet(cfg)
+                    untestedNote?.let { AlertDialog.Builder(this).setTitle("Untested version").setMessage(it).setPositiveButton("OK", null).show() }
+                }
                     .onFailure { e ->
                         AlertDialog.Builder(this).setTitle("Can't add this game").setMessage(e.message ?: e.toString())
                             .setPositiveButton("OK", null).show()
