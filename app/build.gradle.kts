@@ -106,4 +106,9 @@ tasks.named("preBuild") { dependsOn(copyNotices) }
 dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.core:core:1.13.1")
+    // mods come as .zip or .7z archives (.7z needs xz for its LZMA streams)
+    implementation("org.apache.commons:commons-compress:1.27.1")
+    implementation("org.tukaani:xz:1.10")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")   // the real org.json (android.jar only has stubs)
 }

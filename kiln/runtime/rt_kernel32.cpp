@@ -143,9 +143,25 @@ static std::string resolve_game(const std::string& root, const std::string& rel)
     return cur;
 }
 
+std::string game_folder_path(const std::string& rel) {
+    std::lock_guard<std::mutex> lk(g_fs_mu);
+    return resolve_game(g_proc.game_dir, rel);
+}
+
+// A mod's folder overlays the exe's: a file in the exe's folder that the mod has too (its settings) is the mod's,
+// for reading and for saving. The game reads its main settings from where its exe is, but a mod is started from
+// its own folder so that its settings are the ones used (on Windows, by starting the game inside the mod's folder).
+static std::string mod_overlay(const std::string& rel) {
+    if (g_proc.mod_dir.empty() || rel.size() <= g_proc.mod_over.size() + 1) return rel;
+    if (to_lower(rel.substr(0, g_proc.mod_over.size() + 1)) != g_proc.mod_over + "/") return rel;
+    std::string in_mod = g_proc.mod_dir + "/" + rel.substr(g_proc.mod_over.size() + 1);
+    if (!resolve_ci(g_proc.save_dir, in_mod, false).empty() || !resolve_game(g_proc.game_dir, in_mod).empty()) return in_mod;
+    return rel;
+}
+
 std::string host_path(const std::string& winpath, bool for_create) {
     std::lock_guard<std::mutex> lk(g_fs_mu);
-    std::string rel = win_rel(winpath);
+    std::string rel = mod_overlay(win_rel(winpath));
     // saves / anything written lives in save_dir and shadows the game dir
     std::string s = resolve_ci(g_proc.save_dir, rel, false);
     if (!s.empty()) return s;

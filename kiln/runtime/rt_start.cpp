@@ -14,6 +14,10 @@
 #include <unordered_map>
 
 #include <sys/stat.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <fstream>
+#include <map>
 
 #include <cstdlib>
 #include <cstring>
@@ -165,6 +169,13 @@ static void fill_screen(const kiln::GameConfig& gc) {
         }
         std::string rel = e.file;
         for (auto& ch : rel) if (ch == '\\') ch = '/';
+        // with a mod, the settings in the exe's folder are the mod's copies
+        if (!gc.work_dir.empty()) {
+            std::string exe_dir = g_proc.exe_rel;
+            for (auto& ch : exe_dir) if (ch == '\\') ch = '/';
+            exe_dir = exe_dir.substr(0, exe_dir.find_last_of('/') + 1);
+            if (!exe_dir.empty() && rel.compare(0, exe_dir.size(), exe_dir) == 0) rel = gc.work_dir + "/" + rel.substr(exe_dir.size());
+        }
         std::string dst = g_proc.save_dir + "/" + rel;
         struct stat st;
         if (stat(dst.c_str(), &st) != 0) {
@@ -174,9 +185,9 @@ static void fill_screen(const kiln::GameConfig& gc) {
                 for (auto& ch : win) if (ch == '/') ch = '\\';
                 return host_path(win);
             };
-            std::string src = game_file(e.file);
+            std::string src = game_file(rel);
             if (src.empty() && !e.from.empty()) src = game_file(e.from);
-            if (src.empty()) { log("fill screen: %s not found", e.file.c_str()); continue; }
+            if (src.empty()) { log("fill screen: %s not found", rel.c_str()); continue; }
             for (size_t k = g_proc.save_dir.size() + 1; (k = dst.find('/', k)) != std::string::npos; ++k)
                 mkdir(dst.substr(0, k).c_str(), 0755);
             FILE* in = fopen(src.c_str(), "rb");
@@ -190,6 +201,54 @@ static void fill_screen(const kiln::GameConfig& gc) {
         ini_set(dst, e.section, e.key, out);
     }
     log("fill screen: %ux%u for a %dx%d display", w, h, dw, dh);
+}
+
+// Files the game writes live in the save folder and are read from there from then on, so a mod that replaces one in
+// the game folder (a settings file the game rewrites) would be ignored. At each start: for every saved file, what
+// its game-folder counterpart looks like (size and date, or none) is remembered; if that has changed since (a mod
+// put in or taken out), the saved copy goes and the game folder's file is read again, as on Windows.
+static void drop_overridden_saves() {
+    const std::string manifest = g_proc.save_dir + "/kiln_game_files.txt";
+    std::map<std::string, std::string> before, now;
+    {
+        std::ifstream in(manifest);
+        std::string line;
+        while (std::getline(in, line)) {
+            size_t t = line.find('\t');
+            if (t != std::string::npos) before[line.substr(0, t)] = line.substr(t + 1);
+        }
+    }
+    std::function<void(const std::string&)> walk = [&](const std::string& rel) {
+        std::string dir = g_proc.save_dir + (rel.empty() ? "" : "/" + rel);
+        DIR* d = opendir(dir.c_str());
+        if (!d) return;
+        std::vector<std::pair<std::string, bool>> items;
+        while (dirent* e = readdir(d)) {
+            std::string n = e->d_name;
+            if (n == "." || n == ".." || n.rfind("kiln_", 0) == 0 || n == "shadercache") continue;
+            struct stat st;
+            if (stat((dir + "/" + n).c_str(), &st) == 0) items.push_back({n, S_ISDIR(st.st_mode)});
+        }
+        closedir(d);
+        for (auto& [n, is_dir] : items) {
+            std::string r = rel.empty() ? n : rel + "/" + n;
+            if (is_dir) { walk(r); continue; }
+            std::string g = game_folder_path(r);
+            struct stat st;
+            std::string sig = !g.empty() && stat(g.c_str(), &st) == 0
+                ? std::to_string((long long)st.st_size) + " " + std::to_string((long long)st.st_mtime) : "none";
+            auto b = before.find(r);
+            if (b != before.end() && b->second != sig) {
+                log("game folder's %s changed (a mod?): using it instead of the saved copy", r.c_str());
+                ::unlink((g_proc.save_dir + "/" + r).c_str());
+                continue;
+            }
+            now[r] = sig;
+        }
+    };
+    walk("");
+    std::ofstream out(manifest, std::ios::trunc);
+    for (auto& [r, sig] : now) out << r << '\t' << sig << '\n';
 }
 
 int kiln_start(const KilnStartInfo& si) {
@@ -232,7 +291,21 @@ int kiln_start(const KilnStartInfo& si) {
         size_t b = rel.find_last_of('\\');
         if (b != std::string::npos) exe_dir_win += "\\" + rel.substr(0, b);
     }
-    set_current_dir(exe_dir_win);
+    // a mod: the game starts in the mod's folder, so its settings and scripts are the ones read
+    if (have_config && !gc.work_dir.empty()) {
+        std::string w = gc.work_dir;
+        for (auto& ch : w) if (ch == '/') ch = '\\';
+        log("mod: starting in %s", gc.work_dir.c_str());
+        // and its folder stands in for the exe's (see mod_overlay)
+        std::string ov = g_proc.exe_rel;
+        for (auto& ch : ov) ch = ch == '\\' ? '/' : (char)tolower((unsigned char)ch);
+        g_proc.mod_over = ov.substr(0, ov.find_last_of('/'));
+        g_proc.mod_dir = gc.work_dir;
+        set_current_dir("C:\\Game\\" + w);
+    } else {
+        set_current_dir(exe_dir_win);
+    }
+    drop_overridden_saves();
     if (have_config) {
         for (const auto& f : gc.skip_files) {
             std::string p = si.game_dir + "/" + f;

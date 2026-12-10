@@ -114,6 +114,8 @@ struct Process {
     std::string save_dir;     // host directory for user data
     std::string exe_name;     // e.g. "Sonic Adventure DX.exe"
     std::string exe_rel;      // the exe's path under the game folder, Windows style (e.g. Content\System\Swat4.exe)
+    // a mod that's on: its System folder ("sef/system") overlays the exe's ("contentexpansion/system"), lower case
+    std::string mod_dir, mod_over;
     uint32_t image_base = 0;
     uint32_t cmdline_a = 0, cmdline_w = 0;
     uint32_t peb = 0;
@@ -130,6 +132,8 @@ uint32_t get_last_error();
 
 // filesystem: map a Windows path to a host path (case-insensitive lookup)
 std::string host_path(const std::string& winpath, bool for_create = false);
+// the game folder's own file for a path relative to it ("Content/System/x.ini"), ignoring saved copies; "" if none
+std::string game_folder_path(const std::string& rel);
 
 // The game's own modules (a game split over an exe and DLLs, recompiled together; rt_start.cpp)
 struct GameModuleInfo {

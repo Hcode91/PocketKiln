@@ -34,6 +34,8 @@ struct GameConfig {
     // save folder's copies at each start) that give it the screen's shape. Values may use {w}, {h} (the resolution)
     // and {fov:N} (a 4:3 horizontal field of view N widened to the screen's shape).
     struct IniSet { std::string file, section, key, value, from; };  // from: the file the game makes it from, if it isn't there yet
+    // where the game starts, if not in its exe's folder (a mod's System folder: "SEF/System"); set by the app
+    std::string work_dir;
     uint32_t fill_max_width = 0;   // if wider, narrower and shorter instead (same shape)
     uint32_t fill_height = 0;
     std::vector<IniSet> fill_ini;

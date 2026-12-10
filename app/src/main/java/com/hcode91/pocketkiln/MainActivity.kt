@@ -487,6 +487,37 @@ class MainActivity : Activity() {
             if (row.childCount > 0) p.addView(row, gap())
         }
 
+        // mods: each switched on and off here; off puts the game's original files back
+        val folder = gameFolder(cfg)
+        if (!cfg.isIphone && s != State.NOT_ADDED && folder != null) {
+            p.addView(Ui.text(this, "MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            val mods = Mods.list(filesDir, cfg, folder)
+            if (mods.isEmpty()) p.addView(Ui.text(this, "No mods yet. Add one from its .zip, .7z or folder.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(4f), dp(4f), dp(4f)) })
+            for (m in mods) p.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(toggle(m.name + if (m.folder != null) " (own folder)" else "", m.on) { v ->
+                    d.dismiss(); switchMod(cfg, m.name, v)
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(Ui.iconButton(this@MainActivity, R.drawable.ic_close, Ui.TEXT_DIM) {
+                    AlertDialog.Builder(this@MainActivity).setTitle("Remove ${m.name}?")
+                        .setMessage(if (m.folder != null) "This deletes its folder (${m.folder}) from the game folder." else "It's switched off first, putting the original files back.")
+                        .setPositiveButton("Remove") { _, _ ->
+                            d.dismiss()
+                            setBusy("Removing ${m.name}…")
+                            io.execute {
+                                val msg = runCatching { Mods.remove(filesDir, cfg, folder, m.name) }.getOrElse { it.message }
+                                ui.post { setIdle(); msg?.let { t -> AlertDialog.Builder(this@MainActivity).setMessage(t).setPositiveButton("OK", null).show() }; showSheet(cfg) }
+                            }
+                        }.setNegativeButton("Cancel", null).show()
+                })
+            })
+            p.addView(Ui.button(this, "Add Mod", R.drawable.ic_folder, false) { d.dismiss(); pickMod(cfg) }, gap())
+            if (mods.any { it.on }) p.addView(Ui.text(this, "Mods take effect the next time the game starts. Switching one off puts the original files back.", 12f, Ui.TEXT_DIM).apply {
+                setPadding(dp(4f), dp(8f), dp(4f), 0)
+            })
+        }
+
         // how it's played on the phone
         if (cfg.controls.isNotEmpty()) {
             p.addView(Ui.text(this, "CONTROLS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
@@ -722,7 +753,75 @@ class MainActivity : Activity() {
             }
             REQ_IPA -> importIpa(uri)
             REQ_GOG -> installFromGog(uri)
+            REQ_MOD_FILE -> documentPath(uri)?.let { addMod(File(it)) } ?: modPickFailed()
+            REQ_MOD_DIR -> DocumentFile.fromTreeUri(this, uri)?.let { treePath(uri, it) }?.takeIf { it.isNotEmpty() }?.let { addMod(File(it)) } ?: modPickFailed()
         }
+    }
+
+    // ---------------------------------------------------------------- mods
+
+    private var modTarget: GameConfig? = null
+
+    private fun gameFolder(cfg: GameConfig): File? =
+        getSharedPreferences(PREFS, MODE_PRIVATE).getString("path_${cfg.id}", "")?.takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.isDirectory }
+
+    private fun modPickFailed() = AlertDialog.Builder(this).setTitle("Can't open that")
+        .setMessage("Pick the mod from the phone's own storage (for example Downloads).").setPositiveButton("OK", null).show()
+
+    private fun pickMod(cfg: GameConfig) {
+        modTarget = cfg
+        AlertDialog.Builder(this).setTitle("Add a mod")
+            .setItems(arrayOf("From a .zip or .7z file", "From a folder")) { _, which ->
+                if (which == 0) startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_MOD_FILE)
+                else startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_MOD_DIR)
+            }.show()
+    }
+
+    private fun addMod(src: File) {
+        val cfg = modTarget ?: return
+        val dir = gameFolder(cfg) ?: return
+        setBusy("Adding the mod…")
+        io.execute {
+            val r = runCatching { Mods.add(filesDir, cfg, dir, src) { post(it) } }
+            ui.post {
+                setIdle()
+                r.onSuccess { (name, skipped) ->
+                    val note = if (skipped > 0) "\n\n$skipped program file(s) (.exe/.dll) in it were left out: PocketKiln builds the game's code from the original, so mods that replace it can't be used." else ""
+                    AlertDialog.Builder(this).setTitle("Mod added").setMessage("$name is added. Switch it on under Mods on the game's page.$note")
+                        .setPositiveButton("OK", null).show()
+                    showSheet(cfg)
+                }.onFailure { e ->
+                    AlertDialog.Builder(this).setTitle("Couldn't add the mod").setMessage(e.message ?: e.toString()).setPositiveButton("OK", null).show()
+                }
+            }
+        }
+    }
+
+    /** Switches a mod on or off; a running game is closed first (mods change files it has open). */
+    private fun switchMod(cfg: GameConfig, name: String, on: Boolean) {
+        val dir = gameFolder(cfg) ?: return
+        val running = runningPcGame()
+        val apply = {
+            setBusy(if (on) "Switching $name on…" else "Putting the original files back…")
+            io.execute {
+                val msg = runCatching { Mods.set(filesDir, cfg, dir, name, on) }.getOrElse { it.message ?: it.toString() }
+                ui.post {
+                    setIdle()
+                    msg?.let { AlertDialog.Builder(this).setTitle("Mods").setMessage(it).setPositiveButton("OK", null).show() }
+                    showSheet(cfg)
+                }
+            }
+        }
+        if (running != null && running.first == cfg.id) {
+            AlertDialog.Builder(this).setTitle("${cfg.title} is running")
+                .setMessage("Close it to ${if (on) "switch on" else "switch off"} $name? Anything not saved will be lost.")
+                .setPositiveButton("Close it") { _, _ ->
+                    android.os.Process.killProcess(running.second)
+                    File(filesDir, GameActivity.RUNNING_FILE).delete()
+                    whenGone(running.second) { apply() }
+                }
+                .setNegativeButton("Cancel") { _, _ -> showSheet(cfg) }.show()
+        } else apply()
     }
 
     private fun gameDir(id: String) = File(filesDir, "games/$id").apply { mkdirs() }
@@ -1118,6 +1217,10 @@ class MainActivity : Activity() {
     /** Opens the game screen; [fresh]: the game isn't running yet (so its log starts afresh). */
     private fun launchPc(cfg: GameConfig, lib: File, path: String, prefs: android.content.SharedPreferences, fresh: Boolean) {
         val cfgFile = configFile(cfg)
+        // a folder mod that's on: the game starts inside it
+        Mods.workDir(filesDir, cfg, File(path))?.let { w ->
+            runCatching { cfgFile.writeText(JSONObject(cfgFile.readText()).put("work_dir", w).toString()) }
+        }
         startActivity(Intent(this, GameActivity::class.java)
             .putExtra("gameId", cfg.id)
             .putExtra("win64", cfg.isWin64)
@@ -1213,6 +1316,8 @@ class MainActivity : Activity() {
         private const val REQ_IPA = 2
         private const val REQ_GOG = 3
         private const val REQ_NOTIFY = 4
+        private const val REQ_MOD_FILE = 5
+        private const val REQ_MOD_DIR = 6
         const val PREFS = "library"
     }
 }
