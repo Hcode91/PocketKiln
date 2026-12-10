@@ -43,7 +43,7 @@ static int g_frame = 0;
 static double g_audio_t0 = 0;
 static std::atomic<long long> g_audio_written{0};
 
-struct Ev { int frame; std::string what; int down; };
+struct Ev { int frame; std::string what; int down; bool used = false; };
 static std::vector<Ev> g_events;
 
 static double now() {
@@ -95,6 +95,7 @@ void gl_swap() { eglSwapBuffers(g_dpy, g_surf); }
 int surface_width() { return g_w; }
 int surface_height() { return g_h; }
 
+static Mouse g_mouse;
 void poll() {
     for (auto& e : g_events) {
         if (e.frame != g_frame) continue;
@@ -108,6 +109,15 @@ void poll() {
                 done = true;
             }
         if (!done && e.what.rfind("vk", 0) == 0) g_keys[atoi(e.what.c_str() + 2) & 255] = e.down != 0;
+        // mouse: mdx / mdy move by that many pixels, mw turns the wheel, mb0..mb2 press (1) or release (0) a button
+        if (!e.used && e.what == "mdx") g_mouse.dx += e.down;
+        if (!e.used && e.what == "mdy") g_mouse.dy += e.down;
+        if (!e.used && e.what == "mw") g_mouse.wheel += e.down;
+        e.used = true;
+        if (e.what.size() == 3 && e.what.rfind("mb", 0) == 0) {
+            int b = e.what[2] - '0';
+            if (b >= 0 && b <= 2) { if (e.down) g_mouse.buttons |= 1u << b; else g_mouse.buttons &= ~(1u << b); }
+        }
         if (e.what == "LX") g_pad.lx = (int16_t)(e.down * 327);
         if (e.what == "LY") g_pad.ly = (int16_t)(e.down * 327);
         if (e.what == "RX") g_pad.rx = (int16_t)(e.down * 327);
@@ -117,6 +127,7 @@ void poll() {
     }
 }
 Pad pad() { return g_pad; }
+Mouse mouse_take() { Mouse m = g_mouse; g_mouse.dx = g_mouse.dy = g_mouse.wheel = 0; return m; }
 bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
 bool quit_requested() { return false; }
 

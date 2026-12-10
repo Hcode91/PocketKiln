@@ -153,5 +153,12 @@ void register_audio_input();
 
 // time
 double now_seconds();
+// The game's view of the mouse: motion from the player (touch drags on the phone) moves a cursor kept inside the game's
+// window (GetCursorPos) and is also handed, once, to whoever reads raw motion (DirectInput).
+struct MouseMotion { int dx = 0, dy = 0, wheel = 0; uint32_t buttons = 0; };
+MouseMotion mouse_take_motion();
+void mouse_cursor(int* x, int* y);
+uint32_t mouse_buttons();
+int mouse_take_wheel_msgs();
 
 } // namespace krt

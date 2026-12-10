@@ -171,7 +171,7 @@ static void XInputGetCapabilities(KCpu* c) {
     ret(c, 3, 0);
 }
 
-// ------------------------------------------------------------------ DirectInput8 (keyboard only)
+// ------------------------------------------------------------------ DirectInput8 (keyboard and mouse)
 static int vk_from_dik(int dik) {
     static const int map[256] = {
         /*00*/0, 0x1B, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 0xBD, 0xBB, 0x08, 0x09,
@@ -188,18 +188,92 @@ static int vk_from_dik(int dik) {
 }
 static ComClass g_di8{"IDirectInput8A", {}};
 static ComClass g_didev{"IDirectInputDevice8A", {}};
-static void DI_CreateDevice(KCpu* c) { wr32(A(2), com_new(g_didev, nullptr)); ret(c, 4, 0); }
+// A device: the system keyboard (GetDeviceState: 256 key bytes) or the system mouse (motion since the last read,
+// buttons), with buffered events for GetDeviceData built from what changed between reads.
+struct DIDevice {
+    bool mouse = false;
+    std::vector<std::pair<uint32_t, uint32_t>> queue;   // (offset, data)
+    uint32_t seq = 0;
+    uint32_t buttons = 0;
+    uint8_t keys[256] = {};
+};
+static DIDevice* didev(uint32_t obj) { return (DIDevice*)com_host(obj); }
+static void DI_CreateDevice(KCpu* c) {
+    DIDevice* d = new DIDevice();
+    // GUID_SysMouse {6F1D2B60-...}, GUID_SysKeyboard {6F1D2B61-...}
+    d->mouse = A(1) && rd32(A(1)) == 0x6F1D2B60u;
+    log("DirectInput device: %s (%08X)", d->mouse ? "mouse" : "keyboard", A(1) ? rd32(A(1)) : 0);
+    wr32(A(2), com_new(g_didev, d));
+    ret(c, 4, 0);
+}
+// gathers input since the last read into the device's event queue; returns the mouse motion for state reads
+static MouseMotion di_gather(DIDevice* d) {
+    MouseMotion m{};
+    if (d->mouse) {
+        m = mouse_take_motion();
+        if (m.dx) d->queue.push_back({0, (uint32_t)m.dx});          // DIMOFS_X
+        if (m.dy) d->queue.push_back({4, (uint32_t)m.dy});          // DIMOFS_Y
+        if (m.wheel) d->queue.push_back({8, (uint32_t)(m.wheel * 120)});   // DIMOFS_Z
+        for (int b = 0; b < 3; ++b)
+            if (((m.buttons ^ d->buttons) >> b) & 1) d->queue.push_back({12u + (uint32_t)b, (m.buttons >> b) & 1 ? 0x80u : 0u});
+        d->buttons = m.buttons;
+    } else {
+        for (int dik = 0; dik < 256; ++dik) {
+            int vk = vk_from_dik(dik);
+            uint8_t v = vk && kplat::key_down(vk) ? 0x80 : 0;
+            if (v != d->keys[dik]) { d->queue.push_back({(uint32_t)dik, v}); d->keys[dik] = v; }
+        }
+    }
+    if (d->queue.size() > 256) d->queue.erase(d->queue.begin(), d->queue.begin() + (long)(d->queue.size() - 256));
+    return m;
+}
 static void DIDev_GetDeviceState(KCpu* c) {
+    DIDevice* d = didev(A(0));
     uint32_t size = A(1), data = A(2);
     memset(KMEM + data, 0, size);
-    if (size == 256)
+    if (d && d->mouse) {
+        // DIMOUSESTATE(2): lX, lY, lZ, then button bytes
+        MouseMotion m = di_gather(d);
+        d->queue.clear();   // a state read takes the motion
+        if (size >= 16) {
+            wr32(data, (uint32_t)m.dx); wr32(data + 4, (uint32_t)m.dy); wr32(data + 8, (uint32_t)(m.wheel * 120));
+            for (int b = 0; b < 3; ++b) wr8(data + 12 + b, (m.buttons >> b) & 1 ? 0x80 : 0);
+        }
+    } else if (size == 256) {
         for (int dik = 0; dik < 256; ++dik) {
             int vk = vk_from_dik(dik);
             if (vk && kplat::key_down(vk)) wr8(data + dik, 0x80);
         }
+    }
     ret(c, 3, 0);
 }
-static void DIDev_GetDeviceData(KCpu* c) { if (A(3)) wr32(A(3), 0); ret(c, 5, 0); }
+// (this, cbObjectData, rgdod, pdwInOut, dwFlags): buffered events, oldest first; DIGDD_PEEK (1) leaves them queued
+static void DIDev_GetDeviceData(KCpu* c) {
+    DIDevice* d = didev(A(0));
+    uint32_t cb = A(1), out = A(2), inout = A(3), flags = A(4);
+    if (!d || !inout) { ret(c, 5, 0); return; }
+    di_gather(d);
+    uint32_t want = rd32(inout), n = 0;
+    if (!out) {   // flush (or count)
+        n = (uint32_t)std::min<size_t>(want, d->queue.size());
+        if (!(flags & 1)) d->queue.erase(d->queue.begin(), d->queue.begin() + n);
+        wr32(inout, n);
+        ret(c, 5, 0);
+        return;
+    }
+    uint32_t t = (uint32_t)(now_seconds() * 1000.0);
+    for (; n < want && n < d->queue.size(); ++n) {
+        uint32_t e = out + n * (cb ? cb : 20);
+        memset(KMEM + e, 0, cb ? cb : 20);
+        wr32(e, d->queue[n].first);
+        wr32(e + 4, d->queue[n].second);
+        wr32(e + 8, t);
+        wr32(e + 12, ++d->seq);
+    }
+    if (!(flags & 1)) d->queue.erase(d->queue.begin(), d->queue.begin() + n);
+    wr32(inout, n);
+    ret(c, 5, 0);
+}
 static void DirectInput8Create(KCpu* c) { wr32(A(3), com_new(g_di8, nullptr)); ret(c, 5, 0); }
 
 static void unknown_qi(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, 0x80004002u); }
@@ -348,7 +422,7 @@ void register_misc_more() {
         {"ole32.dll", "CoInitializeEx", 2, 0}, {"ole32.dll", "StringFromCLSID", 2, 0x80004005u}, {"ole32.dll", "CLSIDFromString", 2, 0x80004005u},
         {"shell32.dll", "ShellExecuteA", 6, 2}, {"shell32.dll", "ShellExecuteW", 6, 2}, {"shell32.dll", "Shell_NotifyIconA", 2, 1},
         {"version.dll", "GetFileVersionInfoSizeA", 2, 0}, {"version.dll", "GetFileVersionInfoA", 4, 0}, {"version.dll", "VerQueryValueA", 4, 0},
-        {"imm32.dll", "ImmGetContext", 1, 0}, {"imm32.dll", "ImmReleaseContext", 2, 1}, {"imm32.dll", "ImmAssociateContext", 2, 0},
+        {"imm32.dll", "ImmGetContext", 1, 0x1C0}, {"imm32.dll", "ImmReleaseContext", 2, 1}, {"imm32.dll", "ImmAssociateContext", 2, 0},
         {"imm32.dll", "ImmCreateContext", 0, 1}, {"imm32.dll", "ImmDestroyContext", 1, 1}, {"imm32.dll", "ImmGetCompositionStringW", 4, 0},
         {"comctl32.dll", "#17", 0, 0}, {"comctl32.dll", "_TrackMouseEvent", 1, 1}, {"msimg32.dll", "TransparentBlt", 11, 1},
         {"comdlg32.dll", "GetSaveFileNameA", 1, 0}, {"comdlg32.dll", "ChooseColorA", 1, 0},

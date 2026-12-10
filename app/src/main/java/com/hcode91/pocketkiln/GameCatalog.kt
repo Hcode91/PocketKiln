@@ -19,7 +19,8 @@ data class GameConfig(
     val steamApp: Int = 0,
     /** iPhone games: the app's bundle identifier, which is how an .ipa is recognised. */
     val bundleId: String = "",
-    /** Touch control layout: "sadx" (floating stick, camera drag, Jump/Action/Whistle) or "dpad" (d-pad, Confirm/Back). */
+    /** Touch control layout: "sadx" (floating stick, camera drag, Jump/Action/Whistle), "dpad" (d-pad, Confirm/Back),
+     *  "native" (touch the game itself) or "fps" (stick for W/A/S/D, drag for the mouse, buttons for keys). */
     val touchLayout: String = "sadx",
     /** Other files the game folder must have (besides the exe), e.g. a GameMaker game's data.win. */
     val requires: List<String> = emptyList(),
@@ -31,7 +32,13 @@ data class GameConfig(
     val controlsScreen: String = "",
     /** SHA-1s of older versions of the exe that are still supported. */
     val otherSha1: List<String> = emptyList(),
+    /** A game split over an exe and its own DLLs: the DLLs, read from the exe's folder when it's built. */
+    val modules: List<String> = emptyList(),
+    /** "fps" layout: the buttons, as (label, key): "mouse_l", "mouse_r", a letter, "space"... */
+    val fpsButtons: List<Pair<String, String>> = emptyList(),
 ) {
+    /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
+    val hasModules get() = modules.isNotEmpty()
     /** Every supported version of the exe: [sha1] (the latest) first. */
     val sha1s get() = listOf(sha1) + otherSha1
     val isIphone get() = platform.startsWith("iphone")
@@ -78,6 +85,10 @@ object GameCatalog {
                         controlsScreen = j.optJSONObject("touch_ui")?.optString("controls_screen") ?: "",
                         otherSha1 = j.optJSONArray("other_versions")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).getString("sha1").lowercase() }
+                        } ?: emptyList(),
+                        modules = j.optJSONArray("modules")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+                        fpsButtons = j.optJSONArray("fps_buttons")?.let { a ->
+                            (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
                         } ?: emptyList(),
                         steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
                     )

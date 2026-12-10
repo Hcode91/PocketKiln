@@ -5,6 +5,7 @@
 
 #include <deque>
 #include <map>
+#include <algorithm>
 #include <mutex>
 #include <thread>
 #include <atomic>
@@ -80,8 +81,26 @@ static void SetWindowLongA(KCpu* c) {
     ret(c, 3, old);
 }
 
+static void mouse_pump();
+static int g_msg_mx = -1, g_msg_my = -1;
+static uint32_t g_msg_mbuttons = 0;
 static void pump_input() {
     kplat::poll();
+    // the cursor and buttons as window messages (games' menus follow WM_MOUSEMOVE and the button messages)
+    {
+        int x, y;
+        mouse_cursor(&x, &y);
+        uint32_t b = mouse_buttons();
+        uint32_t mk = (b & 1 ? 1u : 0u) | (b & 2 ? 2u : 0u) | (b & 4 ? 0x10u : 0u);
+        uint32_t lp = ((uint32_t)(y & 0xFFFF) << 16) | (uint32_t)(x & 0xFFFF);
+        std::lock_guard<std::mutex> lk(g_msg_mu);
+        if (x != g_msg_mx || y != g_msg_my) { g_msgs.push_back({g_hwnd, 0x0200, mk, lp}); g_msg_mx = x; g_msg_my = y; }
+        static const uint32_t down_msg[3] = {0x0201, 0x0204, 0x0207};
+        for (int i = 0; i < 3; ++i)
+            if (((b ^ g_msg_mbuttons) >> i) & 1) g_msgs.push_back({g_hwnd, (b >> i) & 1 ? down_msg[i] : down_msg[i] + 1, mk, lp});
+        g_msg_mbuttons = b;
+        if (int w = mouse_take_wheel_msgs()) g_msgs.push_back({g_hwnd, 0x020A, mk | ((uint32_t)(int16_t)(w * 120) << 16), lp});
+    }
     if (kplat::quit_requested() && !g_quit) {
         std::lock_guard<std::mutex> lk(g_msg_mu);
         g_msgs.push_back({g_hwnd, 0x0010, 0, 0}); // WM_CLOSE
@@ -127,7 +146,48 @@ static void PostQuitMessage(KCpu* c) {
     ret(c, 1, 0);
 }
 static void FindWindowA(KCpu* c) { ret(c, 2, 0); }
-static void GetCursorPos(KCpu* c) { wr32(A(0), 0); wr32(A(0) + 4, 0); ret(c, 1, 1); }
+static std::mutex g_mouse_mu;
+static double g_cur_x = -1, g_cur_y = -1;
+static MouseMotion g_motion;   // not yet read as raw motion
+static int g_wheel_msgs = 0;
+static uint32_t g_buttons_now = 0;
+static void mouse_pump() {
+    kplat::Mouse m = kplat::mouse_take();
+    std::lock_guard<std::mutex> lk(g_mouse_mu);
+    g_wheel_msgs += m.wheel;
+    g_buttons_now = m.buttons;
+    int w = g_win_w > 0 ? g_win_w : 640, h = g_win_h > 0 ? g_win_h : 480;
+    if (g_cur_x < 0) { g_cur_x = w / 2; g_cur_y = h / 2; }
+    g_cur_x = std::min(std::max(g_cur_x + m.dx, 0.0), (double)(w - 1));
+    g_cur_y = std::min(std::max(g_cur_y + m.dy, 0.0), (double)(h - 1));
+    g_motion.dx += m.dx; g_motion.dy += m.dy; g_motion.wheel += m.wheel;
+    g_motion.buttons = m.buttons;
+}
+MouseMotion mouse_take_motion() {
+    mouse_pump();
+    std::lock_guard<std::mutex> lk(g_mouse_mu);
+    MouseMotion r = g_motion;
+    g_motion.dx = g_motion.dy = g_motion.wheel = 0;
+    return r;
+}
+uint32_t mouse_buttons() { std::lock_guard<std::mutex> lk(g_mouse_mu); return g_buttons_now; }
+int mouse_take_wheel_msgs() { std::lock_guard<std::mutex> lk(g_mouse_mu); int w = g_wheel_msgs; g_wheel_msgs = 0; return w; }
+void mouse_cursor(int* x, int* y) {
+    mouse_pump();
+    std::lock_guard<std::mutex> lk(g_mouse_mu);
+    *x = (int)g_cur_x; *y = (int)g_cur_y;
+}
+static void GetCursorPos(KCpu* c) {
+    int x, y;
+    mouse_cursor(&x, &y);
+    wr32(A(0), (uint32_t)x); wr32(A(0) + 4, (uint32_t)y);
+    ret(c, 1, 1);
+}
+static void SetCursorPos(KCpu* c) {
+    std::lock_guard<std::mutex> lk(g_mouse_mu);
+    g_cur_x = (int32_t)A(0); g_cur_y = (int32_t)A(1);
+    ret(c, 2, 1);
+}
 static void GetWindowRect(KCpu* c) {
     uint32_t r = A(1);
     wr32(r, 0); wr32(r + 4, 0); wr32(r + 8, (uint32_t)g_win_w); wr32(r + 12, (uint32_t)g_win_h);
@@ -519,7 +579,7 @@ void register_user32_more() {
     static const struct { const char* n; int a; uint32_t v; } stubs[] = {
         {"IsWindowEnabled", 1, 1}, {"IsIconic", 1, 0}, {"IsZoomed", 1, 0}, {"EnableWindow", 2, 0}, {"GetWindow", 2, 0},
         {"GetTopWindow", 1, 0}, {"GetDesktopWindow", 0, 0x10014}, {"GetCapture", 0, 0}, {"SetCapture", 1, 0},
-        {"ReleaseCapture", 0, 1}, {"ClipCursor", 1, 1}, {"SetCursorPos", 2, 1}, {"GetCursor", 0, 0}, {"SetCursor", 1, 0},
+        {"ReleaseCapture", 0, 1}, {"ClipCursor", 1, 1}, {"GetCursor", 0, 0}, {"SetCursor", 1, 0},
         {"LoadImageA", 6, 0x20003}, {"GetDC", 1, 0x40001}, {"ReleaseDC", 2, 1}, {"EndPaint", 2, 1}, {"InvalidateRect", 3, 1},
         {"ValidateRect", 2, 1}, {"GetUpdateRect", 3, 0}, {"WindowFromPoint", 2, 0}, {"AttachThreadInput", 3, 1},
         {"FindWindowExA", 4, 0}, {"FindWindowExW", 4, 0}, {"EnumChildWindows", 3, 0}, {"SetParent", 2, 0},
@@ -549,7 +609,7 @@ void register_user32() {
     R(GetWindowRect); R(LoadCursorA); R(LoadIconA); R(MessageBoxA); R(RegisterDeviceNotificationA);
     R(UnregisterDeviceNotification); R(ShowCursor); R(ShowWindow); R(UpdateWindow); R(SetForegroundWindow);
     R(SetWindowPos); R(SystemParametersInfoA); R(GetKeyboardState); R(GetKeyboardLayout); R(GetKeyNameTextW);
-    R(MapVirtualKeyExW); R(SetRect); R(wsprintfA); R(GetKeyState); R(GetSystemMetrics);
+    R(MapVirtualKeyExW); R(SetRect); R(wsprintfA); R(GetKeyState); R(GetSystemMetrics); R(SetCursorPos);
 #undef R
     register_user32_more();   // after the one-window functions: these replace some of them
 }

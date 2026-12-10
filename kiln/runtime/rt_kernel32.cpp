@@ -679,7 +679,14 @@ static void RaiseException(KCpu* c) {
     uint32_t n = nargs > 15 ? 15 : nargs;
     wr32(rec + 0, code); wr32(rec + 4, flags & 1); wr32(rec + 12, eip); wr32(rec + 16, n);
     for (uint32_t k = 0; k < n; ++k) wr32(rec + 20 + 4 * k, rd32(args + 4 * k));
-    if (g_trace_imports) log("RaiseException %08X at %08X", code, eip);
+    if (g_trace_imports) {
+        std::string chain;
+        uint32_t r2 = rd32(c->fs_base);
+        for (int k = 0; k < 16 && r2 && r2 != 0xFFFFFFFFu; ++k, r2 = rd32(r2)) {
+            char b[40]; snprintf(b, sizeof b, " %08X(h=%08X)", r2, rd32(r2 + 4)); chain += b;
+        }
+        log("RaiseException %08X at %08X esp=%08X chain:%s", code, eip, esp0, chain.c_str());
+    }
     uint32_t ntframe = rec - 32;   // 8 bytes: next, handler
     c->esp = ntframe - 16;
     seh_dispatch_begin();
@@ -893,6 +900,7 @@ static void RtlUnwind(KCpu* c) {
     wr32(rec + 4, rd32(rec + 4) | 2u | (target ? 0u : 4u));
     c->esp = own - 16;
     uint32_t reg = rd32(c->fs_base);
+    if (g_trace_imports) log("RtlUnwind target=%08X head=%08X esp=%08X", target, reg, esp0);
     while (reg && reg != 0xFFFFFFFFu && reg != target) {
         call_guest(c, rd32(reg + 4), {rec, reg, ctx, dc}, true);
         uint32_t next = rd32(reg);

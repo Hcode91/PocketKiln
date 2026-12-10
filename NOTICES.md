@@ -14,6 +14,7 @@ components, each under its own licence:
 | ANGLE EGL extension headers (`Platform.h`, `eglext_angle.h`, iPhone player) | BSD-3-Clause | https://chromium.googlesource.com/angle/angle |
 | stb_image and stb_image_write (Sean Barrett) | MIT or Unlicense (public domain) | https://github.com/nothings/stb |
 | Icon shapes based on Google's Material icons | Apache-2.0 | https://github.com/google/material-design-icons |
+| LZMA SDK decoders (Igor Pavlov), for unpacking GOG installers | Public domain | https://www.7-zip.org/sdk.html |
 
 The full licence texts are in [licenses/](licenses/), and the app includes them all (About PocketKiln →
 Licences), together with the exact Termux package versions each build contains.
@@ -26,6 +27,10 @@ version listed in the app.
 clang, lld and their libraries are unmodified Termux builds; only their file names and the names
 they use to find each other are changed (see `tools/android/termux_toolchain.py`), because Android
 only lets an app run programs from its library folder.
+
+The GOG installer reader (`kiln/src/inno.cpp`) is PocketKiln's own code. Its knowledge of the Inno Setup
+file format comes from innoextract by Daniel Scharrer (zlib licence, https://constexpr.org/innoextract/),
+which documents that format; no innoextract code is included.
 
 The iPhone recompiler and player come from PocketPear's Compile to Native (same author),
 included here under PocketKiln's MIT licence.

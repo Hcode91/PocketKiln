@@ -31,7 +31,7 @@ class GameActivity : Activity() {
     private var padRy = 0
     private var padLt = 0
     private var padRt = 0
-    private lateinit var controls: TouchControls
+    private lateinit var controls: View
     private var cfg: GameConfig? = null
     private var saveDir: File? = null
     private var popup: Achievements.Popup? = null
@@ -64,7 +64,8 @@ class GameActivity : Activity() {
             override fun surfaceDestroyed(h: SurfaceHolder) = Kiln.setSurface(null)
         })
         cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
-        controls = TouchControls(this, { b, x, y -> touchButtons = b; touchLx = x; touchLy = y; push() },
+        controls = if (cfg?.touchLayout == "fps") FpsControls(this, cfg?.fpsButtons ?: emptyList())
+        else TouchControls(this, { b, x, y -> touchButtons = b; touchLx = x; touchLy = y; push() },
             { vk, down -> Kiln.setKey(vk, down) }, cfg?.touchLayout ?: "sadx")
         root.addView(surface)
         root.addView(controls)
@@ -134,7 +135,7 @@ class GameActivity : Activity() {
     // with touch on the game itself there's no Pause button: the back gesture opens the game's pause menu
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (cfg?.touchLayout == "native") controls.pause() else @Suppress("DEPRECATION") super.onBackPressed()
+        if (cfg?.touchLayout == "native") (controls as TouchControls).pause() else @Suppress("DEPRECATION") super.onBackPressed()
     }
     override fun onPause() { Kiln.setPaused(true); super.onPause() }
 

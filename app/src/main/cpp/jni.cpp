@@ -8,6 +8,8 @@
 
 #include "kiln/analyse.h"
 #include "kiln/config.h"
+#include "kiln/modules.h"
+#include "kiln/inno.h"
 #include "kiln/pe.h"
 #include "kiln/recomp.h"
 
@@ -94,6 +96,15 @@ Java_com_hcode91_pocketkiln_Kiln_recompile(JNIEnv* env, jclass, jstring exePath,
         env->DeleteLocalRef(p);
     };
 
+    if (!gc.modules.empty()) {   // a game split over an exe and DLLs (the DLLs are read from the exe's folder)
+        kiln::ModulesRecompStats mst;
+        if (!kiln::recompile_game_modules(jstr(env, exePath), jstr(env, outDir), gc, progress, mst, err))
+            return env->NewStringUTF(("Recompiling: " + err).c_str());
+        if (!write_file(jstr(env, outDir) + "/kiln_rt.h", kiln_rt_header)) return env->NewStringUTF("Couldn't write kiln_rt.h");
+        __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "recompiled %zu modules, %llu functions into %llu files", mst.modules,
+                            (unsigned long long)mst.functions, (unsigned long long)mst.files);
+        return env->NewStringUTF("");
+    }
     kiln::Analyser a(pe);
     kiln::AnalysisOptions aopt;
     aopt.extra_entries = gc.extra_entries;
@@ -121,4 +132,31 @@ Java_com_hcode91_pocketkiln_Kiln_runtimeId(JNIEnv* env, jclass) {
     char buf[24];
     std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)h);
     return env->NewStringUTF(buf);
+}
+
+// A GOG (Inno Setup) installer: "<name>\t<Inno version>\t<files>\t<bytes>", or "!<error>".
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_innoInfo(JNIEnv* env, jclass, jstring setupPath) {
+    kiln::InnoInfo info;
+    std::string err;
+    if (!kiln::inno_read_info(jstr(env, setupPath), info, err)) return env->NewStringUTF(("!" + err).c_str());
+    std::string s = info.app_name + "\t" + info.version + "\t" + std::to_string(info.app_files) + "\t" + std::to_string(info.app_bytes);
+    return env->NewStringUTF(s.c_str());
+}
+
+// Unpacks a GOG (Inno Setup) installer's game files into [outDir]. "" on success, else the error.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_innoExtract(JNIEnv* env, jclass, jstring setupPath, jstring outDir, jobject listener) {
+    jmethodID onProgress = nullptr;
+    if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;JJ)V");
+    std::string err;
+    bool ok = kiln::inno_extract(jstr(env, setupPath), jstr(env, outDir), err, [&](uint64_t done, uint64_t total, const std::string& file) {
+        if (onProgress) {
+            jstring p = env->NewStringUTF(file.c_str());
+            env->CallVoidMethod(listener, onProgress, p, (jlong)done, (jlong)total);
+            env->DeleteLocalRef(p);
+        }
+        return true;
+    });
+    return env->NewStringUTF(ok ? "" : err.c_str());
 }

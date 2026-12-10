@@ -222,6 +222,34 @@ void FuncEmitter::find_continuations() {
             if (pe_.is_code_va(t)) conts_.insert(t);
         }
     }
+    // longjmp lands on the return address of a setjmp call the same way, so those are landing points too
+    auto is_setjmp_iat = [&](uint32_t iat) {
+        const PeImport* im = pe_.import_for_iat(iat);
+        return im && (im->name == "_setjmp3" || im->name == "_setjmp" || im->name == "setjmp" || im->name == "_setjmpex");
+    };
+    std::set<uint32_t> thunks;
+    for (int pass = 0; pass < 2; ++pass)
+        for (const auto& sec : pe_.sections()) {
+            if (!sec.executable()) continue;
+            const uint32_t base = pe_.image_base() + sec.va;
+            const uint8_t* p = pe_.ptr_va(base);
+            if (!p) continue;
+            uint32_t n = std::min(sec.vsize, pe_.size_of_image() - sec.va);
+            for (uint32_t k = 0; k + 6 <= n; ++k) {
+                uint32_t v;
+                if (pass == 0) {   // jmp [iat] thunks
+                    if (p[k] != 0xFF || p[k + 1] != 0x25) continue;
+                    std::memcpy(&v, p + k + 2, 4);
+                    if (is_setjmp_iat(v)) thunks.insert(base + k);
+                } else if (p[k] == 0xFF && p[k + 1] == 0x15) {   // call [iat]
+                    std::memcpy(&v, p + k + 2, 4);
+                    if (is_setjmp_iat(v)) conts_.insert(base + k + 6);
+                } else if (p[k] == 0xE8 && !thunks.empty()) {   // call thunk
+                    std::memcpy(&v, p + k + 1, 4);
+                    if (thunks.count(base + k + 5 + v)) conts_.insert(base + k + 5);
+                }
+            }
+        }
 }
 
 std::string FuncEmitter::reg_rd(ZydisRegister r) {
@@ -965,6 +993,7 @@ void FuncEmitter::discover(uint32_t start, std::set<uint32_t>& bad) {
         return d;
     }();
     std::deque<uint32_t> work{start};
+    auto walk = [&]() {
     while (!work.empty()) {
         uint32_t va = work.front();
         work.pop_front();
@@ -1006,7 +1035,42 @@ void FuncEmitter::discover(uint32_t start, std::set<uint32_t>& bad) {
             va = next;
         }
     }
-
+    };
+    walk();
+    // A catch block's continuation can be a function start of its own (it is the target of "mov eax, imm; ret"),
+    // so the walk above stops short of it. When the code there runs straight back into this body, it belongs to
+    // this function: take it in, so the function gets the landing point that the continuation jumps to.
+    if (conts_.empty() || insns_.empty()) return;
+    for (bool more = true; more;) {
+        more = false;
+        for (uint32_t t : conts_) {
+            if (insns_.count(t) || !pe_.is_code_va(t)) continue;
+            uint32_t lo = insns_.begin()->first, hi = insns_.rbegin()->first;
+            if (t < lo || t > hi) continue;
+            bool joins = false;
+            uint32_t va = t;
+            for (int n = 0; n < 32 && !joins; ++n) {
+                const uint8_t* p = pe_.ptr_va(va);
+                ZydisDecodedInstruction d;
+                ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+                if (!p || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, p, 15, &d, o))) break;
+                if (d.mnemonic == ZYDIS_MNEMONIC_JMP || is_jcc(d.mnemonic)) {
+                    ZyanU64 tg;
+                    if (o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&d, &o[0], va, &tg)) &&
+                        insns_.count((uint32_t)tg))
+                        joins = true;
+                    if (d.mnemonic == ZYDIS_MNEMONIC_JMP) break;
+                }
+                if (d.mnemonic == ZYDIS_MNEMONIC_RET || d.mnemonic == ZYDIS_MNEMONIC_CALL) break;
+                va += d.length;
+                if (insns_.count(va)) joins = true;
+            }
+            if (!joins) continue;
+            work.push_back(t);
+            walk();
+            more = true;
+        }
+    }
 }
 
 FGraph FuncEmitter::graph(uint32_t start) {

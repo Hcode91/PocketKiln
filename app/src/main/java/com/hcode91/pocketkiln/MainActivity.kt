@@ -458,6 +458,7 @@ class MainActivity : Activity() {
         val p = sheetPanel()
         val d = bottomSheet(p)
         p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
+        if (!iphone) p.addView(menuItem(R.drawable.ic_folder, "Install from a GOG installer (.exe)") { d.dismiss(); pickInstaller() })
         p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
         if (!Environment.isExternalStorageManager()) p.addView(menuItem(R.drawable.ic_warning, "Allow file access") {
             d.dismiss()
@@ -543,6 +544,7 @@ class MainActivity : Activity() {
                 val progress = { text: String, pct: Int -> ui.post { screen.update(text, pct) }; Unit }
                 if (cfg.isIphone) GameBuilder.buildIos(this, cfg, gameDir(cfg.id), iosExe(cfg), progress)
                 else if (cfg.isWin64) GameBuilder.build64(this, cfg, gameDir(cfg.id), File(gameDir(cfg.id), cfg.exe), gameMakerData(cfg), progress)
+                else if (cfg.hasModules) GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg), progress, gameFolderExe(cfg))
                 else GameBuilder.build(this, cfg, gameDir(cfg.id), configFile(cfg), progress)
             }
             ui.post {
@@ -600,6 +602,7 @@ class MainActivity : Activity() {
                 importGame(uri)
             }
             REQ_IPA -> importIpa(uri)
+            REQ_GOG -> installFromGog(uri)
         }
     }
 
@@ -615,9 +618,9 @@ class MainActivity : Activity() {
             var lastHash: String? = null
             for (dir in candidates) {
                 for (cfg in catalog.filter { !it.isIphone }) {
-                    val exe = dir.findFile(cfg.exe) ?: continue
-                    post("Checking ${cfg.exe}…")
-                    val dest = File(gameDir(cfg.id), cfg.exe)
+                    val exe = findPath(dir, cfg.exe) ?: continue
+                    post("Checking ${cfg.exe.substringAfterLast('/')}…")
+                    val dest = File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }
                     val hash = copyAndHash(exe.uri, dest)
                     lastHash = hash
                     if (hash in cfg.sha1s) {
@@ -669,12 +672,138 @@ class MainActivity : Activity() {
                     AlertDialog.Builder(this).setTitle("Not supported").setMessage(msg)
                         .setPositiveButton("OK", null).show()
                 }
-            } else if (m.isWin64) {
-                // the 64-bit recompiler reads the game when it's built; nothing to analyse first
+            } else if (m.isWin64 || m.hasModules) {
+                // these recompilers read the game when it's built; nothing to analyse first
                 ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
             } else {
                 runAnalysis(m)
             }
+        }
+    }
+
+    /** A file or folder below [dir] by a relative path ("Content/System/x.exe"), matching names without regard to case. */
+    private fun findPath(dir: DocumentFile, rel: String): DocumentFile? {
+        var cur = dir
+        for (part in rel.split('/').filter { it.isNotEmpty() }) {
+            cur = cur.findFile(part) ?: cur.listFiles().firstOrNull { it.name.equals(part, ignoreCase = true) } ?: return null
+        }
+        return cur
+    }
+
+    /** The exe in the game's own folder (a game split over DLLs is built from there). */
+    private fun gameFolderExe(cfg: GameConfig): File {
+        val path = getSharedPreferences(PREFS, MODE_PRIVATE).getString("path_${cfg.id}", "") ?: ""
+        return File(path, cfg.exe)
+    }
+
+    // ---------------------------------------------------------------- GOG installers
+
+    private fun pickInstaller() =
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_GOG)
+
+    /** Filesystem path of a picked file on the phone's storage, which the installer reader opens directly. */
+    private fun documentPath(uri: Uri): String? {
+        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+        if (id.startsWith("raw:")) return id.removePrefix("raw:")
+        val parts = id.split(":", limit = 2)
+        if (parts.size != 2) return null
+        val base = if (parts[0] == "primary") Environment.getExternalStorageDirectory().path else "/storage/${parts[0]}"
+        return "$base/${parts[1]}"
+    }
+
+    /**
+     * Installs a game from its GOG offline installer (setup .exe, with any .bin parts beside it): the game's files are
+     * unpacked into PocketKiln/<game> on the phone's storage, then the game is recognised there as when a folder is added.
+     */
+    private fun installFromGog(uri: Uri) {
+        if (!Environment.isExternalStorageManager()) {
+            AlertDialog.Builder(this).setTitle("File access needed")
+                .setMessage("PocketKiln reads the installer and writes the game's files directly on your storage. Tap \"Allow\" on the banner first, then try again.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val setup = documentPath(uri)?.let { File(it) }?.takeIf { it.canRead() }
+        if (setup == null) {
+            AlertDialog.Builder(this).setTitle("Can't open the installer")
+                .setMessage("Pick the installer from the phone's own storage (for example Downloads), with its .bin files in the same folder.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        setBusy("Reading the installer…")
+        io.execute {
+            val info = Kiln.innoInfo(setup.path)
+            if (info.startsWith("!")) {
+                ui.post { setIdle(); AlertDialog.Builder(this).setTitle("Not supported").setMessage(info.substring(1)).setPositiveButton("OK", null).show() }
+                return@execute
+            }
+            val f = info.split('\t')
+            val title = f[0].ifBlank { setup.nameWithoutExtension }
+            val bytes = f.getOrNull(3)?.toLongOrNull() ?: 0L
+            val folderName = title.replace(Regex("[^A-Za-z0-9 ._-]"), "").trim().ifEmpty { "Game" }
+            val out = File(Environment.getExternalStorageDirectory(), "PocketKiln/$folderName")
+            val free = Environment.getExternalStorageDirectory().usableSpace
+            if (bytes > free) {
+                ui.post {
+                    setIdle()
+                    AlertDialog.Builder(this).setTitle("Not enough space")
+                        .setMessage("$title needs %.1f GB free, and the phone has %.1f GB.".format(bytes / 1e9, free / 1e9))
+                        .setPositiveButton("OK", null).show()
+                }
+                return@execute
+            }
+            post("Installing $title…")
+            val t0 = System.currentTimeMillis()
+            var lastUi = 0L
+            val err = Kiln.innoExtract(setup.path, out.path) { _, done, total ->
+                val now = System.currentTimeMillis()
+                if (now - lastUi > 250) {
+                    lastUi = now
+                    val pct = if (total > 0) (done * 100 / total).toInt() else 0
+                    post("Installing $title… $pct%")
+                }
+            }
+            if (err.isNotEmpty()) {
+                ui.post { setIdle(); AlertDialog.Builder(this).setTitle("Install failed").setMessage(err).setPositiveButton("OK", null).show() }
+                return@execute
+            }
+            android.util.Log.i("PocketKiln", "installed $title from the GOG installer in ${(System.currentTimeMillis() - t0) / 1000}s")
+            ui.post { setIdle(); addInstalledFolder(out) }
+        }
+    }
+
+    /** Adds a game from a folder PocketKiln unpacked itself (same checks as a picked folder). */
+    private fun addInstalledFolder(dir: File) {
+        setBusy("Looking for a supported game…")
+        io.execute {
+            var matched: GameConfig? = null
+            var lastHash: String? = null
+            for (cfg in catalog.filter { !it.isIphone }) {
+                val exe = File(dir, cfg.exe).takeIf { it.isFile } ?: continue
+                post("Checking ${exe.name}…")
+                val dest = File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }
+                val hash = copyAndHash(Uri.fromFile(exe), dest)
+                lastHash = hash
+                if (hash !in cfg.sha1s) { dest.delete(); continue }
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString("tree_${cfg.id}", Uri.fromFile(dir).toString())
+                    .putString("path_${cfg.id}", dir.path).apply()
+                matched = cfg
+                break
+            }
+            val m = matched
+            ui.post {
+                setIdle()
+                if (m == null) {
+                    val msg = if (lastHash != null) "The game was installed to ${dir.path}, but this version isn't supported yet.\n\nSHA-1: $lastHash"
+                    else "The game was installed to ${dir.path}, but it isn't one PocketKiln supports yet."
+                    AlertDialog.Builder(this).setTitle("Not supported").setMessage(msg).setPositiveButton("OK", null).show()
+                } else {
+                    section = m.section
+                    refreshLibrary()
+                    showSheet(m)
+                }
+            }
+            if (m != null && !m.isWin64 && !m.hasModules) runAnalysis(m)
         }
     }
 
@@ -906,6 +1035,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_TREE = 1
         private const val REQ_IPA = 2
+        private const val REQ_GOG = 3
         const val PREFS = "library"
     }
 }

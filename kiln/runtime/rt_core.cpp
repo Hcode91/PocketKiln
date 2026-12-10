@@ -170,6 +170,8 @@ static void on_segv(int sig, siginfo_t* si, void*) {
         log("SIGNAL %d: host fault at %p", sig, si->si_addr);
     dump_ring();
     std::fflush(stderr);
+    // KILN_CORE: let the fault happen again with the default action, so a core dump shows the host stack
+    if (kiln_switch("KILN_CORE")) { signal(sig, SIG_DFL); return; }
     _exit(4);
 }
 
@@ -477,6 +479,7 @@ void perf_log_top(uint32_t frames, int n) {
 static thread_local uint32_t t_cache_va[256];
 static thread_local KFunc t_cache_fn[256];
 
+void seh_try_resume_any(KCpu* c, uint32_t t);
 static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     if (t >= KTHUNK_BASE) {
         uint32_t idx = (t - KTHUNK_BASE) / 4;
@@ -508,6 +511,7 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     if (t_cache_va[slot] == t && t_cache_fn[slot]) f = t_cache_fn[slot];
     else {
         f = find_func(t);
+        if (!f && how[0] == 'j') seh_try_resume_any(c, t);   // a longjmp to a setjmp call's return address
         if (!f) {
             log("regs eax=%08X ecx=%08X edx=%08X ebx=%08X esi=%08X edi=%08X ebp=%08X", c->eax, c->ecx, c->edx, c->ebx, c->esi, c->edi, c->ebp);
             log("thread %u esp=%08X stack: %08X %08X %08X %08X %08X %08X %08X %08X", c->thread_id, c->esp, rd32(c->esp), rd32(c->esp + 4),
@@ -545,6 +549,7 @@ void seh_dispatch_end() { if (t_seh_depth > 0) --t_seh_depth; }
 // catching function's frame. Find that function's landing point on the host stack (innermost one owning the
 // address whose frame lies above the new esp) and unwind the host stack to it.
 static void seh_try_resume(KCpu* c, uint32_t t) {
+    const bool in_dispatch = t_seh_depth != 0;
     for (KSehRec* r = kiln_seh_head; r; r = r->prev) {
         if (r->entry_esp <= c->esp) continue;
         for (uint32_t k = 0; k < r->n; ++k) {
@@ -553,11 +558,12 @@ static void seh_try_resume(KCpu* c, uint32_t t) {
             r->target = t;
             kiln_seh_head = r;
             t_seh_depth = 0;
-            t_perf_depth = t_seh_perf_depth;
+            if (in_dispatch) t_perf_depth = t_seh_perf_depth;
             siglongjmp(r->jb, 1);
         }
     }
 }
+namespace krt { void seh_try_resume_any(KCpu* c, uint32_t t) { seh_try_resume(c, t); } }
 extern "C" void kiln_jump(KCpu* c, uint32_t t) {
     if (__builtin_expect(t_seh_depth != 0, 0)) seh_try_resume(c, t);
     dispatch(c, t, "jump");

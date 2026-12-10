@@ -24,6 +24,10 @@ int surface_height();
 void poll();                  // pump OS events (called from PeekMessage)
 Pad pad();
 bool key_down(int vk);        // Windows virtual key
+// Mouse: motion since the last call (screen pixels; touch drags on the phone), wheel clicks (+ = up) and the
+// buttons held (bit 0 left, 1 right, 2 middle)
+struct Mouse { int dx = 0, dy = 0, wheel = 0; uint32_t buttons = 0; };
+Mouse mouse_take();
 bool quit_requested();
 
 // Audio: interleaved stereo int16

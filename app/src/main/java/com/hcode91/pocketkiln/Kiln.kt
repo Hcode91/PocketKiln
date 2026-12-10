@@ -20,6 +20,14 @@ object Kiln {
     @JvmStatic
     external fun recompile(exePath: String, configPath: String, outDir: String, listener: ProgressListener?): String
 
+    /** A GOG (Inno Setup) installer: "name\tInno version\tfiles\tbytes", or "!" and the error. */
+    @JvmStatic
+    external fun innoInfo(setupPath: String): String
+
+    /** Unpacks a GOG (Inno Setup) installer's game files into [outDir] (.bin parts next to the .exe). "" or the error. */
+    @JvmStatic
+    external fun innoExtract(setupPath: String, outDir: String, listener: ProgressListener?): String
+
     /** Changes whenever the interface between the runtime and game code changes (games must be rebuilt). */
     @JvmStatic
     external fun runtimeId(): String
@@ -70,6 +78,17 @@ object Kiln {
 
     @JvmStatic
     external fun setKey(vk: Int, down: Boolean)
+
+    /** Mouse motion in screen pixels (added up until the game reads it). */
+    @JvmStatic
+    external fun mouseMove(dx: Int, dy: Int)
+
+    /** Mouse button 0 left, 1 right, 2 middle. */
+    @JvmStatic
+    external fun mouseButton(button: Int, down: Boolean)
+
+    @JvmStatic
+    external fun mouseWheel(clicks: Int)
 
     @JvmStatic
     external fun setPaused(paused: Boolean)

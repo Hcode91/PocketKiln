@@ -26,6 +26,8 @@ static bool g_window_changed = false;
 static std::atomic<uint32_t> g_pad_buttons{0};
 static std::atomic<int32_t> g_lx{0}, g_ly{0}, g_rx{0}, g_ry{0}, g_lt{0}, g_rt{0};
 static std::atomic<bool> g_keys[256];
+static std::atomic<int32_t> g_mdx{0}, g_mdy{0}, g_mwheel{0};
+static std::atomic<uint32_t> g_mbuttons{0};
 static std::atomic<bool> g_quit{false};
 static std::atomic<bool> g_paused{false};
 
@@ -40,6 +42,12 @@ void android_set_pad(uint32_t buttons, int lx, int ly, int rx, int ry, int lt, i
     g_pad_buttons = buttons; g_lx = lx; g_ly = ly; g_rx = rx; g_ry = ry; g_lt = lt; g_rt = rt;
 }
 void android_set_key(int vk, bool down) { if (vk >= 0 && vk < 256) g_keys[vk] = down; }
+void android_mouse_move(int dx, int dy) { g_mdx += dx; g_mdy += dy; }
+void android_mouse_button(int i, bool down) {
+    if (i < 0 || i > 2) return;
+    if (down) g_mbuttons |= 1u << i; else g_mbuttons &= ~(1u << i);
+}
+void android_mouse_wheel(int clicks) { g_mwheel += clicks; }
 void android_quit() { g_quit = true; }
 void android_pause(bool p) { g_paused = p; }
 
@@ -104,6 +112,14 @@ Pad pad() {
     return p;
 }
 bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
+Mouse mouse_take() {
+    Mouse m;
+    m.dx = g_mdx.exchange(0);
+    m.dy = g_mdy.exchange(0);
+    m.wheel = g_mwheel.exchange(0);
+    m.buttons = g_mbuttons;
+    return m;
+}
 bool quit_requested() { return g_quit; }
 
 // --- audio (AAudio, blocking writes pace the mixer) ---

@@ -23,13 +23,18 @@ add_library(kiln_core STATIC
     src/gm.cpp
     src/gm_native.cpp
     src/recomp64.cpp
+    src/inno.cpp
 )
+# LZMA SDK decoder (public domain), for unpacking Inno Setup (GOG) installers
+add_library(kiln_lzma STATIC ../third_party/lzma/LzmaDec.c ../third_party/lzma/Lzma2Dec.c)
+target_include_directories(kiln_lzma PUBLIC ../third_party/lzma)
+target_compile_definitions(kiln_lzma PRIVATE Z7_ST)
 # Testing switches (KILN_* environment variables, see include/kiln/debug_switches.h): desktop builds only.
 if(NOT ANDROID)
     add_compile_definitions(KILN_DEBUG_SWITCHES)
 endif()
 target_include_directories(kiln_core PUBLIC include)
-target_link_libraries(kiln_core PUBLIC Zydis)
+target_link_libraries(kiln_core PUBLIC Zydis kiln_lzma z)
 
 option(KILN_BUILD_TOOLS "Build host command-line tools" ON)
 if(KILN_BUILD_TOOLS AND NOT ANDROID)
@@ -53,6 +58,8 @@ if(KILN_BUILD_TOOLS AND NOT ANDROID)
         set_target_properties(kiln-fuzz64 PROPERTIES ENABLE_EXPORTS ON)
     endif()
     target_link_libraries(kiln-gm-dis PRIVATE kiln_core)
+    add_executable(kiln-inno tools/kiln_inno.cpp)
+    target_link_libraries(kiln-inno PRIVATE kiln_core)
 endif()
 
 # ---------------------------------------------------------------- runtime (Win32 / D3D9 replacement)

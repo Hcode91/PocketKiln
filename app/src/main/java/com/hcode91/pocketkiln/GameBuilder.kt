@@ -52,8 +52,8 @@ object GameBuilder {
      * Runs the whole build of a PC game; [progress] gets a line of text and a percentage. Returns a short
      * summary, or throws [Failed] with a message for the player. Call off the main thread.
      */
-    fun build(ctx: Context, cfg: GameConfig, gameDir: File, configFile: File, progress: (String, Int) -> Unit): String {
-        val exe = File(gameDir, cfg.exe)
+    fun build(ctx: Context, cfg: GameConfig, gameDir: File, configFile: File, progress: (String, Int) -> Unit,
+              exe: File = File(gameDir, cfg.exe)): String {
         if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
         return buildWith(ctx, cfg, gameDir, progress,
             recompile = { gen ->
@@ -65,7 +65,8 @@ object GameBuilder {
             // atomics inline: the helper library clang would otherwise call isn't linked
             flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING"),
             // game functions are hidden so calls between them bind directly; only the table is looked up
-            hidden = { it.startsWith("k_funcs_") },
+            // (a game split over DLLs: <module>_k_funcs_*.c too)
+            hidden = { it.startsWith("k_funcs_") || it.contains("_k_funcs_") },
             // the runtime in libpocketkiln.so, and the system's libm for sin/cos
             linkWith = listOf("libpocketkiln.so"), system = true,
             runtime = Kiln.runtimeId())

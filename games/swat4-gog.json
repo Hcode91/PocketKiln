@@ -2,10 +2,82 @@
   "id": "swat4-gog",
   "title": "SWAT 4 (GOG)",
   "platform": "win32-x86",
-  "in_progress": true,
-  "exe": "Swat4.exe",
+  "exe": "Content/System/Swat4.exe",
   "sha1": "94d1a40f8f60b6664f539cab4c38a444b7c4a1e7",
   "notes": "GOG Gold Edition (1.1, setup 54515). Unreal Engine 2 (Irrational's Vengeance engine): the exe and its engine and game DLLs are recompiled together, each DLL moved to its own place using its relocations. Direct3D 9 with shaders, OpenAL sound, DirectInput 8.",
+  "touch_layout": "fps",
+  "fps_buttons": [
+    {
+      "label": "Fire",
+      "key": "mouse_l"
+    },
+    {
+      "label": "Cmd",
+      "key": "mouse_r"
+    },
+    {
+      "label": "Use",
+      "key": "F"
+    },
+    {
+      "label": "Reload",
+      "key": "R"
+    },
+    {
+      "label": "Space",
+      "key": "space"
+    },
+    {
+      "label": "Crouch",
+      "key": "C"
+    },
+    {
+      "label": "Lean L",
+      "key": "Q"
+    },
+    {
+      "label": "Lean R",
+      "key": "E"
+    }
+  ],
+  "controls": [
+    {
+      "do": "Left thumb (stick appears where you touch)",
+      "does": "Move (W / A / S / D)"
+    },
+    {
+      "do": "Drag on the right half",
+      "does": "Look around; in menus, move the pointer"
+    },
+    {
+      "do": "Quick tap on the right half",
+      "does": "Click (pick a menu item)"
+    },
+    {
+      "do": "Fire (hold, drag to aim)",
+      "does": "Left mouse button"
+    },
+    {
+      "do": "Cmd",
+      "does": "Right mouse button: the command menu for your team"
+    },
+    {
+      "do": "Use",
+      "does": "Shout for compliance, open doors, restrain (F)"
+    },
+    {
+      "do": "Space",
+      "does": "Give your team the default command"
+    },
+    {
+      "do": "Reload / Crouch / Lean L / Lean R",
+      "does": "R / C / Q / E"
+    },
+    {
+      "do": "Esc (top centre)",
+      "does": "The game's menu"
+    }
+  ],
   "modules": [
     "AICommon.dll",
     "ALAudio.dll",

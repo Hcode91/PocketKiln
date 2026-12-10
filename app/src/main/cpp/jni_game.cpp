@@ -14,6 +14,9 @@ namespace kplat {
 void android_set_window(ANativeWindow* w);
 void android_set_pad(uint32_t buttons, int lx, int ly, int rx, int ry, int lt, int rt);
 void android_set_key(int vk, bool down);
+void android_mouse_move(int dx, int dy);
+void android_mouse_button(int i, bool down);
+void android_mouse_wheel(int clicks);
 void android_quit();
 void android_pause(bool p);
 }
@@ -46,6 +49,9 @@ void* game_thread(void* p) {
     if (!table || !count) { krt_log_c("game library has no function table"); return nullptr; }
     kiln_set_function_table(table, *count);
     krt_log_c("game library loaded: %u functions", *count);
+    // a game split over DLLs: their tables (k_modules.c)
+    typedef void (*RegisterModules)(void (*)(const void*, unsigned));
+    if (auto reg = (RegisterModules)dlsym(h, "kiln_register_modules")) reg(kiln_add_function_table);
     int rc = kiln_start(a->si);
     krt_log_c("game exited with %d", rc);
     return nullptr;
@@ -88,6 +94,13 @@ Java_com_hcode91_pocketkiln_Kiln_setPad(JNIEnv*, jclass, jint buttons, jint lx, 
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setKey(JNIEnv*, jclass, jint vk, jboolean down) { kplat::android_set_key(vk, down); }
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_mouseMove(JNIEnv*, jclass, jint dx, jint dy) { kplat::android_mouse_move(dx, dy); }
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_mouseButton(JNIEnv*, jclass, jint i, jboolean down) { kplat::android_mouse_button(i, down); }
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_mouseWheel(JNIEnv*, jclass, jint clicks) { kplat::android_mouse_wheel(clicks); }
 
 extern "C" int kiln_in_menu();
 extern "C" int kiln_menu_tap(float, float);
