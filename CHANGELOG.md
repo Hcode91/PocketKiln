@@ -1,0 +1,92 @@
+# Changelog
+
+What changed in each version of PocketKiln. New changes go under **Unreleased** until a release is published.
+
+## Unreleased
+
+- A changelog (this file)
+
+## 0.13.0
+
+- New: SWAT 4: The Stetchkov Syndicate (GOG), the expansion in the GOG Gold Edition, as its own game. Adding the
+  SWAT 4 folder again picks it up next to the base game
+- The expansion fills the screen like the base game; its touch layout adds Melee, with hold-for-Zulu and the
+  lightstick under More
+- If a game's files are found but its version is different, the app names the game and the version needed
+- iPhone games in other versions than the one tested are accepted, with a note
+- Adding a folder registers every supported game in it, not just the first
+
+## 0.12.2
+
+- SWAT 4: you run at full speed again (pushing the stick to the edge was switching you to walk)
+- SWAT 4: the movement stick is fixed in the bottom left, so it no longer grabs taps and gestures elsewhere
+- SWAT 4: the More panel's Shift button is labelled Walk
+
+## 0.12.1
+
+- Playing a different PC game while another is still running asks to close it and starts the one picked (before,
+  the last game played came back)
+- SWAT 4: the stick stays out of menus, so the whole screen can be tapped
+- The "Update" label only shows when a rebuild brings something
+
+## 0.12.0
+
+- New: SWAT 4 (GOG): installs from the GOG installer, fills the screen with a wider view, gesture touch controls,
+  tappable menus
+- Builds run in the background, can be paused and resumed, keep compiled files, and slow down when the phone is hot
+- An optional rebuild is offered when the recompiler improves
+- Faster game code and file loading
+- Fixes for Sonic Adventure DX not starting on some phones
+
+## 0.11.1
+
+- NO-SKIN: touch prompts show a finger instead of button icons, and a touch controls screen
+
+## 0.11.0
+
+- NO-SKIN 1.2.4.0 (the current Steam version) with all four achievements
+
+## 0.10.2
+
+- Steam achievements for 64-bit games (NO-SKIN)
+
+## 0.10.1
+
+- Game pages list each game's controls
+
+## 0.10.0
+
+- Touch the game itself in GameMaker games (NO-SKIN)
+
+## 0.9.4
+
+- Fix: locks and run-once flags at reused memory start fresh
+
+## 0.9.3
+
+- Fix: 64-bit games drawing into a deleted texture (black screen on the phone)
+
+## 0.9.2
+
+- Graphics diagnostics for 64-bit games
+
+## 0.9.1
+
+- PC games use their own icon as the cover when there's no box art
+
+## 0.9.0
+
+- GameMaker scripts (data.win) compiled to C
+
+## 0.8.0
+
+- 64-bit Windows games, starting with NO-SKIN (Steam)
+
+## 0.7.5
+
+- Icons and character colours on the touch controls
+
+## Earlier
+
+- 0.7.0: iPhone games (Marble Blast Mobile, Glyder 2, Battlefield: Bad Company 2) from your own .ipa files
+- 0.6.0: first public alpha, with Sonic Adventure DX (Steam)
