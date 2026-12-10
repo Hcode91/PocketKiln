@@ -19,7 +19,12 @@ OUT=$3
 lib="$CACHE/libgodot_android-$VERSION.so"
 if [ ! -f "$lib" ]; then
     mkdir -p "$CACHE"
-    yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;$NDK_VERSION" > /dev/null
+    # (yes is cut off once sdkmanager is done, which pipefail would count as a failure: the NDK folder is checked instead)
+    (yes 2>/dev/null || true) | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;$NDK_VERSION" | tail -n 3 || true
+    if [ ! -d "$SDK/ndk/$NDK_VERSION" ]; then
+        echo "The Android NDK $NDK_VERSION didn't install" >&2
+        exit 1
+    fi
     pip install --quiet scons==4.9.1
     src="$CACHE/godot-src"
     rm -rf "$src"
