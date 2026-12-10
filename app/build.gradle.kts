@@ -1,6 +1,19 @@
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+// The recompilers (kiln/src and kiln/include, without the installer reader, which doesn't affect game code)
+fun recompilerId(): String {
+    val root = rootProject.file("kiln")
+    val md = MessageDigest.getInstance("SHA-1")
+    listOf("src", "include").flatMap { d -> root.resolve(d).walkTopDown().filter { it.isFile }.toList() }
+        .filter { !it.name.startsWith("inno") }
+        .sortedBy { it.relativeTo(root).invariantSeparatorsPath }
+        .forEach { f -> md.update(f.relativeTo(root).invariantSeparatorsPath.toByteArray()); md.update(f.readBytes()) }
+    return md.digest().take(8).joinToString("") { "%02x".format(it) }
 }
 
 android {
@@ -14,6 +27,9 @@ android {
         targetSdk = 35
         versionCode = 42
         versionName = "0.11.1-alpha"
+        // Fingerprint of the recompilers' sources: a game built by an older recompiler can be rebuilt for the
+        // improvements (optional; the runtime decides whether an old build still runs at all).
+        buildConfigField("String", "RECOMP_ID", "\"${recompilerId()}\"")
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }
@@ -49,6 +65,8 @@ android {
             externalNativeBuild { cmake { arguments += listOf("-DCMAKE_BUILD_TYPE=Release") } }
         }
     }
+
+    buildFeatures { buildConfig = true }
 
     externalNativeBuild {
         cmake {

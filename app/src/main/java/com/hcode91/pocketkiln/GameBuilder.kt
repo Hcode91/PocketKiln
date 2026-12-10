@@ -42,6 +42,13 @@ object GameBuilder {
     fun builtFor(gameDir: File, cfg: GameConfig): File? =
         if (cfg.isIphone) builtIosLibrary(gameDir) else builtLibrary(gameDir, cfg.isWin64)
 
+    /** The game runs, but was built by an older recompiler: building it again would bring in the improvements. */
+    fun canImprove(gameDir: File, cfg: GameConfig): Boolean {
+        if (builtFor(gameDir, cfg) == null) return false
+        val recomp = runCatching { JSONObject(File(gameDir, "build.json").readText()).optString("recomp") }.getOrNull()
+        return recomp != BuildConfig.RECOMP_ID
+    }
+
     /** A library built here exists but for an older runtime: the game needs building again. */
     fun needsRebuild(gameDir: File, cfg: GameConfig) = File(gameDir, LIB_NAME).exists() && builtFor(gameDir, cfg) == null
 
@@ -291,6 +298,7 @@ object GameBuilder {
         val secs = (System.currentTimeMillis() - t0) / 1000
         File(gameDir, "build.json").writeText(JSONObject()
             .put("runtime", runtime)
+            .put("recomp", BuildConfig.RECOMP_ID)
             .put("app", runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "")
             .put("files", sources.size)
             .put("kept", kept.get())

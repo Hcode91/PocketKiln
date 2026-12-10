@@ -290,7 +290,7 @@ class MainActivity : Activity() {
         val c = cover(cfg, 14f)
         // status chip on the cover
         val (chipText, chipColor) = when (s) {
-            State.READY -> "Ready" to Ui.GOOD
+            State.READY -> if (GameBuilder.canImprove(gameDir(cfg.id), cfg)) "Update" to Ui.ACCENT else "Ready" to Ui.GOOD
             State.BUILD -> "Build" to Ui.ACCENT
             State.REBUILD -> "Rebuild" to Ui.WARN
             State.NOT_ADDED -> "Add" to Ui.TEXT_DIM
@@ -392,7 +392,18 @@ class MainActivity : Activity() {
                 p.addView(Ui.text(this, "Turns your copy into native code for this phone. It takes several minutes, only needs doing once, and your phone will likely get warm while it builds.",
                     12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
             }
-            State.READY -> p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
+            State.READY -> {
+                p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
+                if (GameBuilder.canImprove(gameDir(cfg.id), cfg)) {
+                    p.addView(Ui.text(this, "This version of PocketKiln compiles games better than the one that built this game. " +
+                        "Rebuilding is optional: the game still plays as it is. Parts that come out the same are kept, so it can be quick.",
+                        12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(12f), dp(4f), 0) })
+                    p.addView(Ui.button(this, "Rebuild for Improvements", R.drawable.ic_build, false) {
+                        if (BuildManager.busy) { busyAlert(); return@button }
+                        d.dismiss(); startBuild(cfg)
+                    }, gap())
+                }
+            }
             State.BUILDING -> {
                 p.addView(Ui.button(this, "View Build", R.drawable.ic_build, true) { d.dismiss(); showBuildScreen(cfg) }, first)
                 p.addView(Ui.text(this, "Building in the background (${BuildManager.current?.pct ?: 0}%). The notification shows how it's going.",
