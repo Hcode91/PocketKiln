@@ -26,5 +26,7 @@
       "value": "3"
     }
   ],
-  "ini_set_note": "GTR2 runs its set-up program instead of the game if Config.ini's video adapter isn't the one it finds: PocketKiln's renderer's fixed adapter ID. VIDEOMODE is an index into the renderer's mode list (3: 1280x720); the one from a PC's Config.ini can be past its end"
+  "ini_set_note": "GTR2 runs its set-up program instead of the game if Config.ini's video adapter isn't the one it finds: PocketKiln's renderer's fixed adapter ID. VIDEOMODE is an index into the renderer's mode list (3: 1280x720); the one from a PC's Config.ini can be past its end",
+  "ws2_sockets": true,
+  "ws2_sockets_note": "GTR2 runs even single-player sessions through its own network layer (HotPacket, local UDP sockets through ws2_32)"
 }

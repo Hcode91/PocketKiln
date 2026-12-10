@@ -46,6 +46,10 @@ static bool g_prev_keys[256];
 static int g_win_w = 640, g_win_h = 480;
 
 uint32_t main_hwnd() { return g_hwnd; }
+void post_window_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    std::lock_guard<std::mutex> lk(g_msg_mu);
+    queue_msg(hwnd, msg, wp, lp);
+}
 
 static std::string lower(std::string s) { for (auto& ch : s) ch = (char)tolower((unsigned char)ch); return s; }
 
@@ -63,7 +67,13 @@ static void RegisterClassA(KCpu* c) {
     log("RegisterClassA(%s) wndproc=%08X", n.c_str(), proc);
     ret(c, 1, 0xC001 + (uint32_t)g_classes.size());
 }
+static void create_window(KCpu* c, bool wide);
+static bool g_a_main_made = false;
 static void CreateWindowExA(KCpu* c) {
+    // A later window (GTR2's hidden 1x1 network window, made after its game window) gets its own handle and
+    // procedure, as CreateWindowExW's do, instead of taking over the game window's
+    if (g_a_main_made) { create_window(c, false); return; }
+    g_a_main_made = true;
     uint32_t cls = A(1);
     std::string n = cls < 0x10000 ? "#" + std::to_string(cls) : gstr(cls);
     g_wndproc = g_classes[lower(n)];
@@ -107,6 +117,7 @@ static int g_msg_mx = -1, g_msg_my = -1;
 static uint32_t g_msg_mbuttons = 0;
 static void pump_input() {
     kplat::poll();
+    winsock_async_poll();
     // the cursor and buttons as window messages (games' menus follow WM_MOUSEMOVE and the button messages)
     {
         int x, y;

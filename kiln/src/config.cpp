@@ -108,6 +108,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     if (const J* o = root.get("online_play"))
         if (const J* l = o->get("original_files")) for (auto& x : l->a) if (x.t == J::STR) out.online_original_files.push_back(x.s);
     if (const J* o = root.get("online")) out.online = o->t == J::BOOL && o->b;
+    if (const J* o = root.get("ws2_sockets")) out.ws2_sockets = o->t == J::BOOL && o->b;
     // "host_aliases": { "name": "address or other name" }
     if (const J* h = root.get("host_aliases")) for (auto& [k, v] : h->o) if (v.t == J::STR) {
         std::string l = k;

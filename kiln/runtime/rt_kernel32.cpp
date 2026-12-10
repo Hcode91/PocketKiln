@@ -420,8 +420,12 @@ static void SetFilePointer(KCpu* c) {
         if (to < 0) { set_last_error(131); ret(c, 4, 0xFFFFFFFFu); return; }
         f->pos = (uint64_t)to;
         r = (off_t)to;
-    } else
+    } else {
         r = lseek(f->fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
+        // before the start: ERROR_NEGATIVE_SEEK, as on Windows (the C runtime opening an empty file for appending
+        // in text mode seeks to its last byte, and only goes on if that is the error)
+        if (r < 0) { set_last_error(errno == EINVAL ? 131 : 6); if (phigh) wr32(phigh, 0xFFFFFFFFu); ret(c, 4, 0xFFFFFFFFu); return; }
+    }
     if (phigh) wr32(phigh, (uint32_t)((uint64_t)r >> 32));
     ret(c, 4, (uint32_t)r);
 }

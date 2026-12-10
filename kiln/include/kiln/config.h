@@ -47,6 +47,9 @@ struct GameConfig {
     // host names looked up as others ("swat4.master.gamespy.com" -> a community master server's address), like
     // lines in a Windows hosts file: for online services whose own servers are gone
     std::map<std::string, std::string> host_aliases;
+    // "ws2_sockets": true: ws2_32's sockets are real, for a game whose own networking (even single player: GTR2 runs
+    // a local session) uses ws2_32. Without it they fail, which in-game advert clients (SWAT 4's) need.
+    bool ws2_sockets = false;
     // "online_play": { "original_files": [...] }: settings files online servers check against their own copy. With
     // "online" on (set by the app, the game page's Online play switch) these are left as the game has them: the
     // runtime's changes to them (fill_screen) are skipped and its earlier changed copies dropped.

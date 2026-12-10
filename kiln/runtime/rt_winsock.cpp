@@ -18,6 +18,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <map>
+#include <mutex>
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -98,6 +99,94 @@ static void WSACleanup(KCpu* c) { ret(c, 0, 0); }
 static void WSAGetLastError(KCpu* c) { ret(c, 0, (uint32_t)t_err); }
 static void WSASetLastError(KCpu* c) { t_err = (int)A(0); ret(c, 1, 0); }
 
+// ------------------------------------------------------------------ WSAAsyncSelect
+// A socket given to WSAAsyncSelect is non-blocking, and what happens to it comes as window messages (wParam the
+// socket, lParam the event and an error code). As on Windows, FD_READ / FD_ACCEPT come again only once the game
+// has read / accepted, and FD_WRITE once at first and again only after a send would have blocked.
+enum : uint32_t { FD_READ_ = 1, FD_WRITE_ = 2, FD_OOB_ = 4, FD_ACCEPT_ = 8, FD_CONNECT_ = 16, FD_CLOSE_ = 32 };
+struct AsyncSock { uint32_t hwnd = 0, msg = 0, events = 0; bool read_sent = false, write_sent = false, close_sent = false, connecting = false; };
+static std::map<int, AsyncSock> g_async;
+static std::mutex g_async_mu;
+static void async_rearm(int fd, uint32_t ev) {   // the game read (FD_READ / FD_ACCEPT) or a send blocked (FD_WRITE)
+    std::lock_guard<std::mutex> lk(g_async_mu);
+    auto it = g_async.find(fd);
+    if (it == g_async.end()) return;
+    if (ev & (FD_READ_ | FD_ACCEPT_)) it->second.read_sent = false;
+    if (ev & FD_WRITE_) it->second.write_sent = false;
+}
+static void async_connecting(int fd) {
+    std::lock_guard<std::mutex> lk(g_async_mu);
+    auto it = g_async.find(fd);
+    if (it != g_async.end()) { it->second.connecting = true; it->second.write_sent = false; }
+}
+void winsock_async_poll() {
+    struct Post { uint32_t hwnd, msg, wp, lp; };
+    std::vector<Post> posts;
+    {
+        std::lock_guard<std::mutex> lk(g_async_mu);
+        if (g_async.empty()) return;
+        for (auto& entry : g_async) {
+            const int fd = entry.first;
+            AsyncSock& a = entry.second;
+            pollfd p{fd, 0, 0};
+            if (a.events & (FD_READ_ | FD_ACCEPT_ | FD_CLOSE_)) p.events |= POLLIN;
+            if ((a.events & (FD_WRITE_ | FD_CONNECT_)) && (!a.write_sent || a.connecting)) p.events |= POLLOUT;
+            if (!p.events || ::poll(&p, 1, 0) <= 0) continue;
+            auto post = [&](uint32_t ev, int err) { posts.push_back({a.hwnd, a.msg, (uint32_t)fd, ev | (uint32_t)err << 16}); };
+            if (a.connecting && (p.revents & (POLLOUT | POLLERR | POLLHUP))) {
+                int e = 0;
+                socklen_t l = sizeof e;
+                ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l);
+                a.connecting = false;
+                if (a.events & FD_CONNECT_) post(FD_CONNECT_, e ? wsa_from_errno(e) : 0);
+                if (e) continue;
+            }
+            if ((p.revents & POLLOUT) && (a.events & FD_WRITE_) && !a.write_sent) { a.write_sent = true; post(FD_WRITE_, 0); }
+            if (p.revents & (POLLIN | POLLERR | POLLHUP)) {
+                int listening = 0, type = 0;
+                socklen_t l = sizeof listening;
+                ::getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &l);
+                l = sizeof type;
+                ::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l);
+                if (listening) {
+                    if ((a.events & FD_ACCEPT_) && !a.read_sent) { a.read_sent = true; post(FD_ACCEPT_, 0); }
+                    continue;
+                }
+                bool closed = false;
+                if (type == SOCK_STREAM) {
+                    char b;
+                    ssize_t n = ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+                    closed = n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+                }
+                if (closed) {
+                    if ((a.events & FD_CLOSE_) && !a.close_sent) { a.close_sent = true; post(FD_CLOSE_, 0); }
+                } else if ((a.events & FD_READ_) && !a.read_sent) {
+                    a.read_sent = true;
+                    post(FD_READ_, 0);
+                }
+            }
+        }
+    }
+    for (auto& p : posts) post_window_message(p.hwnd, p.msg, p.wp, p.lp);
+}
+// WSAAsyncSelect(s, hWnd, wMsg, lEvent)
+static void WSAAsyncSelect(KCpu* c) {
+    int fd = (int)A(0);
+    uint32_t ev = A(3);
+    {
+        std::lock_guard<std::mutex> lk(g_async_mu);
+        if (!ev) g_async.erase(fd);
+        else {
+            AsyncSock a;
+            a.hwnd = A(1); a.msg = A(2); a.events = ev;
+            g_async[fd] = a;
+        }
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) { fail(c, 4); return; }
+    done(c, 4, 0);
+}
+
 static void socket_(KCpu* c) {
     int af = (int)A(0), type = (int)A(1), proto = (int)A(2);
     if (af != 2) { t_err = 10047; ret(c, 3, INVALID); return; }
@@ -106,7 +195,10 @@ static void socket_(KCpu* c) {
     if (fd < 0) { fail(c, 3); return; }
     done(c, 3, (uint32_t)fd);
 }
-static void closesocket_(KCpu* c) { if (::close((int)A(0)) < 0) fail(c, 1); else done(c, 1, 0); }
+static void closesocket_(KCpu* c) {
+    { std::lock_guard<std::mutex> lk(g_async_mu); g_async.erase((int)A(0)); }
+    if (::close((int)A(0)) < 0) fail(c, 1); else done(c, 1, 0);
+}
 static void bind_(KCpu* c) {
     sockaddr_in a;
     if (!host_addr(A(1), A(2), a)) { t_err = 10047; ret(c, 3, INVALID); return; }
@@ -115,12 +207,16 @@ static void bind_(KCpu* c) {
 static void connect_(KCpu* c) {
     sockaddr_in a;
     if (!host_addr(A(1), A(2), a)) { t_err = 10047; ret(c, 3, INVALID); return; }
-    if (::connect((int)A(0), (sockaddr*)&a, sizeof a) < 0) fail(c, 3); else done(c, 3, 0);
+    if (::connect((int)A(0), (sockaddr*)&a, sizeof a) < 0) {
+        if (errno == EINPROGRESS) async_connecting((int)A(0));
+        fail(c, 3);
+    } else done(c, 3, 0);
 }
 static void listen_(KCpu* c) { if (::listen((int)A(0), (int)A(1)) < 0) fail(c, 2); else done(c, 2, 0); }
 static void accept_(KCpu* c) {
     sockaddr_in a{};
     socklen_t l = sizeof a;
+    async_rearm((int)A(0), FD_ACCEPT_);
     int fd = ::accept4((int)A(0), (sockaddr*)&a, &l, SOCK_CLOEXEC);
     if (fd < 0) { fail(c, 3); return; }
     game_addr(a, A(1), A(2));
@@ -129,9 +225,11 @@ static void accept_(KCpu* c) {
 static int msg_flags(uint32_t f) { return (int)(f & 3) | MSG_NOSIGNAL; }   // MSG_OOB, MSG_PEEK (same values)
 static void send_(KCpu* c) {
     ssize_t n = ::send((int)A(0), KMEM + A(1), A(2), msg_flags(A(3)));
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) async_rearm((int)A(0), FD_WRITE_);
     if (n < 0) fail(c, 4); else done(c, 4, (uint32_t)n);
 }
 static void recv_(KCpu* c) {
+    async_rearm((int)A(0), FD_READ_);
     ssize_t n = ::recv((int)A(0), KMEM + A(1), A(2), msg_flags(A(3)) & ~MSG_NOSIGNAL);
     if (n < 0) fail(c, 4); else done(c, 4, (uint32_t)n);
 }
@@ -139,11 +237,13 @@ static void sendto_(KCpu* c) {
     sockaddr_in a;
     bool to = A(4) && host_addr(A(4), A(5), a);
     ssize_t n = ::sendto((int)A(0), KMEM + A(1), A(2), msg_flags(A(3)), to ? (sockaddr*)&a : nullptr, to ? sizeof a : 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) async_rearm((int)A(0), FD_WRITE_);
     if (n < 0) fail(c, 6); else done(c, 6, (uint32_t)n);
 }
 static void recvfrom_(KCpu* c) {
     sockaddr_in a{};
     socklen_t l = sizeof a;
+    async_rearm((int)A(0), FD_READ_);
     ssize_t n = ::recvfrom((int)A(0), KMEM + A(1), A(2), msg_flags(A(3)) & ~MSG_NOSIGNAL, (sockaddr*)&a, &l);
     if (n < 0) { fail(c, 6); return; }
     game_addr(a, A(4), A(5));
@@ -394,7 +494,42 @@ static void gethostbyname_(KCpu* c) {
 static void offline_socket(KCpu* c) { t_err = 10050; ret(c, 3, INVALID); }               // WSAENETDOWN
 static void offline_lookup(KCpu* c) { t_err = 11001; ret(c, 1, 0); }
 
+static void register_ws2_offline();
+static bool g_ws2_real = false;
+void winsock_ws2_sockets(bool on) { g_ws2_real = on; }
+
 void register_winsock() {
+    // the games' own networking: real sockets (wsock32 always; ws2_32 when the game's config says so)
+    auto real_sockets = [](const char* d) {
+        struct { const char* ord; const char* name; HostFn fn; } fns[] = {
+            {"#1", "accept", accept_}, {"#2", "bind", bind_}, {"#3", "closesocket", closesocket_}, {"#4", "connect", connect_},
+            {"#5", "getpeername", getpeername_}, {"#6", "getsockname", getsockname_}, {"#7", "getsockopt", getsockopt_},
+            {"#8", "htonl", htonl_}, {"#9", "htons", htons_}, {"#10", "inet_addr", inet_addr_}, {"#11", "inet_ntoa", inet_ntoa_},
+            {"#12", "ioctlsocket", ioctlsocket_}, {"#13", "listen", listen_}, {"#14", "ntohl", htonl_}, {"#15", "ntohs", htons_},
+            {"#16", "recv", recv_}, {"#17", "recvfrom", recvfrom_}, {"#18", "select", select_}, {"#19", "send", send_},
+            {"#20", "sendto", sendto_}, {"#21", "setsockopt", setsockopt_}, {"#22", "shutdown", shutdown_}, {"#23", "socket", socket_},
+            {"#52", "gethostbyname", gethostbyname_}, {"#57", "gethostname", gethostname_},
+            {"#101", "WSAAsyncSelect", WSAAsyncSelect},
+            {"#111", "WSAGetLastError", WSAGetLastError}, {"#112", "WSASetLastError", WSASetLastError},
+            {"#115", "WSAStartup", WSAStartup}, {"#116", "WSACleanup", WSACleanup}, {"#151", "__WSAFDIsSet", WSAFDIsSet},
+        };
+        for (auto& f : fns) { reg_import(d, f.ord, f.fn); reg_import(d, f.name, f.fn); }
+    };
+    if (g_ws2_real) {
+        real_sockets("ws2_32.dll");
+        log("ws2_32: real sockets");
+    } else register_ws2_offline();
+    real_sockets("wsock32.dll");
+    {
+        const char* d = "wsock32.dll";
+        // lookups only the editor uses: nothing found
+        struct { const char* n; int args; } none[] = {{"#51", 3}, {"gethostbyaddr", 3}, {"#55", 2}, {"getservbyname", 2},
+                                                      {"#53", 1}, {"getprotobyname", 1}};
+        for (auto& x : none) reg_import_stub(d, x.n, x.args, 0);
+    }
+}
+
+static void register_ws2_offline() {
     for (const char* n : {"#23", "socket"}) reg_import("ws2_32.dll", n, offline_socket);
     for (const char* n : {"#52", "gethostbyname"}) reg_import("ws2_32.dll", n, offline_lookup);
     struct { const char* ord; const char* name; HostFn fn; } ws2[] = {
@@ -413,27 +548,6 @@ void register_winsock() {
         {"#22", "shutdown", 2, INVALID},
     };
     for (auto& f : fails) { reg_import_stub("ws2_32.dll", f.ord, f.args, f.v); reg_import_stub("ws2_32.dll", f.name, f.args, f.v); }
-
-    // wsock32: the games' own networking
-    {
-        const char* d = "wsock32.dll";
-        struct { const char* ord; const char* name; HostFn fn; } fns[] = {
-            {"#1", "accept", accept_}, {"#2", "bind", bind_}, {"#3", "closesocket", closesocket_}, {"#4", "connect", connect_},
-            {"#5", "getpeername", getpeername_}, {"#6", "getsockname", getsockname_}, {"#7", "getsockopt", getsockopt_},
-            {"#8", "htonl", htonl_}, {"#9", "htons", htons_}, {"#10", "inet_addr", inet_addr_}, {"#11", "inet_ntoa", inet_ntoa_},
-            {"#12", "ioctlsocket", ioctlsocket_}, {"#13", "listen", listen_}, {"#14", "ntohl", htonl_}, {"#15", "ntohs", htons_},
-            {"#16", "recv", recv_}, {"#17", "recvfrom", recvfrom_}, {"#18", "select", select_}, {"#19", "send", send_},
-            {"#20", "sendto", sendto_}, {"#21", "setsockopt", setsockopt_}, {"#22", "shutdown", shutdown_}, {"#23", "socket", socket_},
-            {"#52", "gethostbyname", gethostbyname_}, {"#57", "gethostname", gethostname_},
-            {"#111", "WSAGetLastError", WSAGetLastError}, {"#112", "WSASetLastError", WSASetLastError},
-            {"#115", "WSAStartup", WSAStartup}, {"#116", "WSACleanup", WSACleanup}, {"#151", "__WSAFDIsSet", WSAFDIsSet},
-        };
-        for (auto& f : fns) { reg_import(d, f.ord, f.fn); reg_import(d, f.name, f.fn); }
-        // lookups only the editor uses: nothing found
-        struct { const char* n; int args; } none[] = {{"#51", 3}, {"gethostbyaddr", 3}, {"#55", 2}, {"getservbyname", 2},
-                                                      {"#53", 1}, {"getprotobyname", 1}};
-        for (auto& x : none) reg_import_stub(d, x.n, x.args, 0);
-    }
 }
 
 #undef A

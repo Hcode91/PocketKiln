@@ -375,6 +375,7 @@ int kiln_start(const KilnStartInfo& si) {
             log("settings: %s: [%s] %s=%s", e.file.c_str(), e.section.c_str(), e.key.c_str(), e.value.c_str());
         }
         if (!gc.host_aliases.empty()) winsock_host_aliases(gc.host_aliases);
+        winsock_ws2_sockets(gc.ws2_sockets);
     }
 
     // map the images

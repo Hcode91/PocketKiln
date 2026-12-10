@@ -1,6 +1,8 @@
 // PocketKiln runtime - ADVAPI32, SHELL32, GDI32, WINMM, OLE32, steam_api, GDI+, XInput, DirectInput8.
 // SPDX-License-Identifier: MIT
+#include "kiln/debug_switches.h"
 #include "rt_host.h"
+#include "rt_d3d9.h"   // com_addref_obj
 #include "platform.h"
 
 #include <atomic>
@@ -294,6 +296,78 @@ static void DIDev_GetDeviceData(KCpu* c) {
     wr32(inout, n);
     ret(c, 5, 0);
 }
+// The devices DirectInput lists: the system keyboard and mouse (GUID_SysKeyboard / GUID_SysMouse as both instance and
+// product), as DIDEVICEINSTANCEA: dwSize, guidInstance, guidProduct, dwDevType, tszInstanceName[260],
+// tszProductName[260], guidFFDriver, wUsagePage, wUsage
+static void di_put_guid(uint32_t p, uint32_t d1) {
+    // {6F1D2B60-D5A0-11CF-BFC7-444553540000} (mouse) / {6F1D2B61-...} (keyboard)
+    static const uint8_t rest[12] = {0xA0, 0xD5, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00};
+    wr32(p, d1);
+    memcpy(KMEM + p + 4, rest, 12);
+}
+static void di_fill_instance(uint32_t p, bool mouse) {
+    uint32_t size = rd32(p) ? rd32(p) : 580;
+    memset(KMEM + p + 4, 0, std::min<uint32_t>(size, 580) - 4);
+    uint32_t guid = mouse ? 0x6F1D2B60u : 0x6F1D2B61u;
+    di_put_guid(p + 4, guid);
+    di_put_guid(p + 20, guid);
+    wr32(p + 36, mouse ? 0x0112u : 0x0413u);   // DI8DEVTYPE_MOUSE (unknown subtype) / DI8DEVTYPE_KEYBOARD (PC enhanced)
+    const char* name = mouse ? "Mouse" : "Keyboard";
+    gputs(p + 40, name);
+    gputs(p + 300, name);
+    if (size >= 580) { wr16(p + 576, 1); wr16(p + 578, mouse ? 2 : 6); }   // HID generic desktop: mouse / keyboard
+}
+// QueryInterface on a device: IUnknown and the DirectInputDevice interfaces (all versions, A and W) are the device
+static void DIDev_QueryInterface(KCpu* c) {
+    uint32_t iid = A(1), out = A(2);
+    uint32_t d1 = iid ? rd32(iid) : 0;
+    bool ok = d1 == 0 /* IUnknown */ || d1 == 0x54D41080u || d1 == 0x54D41081u /* IDirectInputDevice8A/W */ ||
+              d1 == 0x5944E680u || d1 == 0x5944E683u || d1 == 0x5944E682u || d1 == 0x5944E684u /* Device2/7 */ ||
+              d1 == 0x57D7C6BCu || d1 == 0x57D7C6BDu /* Device7 A/W */ || d1 == 0x5944E681u /* Device(W) */;
+    if (!ok) { if (out) wr32(out, 0); ret(c, 3, 0x80004002u); return; }
+    com_addref_obj(A(0));
+    if (out) wr32(out, A(0));
+    ret(c, 3, 0);
+}
+// EnumDevices(this, dwDevType, lpCallback, pvRef, dwFlags): callback(const DIDEVICEINSTANCEA*, pvRef) per device
+static void DI_EnumDevices(KCpu* c) {
+    uint32_t type = A(1), cb = A(2), ref = A(3);
+    if (kiln_switch("KILN_CURSORLOG")) log("dinput: EnumDevices type %X flags %X", type, A(4));
+    uint32_t cls = type & 0xFF;
+    // DI8DEVCLASS_ALL 0, DEVICE 1, POINTER 2, KEYBOARD 3, GAMECTRL 4; or a DI8DEVTYPE_* (0x11-0x1D)
+    bool want_mouse = cls == 0 || cls == 2 || cls == 0x12;
+    bool want_keyboard = cls == 0 || cls == 3 || cls == 0x13;
+    uint32_t inst = galloc(580, true);
+    for (int k = 0; k < 2; ++k) {
+        bool mouse = k == 1;
+        if (mouse ? !want_mouse : !want_keyboard) continue;
+        wr32(inst, 580);
+        di_fill_instance(inst, mouse);
+        if (call_guest(cpu_current(), cb, {inst, ref}) == 0) break;   // DIENUM_STOP
+    }
+    gfree(inst);
+    ret(c, 5, 0);
+}
+static void DIDev_GetDeviceInfo(KCpu* c) {
+    DIDevice* d = didev(A(0));
+    if (A(1)) di_fill_instance(A(1), d && d->mouse);
+    ret(c, 2, 0);
+}
+// DIDEVCAPS: dwSize, dwFlags, dwDevType, dwAxes, dwButtons, dwPOVs, ...
+static void DIDev_GetCapabilities(KCpu* c) {
+    DIDevice* d = didev(A(0));
+    uint32_t p = A(1);
+    if (p) {
+        uint32_t size = rd32(p) ? rd32(p) : 44;
+        memset(KMEM + p + 4, 0, std::min<uint32_t>(size, 44) - 4);
+        wr32(p + 4, 1);   // DIDC_ATTACHED
+        wr32(p + 8, d && d->mouse ? 0x0112u : 0x0413u);
+        wr32(p + 12, d && d->mouse ? 3 : 0);
+        wr32(p + 16, d && d->mouse ? 3 : 128);
+    }
+    ret(c, 2, 0);
+}
+
 // waveOut: no playback here (games' sound goes through DirectSound or OpenAL), but a device exists. SWAT 4's
 // expansion quits with "No sound device was found" unless it can query and open one. Opening gives a handle,
 // and a buffer written to it counts as played at once (WHDR_DONE), so nothing waits on it.
@@ -580,15 +654,15 @@ void register_misc() {
     reg_import("winmm.dll", "waveOutWrite", waveOutWrite);
 
     g_di8.methods = {{"QueryInterface", 3, unknown_qi}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
-                     {"CreateDevice", 4, DI_CreateDevice}, {"EnumDevices", 5, nullptr}, {"GetDeviceStatus", 2, nullptr},
+                     {"CreateDevice", 4, DI_CreateDevice}, {"EnumDevices", 5, DI_EnumDevices}, {"GetDeviceStatus", 2, nullptr},
                      {"RunControlPanel", 3, nullptr}, {"Initialize", 3, nullptr}, {"FindDevice", 4, nullptr},
                      {"EnumDevicesBySemantics", 6, nullptr}, {"ConfigureDevices", 5, nullptr}};
-    g_didev.methods = {{"QueryInterface", 3, unknown_qi}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
-                       {"GetCapabilities", 2, nullptr}, {"EnumObjects", 4, nullptr}, {"GetProperty", 3, nullptr},
+    g_didev.methods = {{"QueryInterface", 3, DIDev_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
+                       {"GetCapabilities", 2, DIDev_GetCapabilities}, {"EnumObjects", 4, nullptr}, {"GetProperty", 3, nullptr},
                        {"SetProperty", 3, nullptr}, {"Acquire", 1, DIDev_Acquire}, {"Unacquire", 1, DIDev_Unacquire},
                        {"GetDeviceState", 3, DIDev_GetDeviceState}, {"GetDeviceData", 5, DIDev_GetDeviceData},
                        {"SetDataFormat", 2, nullptr}, {"SetEventNotification", 2, nullptr},
-                       {"SetCooperativeLevel", 3, DIDev_SetCooperativeLevel}, {"GetObjectInfo", 4, nullptr}, {"GetDeviceInfo", 2, nullptr},
+                       {"SetCooperativeLevel", 3, DIDev_SetCooperativeLevel}, {"GetObjectInfo", 4, nullptr}, {"GetDeviceInfo", 2, DIDev_GetDeviceInfo},
                        {"RunControlPanel", 3, nullptr}, {"Initialize", 4, nullptr}, {"CreateEffect", 5, nullptr, 0x80004001u},
                        {"EnumEffects", 4, nullptr}, {"GetEffectInfo", 3, nullptr}, {"GetForceFeedbackState", 2, nullptr},
                        {"SendForceFeedbackCommand", 2, nullptr}, {"EnumCreatedEffectObjects", 4, nullptr},
