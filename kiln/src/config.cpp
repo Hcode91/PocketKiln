@@ -114,6 +114,14 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
         for (auto& ch : l) ch = (char)tolower((unsigned char)ch);
         out.host_aliases[l] = v.s;
     }
+    // "ini_set": [ { "file": "...", "section": "...", "key": "...", "value": "...", "from": "<default file>" } ]
+    if (const J* l = root.get("ini_set"))
+        for (auto& x : l->a) {
+            GameConfig::IniSet e;
+            auto g = [&](const char* k) { const J* v = x.get(k); return v && v->t == J::STR ? v->s : std::string(); };
+            e.file = g("file"); e.section = g("section"); e.key = g("key"); e.value = g("value"); e.from = g("from");
+            if (!e.file.empty() && !e.section.empty() && !e.key.empty()) out.ini_set.push_back(e);
+        }
     // "ini_replace": [ { "file": "...", "from": "...", "to": "..." } ]
     if (const J* r = root.get("ini_replace"))
         for (auto& x : r->a) {

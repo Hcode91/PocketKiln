@@ -367,6 +367,12 @@ int kiln_start(const KilnStartInfo& si) {
         if (gc.online) online_play(gc);
         if (gc.fill_height && !gc.fill_ini.empty()) fill_screen(gc);
         if (!gc.ini_replace.empty()) ini_replace(gc);
+        for (const auto& e : gc.ini_set) {   // GameConfig::ini_set
+            std::string dst = saved_settings(gc, e.file, e.from);
+            if (dst.empty()) continue;
+            ini_set(dst, e.section, e.key, e.value);
+            log("settings: %s: [%s] %s=%s", e.file.c_str(), e.section.c_str(), e.key.c_str(), e.value.c_str());
+        }
         if (!gc.host_aliases.empty()) winsock_host_aliases(gc.host_aliases);
     }
 
@@ -403,6 +409,7 @@ int kiln_start(const KilnStartInfo& si) {
     register_d3dx9();
     register_audio_input();
     register_winsock();
+    register_gmotor_net();
 
     // imports: another of the game's modules' exports, or host functions
     for (auto& m : mods)

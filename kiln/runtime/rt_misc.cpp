@@ -4,6 +4,11 @@
 #include "platform.h"
 
 #include <atomic>
+#include <cstdio>
+#include <ctime>
+#include <sched.h>
+#include <chrono>
+#include <thread>
 #include <mutex>
 #include <unordered_map>
 
@@ -368,7 +373,120 @@ static void VariantInit(KCpu* c) { memset(KMEM + A(0), 0, 16); ret(c, 1, 0); }
 static void VariantClear(KCpu* c) { memset(KMEM + A(0), 0, 16); ret(c, 1, 0); }
 #undef A
 
+// ------------------------------------------------------------------ for gMotor2 games (GTR2): the rest of what they ask
+#define A(n) arg(c, n)
+static void RegCreateKeyA(KCpu* c) { if (A(2)) wr32(A(2), 0x70002); ret(c, 3, 0); }
+// the security checks the game makes on its own folders: the process may do anything
+static void OpenProcessToken(KCpu* c) { if (A(2)) wr32(A(2), 0x70004); ret(c, 3, 1); }
+static void OpenThreadToken(KCpu* c) { if (A(3)) wr32(A(3), 0x70004); ret(c, 4, 1); }
+static void AllocateAndInitializeSid(KCpu* c) { if (A(10)) wr32(A(10), galloc(16, true)); ret(c, 11, 1); }
+static void AccessCheck(KCpu* c) {   // (descriptor, token, desired, mapping, privileges, privileges size, granted, status)
+    if (A(6)) wr32(A(6), A(2));
+    if (A(7)) wr32(A(7), 1);
+    ret(c, 8, 1);
+}
+static void LocalAlloc(KCpu* c) { ret(c, 2, galloc(A(1) ? A(1) : 1, (A(0) & 0x40) != 0)); }
+static void GlobalFree(KCpu* c) { gfree(A(0)); ret(c, 1, 0); }
+static void SleepEx(KCpu* c) {
+    if (A(0) == 0) sched_yield(); else std::this_thread::sleep_for(std::chrono::milliseconds(A(0)));
+    ret(c, 2, 0);
+}
+static void CompareFileTime(KCpu* c) {
+    uint64_t a = rd32(A(0)) | (uint64_t)rd32(A(0) + 4) << 32, b = rd32(A(1)) | (uint64_t)rd32(A(1) + 4) << 32;
+    ret(c, 2, a < b ? 0xFFFFFFFFu : a > b ? 1 : 0);
+}
+static void GetProfileStringA(KCpu* c) {   // win.ini: nothing there, so the default
+    std::string d = A(2) ? gstr(A(2)) : "";
+    uint32_t n = A(4);
+    if (!n || !A(3)) { ret(c, 5, 0); return; }
+    if (d.size() >= n) d.resize(n - 1);
+    gputs(A(3), d);
+    ret(c, 5, (uint32_t)d.size());
+}
+static void lstrcatA(KCpu* c) {
+    if (A(0) && A(1)) gputs(A(0) + (uint32_t)gstr(A(0)).size(), gstr(A(1)));
+    ret(c, 2, A(0));
+}
+static void SHGetSpecialFolderPathA(KCpu* c) { gputs(A(1), "C:\\Game\\UserData"); ret(c, 4, 1); }
+// the character a key makes (letters, digits, space), shifted by the key state's Shift
+static void ToAsciiEx(KCpu* c) {
+    uint32_t vk = A(0), state = A(2);
+    bool shift = state && (rd8(state + 0x10) & 0x80);
+    uint32_t ch = 0;
+    if (vk >= 'A' && vk <= 'Z') ch = shift ? vk : vk + 32;
+    else if ((vk >= '0' && vk <= '9') || vk == ' ') ch = vk;
+    if (!ch || !A(3)) { ret(c, 6, 0); return; }
+    wr16(A(3), (uint16_t)ch);
+    ret(c, 6, 1);
+}
+static void UuidCreate(KCpu* c) {
+    static uint64_t s = 0x9E3779B97F4A7C15ull ^ (uint64_t)time(nullptr);
+    for (int k = 0; k < 16; ++k) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; wr8(A(0) + k, (uint8_t)s); }
+    ret(c, 1, 0);
+}
+static void UuidToStringA(KCpu* c) {
+    char b[40];
+    uint32_t u = A(0);
+    snprintf(b, sizeof b, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", rd32(u), rd16(u + 4), rd16(u + 6), rd8(u + 8),
+             rd8(u + 9), rd8(u + 10), rd8(u + 11), rd8(u + 12), rd8(u + 13), rd8(u + 14), rd8(u + 15));
+    uint32_t p = galloc(40, true);
+    gputs(p, b);
+    wr32(A(1), p);
+    ret(c, 2, 0);
+}
+#undef A
+
+static void register_misc_gmotor() {
+    reg_import("advapi32.dll", "RegCreateKeyA", RegCreateKeyA);
+    reg_import("advapi32.dll", "OpenProcessToken", OpenProcessToken);
+    reg_import("advapi32.dll", "OpenThreadToken", OpenThreadToken);
+    reg_import("advapi32.dll", "AllocateAndInitializeSid", AllocateAndInitializeSid);
+    reg_import("advapi32.dll", "AccessCheck", AccessCheck);
+    reg_import("kernel32.dll", "LocalAlloc", LocalAlloc);
+    reg_import("kernel32.dll", "GlobalFree", GlobalFree);
+    reg_import("kernel32.dll", "SleepEx", SleepEx);
+    reg_import("kernel32.dll", "CompareFileTime", CompareFileTime);
+    reg_import("kernel32.dll", "GetProfileStringA", GetProfileStringA);
+    reg_import("kernel32.dll", "lstrcatA", lstrcatA);
+    reg_import("shell32.dll", "SHGetSpecialFolderPathA", SHGetSpecialFolderPathA);
+    reg_import("user32.dll", "ToAsciiEx", ToAsciiEx);
+    reg_import("rpcrt4.dll", "UuidCreate", UuidCreate);
+    reg_import("rpcrt4.dll", "UuidToStringA", UuidToStringA);
+    static const struct { const char* d; const char* n; int a; uint32_t v; } stubs[] = {
+        {"advapi32.dll", "ImpersonateSelf", 1, 1}, {"advapi32.dll", "RevertToSelf", 0, 1},
+        {"advapi32.dll", "FreeSid", 1, 0}, {"advapi32.dll", "InitializeSecurityDescriptor", 2, 1}, {"advapi32.dll", "GetLengthSid", 1, 12},
+        {"advapi32.dll", "InitializeAcl", 3, 1}, {"advapi32.dll", "AddAccessAllowedAce", 4, 1},
+        {"advapi32.dll", "SetSecurityDescriptorDacl", 4, 1}, {"advapi32.dll", "SetSecurityDescriptorGroup", 3, 1},
+        {"advapi32.dll", "SetSecurityDescriptorOwner", 3, 1}, {"advapi32.dll", "IsValidSecurityDescriptor", 1, 1},
+        {"kernel32.dll", "SetPriorityClass", 2, 1}, {"kernel32.dll", "GetPriorityClass", 1, 0x20}, {"kernel32.dll", "SetProcessAffinityMask", 2, 1},
+        {"kernel32.dll", "QueueUserAPC", 3, 1}, {"kernel32.dll", "OpenFile", 3, 0xFFFFFFFFu},
+        {"user32.dll", "DestroyCursor", 1, 1}, {"user32.dll", "GetScrollInfo", 3, 0}, {"user32.dll", "SendDlgItemMessageA", 5, 0},
+        {"user32.dll", "SetWindowTextA", 2, 1}, {"user32.dll", "EnumWindows", 2, 1}, {"user32.dll", "IsDialogMessageA", 2, 0},
+        {"user32.dll", "MapVirtualKeyExA", 3, 0},
+        {"gdi32.dll", "SetMapMode", 2, 1}, {"gdi32.dll", "CreateFontIndirectA", 1, 0x50013}, {"gdi32.dll", "SetTextAlign", 2, 0},
+        {"gdi32.dll", "Polyline", 3, 1}, {"gdi32.dll", "SetMapperFlags", 2, 0}, {"gdi32.dll", "GetCharABCWidthsA", 4, 0},
+        {"gdi32.dll", "GetCharABCWidthsFloatA", 4, 0}, {"gdi32.dll", "GetCharWidth32A", 4, 0},
+        {"shell32.dll", "SHFileOperationA", 1, 1}, {"rpcrt4.dll", "RpcStringFreeA", 1, 0}, {"dbghelp.dll", "MiniDumpWriteDump", 7, 0},
+        {"ws2_32.dll", "#101", 4, 0},   // WSAAsyncSelect
+        // WINMM devices besides wave output (Miles Sound System asks about them): none there
+        {"winmm.dll", "waveOutGetDevCapsA", 3, 2}, {"winmm.dll", "waveOutGetID", 2, 2},
+        {"winmm.dll", "waveInOpen", 6, 2}, {"winmm.dll", "waveInClose", 1, 0}, {"winmm.dll", "waveInPrepareHeader", 3, 0},
+        {"winmm.dll", "waveInUnprepareHeader", 3, 0}, {"winmm.dll", "waveInAddBuffer", 3, 0}, {"winmm.dll", "waveInReset", 1, 0},
+        {"winmm.dll", "waveInStart", 1, 0},
+        {"winmm.dll", "midiOutOpen", 5, 2}, {"winmm.dll", "midiOutClose", 1, 0}, {"winmm.dll", "midiOutShortMsg", 2, 0},
+        {"winmm.dll", "midiOutLongMsg", 3, 0}, {"winmm.dll", "midiOutReset", 1, 0}, {"winmm.dll", "midiOutPrepareHeader", 3, 0},
+        {"winmm.dll", "midiOutUnprepareHeader", 3, 0}, {"winmm.dll", "mciSendCommandA", 4, 0x113},
+        {"winmm.dll", "mixerGetNumDevs", 0, 0}, {"winmm.dll", "mixerOpen", 5, 2}, {"winmm.dll", "mixerClose", 1, 0},
+        {"winmm.dll", "mixerGetLineInfoA", 3, 2}, {"winmm.dll", "mixerGetLineControlsA", 3, 2},
+        {"winmm.dll", "mixerGetControlDetailsA", 3, 2}, {"winmm.dll", "mixerSetControlDetails", 3, 2},
+        {"winmm.dll", "auxGetNumDevs", 0, 0}, {"winmm.dll", "auxGetDevCapsA", 3, 2}, {"winmm.dll", "auxGetVolume", 2, 2},
+        {"winmm.dll", "auxSetVolume", 2, 2},
+    };
+    for (auto& s : stubs) reg_import_stub(s.d, s.n, s.a, s.v);
+}
+
 void register_misc_more() {
+    register_misc_gmotor();
     reg_import("advapi32.dll", "RegOpenKeyExA", RegOpenKeyExA);
     reg_import("advapi32.dll", "RegOpenKeyA", RegOpenKeyA);
     reg_import("advapi32.dll", "RegCreateKeyExA", RegCreateKeyExA);
