@@ -15,19 +15,26 @@ import kotlin.math.min
  *  - right half: drag to move the mouse (look around, or move the cursor in menus); a quick tap clicks
  *  - buttons on the right hold the mouse buttons or keys while pressed; dragging a finger that holds
  *    Fire also moves the mouse, so you can aim while firing
- *  - Esc top centre
- * Which keys the buttons press comes from the game's config ("fps_buttons"), with SWAT 4's as the default.
+ *  - Esc top centre, and "More" top right: a panel of the game's other keys (weapons, zoom, run...), each held
+ *    while pressed, which stays open until More is tapped again
+ * Which keys the buttons press comes from the game's config ("fps_buttons", "fps_more"), with SWAT 4's as the default.
  */
 class FpsControls(
     context: Context,
     buttonSpec: List<Pair<String, String>> = emptyList(),
+    moreSpec: List<Pair<String, String>> = emptyList(),
 ) : View(context) {
     /** key: a Windows virtual-key code, or MOUSE_L / MOUSE_R for the mouse buttons */
     private data class Btn(val label: String, val key: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
 
     private val buttons: List<Btn> = (buttonSpec.ifEmpty { DEFAULT }).map { (label, key) -> Btn(label, keyCode(key), colourFor(key)) }
     private val esc = Btn("Esc", 0x1B, 0x8A8A8A)
-    private val all = buttons + esc
+    private val more: List<Btn> = (moreSpec.ifEmpty { DEFAULT_MORE }).map { (label, key) -> Btn(label, keyCode(key), 0x2E3A4A) }
+    private val moreBtn = Btn("More", MORE, 0x8A8A8A)
+    private val all = buttons + esc + moreBtn
+    private var panelOpen = false
+    private val panel = android.graphics.RectF()
+    private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 10, 12, 16) }
 
     private var unit = 0f
     private var stickR = 0f
@@ -73,6 +80,18 @@ class FpsControls(
             b.r = unit * s.third; b.cx = w - unit * s.first; b.cy = h - unit * s.second
         }
         esc.apply { r = unit * 0.5f; cx = w / 2f; cy = unit * 0.8f }
+        moreBtn.apply { r = unit * 0.5f; cx = w - unit * 1.0f; cy = unit * 0.8f }
+        // the panel: rows of small buttons across the top, under Esc and More
+        val cols = minOf(more.size, 7).coerceAtLeast(1)
+        val rows = (more.size + cols - 1) / cols
+        val r = unit * 0.5f
+        val step = r * 2.5f
+        val left = w / 2f - (cols - 1) * step / 2f
+        val top = unit * 1.9f + r
+        more.forEachIndexed { k, b ->
+            b.r = r; b.cx = left + (k % cols) * step; b.cy = top + (k / cols) * step
+        }
+        panel.set(left - r * 1.4f, top - r * 1.4f, left + (cols - 1) * step + r * 1.4f, top + (rows - 1) * step + r * 1.4f)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -83,17 +102,20 @@ class FpsControls(
             canvas.drawCircle(unit * 2.6f, height - unit * 2.6f, stickR, ghost)
         }
         val down = held.values.toSet()
-        for (b in all) {
+        if (panelOpen) canvas.drawRoundRect(panel, unit * 0.3f, unit * 0.3f, panelPaint)
+        for (b in if (panelOpen) all + more else all) {
             btnFill.color = Color.argb(if (b in down) 200 else 110, (b.rgb shr 16) and 255, (b.rgb shr 8) and 255, b.rgb and 255)
             canvas.drawCircle(b.cx, b.cy, b.r, btnFill)
             canvas.drawCircle(b.cx, b.cy, b.r, rim)
             text.textSize = min(b.r * 0.62f, unit * 0.42f)
+            val tw = text.measureText(b.label)
+            if (tw > b.r * 1.7f) text.textSize *= b.r * 1.7f / tw
             canvas.drawText(b.label, b.cx, b.cy + text.textSize * 0.36f, text)
         }
     }
 
     private fun hit(x: Float, y: Float): Btn? =
-        all.firstOrNull { hypot(x - it.cx, y - it.cy) <= it.r * 1.15f }
+        (if (panelOpen) more + all else all).firstOrNull { hypot(x - it.cx, y - it.cy) <= it.r * 1.15f }
 
     private fun press(b: Btn, down: Boolean) {
         when (b.key) {
@@ -102,6 +124,7 @@ class FpsControls(
             MOUSE_M -> Kiln.mouseButton(2, down)
             WHEEL_UP -> if (down) Kiln.mouseWheel(1)
             WHEEL_DOWN -> if (down) Kiln.mouseWheel(-1)
+            MORE -> if (down) panelOpen = !panelOpen
             else -> Kiln.setKey(b.key, down)
         }
     }
@@ -195,6 +218,7 @@ class FpsControls(
         const val MOUSE_M = -3
         const val WHEEL_UP = -4
         const val WHEEL_DOWN = -5
+        private const val MORE = -6
         private const val DEAD = 0.35f
         private const val TAP_MS = 250L
         private const val SENSITIVITY = 1.6f
@@ -204,6 +228,14 @@ class FpsControls(
         private val DEFAULT = listOf(
             "Fire" to "mouse_l", "Cmd" to "mouse_r", "Use" to "F", "Reload" to "R",
             "Space" to "space", "Crouch" to "C", "Lean L" to "Q", "Lean R" to "E",
+        )
+
+        // SWAT 4's other keys (its DefUser.ini): weapons and equipment (number keys; with the command menu open they
+        // pick its items), zoom, running, flashlight, fire mode, team / command menu, objectives, team cameras
+        private val DEFAULT_MORE = listOf(
+            "1" to "1", "2" to "2", "3" to "3", "4" to "4", "5" to "5", "6" to "6", "7" to "7",
+            "Zoom" to "Z", "Run" to "shift", "Light" to "V", "Mode" to "X", "Next Wpn" to "0xBF", "Team" to "tab", "Back" to "backspace",
+            "Scroll ▲" to "wheel_up", "Scroll ▼" to "wheel_down", "Middle" to "mouse_m", "Map" to "M", "Red Cam" to "insert", "Blue Cam" to "home", "Cam Off" to "end",
         )
 
         /** "mouse_l", "mouse_r", "mouse_m", "wheel_up", "wheel_down", a letter or digit, or a key name. */
@@ -221,6 +253,12 @@ class FpsControls(
             "ctrl", "control" -> 0x11
             "alt" -> 0x12
             "backspace" -> 0x08
+            "insert" -> 0x2D
+            "delete" -> 0x2E
+            "home" -> 0x24
+            "end" -> 0x23
+            "pageup" -> 0x21
+            "pagedown" -> 0x22
             else -> if (s.length == 1 && (s[0].isLetterOrDigit())) s.uppercase()[0].code
                 else if (s.length in 2..3 && s[0] == 'f') 0x6F + (s.drop(1).toIntOrNull() ?: 1)
                 else s.removePrefix("0x").toIntOrNull(16) ?: 0

@@ -72,8 +72,14 @@ object GameBuilder {
     fun workDir(ctx: Context, id: String) = File(ctx.filesDir, "build/$id")
 
     /** How far a build that was paused or interrupted had got (percent), or null if none is waiting to carry on. */
-    fun unfinished(ctx: Context, id: String): Int? =
-        File(workDir(ctx, id), "progress").takeIf { it.exists() }?.let { runCatching { it.readText().trim().toInt() }.getOrDefault(0) }
+    fun unfinished(ctx: Context, id: String, gameDir: File? = null): Int? {
+        val f = File(workDir(ctx, id), "progress")
+        if (!f.exists()) return null
+        // a build that finished after this was written (0.11.1 wrote it again as it finished)
+        val stamp = gameDir?.let { File(it, "build.json") }
+        if (stamp != null && stamp.exists() && stamp.lastModified() >= f.lastModified() - 2000) { f.delete(); return null }
+        return runCatching { f.readText().trim().toInt() }.getOrDefault(0)
+    }
 
     /** Compiled files are kept from an earlier build. */
     fun hasKeptFiles(ctx: Context, id: String) = File(workDir(ctx, id), "obj").list()?.isNotEmpty() == true
@@ -185,8 +191,10 @@ object GameBuilder {
             if (pct / 5 != lastPct / 5) { lastPct = pct; runCatching { progressFile.writeText(pct.toString()) } }
         }
         try {
-            return buildIn(ctx, cfg, gameDir, report, recompile, flags, hidden, linkWith, system, runtime, optimise,
+            val result = buildIn(ctx, cfg, gameDir, report, recompile, flags, hidden, linkWith, system, runtime, optimise,
                 t0, native, clang, lld, work, gen, tmp, objDir)
+            progressFile.delete()   // after the last progress report, which would write it again
+            return result
         } catch (e: Failed) {
             if (cancelled && !pausing) workDir(ctx, cfg.id).deleteRecursively()
             throw e

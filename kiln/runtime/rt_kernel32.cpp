@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <sched.h>
@@ -109,6 +110,7 @@ static std::string resolve_ci(const std::string& root, const std::string& rel, b
 // that probes many paths for each file it loads (Unreal Engine 2 tries every package path) would otherwise list a
 // folder for every miss, which is slow on the phone's shared storage.
 static std::unordered_map<std::string, std::unordered_map<std::string, std::string>> g_game_dirs;
+static std::mutex g_game_dirs_mu;   // games look files up from several threads
 static const std::unordered_map<std::string, std::string>& game_listing(const std::string& dir) {
     auto it = g_game_dirs.find(dir);
     if (it != g_game_dirs.end()) return it->second;
@@ -124,6 +126,7 @@ static const std::unordered_map<std::string, std::string>& game_listing(const st
     return g_game_dirs.emplace(dir, std::move(names)).first->second;
 }
 static std::string resolve_game(const std::string& root, const std::string& rel) {
+    std::lock_guard<std::mutex> lk(g_game_dirs_mu);
     std::string cur = root;
     size_t i = 0;
     while (i <= rel.size()) {
@@ -167,7 +170,14 @@ struct FileObj : KObject {
     int fd = -1;
     int std_kind = 0; // 1 in, 2 out, 3 err
     std::string path;
-    ~FileObj() override { if (fd >= 0 && !std_kind) ::close(fd); }
+    // Game files opened only for reading are mapped and read from memory: games read packages in small pieces
+    // (Unreal Engine 2 in 1-4 KB reads), and each read() of the phone's shared storage is slow.
+    const uint8_t* map = nullptr;
+    uint64_t size = 0, pos = 0;
+    ~FileObj() override {
+        if (map) munmap((void*)map, size);
+        if (fd >= 0 && !std_kind) ::close(fd);
+    }
 };
 
 struct EventObj : KObject {
@@ -303,6 +313,14 @@ static uint32_t open_file(const std::string& name, uint32_t access, uint32_t dis
     FileObj* f = new FileObj();
     f->fd = fd;
     f->path = hp;
+    if (!write && !create && hp.rfind(g_proc.game_dir, 0) == 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        void* m = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m != MAP_FAILED) {
+            f->map = (const uint8_t*)m;
+            f->size = (uint64_t)st.st_size;
+            madvise(m, (size_t)st.st_size, MADV_SEQUENTIAL);
+        }
+    }
     set_last_error((disp == 2 || disp == 4) && st.st_size ? 183 : 0);
     return handle_new(f);
 }
@@ -338,6 +356,14 @@ static void ReadFile(KCpu* c) {
     FileObj* f = fobj(A(0));
     uint32_t buf = A(1), n = A(2), pread_ = A(3);
     if (!f) { ret(c, 5, 0); return; }
+    if (f->map) {
+        uint64_t k = f->pos < f->size ? std::min<uint64_t>(n, f->size - f->pos) : 0;
+        memcpy(KMEM + buf, f->map + f->pos, (size_t)k);
+        f->pos += k;
+        if (pread_) wr32(pread_, (uint32_t)k);
+        ret(c, 5, 1);
+        return;
+    }
     ssize_t r = f->std_kind ? 0 : ::read(f->fd, KMEM + buf, n);
     if (r < 0) r = 0;
     if (kiln_switch("KILN_MOVIELOG") && A(0) == g_dbg_movie_handle) {
@@ -363,7 +389,15 @@ static void SetFilePointer(KCpu* c) {
     uint32_t phigh = A(2), method = A(3);
     if (phigh) dist = (int64_t)(((uint64_t)rd32(phigh) << 32) | A(1));
     if (!f || f->std_kind) { ret(c, 4, 0xFFFFFFFFu); return; }
-    off_t r = lseek(f->fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
+    off_t r;
+    if (f->map) {
+        int64_t base = method == 0 ? 0 : method == 1 ? (int64_t)f->pos : (int64_t)f->size;
+        int64_t to = base + dist;
+        if (to < 0) { set_last_error(131); ret(c, 4, 0xFFFFFFFFu); return; }
+        f->pos = (uint64_t)to;
+        r = (off_t)to;
+    } else
+        r = lseek(f->fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
     if (phigh) wr32(phigh, (uint32_t)((uint64_t)r >> 32));
     ret(c, 4, (uint32_t)r);
 }
@@ -1074,7 +1108,22 @@ static std::string win_dir_of(uint32_t w) { return gwstr_utf8(w); }
 static void put_ft(uint32_t p, time_t t) { wr64(p, (uint64_t)t * 10000000ull + 116444736000000000ull); }
 static bool stat_win(const std::string& n, struct stat& st) {
     std::string hp = host_path(n);
-    return !hp.empty() && stat(hp.c_str(), &st) == 0;
+    if (hp.empty()) return false;
+    // files in the (read-only) game folder: each stat() of the phone's shared storage is slow, so keep them
+    if (hp.rfind(g_proc.game_dir, 0) == 0) {
+        static std::unordered_map<std::string, struct stat> cache;
+        static std::mutex mu;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = cache.find(hp);
+            if (it != cache.end()) { st = it->second; return true; }
+        }
+        if (stat(hp.c_str(), &st) != 0) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        cache[hp] = st;
+        return true;
+    }
+    return stat(hp.c_str(), &st) == 0;
 }
 static void GetFileAttributesW(KCpu* c) {
     struct stat st;

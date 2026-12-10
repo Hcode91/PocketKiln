@@ -40,6 +40,92 @@
       "key": "E"
     }
   ],
+  "fps_more": [
+    {
+      "label": "1",
+      "key": "1"
+    },
+    {
+      "label": "2",
+      "key": "2"
+    },
+    {
+      "label": "3",
+      "key": "3"
+    },
+    {
+      "label": "4",
+      "key": "4"
+    },
+    {
+      "label": "5",
+      "key": "5"
+    },
+    {
+      "label": "6",
+      "key": "6"
+    },
+    {
+      "label": "7",
+      "key": "7"
+    },
+    {
+      "label": "Zoom",
+      "key": "Z"
+    },
+    {
+      "label": "Run",
+      "key": "shift"
+    },
+    {
+      "label": "Light",
+      "key": "V"
+    },
+    {
+      "label": "Mode",
+      "key": "X"
+    },
+    {
+      "label": "Next Wpn",
+      "key": "0xBF"
+    },
+    {
+      "label": "Team",
+      "key": "tab"
+    },
+    {
+      "label": "Back",
+      "key": "backspace"
+    },
+    {
+      "label": "Scroll ▲",
+      "key": "wheel_up"
+    },
+    {
+      "label": "Scroll ▼",
+      "key": "wheel_down"
+    },
+    {
+      "label": "Middle",
+      "key": "mouse_m"
+    },
+    {
+      "label": "Map",
+      "key": "M"
+    },
+    {
+      "label": "Red Cam",
+      "key": "insert"
+    },
+    {
+      "label": "Blue Cam",
+      "key": "home"
+    },
+    {
+      "label": "Cam Off",
+      "key": "end"
+    }
+  ],
   "controls": [
     {
       "do": "Left thumb (stick appears where you touch)",
@@ -55,15 +141,15 @@
     },
     {
       "do": "Fire (hold, drag to aim)",
-      "does": "Left mouse button"
+      "does": "Fire"
     },
     {
       "do": "Cmd",
-      "does": "Right mouse button: the command menu for your team"
+      "does": "Open the command menu for your team (right mouse); drag to pick, tap to give the order"
     },
     {
       "do": "Use",
-      "does": "Shout for compliance, open doors, restrain (F)"
+      "does": "Shout for compliance, open doors, restrain, collect evidence (F)"
     },
     {
       "do": "Space",
@@ -72,6 +158,10 @@
     {
       "do": "Reload / Crouch / Lean L / Lean R",
       "does": "R / C / Q / E"
+    },
+    {
+      "do": "More (top right)",
+      "does": "Opens a panel: weapons and equipment 1-7 (or command menu items), Zoom, Run, flashlight, fire mode, next weapon, switch team, command menu back and scroll, middle mouse, objectives, team cameras"
     },
     {
       "do": "Esc (top centre)",

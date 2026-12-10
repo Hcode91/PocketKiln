@@ -36,6 +36,8 @@ data class GameConfig(
     val modules: List<String> = emptyList(),
     /** "fps" layout: the buttons, as (label, key): "mouse_l", "mouse_r", a letter, "space"... */
     val fpsButtons: List<Pair<String, String>> = emptyList(),
+    /** "fps" layout: the keys in the More panel, the same way */
+    val fpsMore: List<Pair<String, String>> = emptyList(),
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -88,6 +90,9 @@ object GameCatalog {
                         } ?: emptyList(),
                         modules = j.optJSONArray("modules")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
                         fpsButtons = j.optJSONArray("fps_buttons")?.let { a ->
+                            (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
+                        } ?: emptyList(),
+                        fpsMore = j.optJSONArray("fps_more")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
                         } ?: emptyList(),
                         steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,

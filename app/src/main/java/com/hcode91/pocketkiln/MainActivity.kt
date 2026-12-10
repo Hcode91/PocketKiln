@@ -205,7 +205,7 @@ class MainActivity : Activity() {
         return when {
             !prefs.contains("tree_${cfg.id}") -> State.NOT_ADDED
             BuildManager.isBuilding(cfg.id) -> State.BUILDING
-            GameBuilder.unfinished(this, cfg.id) != null -> State.PAUSED
+            GameBuilder.unfinished(this, cfg.id, gameDir(cfg.id)) != null -> State.PAUSED
             gameLibrary(cfg) != null -> State.READY
             GameBuilder.needsRebuild(gameDir(cfg.id), cfg) -> State.REBUILD
             else -> State.BUILD
