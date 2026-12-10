@@ -3,7 +3,7 @@
 set -e
 GEN=/tmp/sw4c; OBJ=/tmp/sw4obj; NEW=/tmp/sw4new
 rm -rf $NEW && mkdir -p $NEW $GEN $OBJ
-/tmp/ib32/kiln-recomp /tmp/swat/game/Content/System/Swat4.exe $NEW /home/claude/PocketKiln/games/swat4-gog.json 2>&1 | grep -E "modules:"
+/tmp/ib32/kiln-recomp /tmp/swat/game/Content/System/Swat4.exe $NEW /home/claude/PocketKiln/games/swat4-gog.json 2>&1 | grep -E "modules"
 cp /home/claude/PocketKiln/kiln/runtime/kiln_rt.h $NEW/
 changed=()
 # a header change (k_decls / the runtime header) means its module's files all change too: compare every .c with its header

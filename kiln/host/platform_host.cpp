@@ -13,6 +13,7 @@
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 extern "C" void kiln_prof_dump() __attribute__((weak));
+extern "C" volatile int kiln_prof_enabled __attribute__((weak));
 extern "C" void kiln_protect_now() __attribute__((weak));
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -184,6 +185,8 @@ void on_frame(int idx) {
     static int maxf = getenv("KILN_MAX_FRAMES") ? atoi(getenv("KILN_MAX_FRAMES")) : 0;
     static std::string dir = getenv("KILN_SHOT_DIR") ? getenv("KILN_SHOT_DIR") : "shots";
     static double t0 = now();
+    static const int prof_from = getenv("KILN_PROF_FROM") ? atoi(getenv("KILN_PROF_FROM")) : 0;
+    if (prof_from && &kiln_prof_enabled) kiln_prof_enabled = idx >= prof_from;
     if (idx % 60 == 0) fprintf(stderr, "[host] frame %d (%.1f fps avg)\n", idx, idx / std::max(1e-3, now() - t0));
     if (every > 0 && idx % every == 0) {
         mkdir(dir.c_str(), 0755);

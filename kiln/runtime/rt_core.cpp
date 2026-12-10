@@ -297,7 +297,19 @@ uint32_t gstrdup(const std::string& s) {
 }
 
 // ------------------------------------------------------------------ thunks / imports
-struct Thunk { std::string name; HostFn fn; uint8_t cat; double secs = 0; uint32_t calls = 0; };
+struct Thunk { std::string name; HostFn fn; uint8_t cat; double secs = 0; uint32_t calls = 0; bool cheap = false; };
+// Tiny functions some games call tens of thousands of times a frame (MSVC's C runtime looks up its per-thread data
+// through GetLastError / FlsGetValue / SetLastError on every errno or locale access): called without timing them.
+static bool thunk_is_cheap(const std::string& name) {
+    static const char* const names[] = {"GetLastError", "SetLastError", "TlsGetValue", "TlsSetValue", "FlsGetValue",
+        "FlsSetValue", "GetCurrentThreadId", "GetCurrentThread", "InterlockedIncrement", "InterlockedDecrement",
+        "InterlockedExchange", "InterlockedCompareExchange", "InterlockedExchangeAdd", "EnterCriticalSection",
+        "LeaveCriticalSection", "timeGetTime", "GetTickCount", "QueryPerformanceCounter"};
+    size_t bang = name.find('!');
+    std::string fn = bang == std::string::npos ? name : name.substr(bang + 1);
+    for (const char* n : names) if (fn == n) return true;
+    return false;
+}
 static std::vector<Thunk> g_thunks;
 static std::unordered_map<std::string, HostFn> g_imports; // "dll!name" (lowercase dll)
 static std::mutex g_thunk_mu;
@@ -321,7 +333,7 @@ static uint8_t thunk_category(const std::string& n) {
 
 uint32_t reg_thunk(const std::string& name, HostFn fn) {
     std::lock_guard<std::mutex> lk(g_thunk_mu);
-    g_thunks.push_back({name, fn, thunk_category(name), 0, 0});
+    g_thunks.push_back({name, fn, thunk_category(name), 0, 0, thunk_is_cheap(name)});
     return KTHUNK_BASE + 4u * (uint32_t)(g_thunks.size() - 1);
 }
 
@@ -476,14 +488,18 @@ void perf_log_top(uint32_t frames, int n) {
     log("%s", out.c_str());
 }
 
-static thread_local uint32_t t_cache_va[256];
-static thread_local KFunc t_cache_fn[256];
+// indirect calls and jumps (virtual calls, function pointers): a per-thread cache of recent targets in front
+// of the function tables' binary search. Unreal Engine games make thousands of distinct virtual calls a frame.
+static constexpr uint32_t kCacheSlots = 4096;
+static thread_local uint32_t t_cache_va[kCacheSlots];
+static thread_local KFunc t_cache_fn[kCacheSlots];
 
 void seh_try_resume_any(KCpu* c, uint32_t t);
 static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     if (t >= KTHUNK_BASE) {
         uint32_t idx = (t - KTHUNK_BASE) / 4;
         if (idx >= g_thunks.size()) fatal("%s to bad thunk 0x%08X", how, t);
+        if (g_thunks[idx].cheap && !g_trace_imports) { t_current_thunk = t; g_thunks[idx].fn(c); return; }
         if (g_trace_imports) log("-> %s (esp=%08X ret=%08X)", g_thunks[idx].name.c_str(), c->esp, rd32(c->esp));
         if (g_thunks[idx].fn == missing_import) log("missing: %s", g_thunks[idx].name.c_str());
         t_current_thunk = t;
@@ -506,7 +522,7 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     static const uint32_t dbg_wstr = kiln_switch("KILN_DBG_WSTR") ? (uint32_t)strtoul(kiln_switch("KILN_DBG_WSTR"), nullptr, 16) : 0;
     if (dbg_wstr && t == dbg_wstr)
         log("%08X(\"%s\" / \"%s\")", t, gwstr_utf8(rd32(c->esp + 4), 400).c_str(), gwstr_utf8(rd32(c->esp + 8), 400).c_str());
-    uint32_t slot = (t >> 2) & 255;
+    uint32_t slot = ((t >> 2) ^ (t >> 14)) & (kCacheSlots - 1);
     KFunc f;
     if (t_cache_va[slot] == t && t_cache_fn[slot]) f = t_cache_fn[slot];
     else {

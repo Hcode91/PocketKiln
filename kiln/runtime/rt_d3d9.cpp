@@ -10,6 +10,7 @@
 #include "rt_d3d9_shader.h"
 #include "platform.h"
 
+#include <dirent.h>
 #include <GLES3/gl3.h>
 #include <EGL/egl.h>
 
@@ -382,6 +383,45 @@ static std::string shader_cache_dir() {
     }
     return dir;
 }
+// Programs read from the cache while the device is created (a loading screen), so the first draw that needs one
+// doesn't stall on reading and loading it. Each is handed out once, then later requests read the file as before.
+static std::unordered_map<uint64_t, GLuint> g_prog_pool;
+static GLuint load_program_binary(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return 0;
+    std::vector<uint8_t> data;
+    uint8_t buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) data.insert(data.end(), buf, buf + n);
+    fclose(f);
+    if (data.size() <= 4) return 0;
+    GLenum fmt;
+    memcpy(&fmt, data.data(), 4);
+    GLuint p = glCreateProgram();
+    glProgramBinary(p, fmt, data.data() + 4, (GLsizei)(data.size() - 4));
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (ok) return p;
+    glDeleteProgram(p);
+    return 0;
+}
+static void preload_shader_cache() {
+    std::string dir = shader_cache_dir();
+    if (dir.empty()) return;
+    double t0 = now_seconds();
+    int n = 0;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            std::string name = e->d_name;
+            if (name.size() != 20 || name.compare(16, 4, ".bin") != 0) continue;
+            uint64_t h = strtoull(name.substr(0, 16).c_str(), nullptr, 16);
+            if (g_prog_pool.count(h)) continue;
+            if (GLuint p = load_program_binary(dir + "/" + name)) { g_prog_pool[h] = p; ++n; }
+        }
+        closedir(d);
+    }
+    if (n) log("shader cache: %d programs read ahead in %.0f ms", n, (now_seconds() - t0) * 1000.0);
+}
 static GLuint build_program(const std::string& vs, const std::string& fs, std::string& err) {
     static std::string driver = std::string((const char*)glGetString(GL_RENDERER)) + "|" + (const char*)glGetString(GL_VERSION);
     uint64_t h = fnv64(fnv64(fnv64(1469598103934665603ull, driver), vs), "\x01" + fs);
@@ -390,6 +430,13 @@ static GLuint build_program(const std::string& vs, const std::string& fs, std::s
     std::string dir = shader_cache_dir();
     std::string path = dir.empty() ? std::string() : dir + name;
     static int hits = 0, misses = 0;
+    auto pooled = g_prog_pool.find(h);
+    if (pooled != g_prog_pool.end()) {
+        GLuint p = pooled->second;
+        g_prog_pool.erase(pooled);
+        if (++hits % 50 == 1) log("shader cache: %d loaded, %d built", hits, misses);
+        return p;
+    }
     if (!path.empty()) {
         if (FILE* f = fopen(path.c_str(), "rb")) {
             std::vector<uint8_t> data;
@@ -1420,6 +1467,7 @@ static void D3D9_CreateDevice(KCpu* c) {
     if (!(A(4) & 0x2u)) c->fcw = (uint16_t)(c->fcw & ~0xF00u);
     if (!kplat::gl_init((int)w, (int)h)) { ret(c, 7, D3DERR_NOTAVAILABLE); return; }
     log("GL: %s / %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    preload_shader_cache();
     d->pp[0] = w; d->pp[1] = h;
     for (int k = 0; k < 14; ++k) wr32(pp + 4 * k, d->pp[k]);
     d->d3d9 = A(0);

@@ -117,6 +117,18 @@ bool recompile_game_modules(const std::string& exe_path, const std::string& out_
     std::vector<GameModule> mods;
     if (!load_game_modules(exe_path, gc.modules, mods, err)) return false;
     stats.modules = mods.size();
+    // every module's exported functions, at the addresses the modules are placed at
+    std::map<std::string, std::pair<std::map<std::string, uint32_t>, std::map<uint16_t, uint32_t>>> exported;
+    for (const auto& m : mods) {
+        auto& [by_name, by_ord] = exported[lower(m.file)];
+        for (const auto& e : m.pe->exports()) {
+            if (!e.rva || !e.forward.empty()) continue;
+            uint32_t va = m.pe->image_base() + e.rva;
+            if (!m.pe->is_code_va(va)) continue;
+            if (!e.name.empty()) by_name[e.name] = va;
+            by_ord[e.ordinal] = va;
+        }
+    }
     for (size_t k = 0; k < mods.size(); ++k) {
         const auto& m = mods[k];
         const PeImage& pe = *m.pe;
@@ -135,6 +147,18 @@ bool recompile_game_modules(const std::string& exe_path, const std::string& out_
         opt.out_dir = out_dir;
         opt.module = k == 0 ? "" : m.stem;
         opt.hle = hle;
+        for (const auto& im : pe.imports()) {
+            auto ex = exported.find(lower(im.dll));
+            if (ex == exported.end()) continue;
+            if (!im.name.empty()) {
+                auto f = ex->second.first.find(im.name);
+                if (f != ex->second.first.end()) opt.import_targets[im.iat_va] = f->second;
+            } else {
+                auto f = ex->second.second.find(im.ordinal);
+                if (f != ex->second.second.end()) opt.import_targets[im.iat_va] = f->second;
+            }
+        }
+        stats.direct_imports += opt.import_targets.size();
         RecompStats st;
         if (!recompile(pe, a, opt, st, err)) { err = m.file + ": " + err; return false; }
         stats.functions += st.functions; stats.instructions += st.instructions; stats.files += st.files; stats.c_bytes += st.c_bytes;

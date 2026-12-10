@@ -36,6 +36,7 @@ std::map<uint32_t, std::string> known_replacements(const PeImage& pe);
 struct ModulesRecompStats {
     uint64_t functions = 0, instructions = 0, files = 0, c_bytes = 0;
     size_t modules = 0;
+    uint64_t direct_imports = 0;   // calls between the modules bound at build time
     std::map<std::string, uint64_t> unimplemented;
 };
 // Recompiles a game split over an exe and DLLs (the config's "modules"): each is analysed and recompiled at the place

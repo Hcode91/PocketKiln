@@ -72,6 +72,7 @@ static int recompile_modules(const char* exe, const char* out, const kiln::GameC
     std::fprintf(stderr, "%zu modules: %llu functions, %llu instructions, %llu files, %.1f MB of C in %.1fs\n", st.modules,
                  (unsigned long long)st.functions, (unsigned long long)st.instructions, (unsigned long long)st.files,
                  st.c_bytes / 1048576.0, secs);
+    std::fprintf(stderr, "modules: %llu calls between modules bound directly\n", (unsigned long long)st.direct_imports);
     std::vector<std::pair<uint64_t, std::string>> un;
     for (auto& [k, v] : st.unimplemented) un.push_back({v, k});
     std::sort(un.rbegin(), un.rend());

@@ -19,6 +19,9 @@ struct RecompOptions {
     // A DLL of a game split over modules: its files are named <module>_k_*.c and its table kiln_funcs_<module>
     // (the exe keeps the plain names)
     std::string module;
+    // Imports from the game's other modules: IAT slot -> the function it resolves to. Calls and jumps through
+    // these slots are compiled as direct calls (the slots never change once the game is loaded).
+    std::map<uint32_t, uint32_t> import_targets;
     std::function<void(const char*, uint64_t, uint64_t)> progress;
 };
 

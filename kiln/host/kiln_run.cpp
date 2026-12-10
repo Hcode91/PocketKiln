@@ -27,7 +27,11 @@ extern "C" void kiln_register_modules(void (*add)(const void*, unsigned)) __attr
 static uint64_t* g_prof_buf;
 static volatile size_t g_prof_n;
 static const size_t k_prof_max = 4u << 20;
+// KILN_PROF_FROM=<frame>: only sample from that frame on (set by the host's frame loop)
+extern "C" volatile int kiln_prof_enabled;
+volatile int kiln_prof_enabled = 1;
 static void prof_handler(int, siginfo_t*, void* uc) {
+    if (!kiln_prof_enabled) return;
 #if defined(__x86_64__)
     uint64_t pc = (uint64_t)((ucontext_t*)uc)->uc_mcontext.gregs[REG_RIP];
 #else
@@ -55,6 +59,7 @@ extern "C" void kiln_prof_dump() {
 }
 static void prof_start(const char* file) {
     g_prof_file = file;
+    if (getenv("KILN_PROF_FROM")) kiln_prof_enabled = 0;
     g_prof_buf = new uint64_t[k_prof_max];
     struct sigaction sa {};
     sa.sa_sigaction = prof_handler;
