@@ -424,9 +424,19 @@ class MainActivity : Activity() {
         val gap = { LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) } }
         val first = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) }
         when (s) {
-            State.NOT_ADDED -> p.addView(Ui.button(this, if (cfg.isIphone) "Add .ipa" else "Add Game Folder", R.drawable.ic_folder, true) {
-                d.dismiss(); pickGame(cfg.isIphone)
-            }, first)
+            State.NOT_ADDED -> {
+                p.addView(Ui.button(this, if (cfg.isIphone) "Add .ipa" else "Add Game Folder", R.drawable.ic_folder, true) {
+                    d.dismiss(); pickGame(cfg.isIphone)
+                }, first)
+                // a game that's on Steam: straight from the player's own Steam account
+                if (cfg.steamApp != 0 && !cfg.isIphone) {
+                    p.addView(Ui.button(this, "Download from Steam", R.drawable.ic_download, false) {
+                        d.dismiss(); downloadFromSteam(cfg)
+                    }, gap())
+                    p.addView(Ui.text(this, if (SteamAccount.accountName(this) != null) "Downloads it from your Steam account (${SteamAccount.accountName(this)}), which must own it."
+                        else "Sign in to your Steam account first (it must own the game).", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
+                }
+            }
             State.BUILD, State.REBUILD -> {
                 p.addView(Ui.button(this, if (s == State.REBUILD) "Rebuild Game" else "Build Game", R.drawable.ic_build, true) {
                     d.dismiss(); startBuild(cfg)
@@ -584,6 +594,7 @@ class MainActivity : Activity() {
         val d = bottomSheet(p)
         p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
         if (!iphone) p.addView(menuItem(R.drawable.ic_folder, "Install from a GOG installer (.exe)") { d.dismiss(); pickInstaller() })
+        p.addView(menuItem(R.drawable.ic_account, SteamAccount.accountName(this)?.let { "Steam account: $it" } ?: "Sign in to Steam") { d.dismiss(); showSteamAccount() })
         p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
         if (!Environment.isExternalStorageManager()) p.addView(menuItem(R.drawable.ic_warning, "Allow file access") {
             d.dismiss()
@@ -1041,6 +1052,166 @@ class MainActivity : Activity() {
                 }
             }
             if (m != null && !m.isWin64 && !m.hasModules) runAnalysis(m)
+        }
+    }
+
+    // ---------------------------------------------------------------- Steam
+
+    /** The player's Steam account: signed in (and signing out), or the ways to sign in. */
+    private fun showSteamAccount(then: (() -> Unit)? = null) {
+        val p = sheetPanel()
+        val d = bottomSheet(p)
+        p.addView(Ui.text(this, "Steam", 20f, Ui.TEXT, bold = true))
+        val account = SteamAccount.accountName(this)
+        if (account != null) {
+            p.addView(Ui.text(this, "Signed in as $account. Games on Steam can be downloaded from their page.", 14f, Ui.TEXT_DIM).apply { setPadding(0, dp(8f), 0, 0) })
+            p.addView(Ui.button(this, "Sign Out", R.drawable.ic_account, false) {
+                AlertDialog.Builder(this).setTitle("Sign out of Steam?")
+                    .setMessage("Games already downloaded stay. Downloading needs signing in again.")
+                    .setPositiveButton("Sign Out") { _, _ -> io.execute { SteamAccount.signOut(applicationContext) }; d.dismiss() }
+                    .setNegativeButton("Cancel", null).show()
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18f) })
+            d.show()
+            return
+        }
+        fun field(hint: String, password: Boolean) = EditText(this).apply {
+            this.hint = hint
+            setHintTextColor(Ui.TEXT_DIM)
+            setTextColor(Ui.TEXT)
+            textSize = 15f
+            isSingleLine = true
+            inputType = if (password) android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                else android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = Ui.panel(this@MainActivity, 12f)
+            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+        }
+        val user = field("Steam account name", false)
+        val pass = field("Password", true)
+        val lp = { LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) } }
+        p.addView(Ui.text(this, "Sign in to download games you own on Steam.", 14f, Ui.TEXT_DIM).apply { setPadding(0, dp(8f), 0, 0) })
+        p.addView(user, lp())
+        p.addView(pass, lp())
+        p.addView(Ui.button(this, "Sign In", R.drawable.ic_account, true) {
+            val u = user.text.toString().trim()
+            val pw = pass.text.toString()
+            if (u.isEmpty() || pw.isEmpty()) return@button
+            d.dismiss()
+            steamSignIn("Signing in to Steam…", then) { prompts -> SteamAccount.signInWithPassword(applicationContext, u, pw, prompts) }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18f) })
+        p.addView(Ui.button(this, "Sign In with a QR Code", R.drawable.ic_phone, false) {
+            d.dismiss()
+            steamSignIn("Starting QR sign-in…", then) { prompts -> SteamAccount.signInWithQr(applicationContext, prompts) }
+        }, lp())
+        p.addView(Ui.text(this, "Your password only goes to Steam. PocketKiln keeps Steam's sign-in token, encrypted on this phone, so you stay signed in; signing out forgets it.",
+            12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(12f), dp(4f), 0) })
+        d.show()
+    }
+
+    /** Runs a sign-in off the main thread, answering Steam Guard and QR prompts here; then [then], if any. */
+    private fun steamSignIn(busy: String, then: (() -> Unit)?, signIn: (SteamAccount.Prompts) -> String) {
+        setBusy(busy)
+        var qrDialog: AlertDialog? = null
+        var qrImage: android.widget.ImageView? = null
+        val prompts = object : SteamAccount.Prompts {
+            override fun code(email: String?, previousWasWrong: Boolean): String? {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var answer: String? = null
+                ui.post {
+                    val edit = EditText(this@MainActivity).apply {
+                        isSingleLine = true
+                        inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                        hint = "Code"
+                    }
+                    val where = if (email == null) "the Steam app on your phone (Steam Guard)" else "the email Steam sent to $email"
+                    AlertDialog.Builder(this@MainActivity).setTitle(if (previousWasWrong) "That code was wrong" else "Steam Guard code")
+                        .setMessage("Enter the code from $where.")
+                        .setView(FrameLayout(this@MainActivity).apply { setPadding(dp(20f), 0, dp(20f), 0); addView(edit) })
+                        .setCancelable(false)
+                        .setPositiveButton("OK") { _, _ -> answer = edit.text.toString().trim(); latch.countDown() }
+                        .setNegativeButton("Cancel") { _, _ -> latch.countDown() }
+                        .show()
+                }
+                latch.await()
+                if (answer != null) post("Signing in to Steam…")
+                return answer?.takeIf { it.isNotEmpty() }
+            }
+            override fun approveOnPhone() { post("Approve the sign-in in the Steam app on your phone…") }
+            override fun qr(url: String) {
+                ui.post {
+                    val bmp = qrBitmap(url, dp(260f))
+                    qrImage?.setImageBitmap(bmp)?.also { return@post }
+                    setIdle()
+                    val img = android.widget.ImageView(this@MainActivity).apply { setImageBitmap(bmp); setPadding(0, dp(12f), 0, 0) }
+                    qrImage = img
+                    qrDialog = AlertDialog.Builder(this@MainActivity).setTitle("Scan with the Steam app")
+                        .setMessage("In the Steam app on your phone or another device: Steam Guard, then the QR scanner.")
+                        .setView(img)
+                        .setNegativeButton("Cancel") { _, _ -> io.execute { SteamAccount.cancel() } }
+                        .setCancelable(false)
+                        .show()
+                }
+            }
+        }
+        io.execute {
+            val r = runCatching { signIn(prompts) }
+            ui.post {
+                qrDialog?.dismiss()
+                setIdle()
+                r.onSuccess { name ->
+                    Toast.makeText(this, "Signed in to Steam as $name", Toast.LENGTH_SHORT).show()
+                    refreshLibrary()
+                    then?.invoke()
+                }.onFailure { e ->
+                    AlertDialog.Builder(this).setTitle("Couldn't sign in").setMessage(e.message ?: e.toString()).setPositiveButton("OK", null).show()
+                }
+            }
+        }
+    }
+
+    /** A QR code as a bitmap, black on white, [size] pixels square. */
+    private fun qrBitmap(text: String, size: Int): android.graphics.Bitmap {
+        val m = com.google.zxing.qrcode.QRCodeWriter().encode(text, com.google.zxing.BarcodeFormat.QR_CODE, size, size,
+            mapOf(com.google.zxing.EncodeHintType.MARGIN to 2))
+        val px = IntArray(m.width * m.height) { i -> if (m.get(i % m.width, i / m.width)) 0xFF000000.toInt() else 0xFFFFFFFF.toInt() }
+        return android.graphics.Bitmap.createBitmap(px, m.width, m.height, android.graphics.Bitmap.Config.ARGB_8888)
+    }
+
+    /** Downloads a game from the player's Steam account into PocketKiln/Steam/<name>, then adds it like any folder. */
+    private fun downloadFromSteam(cfg: GameConfig) {
+        if (SteamAccount.accountName(this) == null) { showSteamAccount { downloadFromSteam(cfg) }; return }
+        if (!Environment.isExternalStorageManager()) {
+            AlertDialog.Builder(this).setTitle("File access needed")
+                .setMessage("PocketKiln writes the game's files directly on your storage. Tap \"Allow\" on the banner first, then try again.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val title = name(cfg)
+        val out = File(Environment.getExternalStorageDirectory(), "PocketKiln/Steam/" + title.replace(Regex("[^A-Za-z0-9 ._-]"), "").trim().ifEmpty { "Game" })
+        setBusy("Signing in to Steam…")
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        io.execute {
+            val t0 = System.currentTimeMillis()
+            var lastUi = 0L
+            val r = runCatching {
+                post("Downloading $title from Steam…")
+                SteamAccount.download(applicationContext, cfg.steamApp, cfg.isWin64, out) { pct ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastUi > 250) { lastUi = now; post("Downloading $title from Steam… $pct%") }
+                }
+            }
+            ui.post {
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                setIdle()
+                r.onSuccess {
+                    android.util.Log.i("PocketKiln", "downloaded $title (Steam app ${cfg.steamApp}) in ${(System.currentTimeMillis() - t0) / 1000}s")
+                    addInstalledFolder(out)
+                }.onFailure { e ->
+                    android.util.Log.w("PocketKiln", "Steam download of $title failed", e)
+                    AlertDialog.Builder(this).setTitle("Download failed")
+                        .setMessage((e.message ?: e.toString()) + "\n\nWhat was downloaded is kept in ${out.path}; downloading again carries on from there.")
+                        .setPositiveButton("OK", null).show()
+                }
+            }
         }
     }
 

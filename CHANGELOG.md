@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Steam: sign in to your Steam account (password and Steam Guard, or a QR code scanned with the Steam app) from the
+  menu, and download a game you own on Steam from its page (GTR 2, Sonic Adventure DX, Pronoun Palace, NO-SKIN). It
+  goes into PocketKiln/Steam on your storage and is added like a game folder
+
 ## 0.15.0
 
 - New: GTR 2 – FIA GT Racing Game (Steam), a work in progress: menus, Open Practice and Driving School are playable
