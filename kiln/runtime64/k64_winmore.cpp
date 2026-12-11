@@ -451,8 +451,12 @@ FN(Stats_SetAchievement) {
     std::lock_guard<std::mutex> lk(g_stats_mu);
     stats_load();
     std::string n = gstr(A(1));
-    if (!g_stats.count("ach:" + n)) log("Steam achievement unlocked: %s", n.c_str());
-    g_stats["ach:" + n] = "1";
+    if (!g_stats.count("ach:" + n)) {
+        log("Steam achievement unlocked: %s", n.c_str());
+        g_stats["ach:" + n] = "1";
+        stats_save();            // kept at once: a game that's ended from outside never reaches StoreStats
+        steam_unlocked(n);       // PocketKiln's list and pop-up, when the game's list is known
+    }
     ret(c, 1);
 }
 FN(Stats_ClearAchievement) { std::lock_guard<std::mutex> lk(g_stats_mu); stats_load(); g_stats.erase("ach:" + gstr(A(1))); ret(c, 1); }

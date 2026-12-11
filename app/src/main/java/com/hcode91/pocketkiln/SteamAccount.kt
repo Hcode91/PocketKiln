@@ -217,6 +217,12 @@ object SteamAccount {
         return runCatching { licenses!!.get(TIMEOUT_S, TimeUnit.SECONDS) }.getOrElse { throw Failed("Steam didn't send the account's games.") }
     }
 
+    /** Signs in with the kept token (if not already) and runs [block] with the signed-in client. Blocks. */
+    fun <T> withSession(ctx: Context, block: (SteamClient) -> T): T {
+        session(ctx)
+        return block(client ?: throw Failed("Steam disconnected."))
+    }
+
     // ---------------------------------------------------------------- downloading
 
     /**

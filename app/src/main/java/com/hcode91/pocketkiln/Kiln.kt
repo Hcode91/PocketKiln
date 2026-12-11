@@ -108,6 +108,10 @@ object Kiln {
     @JvmStatic
     external fun menuTap(x: Float, y: Float): Boolean
 
+    /** Asks the running game to quit the way closing its window does, so it can save first. */
+    @JvmStatic
+    external fun quit()
+
     /** True while the game's own pause menu is open. */
     @JvmStatic
     external fun isPaused(): Boolean

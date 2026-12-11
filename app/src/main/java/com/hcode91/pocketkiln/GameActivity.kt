@@ -1,6 +1,7 @@
 package com.hcode91.pocketkiln
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -137,10 +138,47 @@ class GameActivity : Activity() {
 
     override fun onResume() { super.onResume(); Kiln.setPaused(false); hideSystemUi() }
 
-    // with touch on the game itself there's no Pause button: the back gesture opens the game's pause menu
+    // The back gesture asks whether to quit. With touch on the game itself there's no Pause button, so there the first
+    // back opens the game's pause menu and a second one within 2 seconds asks whether to quit.
+    private var lastBack = 0L
+    private var quitting = false
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (cfg?.touchLayout == "native") (controls as TouchControls).pause() else @Suppress("DEPRECATION") super.onBackPressed()
+        if (quitting) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (cfg?.touchLayout == "native" && now - lastBack > 2000) {
+            lastBack = now
+            (controls as TouchControls).pause()
+            return
+        }
+        lastBack = 0L
+        AlertDialog.Builder(this)
+            .setTitle("Quit the game?")
+            .setPositiveButton("Quit") { _, _ -> quitGame() }
+            .setNegativeButton("Back to the game", null)
+            .setOnDismissListener { hideSystemUi() }
+            .show()
+    }
+
+    // The game is asked to quit, as closing its window does on a PC, so it can save. Many games never finish
+    // shutting down here, so after 3 seconds the game's process (its own) ends either way and frees its memory.
+    private fun quitGame() {
+        if (quitting) return
+        quitting = true
+        val d = resources.displayMetrics.density
+        (window.decorView as? FrameLayout)?.addView(TextView(this).apply {
+            text = "Quitting…"
+            setTextColor(Color.WHITE); textSize = 18f
+            setBackgroundColor(Color.argb(200, 0, 0, 0))
+            gravity = Gravity.CENTER
+            setPadding(0, (8 * d).toInt(), 0, (8 * d).toInt())
+        }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        Kiln.quit()
+        window.decorView.postDelayed({
+            runCatching { File(filesDir, RUNNING_FILE).delete() }
+            finish()
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }, 3000)
     }
     override fun onPause() { Kiln.setPaused(true); super.onPause() }
 

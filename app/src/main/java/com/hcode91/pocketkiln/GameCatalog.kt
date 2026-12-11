@@ -82,7 +82,18 @@ object GameCatalog {
         val tried = GameDetect.configs(context.filesDir)
             .mapNotNull { f -> runCatching { parse(f.readText()) }.getOrNull() }
             .filter { t -> bundled.none { t.sha1 in it.sha1s } }
-        return (bundled + tried).sortedBy { it.title }
+        return (bundled + tried).map { withSteamList(context, it) }.sortedBy { it.title }
+    }
+
+    /** A Steam game whose config has no achievement list: the list fetched from Steam with the player's account, if any. */
+    private fun withSteamList(context: Context, cfg: GameConfig): GameConfig {
+        if (cfg.achievements.isNotEmpty() || cfg.steamApp == 0) return cfg
+        val f = SteamStats.listFile(context, cfg.steamApp)
+        if (!f.exists()) return cfg
+        val list = runCatching {
+            f.readLines().filter { it.isNotBlank() }.map { l -> l.split('\t').let { p -> Achievement(p.getOrElse(1) { p[0] }, p.getOrElse(2) { "" }, p[0]) } }
+        }.getOrNull() ?: return cfg
+        return if (list.isEmpty()) cfg else cfg.copy(achievements = list)
     }
 
     /** The config file of a game: bundled with the app, or (a game being tried) in the app's files. */

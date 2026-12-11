@@ -91,6 +91,18 @@ FN(steam_set_achievement) {
     }
     retf(c, 1);
 }
+// an unlock from a game that uses steam_api64.dll (k64_winmore.cpp): into the same list and pop-up
+void steam_unlocked(const std::string& api) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    int i = index_of(api);
+    if (i < 0 || i >= (int)g_have.size() || g_have[i]) return;
+    g_have[i] = true;
+    if (FILE* f = fopen(g_file.c_str(), "a")) {
+        fprintf(f, "%d %lld\n", i, (long long)time(nullptr));
+        fclose(f);
+    }
+    g_new.push_back(i);
+}
 // Unlocks stay: clearing one (games do that only for testing) is ignored.
 FN(steam_clear_achievement) { retf(c, 0); }
 // A plain DLL function returning a string

@@ -130,3 +130,6 @@ Java_com_hcode91_pocketkiln_Kiln_inMenu(JNIEnv*, jclass) { return kiln_in_menu()
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setPaused(JNIEnv*, jclass, jboolean p) { kplat::android_pause(p); }
+// Asks the running game to quit (its window gets WM_CLOSE), so it can save first
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_quit(JNIEnv*, jclass) { kplat::android_pause(false); kplat::android_quit(); }

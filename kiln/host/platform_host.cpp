@@ -6,6 +6,7 @@
 //   KILN_SHOT_EVERY   screenshot every N frames (default 60, 0 = off)
 //   KILN_SKIP_DRAW    1 = only draw the frames that get screenshotted (runs much faster)
 //   KILN_MAX_FRAMES   exit after N frames (default 0 = never)
+//   KILN_QUIT_FRAME   ask the game to quit at that frame, as the Quit button does on the phone
 //   KILN_INPUT        "frame:BUTTON:1,frame:BUTTON:0,..."  BUTTON = A B X Y START BACK UP DOWN LEFT RIGHT LB RB, LX LY RX RY (-100..100), LT RT (0..100) or vk<num>
 #include "../runtime/platform.h"
 
@@ -133,7 +134,10 @@ void poll() {
 Pad pad() { return g_pad; }
 Mouse mouse_take() { Mouse m = g_mouse; g_mouse.dx = g_mouse.dy = g_mouse.wheel = 0; g_mouse.abs = false; return m; }
 bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
-bool quit_requested() { return false; }
+bool quit_requested() {
+    static const int at = getenv("KILN_QUIT_FRAME") ? atoi(getenv("KILN_QUIT_FRAME")) : 0;
+    return at > 0 && g_frame >= at;
+}
 bool paused() { return false; }
 // KILN_DISPLAY=<w>x<h>: the display size to report (the phone's, for testing a game that fills the screen)
 bool display_size(int* w, int* h) {

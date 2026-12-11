@@ -10,6 +10,7 @@
 #include "kiln/gm.h"
 #include "platform.h"
 
+#include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 namespace k64 {
@@ -117,7 +119,37 @@ static uint64_t vtable(const char* iface, std::initializer_list<const char*> nam
 
 // ---------------------------------------------------------------- formats
 // bc: a block-compressed format (1 BC1, 2 BC2, 3 BC3, 4 BC4, 5 BC5), decoded to RGBA8 when uploaded
-struct Fmt { GLenum internal, format, type; int bpp; bool bgra, depth, stencil, alpha_only; int bc; };
+struct Fmt { GLenum internal, format, type; int bpp; bool bgra, depth, stencil, alpha_only; int bc; bool gpu_bc; };
+// block-compressed textures go to the GPU as they are when the driver takes them (S3TC: BC1-BC3, RGTC: BC4-BC5);
+// otherwise they are decoded to RGBA8 on the CPU. Set once the GL context exists.
+static bool g_has_s3tc = false, g_has_rgtc = false;
+static void check_bc_support() {
+    GLint n = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n; ++i) {
+        const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        if (!e) continue;
+        if (!std::strcmp(e, "GL_EXT_texture_compression_s3tc")) g_has_s3tc = true;
+        if (!std::strcmp(e, "GL_EXT_texture_compression_rgtc")) g_has_rgtc = true;
+    }
+    log("block-compressed textures: BC1-3 %s, BC4-5 %s", g_has_s3tc ? "on the GPU" : "decoded on the CPU",
+        g_has_rgtc ? "on the GPU" : "decoded on the CPU");
+}
+// the GL compressed format for a D3D BC format, when the driver has it
+static GLenum gpu_bc_format(uint32_t f) {
+    if (g_has_s3tc) {
+        if (f >= 70 && f <= 72) return 0x83F1;   // COMPRESSED_RGBA_S3TC_DXT1_EXT (D3D BC1 has 1-bit alpha)
+        if (f >= 73 && f <= 75) return 0x83F2;   // DXT3
+        if (f >= 76 && f <= 78) return 0x83F3;   // DXT5
+    }
+    if (g_has_rgtc) {
+        if (f == 79 || f == 80) return 0x8DBB;   // COMPRESSED_RED_RGTC1_EXT
+        if (f == 81) return 0x8DBC;              // COMPRESSED_SIGNED_RED_RGTC1_EXT
+        if (f == 82 || f == 83) return 0x8DBD;   // COMPRESSED_RED_GREEN_RGTC2_EXT
+        if (f == 84) return 0x8DBE;              // COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT
+    }
+    return 0;
+}
 static bool format_of(uint32_t f, Fmt& o) {
     o = {};
     switch (f) {
@@ -145,6 +177,11 @@ static bool format_of(uint32_t f, Fmt& o) {
     case 82: case 83: case 84: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 5; return true;
     default: return false;
     }
+}
+static bool format_of_tex(uint32_t f, Fmt& o) {
+    if (!format_of(f, o)) return false;
+    if (o.bc) if (GLenum g = gpu_bc_format(f)) { o.internal = g; o.gpu_bc = true; }
+    return true;
 }
 
 // ---------------------------------------------------------------- resources
@@ -362,12 +399,11 @@ static void bc_block(int bc, const uint8_t* b, uint8_t out[16][4]) {
         break;
     }
 }
-// decodes a w x h pixel area of blocks (pitch: bytes per row of blocks) into tightly packed RGBA8
-static std::vector<uint8_t> bc_decode(int bc, int w, int h, const uint8_t* src, uint32_t pitch) {
-    int bw = (w + 3) / 4, bh = (h + 3) / 4, bsize = bc == 1 || bc == 4 ? 8 : 16;
-    std::vector<uint8_t> out((size_t)w * h * 4);
+// decodes block rows [by0, by1) of a w x h pixel area (pitch: bytes per row of blocks) into tightly packed RGBA8
+static void bc_decode_rows(int bc, int w, int h, const uint8_t* src, uint32_t pitch, uint8_t* out, int by0, int by1) {
+    int bw = (w + 3) / 4, bsize = bc == 1 || bc == 4 ? 8 : 16;
     uint8_t px[16][4];
-    for (int by = 0; by < bh; ++by)
+    for (int by = by0; by < by1; ++by)
         for (int bx = 0; bx < bw; ++bx) {
             bc_block(bc, src + (size_t)by * pitch + (size_t)bx * bsize, px);
             for (int p = 0; p < 16; ++p) {
@@ -375,6 +411,21 @@ static std::vector<uint8_t> bc_decode(int bc, int w, int h, const uint8_t* src, 
                 if (x < w && y < h) std::memcpy(&out[((size_t)y * w + x) * 4], px[p], 4);
             }
         }
+}
+// big textures are decoded on several threads: scene loads upload hundreds of them
+static std::vector<uint8_t> bc_decode(int bc, int w, int h, const uint8_t* src, uint32_t pitch) {
+    int bh = (h + 3) / 4;
+    std::vector<uint8_t> out((size_t)w * h * 4);
+    unsigned n = (size_t)w * h >= 256 * 256 ? std::min(4u, std::max(1u, std::thread::hardware_concurrency())) : 1;
+    if (n <= 1 || bh < (int)n) { bc_decode_rows(bc, w, h, src, pitch, out.data(), 0, bh); return out; }
+    std::vector<std::thread> th;
+    int per = (bh + (int)n - 1) / (int)n;
+    for (unsigned k = 1; k < n; ++k) {
+        int a = (int)k * per, b = std::min(bh, a + per);
+        if (a < b) th.emplace_back(bc_decode_rows, bc, w, h, src, pitch, out.data(), a, b);
+    }
+    bc_decode_rows(bc, w, h, src, pitch, out.data(), 0, std::min(bh, per));
+    for (auto& t : th) t.join();
     return out;
 }
 
@@ -382,6 +433,20 @@ static std::vector<uint8_t> bc_decode(int bc, int w, int h, const uint8_t* src, 
 static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const uint8_t* src, uint32_t pitch) {
     glBindTexture(GL_TEXTURE_2D, t->gl);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (t->f.gpu_bc) {
+        // whole blocks as they are; rows repacked when the source rows have padding
+        int bw = (w + 3) / 4, bh = (h + 3) / 4, bsize = t->f.bc == 1 || t->f.bc == 4 ? 8 : 16;
+        size_t row = (size_t)bw * bsize;
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        if (pitch == row) {
+            glCompressedTexSubImage2D(GL_TEXTURE_2D, mip, x, y, w, h, t->f.internal, (GLsizei)(row * bh), src);
+        } else {
+            std::vector<uint8_t> tmp(row * bh);
+            for (int r = 0; r < bh; ++r) std::memcpy(&tmp[r * row], src + (size_t)r * pitch, row);
+            glCompressedTexSubImage2D(GL_TEXTURE_2D, mip, x, y, w, h, t->f.internal, (GLsizei)tmp.size(), tmp.data());
+        }
+        return;
+    }
     if (t->f.bc) {
         std::vector<uint8_t> px = bc_decode(t->f.bc, w, h, src, pitch);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -405,7 +470,7 @@ static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const u
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
 static bool make_texture(Texture* t) {
-    if (!format_of(t->format, t->f)) { log("texture format %u isn't supported", t->format); return false; }
+    if (!format_of_tex(t->format, t->f)) { log("texture format %u isn't supported", t->format); return false; }
     if (!t->mips) { uint32_t m = 1, s = std::max(t->w, t->h); while (s > 1) { s >>= 1; ++m; } t->mips = m; }
     t->swizzled_bgra = t->f.bgra && !(t->bind & 0x20);
     if (t->usage == 3) { t->staging.assign((size_t)t->w * t->h * t->f.bpp, 0); return true; }   // staging: CPU only
@@ -1277,6 +1342,7 @@ FN(Ctx_UpdateSubresource) {
 }
 // reads a texture back into a CPU copy (row 0 at the top, like the texture)
 static void read_back(Texture* src, int sx, int sy, int w, int h, uint8_t* dst, size_t pitch, bool to_bgra) {
+    if (src->f.gpu_bc) return;   // a compressed texture can't be read back as pixels
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(src, nullptr));
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     std::vector<uint8_t> tmp((size_t)w * h * 4);
@@ -1293,6 +1359,18 @@ static void read_back(Texture* src, int sx, int sy, int w, int h, uint8_t* dst, 
 }
 static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, int w, int h) {
     if (!s || !d) return;
+    if (s->f.gpu_bc || d->f.gpu_bc) {
+        // compressed textures can't be framebuffers: copied block by block (OpenGL ES 3.2)
+        typedef void (*CopyImage)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
+        static CopyImage copy_image = (CopyImage)eglGetProcAddress("glCopyImageSubData");
+        if (copy_image && s->gl && d->gl && s->f.internal == d->f.internal)
+            copy_image(s->gl, GL_TEXTURE_2D, 0, sx, sy, 0, d->gl, GL_TEXTURE_2D, 0, dx, dy, 0, w, h, 1);
+        else {
+            static bool told = false;
+            if (!told) { told = true; log("a copy between block-compressed textures isn't supported"); }
+        }
+        return;
+    }
     if (d->gl && s->gl) {
         if (s->f.depth || d->f.depth) {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(nullptr, s));
@@ -2054,6 +2132,8 @@ FN(D3D11CreateDevice) {
     if (plevel) w32(plevel, 0xb000);
     if (pctx) { addref(g_context); w64(pctx, g_context); }
     log("D3D11 device created (OpenGL ES %s)", (const char*)glGetString(GL_VERSION));
+    static bool checked = false;
+    if (!checked) { checked = true; check_bc_support(); }
     ret(c, S_OK);
 }
 FN(CreateDXGIFactory) {

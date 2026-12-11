@@ -125,6 +125,7 @@ void set_mouse_messages(bool on);   // user32: the mouse (touch) as window messa
 // Steam achievements (k64_steam.cpp): the game's API names in list order, set before run_game
 void set_achievement_names(const std::vector<std::string>& names);
 void register_steam(const std::string& save_dir);
+void steam_unlocked(const std::string& api);
 
 // Runs the game: maps the exe, sets up the process and the main thread, calls its entry point.
 // GameMaker games: recognising what's under a touch (k64_d3d11.cpp)

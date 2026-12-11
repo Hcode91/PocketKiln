@@ -324,6 +324,8 @@ FN(CreateSemaphoreExW) {
     ret(c, handle_new(s));
 }
 FN(CreateWaitableTimerW) { auto* t = new TimerObj; t->manual = A32(1); ret(c, handle_new(t)); }
+// (attributes, name, flags, access): flag 1 = manual reset; 2 = high resolution, which changes nothing here
+FN(CreateWaitableTimerExW) { auto* t = new TimerObj; t->manual = A32(2) & 1; ret(c, handle_new(t)); }
 FN(SetWaitableTimer) {
     auto* t = handle_as<TimerObj>(A(0));
     if (!t) { ret(c, 0); return; }
@@ -334,6 +336,8 @@ FN(SetWaitableTimer) {
     std::thread([t, ms] { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); t->set(); if (--t->refs == 0) delete t; }).detach();
     ret(c, 1);
 }
+// the same, with wake context and tolerable delay (ignored)
+FN(SetWaitableTimerEx) { SetWaitableTimer(c); }
 
 // ================================================================ threads
 static constexpr uint64_t CURRENT_PROCESS = ~0ull, CURRENT_THREAD = ~1ull;
@@ -1882,7 +1886,7 @@ void register_kernel32() {
     R(GetProcessHeap); R(HeapAlloc); R(HeapFree); R(HeapReAlloc); R(HeapSize); R(HeapValidate); R(HeapWalk); R(LocalFree);
     R(GlobalAlloc); R(GlobalLock); R(GlobalUnlock); R(GlobalFree); R(VirtualQuery);
     R(CloseHandle); R(WaitForSingleObject); R(WaitForSingleObjectEx); R(CreateEventW); R(CreateEventExW); R(CreateEventExA);
-    R(SetEvent); R(ResetEvent); R(CreateSemaphoreExW); R(CreateWaitableTimerW); R(SetWaitableTimer);
+    R(SetEvent); R(ResetEvent); R(CreateSemaphoreExW); R(CreateWaitableTimerW); R(CreateWaitableTimerExW); R(SetWaitableTimer); R(SetWaitableTimerEx);
     R(CreateThread); R(ResumeThread); R(GetExitCodeThread); R(ExitThread); R(FreeLibraryAndExitThread); R(SetThreadPriority); R(SetPriorityClass); R(SetProcessInformation); R(VirtualProtect);
     reg_import("api-ms-win-core-path-l1-1-0.dll", "PathCchCombine", PathCchCombine);
     R(GetCurrentThread); R(GetCurrentThreadId); R(GetCurrentProcess); R(GetCurrentProcessId); R(GetCurrentProcessorNumber);

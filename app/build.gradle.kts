@@ -128,6 +128,8 @@ dependencies {
     // Steam: signing in, and downloading a game's files (JavaSteam, MIT); ZXing draws the sign-in QR code (Apache 2.0)
     implementation("in.dragonbra:javasteam:1.8.0")
     implementation("in.dragonbra:javasteam-depotdownloader:1.8.0")
+    // JavaSteam's own protobuf (it ships at run time): needed to build the Steam stats message
+    compileOnly("com.google.protobuf:protobuf-java:4.31.1")
     // JavaSteam's cryptography on Android (it looks for SpongyCastle first), as GameNative has it (Bouncy Castle licence, MIT-style)
     implementation("com.madgag.spongycastle:prov:1.58.0.0")
     // Steam sends many games' files packed with zstd or LZMA; JavaSteam leaves those to these two (zstd-jni's Android

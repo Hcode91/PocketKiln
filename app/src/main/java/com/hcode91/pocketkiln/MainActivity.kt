@@ -772,6 +772,7 @@ class MainActivity : Activity() {
         accessBanner.visibility = if (Environment.isExternalStorageManager()) View.GONE else View.VISIBLE
         BuildManager.listen(buildWatcher)
         if (buildScreen == null) refreshLibrary()
+        pushSteamStats()
     }
 
     override fun onPause() {
@@ -1502,12 +1503,62 @@ class MainActivity : Activity() {
                 .setPositiveButton("Close and start") { _, _ ->
                     android.os.Process.killProcess(running.second)
                     File(filesDir, GameActivity.RUNNING_FILE).delete()
-                    whenGone(running.second) { launchPc(cfg, lib, path, prefs, fresh = true) }
+                    whenGone(running.second) { withSteamStats(cfg) { launchPc(cfg, lib, path, prefs, fresh = true) } }
                 }
                 .setNegativeButton("Cancel", null).show()
             return
         }
-        launchPc(cfg, lib, path, prefs, fresh = running == null)
+        if (running == null) withSteamStats(cfg) { launchPc(cfg, lib, path, prefs, fresh = true) }
+        else launchPc(cfg, lib, path, prefs, fresh = false)
+    }
+
+    // A Steam game, with the player signed in to Steam: anything unlocked on the phone and not sent yet goes to Steam,
+    // then Steam's achievements and stats come into the save folder, before the game starts. Steam gets a few seconds;
+    // offline (or slow) the game starts anyway with what's on the phone.
+    private fun withSteamStats(cfg: GameConfig, go: () -> Unit) {
+        if (cfg.steamApp == 0 || !cfg.isWin64 || SteamAccount.accountName(this) == null) { go(); return }
+        val save = File(gameDir(cfg.id), "save")
+        val dlg = AlertDialog.Builder(this).setMessage("Getting your Steam achievements…").setCancelable(false).show()
+        // 0 waiting for Steam, 1 writing what Steam sent (the game starts right after), 2 started without it
+        val state = java.util.concurrent.atomic.AtomicInteger(0)
+        var started = false
+        val start = {
+            if (!started) {
+                started = true
+                runCatching { dlg.dismiss() }
+                go()
+            }
+        }
+        Thread {
+            val r = runCatching {
+                if (SteamStats.pending(this, cfg, save)) SteamStats.push(this, cfg, save)
+                SteamStats.pull(this, cfg, save) { state.compareAndSet(0, 1) }
+            }
+            if (r.isSuccess && state.get() == 1) SteamStats.markSynced(this, cfg, save)
+            r.exceptionOrNull()?.let { android.util.Log.w("PocketKiln", "Steam achievements: ${it.message}") }
+            runOnUiThread { start() }
+        }.start()
+        window.decorView.postDelayed({ if (state.compareAndSet(0, 2)) start() }, 10000)
+    }
+
+    // After playing: achievements and stats the game unlocked or raised are sent to Steam (in the background)
+    @Volatile private var steamPushing = false
+    private fun pushSteamStats() {
+        if (steamPushing || SteamAccount.accountName(this) == null) return
+        val games = GameCatalog.load(this).filter { it.steamApp != 0 && it.isWin64 && SteamStats.pending(this, it, File(gameDir(it.id), "save")) }
+        if (games.isEmpty()) return
+        steamPushing = true
+        Thread {
+            for (g in games) {
+                val save = File(gameDir(g.id), "save")
+                val r = runCatching { SteamStats.push(this, g, save) }
+                r.onSuccess { n ->
+                    SteamStats.markSynced(this, g, save)
+                    if (n > 0) runOnUiThread { Toast.makeText(this, "${g.title}: progress sent to Steam", Toast.LENGTH_SHORT).show() }
+                }.onFailure { android.util.Log.w("PocketKiln", "Steam achievements for ${g.id}: ${it.message}") }
+            }
+            steamPushing = false
+        }.start()
     }
 
     /** A Godot game's exe, copied in when its folder was added: Godot reads the data pack at its end. */

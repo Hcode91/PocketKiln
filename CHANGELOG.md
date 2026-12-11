@@ -4,6 +4,19 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New: quit a game. The back gesture asks "Quit the game?" (in games played by touching the game itself, where back
+  opens the game's pause menu, a second back within 2 seconds asks). The game is asked to close as on a PC, so it can
+  save, and its process ends within 3 seconds either way, freeing its memory
+- New: Steam achievements and stats for 64-bit Steam games, with your Steam account signed in. Before the game starts,
+  Steam's achievements and stats come into its save (so the game sees what you've unlocked elsewhere), and the game's
+  list fills PocketKiln's achievements screen and pop-ups even when its config has none. What you unlock or raise on
+  the phone is sent to Steam when you're back in the library (never lowered or taken away). Offline the game starts
+  with what's on the phone after at most 10 seconds, and sends it next time
+- Faster scene changes in Unity games: block-compressed (DXT/BC) textures go to the GPU as they are when the phone's
+  driver takes them, and otherwise are decoded on four threads. Cats' main room had about 110 million texture pixels
+  to decode each time
+- Runtime: CreateWaitableTimerExW and SetWaitableTimerEx
+
 - Builds: the phone's temperature is checked every second, and the number of files compiled at once follows Android's
   forecast of how close the phone is to being throttled, stepping down gradually instead of dropping from 8 to 3. The
   "phone is warm" note shows only while it's really holding the build back, with how many run at once, and goes away
