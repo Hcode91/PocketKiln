@@ -51,29 +51,28 @@ class RacingControls(
 ) : View(context) {
     // A button: round (r > 0) or a rectangle (box); held while a finger is on it
     private data class Btn(val bit: Int, val vk: Int, val label: String, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f,
-                           var r: Float = 0f, val box: RectF = RectF()) {
+                           var r: Float = 0f, val box: RectF = RectF(), val icon: Int = 0) {
         fun hit(x: Float, y: Float) = if (r > 0f) hypot(x - cx, y - cy) <= r * 1.2f else box.contains(x, y)
     }
 
-    private val shiftUp = Btn(0x1000, 0, "+", 0x2E7D32)       // A
-    private val shiftDown = Btn(0x2000, 0, "−", 0xC62828)   // B
-    private val esc = Btn(0, VK_ESCAPE, "Esc", 0x455A64)
+    private val shiftUp = Btn(0x1000, 0, "+", 0)       // A
+    private val shiftDown = Btn(0x2000, 0, "−", 0)   // B
+    private val esc = Btn(0, VK_ESCAPE, "", 0, icon = ICON_PAUSE)
     // the PIT panel: the menu keys (Menu Up / Down / Inc / Dec), Pit Request (Pit In Request), Speed Limiter
-    private val padUp = Btn(0, VK_UP, "▲", 0x37474F)
-    private val padDown = Btn(0, VK_DOWN, "▼", 0x37474F)
-    private val padLeft = Btn(0, VK_LEFT, "◀", 0x37474F)
-    private val padRight = Btn(0, VK_RIGHT, "▶", 0x37474F)
-    private val pitReq = Btn(0, VK_9, "Pit Request", 0x37474F)
-    private val limiter = Btn(0, VK_L, "Speed Limiter", 0x37474F)
-    // the HUD panel: Headlights, Display Mode (the in-car display), Toggle Mirror, Change View
-    private val lights = Btn(0, VK_H, "Headlights", 0x37474F)
-    private val hud = Btn(0, VK_SPACE, "HUD / LCD", 0x37474F)
-    private val mirror = Btn(0, VK_1, "Mirror", 0x37474F)
-    private val camera = Btn(0, VK_SHIFT, "Camera", 0x37474F)
-    private val panic = Btn(0, 0, "PANIC BRAKE", 0xB71C1C)
+    private val padUp = Btn(0, VK_UP, "", 0, icon = ICON_UP)
+    private val padDown = Btn(0, VK_DOWN, "", 0, icon = ICON_DOWN)
+    private val padLeft = Btn(0, VK_LEFT, "", 0, icon = ICON_LEFT)
+    private val padRight = Btn(0, VK_RIGHT, "", 0, icon = ICON_RIGHT)
+    private val pitReq = Btn(0, VK_9, "", 0, icon = ICON_PIT)
+    private val limiter = Btn(0, VK_L, "", 0, icon = ICON_LIMITER)
+    // the HUD group: Headlights, Display Mode (the in-car display), Toggle Mirror, Change View
+    private val lights = Btn(0, VK_H, "", 0, icon = ICON_HEADLIGHTS)
+    private val hud = Btn(0, VK_SPACE, "", 0, icon = ICON_DISPLAY)
+    private val mirror = Btn(0, VK_1, "", 0, icon = ICON_MIRROR)
+    private val camera = Btn(0, VK_SHIFT, "", 0, icon = ICON_CAMERA)
+    private val panic = Btn(0, 0, "", 0, icon = ICON_PANIC)
     private val buttons = listOf(shiftUp, shiftDown, esc, padUp, padDown, padLeft, padRight, pitReq, limiter, lights, hud, mirror, camera, panic)
-    private val pitPanel = RectF()
-    private val hudPanel = RectF()
+
 
     private val modeBtn = Btn(0, 0, "", 0x455A64)   // switches how steering works
     private var steerMode = context.getSharedPreferences("racing_controls", Context.MODE_PRIVATE).getInt("steer_mode", MODE_WHEEL)
@@ -137,7 +136,7 @@ class RacingControls(
         report()
     }
 
-    private val keyboardBtn = Btn(0, 0, "\u2328", 0x37474F)   // menus: opens the phone's keyboard
+    private val keyboardBtn = Btn(0, 0, "\u2328", 0)   // menus: opens the phone's keyboard
     private var typing = false   // the keyboard is open
 
     private val gas = RectF()
@@ -173,65 +172,52 @@ class RacingControls(
     private fun inMenu() = runCatching { Kiln.cursorShown() }.getOrDefault(true)
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.argb(170, 255, 255, 255) }
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 255, 255); textAlign = Paint.Align.CENTER; isFakeBoldText = true }
-    private val ghost = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(45, 255, 255, 255) }
-    private val ghostRim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.argb(70, 255, 255, 255) }
-    private val ridge = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND; color = Color.argb(90, 0, 0, 0) }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ICON; textAlign = Paint.Align.CENTER; isFakeBoldText = true }
+    private val ghost = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(80, 22, 23, 25) }
+    private val ridge = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND; color = Color.argb(110, 8, 8, 9) }
     private val pedalPath = android.graphics.Path()
     private var gasPos = 0f
     private var brakePos = 0f
     private var lastPedalFrame = 0L
-    private val knob = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 255, 255, 255) }
+    private val knob = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 70, 72, 76) }
 
-    private fun tint(rgb: Int, alpha: Int) = Color.argb(alpha, (rgb shr 16) and 255, (rgb shr 8) and 255, rgb and 255)
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         unit = min(w, h) / 10f
-        val pw = unit * 1.9f
-        val ph = unit * 4.2f
-        gas.set(w - unit * 0.6f - pw, h - unit * 0.6f - ph, w - unit * 0.6f, h - unit * 0.6f)
-        brake.set(gas.left - unit * 0.5f - pw * 1.15f, gas.top + unit * 0.8f, gas.left - unit * 0.5f, gas.bottom)
+        // as in a car: the throttle narrow and tall, the brake wide and shorter
+        val gw = unit * 1.6f
+        val gh = unit * 4.4f
+        gas.set(w - unit * 0.6f - gw, h - unit * 0.6f - gh, w - unit * 0.6f, h - unit * 0.6f)
+        brake.set(gas.left - unit * 0.5f - unit * 2.4f, gas.top + unit * 1.3f, gas.left - unit * 0.5f, gas.bottom)
         shiftUp.apply { r = unit * 0.6f; cx = gas.centerX(); cy = gas.top - unit * 1.0f }
         shiftDown.apply { r = unit * 0.6f; cx = brake.centerX(); cy = brake.top - unit * 1.0f }
         esc.apply { r = unit * 0.55f; cx = w / 2f; cy = unit * 0.8f }
         wheelR = unit * 2.3f
         wheelCx = unit * 0.7f + wheelR
         wheelCy = h - unit * 0.7f - wheelR
-        modeBtn.apply { r = unit * 0.5f; cx = unit * 0.9f; cy = wheelCy - wheelR - unit * 0.3f }
-        // PIT panel, top left: the arrows, then Pit Request and Speed Limiter
-        pitPanel.set(unit * 0.3f, unit * 0.3f, unit * 7.2f, unit * 3.55f)
-        val pcx = pitPanel.left + unit * 1.75f
-        val pcy = pitPanel.top + unit * 1.85f
-        val pr = unit * 0.45f
-        padUp.apply { r = pr; cx = pcx; cy = pcy - unit * 0.95f }
-        padDown.apply { r = pr; cx = pcx; cy = pcy + unit * 0.95f }
-        padLeft.apply { r = pr; cx = pcx - unit * 0.95f; cy = pcy }
-        padRight.apply { r = pr; cx = pcx + unit * 0.95f; cy = pcy }
-        val bx = pitPanel.left + unit * 3.45f
-        pitReq.box.set(bx, pitPanel.top + unit * 0.75f, pitPanel.right - unit * 0.2f, pitPanel.top + unit * 1.95f)
-        limiter.box.set(bx, pitPanel.top + unit * 2.1f, pitPanel.right - unit * 0.2f, pitPanel.bottom - unit * 0.2f)
-        // HUD panel, top right: two by two
-        hudPanel.set(w - unit * 7.2f, unit * 0.3f, w - unit * 0.3f, unit * 3.25f)
-        val cw = (hudPanel.width() - unit * 0.5f) / 2f
-        val r1 = hudPanel.top + unit * 0.75f
-        val r2 = hudPanel.top + unit * 1.95f
-        lights.box.set(hudPanel.left + unit * 0.2f, r1, hudPanel.left + unit * 0.2f + cw, r1 + unit * 1.05f)
-        hud.box.set(hudPanel.right - unit * 0.2f - cw, r1, hudPanel.right - unit * 0.2f, r1 + unit * 1.05f)
-        mirror.box.set(hudPanel.left + unit * 0.2f, r2, hudPanel.left + unit * 0.2f + cw, r2 + unit * 1.05f)
-        camera.box.set(hudPanel.right - unit * 0.2f - cw, r2, hudPanel.right - unit * 0.2f, r2 + unit * 1.05f)
+        modeBtn.apply { r = unit * 0.5f; cx = wheelCx + wheelR + unit * 0.6f; cy = h - unit * 0.9f }   // beside the wheel
+        // top left: the arrows, then Pit Request and Speed Limiter beside them
+        val pcx = unit * 2.05f
+        val pcy = unit * 3.3f   // below PocketKiln's frame-rate readout in the corner
+        val pr = unit * 0.5f
+        padUp.apply { r = pr; cx = pcx; cy = pcy - unit * 1.05f }
+        padDown.apply { r = pr; cx = pcx; cy = pcy + unit * 1.05f }
+        padLeft.apply { r = pr; cx = pcx - unit * 1.05f; cy = pcy }
+        padRight.apply { r = pr; cx = pcx + unit * 1.05f; cy = pcy }
+        pitReq.apply { r = unit * 0.6f; cx = unit * 7.6f; cy = unit * 1.1f }
+        limiter.apply { r = unit * 0.6f; cx = unit * 9.0f; cy = unit * 1.1f }
+        // top right: Headlights, HUD / LCD, Mirror, Camera in a row
+        for ((k, b) in listOf(camera, mirror, hud, lights).withIndex()) b.apply { r = unit * 0.6f; cx = w - unit * 1.1f - k * unit * 1.45f; cy = unit * 1.1f }
         // PANIC BRAKE beside the brake pedal
-        panic.box.set(brake.left - unit * 3.2f, h - unit * 1.75f, brake.left - unit * 0.4f, h - unit * 0.6f)
+        panic.apply { r = unit * 0.75f; cx = brake.left - unit * 1.2f; cy = h - unit * 1.45f }
         keyboardBtn.apply { r = unit * 0.6f; cx = w - unit * 0.9f; cy = h * 0.45f }
     }
 
     override fun onDraw(canvas: Canvas) {
         menuShown = inMenu()
         if (menuShown) {   // menus: the screen is the control, plus the keyboard button
-            fillPaint.color = tint(keyboardBtn.rgb, if (typing) 230 else 150)
+            fillPaint.color = if (typing) BTN_DOWN else BTN_UP
             canvas.drawCircle(keyboardBtn.cx, keyboardBtn.cy, keyboardBtn.r, fillPaint)
-            rim.strokeWidth = keyboardBtn.r * 0.07f
-            canvas.drawCircle(keyboardBtn.cx, keyboardBtn.cy, keyboardBtn.r - rim.strokeWidth / 2, rim)
             text.textSize = keyboardBtn.r * 0.9f
             canvas.drawText(keyboardBtn.label, keyboardBtn.cx, keyboardBtn.cy + text.textSize * 0.36f, text)
             return
@@ -259,7 +245,7 @@ class RacingControls(
             val cy = height - unit * 1.6f
             canvas.drawRoundRect(unit * 0.8f, cy - unit * 0.35f, unit * 0.8f + sw * 2f, cy + unit * 0.35f, unit * 0.35f, unit * 0.35f, ghost)
         }
-        drawBtn(canvas, modeBtn.copy(label = when (steerMode) { MODE_WHEEL -> "Wheel"; MODE_TILT -> "Tilt"; else -> "Slide" }), false)
+        drawBtn(canvas, modeBtn.copy(icon = when (steerMode) { MODE_WHEEL -> ICON_WHEEL; MODE_TILT -> ICON_TILT; else -> ICON_SLIDE }), false)
         val holding = held.values.toSet()
         // the pedals travel down while held and spring back up: a short ease each way
         val now = System.nanoTime()
@@ -269,41 +255,123 @@ class RacingControls(
         val brakeTo = pedalAmount(PEDAL_BRAKE)
         gasPos = travel(gasPos, gasTo, step)
         brakePos = travel(brakePos, brakeTo, step)
-        drawPedal(canvas, gas, "GAS", 0x2E7D32, gasPos)
-        drawPedal(canvas, brake, "BRAKE", 0xC62828, brakePos)
+        drawPedal(canvas, gas, gasPos)
+        drawPedal(canvas, brake, brakePos)
         if (gasPos != gasTo || brakePos != brakeTo) postInvalidateOnAnimation()
         else lastPedalFrame = 0L
-        drawPanel(canvas, pitPanel, "PIT")
-        drawPanel(canvas, hudPanel, "HUD")
         for ((i, b) in buttons.withIndex()) drawBtn(canvas, b, i in holding)
     }
 
-    // a dark panel with its name at the top, behind a group of buttons
-    private fun drawPanel(canvas: Canvas, r: RectF, title: String) {
-        fillPaint.color = Color.argb(95, 15, 17, 20)
-        canvas.drawRoundRect(r, unit * 0.25f, unit * 0.25f, fillPaint)
-        ghostRim.strokeWidth = unit * 0.03f
-        canvas.drawRoundRect(r, unit * 0.25f, unit * 0.25f, ghostRim)
-        text.textSize = unit * 0.32f
-        canvas.drawText(title, r.centerX(), r.top + unit * 0.5f, text)
-    }
-
+    // a control: a see-through dark disc (lighter while pressed), no border, with its symbol or label in light grey
     private fun drawBtn(canvas: Canvas, b: Btn, down: Boolean) {
-        fillPaint.color = tint(b.rgb, if (down) 230 else 140)
-        if (b.r > 0f) {
-            canvas.drawCircle(b.cx, b.cy, b.r, fillPaint)
-            rim.strokeWidth = b.r * 0.07f
-            canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
+        fillPaint.color = if (down) BTN_DOWN else BTN_UP
+        canvas.drawCircle(b.cx, b.cy, b.r, fillPaint)
+        if (b.icon != 0) drawIcon(canvas, b.icon, b.cx, b.cy, b.r * 0.55f)
+        else {
             text.textSize = if (b.label.length > 1) b.r * 0.5f else b.r * 1.0f
             canvas.drawText(b.label, b.cx, b.cy + text.textSize * 0.36f, text)
-        } else {
-            val c = unit * 0.18f
-            canvas.drawRoundRect(b.box, c, c, fillPaint)
-            rim.strokeWidth = unit * 0.04f
-            canvas.drawRoundRect(b.box, c, c, rim)
-            text.textSize = unit * 0.34f
-            while (text.textSize > unit * 0.2f && text.measureText(b.label) > b.box.width() - unit * 0.3f) text.textSize *= 0.92f
-            canvas.drawText(b.label, b.box.centerX(), b.box.centerY() + text.textSize * 0.36f, text)
+        }
+    }
+
+    private val iconLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; color = ICON }
+    private val iconFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ICON }
+    private val iconPath = android.graphics.Path()
+    private val iconRect = RectF()
+
+    // The symbol for what a control is, s = half its size
+    private fun drawIcon(canvas: Canvas, icon: Int, cx: Float, cy: Float, s: Float) {
+        iconLine.strokeWidth = s * 0.14f
+        val p = iconPath
+        p.reset()
+        when (icon) {
+            ICON_UP, ICON_DOWN, ICON_LEFT, ICON_RIGHT -> {   // a solid triangle pointing that way
+                val a = s * 0.7f
+                when (icon) {
+                    ICON_UP -> { p.moveTo(cx, cy - a); p.lineTo(cx + a, cy + a * 0.6f); p.lineTo(cx - a, cy + a * 0.6f) }
+                    ICON_DOWN -> { p.moveTo(cx, cy + a); p.lineTo(cx + a, cy - a * 0.6f); p.lineTo(cx - a, cy - a * 0.6f) }
+                    ICON_LEFT -> { p.moveTo(cx - a, cy); p.lineTo(cx + a * 0.6f, cy - a); p.lineTo(cx + a * 0.6f, cy + a) }
+                    else -> { p.moveTo(cx + a, cy); p.lineTo(cx - a * 0.6f, cy - a); p.lineTo(cx - a * 0.6f, cy + a) }
+                }
+                p.close()
+                canvas.drawPath(p, iconFill)
+            }
+            ICON_PIT -> {   // a pit board: "PIT" on a sign on a post
+                iconRect.set(cx - s, cy - s * 0.75f, cx + s, cy + s * 0.35f)
+                canvas.drawRoundRect(iconRect, s * 0.15f, s * 0.15f, iconLine)
+                canvas.drawLine(cx, cy + s * 0.35f, cx, cy + s * 0.95f, iconLine)
+                text.textSize = s * 0.72f
+                canvas.drawText("PIT", cx, cy - s * 0.2f + text.textSize * 0.36f, text)
+            }
+            ICON_LIMITER -> {   // a speedo dial with its needle held low and a bar across: the limiter's symbol
+                iconRect.set(cx - s, cy - s * 0.85f, cx + s, cy + s * 1.15f)
+                canvas.drawArc(iconRect, 150f, 240f, false, iconLine)
+                val ang = Math.toRadians(215.0)
+                canvas.drawLine(cx, cy + s * 0.15f, cx + (s * 0.75f * Math.cos(ang)).toFloat(), cy + s * 0.15f + (s * 0.75f * Math.sin(ang)).toFloat(), iconLine)
+                canvas.drawCircle(cx, cy + s * 0.15f, s * 0.12f, iconFill)
+                canvas.drawLine(cx - s * 0.55f, cy + s * 0.75f, cx + s * 0.55f, cy + s * 0.75f, iconLine)
+            }
+            ICON_HEADLIGHTS -> {   // the dashboard headlamp: a lamp facing left with its beams
+                iconRect.set(cx - s * 0.2f, cy - s * 0.7f, cx + s * 1.0f, cy + s * 0.7f)
+                p.moveTo(cx + s * 0.2f, cy - s * 0.7f)
+                p.arcTo(iconRect, -90f, 180f)
+                p.close()
+                canvas.drawPath(p, iconLine)
+                for (k in -1..1) {
+                    val y = cy + k * s * 0.45f
+                    canvas.drawLine(cx - s * 0.15f, y, cx - s * 0.95f, y + s * 0.18f, iconLine)
+                }
+            }
+            ICON_DISPLAY -> {   // the display in the car: a screen with a rev bar and readouts
+                iconRect.set(cx - s, cy - s * 0.65f, cx + s, cy + s * 0.65f)
+                canvas.drawRoundRect(iconRect, s * 0.25f, s * 0.25f, iconLine)
+                for (k in 0 until 4) {
+                    val x = cx - s * 0.6f + k * s * 0.4f
+                    canvas.drawLine(x, cy + s * 0.3f, x, cy + s * 0.3f - s * (0.15f + 0.13f * k), iconLine)
+                }
+            }
+            ICON_MIRROR -> {   // a rear-view mirror on its stem
+                canvas.drawLine(cx, cy - s * 0.95f, cx, cy - s * 0.45f, iconLine)
+                iconRect.set(cx - s, cy - s * 0.45f, cx + s, cy + s * 0.5f)
+                canvas.drawRoundRect(iconRect, s * 0.45f, s * 0.45f, iconLine)
+            }
+            ICON_CAMERA -> {   // a video camera
+                iconRect.set(cx - s, cy - s * 0.5f, cx + s * 0.35f, cy + s * 0.5f)
+                canvas.drawRoundRect(iconRect, s * 0.15f, s * 0.15f, iconLine)
+                p.moveTo(cx + s * 0.4f, cy - s * 0.05f); p.lineTo(cx + s, cy - s * 0.45f); p.lineTo(cx + s, cy + s * 0.45f); p.lineTo(cx + s * 0.4f, cy + s * 0.05f)
+                p.close()
+                canvas.drawPath(p, iconFill)
+            }
+            ICON_PANIC -> {   // the brake warning light: (!) in a circle with the drum's arcs either side
+                canvas.drawCircle(cx, cy, s * 0.6f, iconLine)
+                iconRect.set(cx - s * 0.95f, cy - s * 0.85f, cx + s * 0.95f, cy + s * 0.85f)
+                canvas.drawArc(iconRect, 135f, 90f, false, iconLine)
+                canvas.drawArc(iconRect, -45f, 90f, false, iconLine)
+                canvas.drawLine(cx, cy - s * 0.35f, cx, cy + s * 0.08f, iconLine)
+                canvas.drawCircle(cx, cy + s * 0.3f, s * 0.08f, iconFill)
+            }
+            ICON_PAUSE -> {   // pause: Esc, the game's menu
+                canvas.drawRoundRect(cx - s * 0.5f, cy - s * 0.6f, cx - s * 0.15f, cy + s * 0.6f, s * 0.08f, s * 0.08f, iconFill)
+                canvas.drawRoundRect(cx + s * 0.15f, cy - s * 0.6f, cx + s * 0.5f, cy + s * 0.6f, s * 0.08f, s * 0.08f, iconFill)
+            }
+            ICON_TILT -> {   // a phone turned like a wheel
+                canvas.save()
+                canvas.rotate(-20f, cx, cy)
+                iconRect.set(cx - s, cy - s * 0.5f, cx + s, cy + s * 0.5f)
+                canvas.drawRoundRect(iconRect, s * 0.2f, s * 0.2f, iconLine)
+                canvas.restore()
+            }
+            ICON_SLIDE -> {   // a thumb slid left or right
+                canvas.drawLine(cx - s, cy, cx + s, cy, iconLine)
+                p.moveTo(cx - s, cy); p.lineTo(cx - s * 0.55f, cy - s * 0.4f); p.moveTo(cx - s, cy); p.lineTo(cx - s * 0.55f, cy + s * 0.4f)
+                p.moveTo(cx + s, cy); p.lineTo(cx + s * 0.55f, cy - s * 0.4f); p.moveTo(cx + s, cy); p.lineTo(cx + s * 0.55f, cy + s * 0.4f)
+                canvas.drawPath(p, iconLine)
+            }
+            ICON_WHEEL -> {   // a small steering wheel
+                canvas.drawCircle(cx, cy, s * 0.85f, iconLine)
+                canvas.drawLine(cx - s * 0.85f, cy, cx + s * 0.85f, cy, iconLine)
+                canvas.drawLine(cx, cy, cx, cy + s * 0.85f, iconLine)
+                canvas.drawCircle(cx, cy, s * 0.22f, iconFill)
+            }
         }
     }
 
@@ -332,17 +400,14 @@ class RacingControls(
         wheelRim.color = Color.argb(alpha, 38, 38, 42)
         canvas.drawCircle(cx, cy, r - rimW / 2, wheelRim)
         wheelRim.strokeWidth = r * 0.03f
-        wheelRim.color = Color.argb(alpha, 200, 200, 210)
-        canvas.drawCircle(cx, cy, r - rimW / 2, wheelRim)   // a highlight along the rim
+        wheelRim.color = Color.argb(alpha / 3, 200, 200, 210)
+        canvas.drawCircle(cx, cy, r - rimW / 2, wheelRim)   // a faint sheen along the rim
         wheelFill.color = Color.argb(alpha, 70, 70, 78)
         val sp = r * 0.09f
         canvas.drawRoundRect(cx - r + rimW * 0.6f, cy - sp, cx + r - rimW * 0.6f, cy + sp, sp, sp, wheelFill)   // left and right
         canvas.drawRoundRect(cx - sp, cy, cx + sp, cy + r - rimW * 0.6f, sp, sp, wheelFill)                        // down
         wheelFill.color = Color.argb(alpha, 55, 55, 62)
         canvas.drawCircle(cx, cy, r * 0.3f, wheelFill)
-        wheelRim.strokeWidth = r * 0.03f
-        wheelRim.color = Color.argb(alpha, 160, 160, 170)
-        canvas.drawCircle(cx, cy, r * 0.3f, wheelRim)
         wheelFill.color = Color.argb(alpha, 230, 80, 40)   // the top mark: shows how far it's turned
         canvas.drawRoundRect(cx - r * 0.06f, cy - r, cx + r * 0.06f, cy - r + rimW, r * 0.03f, r * 0.03f, wheelFill)
         canvas.restore()
@@ -351,21 +416,18 @@ class RacingControls(
     private fun travel(pos: Float, to: Float, step: Float) =
         if (to > pos) min(to, pos + step) else if (to < pos) maxOf(to, pos - step) else pos
 
-    // A car pedal seen from the driver's seat, hinged at its foot: pressed (p = 1) its plate tips away, so it
-    // looks shorter and narrower at the top and its grip ridges close up; the outline shows where it rests.
-    private fun drawPedal(canvas: Canvas, r: RectF, label: String, rgb: Int, p: Float) {
+    // A car pedal seen from the driver's seat, hinged at its foot: a dark metal plate with rubber grip ridges. Pressed
+    // (p = 1) it tips away, so it looks shorter and narrower at the top and its ridges close up.
+    private fun drawPedal(canvas: Canvas, r: RectF, p: Float) {
         val e = p * p * (3f - 2f * p)   // smoothstep
         val hinge = r.bottom - unit * 0.25f
         val plateH = (hinge - r.top) * (1f - 0.38f * e)
         val top = hinge - plateH
         val inset = r.width() * 0.1f * e
         val corner = unit * 0.25f
-        // where it rests, faint, so the travel shows
-        ghostRim.strokeWidth = unit * 0.04f
-        canvas.drawRoundRect(r.left, r.top, r.right, hinge, corner, corner, ghostRim)
-        // the hinge bar
-        fillPaint.color = Color.argb(170, 40, 40, 40)
-        canvas.drawRoundRect(r.left + r.width() * 0.25f, hinge - unit * 0.05f, r.right - r.width() * 0.25f, r.bottom, unit * 0.1f, unit * 0.1f, fillPaint)
+        // the arm it pivots on
+        fillPaint.color = Color.argb(120, 20, 20, 22)
+        canvas.drawRoundRect(r.left + r.width() * 0.3f, hinge - unit * 0.05f, r.right - r.width() * 0.3f, r.bottom, unit * 0.1f, unit * 0.1f, fillPaint)
         // the plate: a trapezoid, its top edge further away the more it's pressed
         pedalPath.reset()
         pedalPath.moveTo(r.left + inset, top + corner)
@@ -377,29 +439,18 @@ class RacingControls(
         pedalPath.lineTo(r.left + corner, hinge)
         pedalPath.quadTo(r.left, hinge, r.left, hinge - corner)
         pedalPath.close()
-        val shade = 1f - 0.3f * e   // tipped away from the light
-        val cr = (((rgb shr 16) and 255) * shade).toInt()
-        val cg = (((rgb shr 8) and 255) * shade).toInt()
-        val cb = ((rgb and 255) * shade).toInt()
-        fillPaint.color = Color.argb((140 + 90 * e).toInt(), cr, cg, cb)
+        val g = (78 - 20 * e).toInt()   // darker as it tips away from the light
+        fillPaint.color = Color.argb((140 + 50 * e).toInt(), g, g, g + 3)
         canvas.drawPath(pedalPath, fillPaint)
-        rim.strokeWidth = unit * 0.06f
-        canvas.drawPath(pedalPath, rim)
-        // grip ridges across the plate
-        ridge.strokeWidth = unit * 0.07f
-        val n = 5
+        // rubber grip ridges across the plate
+        ridge.strokeWidth = unit * 0.11f
+        val n = maxOf(4, (plateH / (unit * 0.55f)).toInt())
         for (k in 1..n) {
             val f = k / (n + 1f)
             val y = hinge - (hinge - top) * f
-            val ins = inset * f + r.width() * 0.16f
+            val ins = inset * f + unit * 0.28f
             canvas.drawLine(r.left + ins, y, r.right - ins, y, ridge)
         }
-        text.textSize = unit * 0.42f
-        val ty = top + (hinge - top) * 0.5f + text.textSize * 0.36f
-        val bg = text.measureText(label) / 2f + unit * 0.12f
-        fillPaint.color = Color.argb(150, 0, 0, 0)
-        canvas.drawRoundRect(r.centerX() - bg, ty - text.textSize * 1.0f, r.centerX() + bg, ty + text.textSize * 0.3f, unit * 0.1f, unit * 0.1f, fillPaint)
-        canvas.drawText(label, r.centerX(), ty, text)
     }
 
     // menus come and go without a touch: redraw (and let go of everything) when that changes
@@ -724,6 +775,25 @@ class RacingControls(
         const val SWIPE_UNITS = 1.5f   // three fingers swiped this far down: Esc
         const val FLICK_UNITS = 1.0f   // a quick slide this far up or down: shift
         const val MIN_PRESS = 0.08f    // the lightest press of a pedal
+        // the look: see-through dark grey controls with light grey symbols
+        val BTN_UP = Color.argb(105, 22, 23, 25)
+        val BTN_DOWN = Color.argb(170, 70, 72, 76)
+        val ICON = Color.argb(205, 215, 217, 220)
+        const val ICON_UP = 1
+        const val ICON_DOWN = 2
+        const val ICON_LEFT = 3
+        const val ICON_RIGHT = 4
+        const val ICON_PIT = 5
+        const val ICON_LIMITER = 6
+        const val ICON_HEADLIGHTS = 7
+        const val ICON_DISPLAY = 8
+        const val ICON_MIRROR = 9
+        const val ICON_CAMERA = 10
+        const val ICON_PANIC = 11
+        const val ICON_PAUSE = 12
+        const val ICON_WHEEL = 13
+        const val ICON_TILT = 14
+        const val ICON_SLIDE = 15
         const val CLICK_DELAY_MS = 50L   // after the pointer moves, so the game sees it there before the button
         const val CLICK_MS = 80L
         const val TAP_MS = 400L   // driving: where there's no control, a touch let go within this is a tap or a flick
