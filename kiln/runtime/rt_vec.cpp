@@ -193,11 +193,12 @@ extern "C" void kiln_mmx_op(KCpu* c, uint32_t va, int m, int dst, int src, uint3
         d.w[imm & 3] = v;
         break;
     }
-    case ZYDIS_MNEMONIC_CVTPS2PI: {
+    case ZYDIS_MNEMONIC_CVTPS2PI: case ZYDIS_MNEMONIC_CVTTPS2PI: {
         KXmm x{};
         if (src_mem) x.q[0] = rd64(ea); else x = c->xmm[src];
-        d.sd[0] = cvt_round(c, x.f[0], false);
-        d.sd[1] = cvt_round(c, x.f[1], false);
+        bool t = m == ZYDIS_MNEMONIC_CVTTPS2PI;
+        d.sd[0] = cvt_round(c, x.f[0], t);
+        d.sd[1] = cvt_round(c, x.f[1], t);
         break;
     }
     default:
@@ -308,6 +309,39 @@ extern "C" void kiln_sse_op(KCpu* c, uint32_t va, int m, int dst, int src, uint3
     case ZYDIS_MNEMONIC_PSHUFLW: { KXmm r = s; for (int i = 0; i < 4; ++i) r.w[i] = s.w[(imm >> (2 * i)) & 3]; d = r; return; }
     case ZYDIS_MNEMONIC_PSHUFHW: { KXmm r = s; for (int i = 0; i < 4; ++i) r.w[4 + i] = s.w[4 + ((imm >> (2 * i)) & 3)]; d = r; return; }
     case ZYDIS_MNEMONIC_PINSRW: d.w[imm & 7] = src_mem ? rd16(ea) : (uint16_t)*gpr(c, src); return;
+    // packed and scalar conversions between float and double, and to int32 (the 'T' forms truncate)
+    case ZYDIS_MNEMONIC_CVTPD2PS: { double a = s.fd[0], b = s.fd[1]; d.f[0] = (float)a; d.f[1] = (float)b; d.q[1] = 0; return; }
+    case ZYDIS_MNEMONIC_CVTPS2PD: { float a = s.f[0], b = s.f[1]; d.fd[0] = a; d.fd[1] = b; return; }
+    case ZYDIS_MNEMONIC_CVTPS2DQ: case ZYDIS_MNEMONIC_CVTTPS2DQ:
+        for (int i = 0; i < 4; ++i) d.sd[i] = cvt_round(c, s.f[i], m == ZYDIS_MNEMONIC_CVTTPS2DQ);
+        return;
+    case ZYDIS_MNEMONIC_CVTPD2DQ: case ZYDIS_MNEMONIC_CVTTPD2DQ: {
+        bool t = m == ZYDIS_MNEMONIC_CVTTPD2DQ;
+        int32_t a = cvt_round(c, s.fd[0], t), b = cvt_round(c, s.fd[1], t);
+        d.sd[0] = a; d.sd[1] = b; d.q[1] = 0;
+        return;
+    }
+    // MIN/MAX return the second operand when either is NaN or both are zero, as x86 does
+    case ZYDIS_MNEMONIC_MINPS: for (int i = 0; i < 4; ++i) d.f[i] = d.f[i] < s.f[i] ? d.f[i] : s.f[i]; return;
+    case ZYDIS_MNEMONIC_MAXPS: for (int i = 0; i < 4; ++i) d.f[i] = d.f[i] > s.f[i] ? d.f[i] : s.f[i]; return;
+    case ZYDIS_MNEMONIC_MINSS: d.f[0] = d.f[0] < s.f[0] ? d.f[0] : s.f[0]; return;
+    case ZYDIS_MNEMONIC_MAXSS: d.f[0] = d.f[0] > s.f[0] ? d.f[0] : s.f[0]; return;
+    case ZYDIS_MNEMONIC_MINPD: for (int i = 0; i < 2; ++i) d.fd[i] = d.fd[i] < s.fd[i] ? d.fd[i] : s.fd[i]; return;
+    case ZYDIS_MNEMONIC_MAXPD: for (int i = 0; i < 2; ++i) d.fd[i] = d.fd[i] > s.fd[i] ? d.fd[i] : s.fd[i]; return;
+    case ZYDIS_MNEMONIC_MINSD: d.fd[0] = d.fd[0] < s.fd[0] ? d.fd[0] : s.fd[0]; return;
+    case ZYDIS_MNEMONIC_MAXSD: d.fd[0] = d.fd[0] > s.fd[0] ? d.fd[0] : s.fd[0]; return;
+    case ZYDIS_MNEMONIC_SQRTPD: for (int i = 0; i < 2; ++i) d.fd[i] = std::sqrt(s.fd[i]); return;
+    // whole-register byte shifts by an immediate
+    case ZYDIS_MNEMONIC_PSLLDQ: case ZYDIS_MNEMONIC_PSRLDQ: {
+        unsigned n = imm > 16 ? 16 : imm;
+        KXmm r{};
+        for (int i = 0; i < 16; ++i) {
+            int from = m == ZYDIS_MNEMONIC_PSLLDQ ? i - (int)n : i + (int)n;
+            r.b[i] = from >= 0 && from < 16 ? d.b[from] : 0;
+        }
+        d = r;
+        return;
+    }
     default:
         if (packed_int(m, d, s, 16, imm, imm_shift)) return;
         kiln_unimpl(c, va, ZydisMnemonicGetString((ZydisMnemonic)m));

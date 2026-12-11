@@ -66,6 +66,10 @@ struct GameConfig {
     // runtime's changes to them (fill_screen) are skipped and its earlier changed copies dropped.
     std::vector<std::string> online_original_files;
     bool online = false;
+    // "steam_running": true: steam_api.dll reports Steam running and signed in (for a game that quits without it);
+    // "steam_app": its Steam app id, which the game may ask for
+    bool steam_running = false;
+    uint32_t steam_app = 0;
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);

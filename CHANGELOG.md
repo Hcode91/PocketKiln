@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Started: Devil May Cry 4 Special Edition (Steam, 32-bit, Direct3D 10). Not in the app yet: on the desktop runner it
+  starts, finds Steam, opens its window and gets as far as starting Direct3D 10, which is the next piece of work.
+  For it, the 32-bit runtime gained SSE2 conversions and min/max/byte shifts, semaphores, .ini file reading and
+  writing, SetFilePointerEx and other KERNEL32 functions, a "Steam running" option for games that quit without
+  Steam, and stand-ins for its window menus, movie capture and network adapter queries
 - Fix (likely) for Unity games freezing after a few screens on the phone: 64-bit game code now keeps x86's memory order
   between threads (loads as acquires, stores as releases; LDAPR on phones that have it). Unity's job system lost
   wake-ups without it: every worker asleep while the main thread waited for their work. Unity games (several DLLs)

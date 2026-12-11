@@ -377,6 +377,7 @@ int kiln_start(const KilnStartInfo& si) {
         }
         if (!gc.host_aliases.empty()) winsock_host_aliases(gc.host_aliases);
         winsock_ws2_sockets(gc.ws2_sockets);
+        if (gc.steam_running) steam_running(gc.steam_app);
         {
             std::vector<FirstOpenSet> rules;
             for (const auto& r : gc.first_open_set) rules.push_back({r.ext, r.when, r.set, r.repeat});

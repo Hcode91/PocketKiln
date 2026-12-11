@@ -916,6 +916,9 @@ static uint32_t seh_nt_handler_addr() {
 }
 static void RaiseException(KCpu* c) {
     uint32_t code = A(0), flags = A(1), nargs = A(2), args = A(3);
+    // 0x406D1388 names a thread for a debugger; with no debugger, Windows' own handler lets it go on (the game's
+    // __except around it would otherwise jump into the middle of a function)
+    if (code == 0x406D1388u) { ret(c, 4, 0); return; }
     uint32_t esp0 = c->esp, eip = rd32(esp0);
     uint32_t ebx = c->ebx, esi = c->esi, edi = c->edi, ebp = c->ebp;
     uint32_t ctx, dc, rec = seh_records(c, eip, esp0 + 20, ctx, dc);
@@ -1644,6 +1647,178 @@ void register_kernel32_more() {
 #undef R
 }
 
+// ------------------------------------------------------------------ more of KERNEL32 (Devil May Cry 4 Special Edition)
+static void MoveFileExW(KCpu* c) {   // (from, to, flags): a rename, replacing the target
+    std::string from = host_path(gwstr_utf8(A(0))), to = A(1) ? host_path(gwstr_utf8(A(1)), true) : "";
+    bool ok = to.empty() ? ::unlink(from.c_str()) == 0 : ::rename(from.c_str(), to.c_str()) == 0;
+    if (!ok) set_last_error(2);
+    ret(c, 3, ok ? 1 : 0);
+}
+static void GetDiskFreeSpaceExA(KCpu* c) {   // (dir, free to caller, total, free): plenty, as 64-bit values
+    const uint64_t free_ = 64ull << 30, total = 256ull << 30;
+    for (int k = 1; k <= 3; ++k) if (A(k)) { uint64_t v = k == 2 ? total : free_; wr32(A(k), (uint32_t)v); wr32(A(k) + 4, (uint32_t)(v >> 32)); }
+    ret(c, 4, 1);
+}
+static void lstrcpyA(KCpu* c) { gputs(A(0), gstr(A(1))); ret(c, 2, A(0)); }
+static void ExpandEnvironmentStringsA(KCpu* c) {   // (src, dst, size): no variables to expand here
+    std::string s = gstr(A(0));
+    if (A(1) && A(2) > s.size()) gputs(A(1), s);
+    ret(c, 3, (uint32_t)s.size() + 1);
+}
+static void GetUserDefaultLangID(KCpu* c) { ret(c, 0, 0x409); }
+static void AreFileApisANSI(KCpu* c) { ret(c, 0, 1); }
+static void SetFilePointerEx(KCpu* c) {   // (file, distance low, distance high, LARGE_INTEGER* new position, method)
+    FileObj* f = fobj(A(0));
+    int64_t dist = (int64_t)(((uint64_t)A(2) << 32) | A(1));
+    uint32_t out = A(3), method = A(4);
+    if (!f || f->std_kind) { set_last_error(6); ret(c, 5, 0); return; }
+    int64_t r;
+    if (f->map) {
+        int64_t base = method == 0 ? 0 : method == 1 ? (int64_t)f->pos : (int64_t)f->size;
+        r = base + dist;
+        if (r < 0) { set_last_error(131); ret(c, 5, 0); return; }
+        f->pos = (uint64_t)r;
+    } else {
+        r = lseek(f->fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
+        if (r < 0) { set_last_error(errno == EINVAL ? 131 : 6); ret(c, 5, 0); return; }
+    }
+    if (out) { wr32(out, (uint32_t)r); wr32(out + 4, (uint32_t)((uint64_t)r >> 32)); }
+    ret(c, 5, 1);
+}
+static void GetModuleHandleExW(KCpu* c) {   // (flags, name or address, HMODULE*)
+    uint32_t flags = A(0), h;
+    if (flags & 4) h = g_proc.image_base;   // FROM_ADDRESS: code asking which module it's in (the exe here)
+    else h = A(1) ? load_module(gwstr_utf8(A(1))) : g_proc.image_base;
+    if (A(2)) wr32(A(2), h);
+    ret(c, 3, h ? 1 : 0);
+}
+static void GetModuleFileNameExA(KCpu* c) {   // (process, module, buffer, size): this process's
+    std::string p = module_win_path(A(1));
+    uint32_t n = A(3);
+    std::string t = p.substr(0, n ? n - 1 : 0);
+    gputs(A(2), t);
+    ret(c, 4, (uint32_t)t.size());
+}
+static void ReadFileEx(KCpu* c) { set_last_error(50); ret(c, 5, 0); }   // overlapped reads with a callback: not here
+static void InterlockedExchangeAdd(KCpu* c) { ret(c, 2, __atomic_fetch_add((uint32_t*)(KMEM + A(0)), A(1), __ATOMIC_SEQ_CST)); }
+static void TryEnterCriticalSection(KCpu* c) { ret(c, 1, cs_get(A(0))->try_lock() ? 1 : 0); }
+// semaphores
+struct SemObj : KObject {
+    std::mutex mu;
+    std::condition_variable cv;
+    int64_t count = 0, max = 0;
+    bool wait(uint32_t ms) override {
+        std::unique_lock<std::mutex> lk(mu);
+        auto ready = [&] { return count > 0; };
+        bool ok = ms == 0xFFFFFFFFu ? (cv.wait(lk, ready), true) : cv.wait_for(lk, std::chrono::milliseconds(ms), ready);
+        if (ok) count--;
+        return ok;
+    }
+};
+static void CreateSemaphoreA(KCpu* c) {   // (attributes, initial, maximum, name)
+    auto* s = new SemObj;
+    s->count = (int32_t)A(1);
+    s->max = (int32_t)A(2);
+    ret(c, 4, handle_new(s));
+}
+static void ReleaseSemaphore(KCpu* c) {   // (semaphore, release count, previous count*)
+    auto* s = dynamic_cast<SemObj*>(handle_get(A(0)));
+    if (!s) { set_last_error(6); ret(c, 3, 0); return; }
+    int64_t n = (int32_t)A(1);
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        if (A(2)) wr32(A(2), (uint32_t)s->count);
+        if (s->max && s->count + n > s->max) { set_last_error(298); ret(c, 3, 0); return; }
+        s->count += n;
+    }
+    for (int64_t k = 0; k < n; ++k) s->cv.notify_one();
+    ret(c, 3, 1);
+}
+// version checks: (condition mask as two dwords, type mask, condition) -> the mask with that condition added
+static void VerSetConditionMask(KCpu* c) {
+    uint64_t mask = ((uint64_t)A(1) << 32) | A(0);
+    uint32_t type = A(2), cond = A(3) & 7;
+    for (int bit = 0; bit < 8; ++bit) if (type & (1u << bit)) mask |= (uint64_t)cond << (bit * 3);
+    c->edx = (uint32_t)(mask >> 32);
+    ret(c, 4, (uint32_t)mask);
+}
+static void VerifyVersionInfoA(KCpu* c) { ret(c, 4, 1); }   // (info, type mask, condition mask as two dwords): a new enough Windows
+// .ini files: [section] key=value, read and written in the game's folders
+static std::string ini_path(uint32_t file) {
+    std::string f = gstr(file);
+    if (f.find('\\') == std::string::npos && f.find('/') == std::string::npos && f.find(':') == std::string::npos) f = "C:\\Windows\\" + f;
+    return f;
+}
+static std::vector<std::string> ini_lines(const std::string& host) {
+    std::vector<std::string> v;
+    if (FILE* fp = std::fopen(host.c_str(), "rb")) {
+        char line[2048];
+        while (std::fgets(line, sizeof line, fp)) {
+            std::string l = line;
+            while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+            v.push_back(l);
+        }
+        std::fclose(fp);
+    }
+    return v;
+}
+static std::string ini_trim(std::string s) {
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return s.substr(i);
+}
+static bool ieq(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+    return true;
+}
+static void GetPrivateProfileStringA(KCpu* c) {   // (section, key, default, buffer, size, file)
+    std::string sec = A(0) ? gstr(A(0)) : "", key = A(1) ? gstr(A(1)) : "", def = A(2) ? gstr(A(2)) : "";
+    uint32_t buf = A(3), size = A(4);
+    std::string out = def;
+    bool in = false;
+    for (auto& l : ini_lines(host_path(ini_path(A(5))))) {
+        std::string t = ini_trim(l);
+        if (!t.empty() && t[0] == '[') { in = ieq(ini_trim(t.substr(1, t.find(']') - 1)), sec); continue; }
+        size_t eq = t.find('=');
+        if (in && eq != std::string::npos && ieq(ini_trim(t.substr(0, eq)), key)) { out = ini_trim(t.substr(eq + 1)); break; }
+    }
+    if (!size) { ret(c, 6, 0); return; }
+    if (out.size() > size - 1) out = out.substr(0, size - 1);
+    gputs(buf, out);
+    ret(c, 6, (uint32_t)out.size());
+}
+static void WritePrivateProfileStringA(KCpu* c) {   // (section, key, value, file)
+    std::string sec = A(0) ? gstr(A(0)) : "", key = A(1) ? gstr(A(1)) : "";
+    bool del = !A(2);
+    std::string val = del ? "" : gstr(A(2));
+    std::string host = host_path(ini_path(A(3)), true);
+    auto lines = ini_lines(host);
+    int sec_at = -1, key_at = -1, sec_end = (int)lines.size();
+    for (int i = 0; i < (int)lines.size(); ++i) {
+        std::string t = ini_trim(lines[i]);
+        if (!t.empty() && t[0] == '[') {
+            if (sec_at >= 0 && sec_end == (int)lines.size()) sec_end = i;
+            if (ieq(ini_trim(t.substr(1, t.find(']') - 1)), sec)) sec_at = i;
+            continue;
+        }
+        size_t eq = t.find('=');
+        if (sec_at >= 0 && sec_end == (int)lines.size() && eq != std::string::npos && ieq(ini_trim(t.substr(0, eq)), key)) key_at = i;
+    }
+    if (A(1) == 0) {}   // removing a whole section: not needed here
+    else if (key_at >= 0) { if (del) lines.erase(lines.begin() + key_at); else lines[key_at] = key + "=" + val; }
+    else if (!del) {
+        if (sec_at < 0) { lines.push_back("[" + sec + "]"); lines.push_back(key + "=" + val); }
+        else lines.insert(lines.begin() + sec_end, key + "=" + val);
+    }
+    if (FILE* fp = std::fopen(host.c_str(), "wb")) {
+        for (auto& l : lines) std::fprintf(fp, "%s\r\n", l.c_str());
+        std::fclose(fp);
+    }
+    ret(c, 4, 1);
+}
+
 #undef A
 
 void register_kernel32() {
@@ -1658,6 +1833,11 @@ void register_kernel32() {
     R(FlushFileBuffers); R(SetEndOfFile); R(SetFileTime); R(CloseHandle); R(DeleteFileA); R(MoveFileA); R(CreateDirectoryA);
     R(GetFileAttributesA); R(FindFirstFileA); R(FindNextFileA); R(FindClose); R(GetFullPathNameA); R(GetCurrentDirectoryA);
     R(SetCurrentDirectoryA); R(GetModuleFileNameA); R(GetModuleFileNameW);
+    R(MoveFileExW); R(GetDiskFreeSpaceExA); R(lstrcpyA); R(ExpandEnvironmentStringsA); R(GetUserDefaultLangID);
+    R(AreFileApisANSI); R(SetFilePointerEx); R(GetModuleHandleExW); R(ReadFileEx); R(InterlockedExchangeAdd);
+    R(TryEnterCriticalSection); R(CreateSemaphoreA); R(ReleaseSemaphore); R(VerSetConditionMask); R(VerifyVersionInfoA);
+    R(GetPrivateProfileStringA); R(WritePrivateProfileStringA);
+    reg_import("psapi.dll", "GetModuleFileNameExA", GetModuleFileNameExA);
     R(GetStdHandle); R(SetStdHandle); R(WriteConsoleW); R(GetConsoleMode); R(GetConsoleCP);
     R(InitializeCriticalSection); R(InitializeCriticalSectionAndSpinCount); R(EnterCriticalSection); R(LeaveCriticalSection);
     R(DeleteCriticalSection); R(InterlockedIncrement); R(InterlockedDecrement); R(InterlockedExchange);

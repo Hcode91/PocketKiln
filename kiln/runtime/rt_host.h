@@ -156,6 +156,7 @@ void set_current_dir(const std::string& win);
 void register_kernel32();
 void register_user32();
 void register_misc();
+void steam_running(uint32_t app);   // rt_misc.cpp: GameConfig::steam_running (before the game starts)
 void register_d3d9();
 void register_audio_input();
 void register_winsock();

@@ -38,12 +38,32 @@ static void CoTaskMemFree(KCpu* c) { ret(c, 1, 0); }
 
 // ------------------------------------------------------------------ steam_api (cdecl). Run without Steam.
 static void SteamAPI_RestartAppIfNecessary(KCpu* c) { ret_cdecl(c, 0); }
-static void SteamAPI_Init(KCpu* c) { log("SteamAPI_Init -> false (running without Steam)"); ret_cdecl(c, 0); }
+// A game that quits without Steam ("steam_running" in its config) finds it running and signed in, with no interfaces
+// to talk to yet: its accessors (SteamUser() and the like) come back empty
+static bool g_steam_running = false;
+static uint32_t g_steam_app = 0;
+void steam_running(uint32_t app) { g_steam_running = true; g_steam_app = app; }
+static void SteamAPI_Init(KCpu* c) {
+    if (g_steam_running) { log("SteamAPI_Init -> true (Steam stand-in: running, no interfaces)"); ret_cdecl(c, 1); return; }
+    log("SteamAPI_Init -> false (running without Steam)");
+    ret_cdecl(c, 0);
+}
+static void SteamRunning(KCpu* c) { ret_cdecl(c, g_steam_running ? 1 : 0); }
 static void SteamAPI_Shutdown(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamAPI_RunCallbacks(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamAPI_RegisterCallback(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamAPI_UnregisterCallback(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamNull(KCpu* c) { ret_cdecl(c, 0); }
+// newer steam_api (SDK 1.37+): the game's SteamUser() and the like go through a context that SteamInternal_ContextInit
+// fills by calling the game's own init function; with Steam not there it gets no interfaces (the game checks)
+static void SteamInternal_ContextInit(KCpu* c) {   // ({init function, counter, context})
+    uint32_t d = A(0);
+    if (d && rd32(d + 4) != 1) {
+        wr32(d + 4, 1);
+        if (rd32(d)) call_guest(c, rd32(d), {d + 8}, true);
+    }
+    ret_cdecl(c, d ? d + 8 : 0);
+}
 
 // Stand-ins for ISteamUser and ISteamUserStats so the game's achievement code runs: it unlocks through
 // SetAchievement and saves with StoreStats. Unlocks are kept in the save folder (rt_achieve.cpp). The
@@ -603,6 +623,9 @@ static void lstrcatA(KCpu* c) {
     ret(c, 2, A(0));
 }
 static void SHGetSpecialFolderPathA(KCpu* c) { gputs(A(1), "C:\\Game\\UserData"); ret(c, 4, 1); }
+// (window, CSIDL, token, flags, path): every user folder is the save folder's UserData, as above
+static void SHGetFolderPathA(KCpu* c) { gputs(A(4), "C:\\Game\\UserData"); ret(c, 5, 0); }
+static void CoTaskMemAlloc(KCpu* c) { ret(c, 1, galloc(A(0), true)); }
 // the character a key makes (letters, digits, space), shifted by the key state's Shift
 static void ToAsciiEx(KCpu* c) {
     uint32_t vk = A(0), state = A(2);
@@ -646,6 +669,8 @@ static void register_misc_gmotor() {
     reg_import("kernel32.dll", "GetProfileStringA", GetProfileStringA);
     reg_import("kernel32.dll", "lstrcatA", lstrcatA);
     reg_import("shell32.dll", "SHGetSpecialFolderPathA", SHGetSpecialFolderPathA);
+    reg_import("shell32.dll", "SHGetFolderPathA", SHGetFolderPathA);
+    reg_import("ole32.dll", "CoTaskMemAlloc", CoTaskMemAlloc);
     reg_import("user32.dll", "ToAsciiEx", ToAsciiEx);
     reg_import("rpcrt4.dll", "UuidCreate", UuidCreate);
     reg_import("rpcrt4.dll", "UuidToStringA", UuidToStringA);
@@ -727,6 +752,23 @@ void register_misc_more() {
         {"comctl32.dll", "#17", 0, 0}, {"comctl32.dll", "_TrackMouseEvent", 1, 1}, {"msimg32.dll", "TransparentBlt", 11, 1},
         {"comdlg32.dll", "GetSaveFileNameA", 1, 0}, {"comdlg32.dll", "ChooseColorA", 1, 0},
         {"ddraw.dll", "DirectDrawCreate", 3, 0x80004005u},
+        // Devil May Cry 4 Special Edition: window menus and hot keys, the IME, network adapters
+        {"user32.dll", "RegisterHotKey", 4, 1}, {"user32.dll", "FindWindowW", 2, 0}, {"user32.dll", "DeleteMenu", 3, 1},
+        {"user32.dll", "EnableMenuItem", 3, 0}, {"user32.dll", "GetSystemMenu", 2, 0x60001}, {"user32.dll", "LoadAcceleratorsA", 2, 0x60002},
+        {"shell32.dll", "DragAcceptFiles", 2, 0}, {"imm32.dll", "ImmGetCompositionStringA", 4, 0}, {"imm32.dll", "ImmGetDefaultIMEWnd", 1, 0},
+        {"iphlpapi.dll", "GetIfEntry", 1, 50}, {"iphlpapi.dll", "GetAdaptersAddresses", 5, 232},
+        {"xinput1_3.dll", "#5", 1, 0}, {"xinput1_3.dll", "XInputEnable", 1, 0},
+        // its movie capture (AVI files) and Windows Media writer: not available
+        {"msvfw32.dll", "ICCompressorFree", 1, 0}, {"msvfw32.dll", "ICCompressorChoose", 6, 0},
+        {"avifil32.dll", "AVIFileInit", 0, 0}, {"avifil32.dll", "AVIFileExit", 0, 0}, {"avifil32.dll", "AVIFileOpenA", 4, 0x80040154u},
+        {"avifil32.dll", "AVIFileRelease", 1, 0}, {"avifil32.dll", "AVIStreamRelease", 1, 0}, {"avifil32.dll", "AVIStreamSetFormat", 4, 0x80004005u},
+        {"avifil32.dll", "AVIStreamWrite", 8, 0x80004005u}, {"avifil32.dll", "AVIMakeCompressedStream", 4, 0x80004005u},
+        {"avifil32.dll", "AVIFileCreateStreamA", 3, 0x80004005u},
+        {"wmvcore.dll", "WMCreateWriter", 2, 0x80004005u}, {"wmvcore.dll", "WMCreateProfileManager", 1, 0x80004005u},
+        {"wmvcore.dll", "WMCreateSyncReader", 3, 0x80004005u},
+        // GDI+ image files (screenshots): not available
+        {"gdiplus.dll", "GdipLoadImageFromFile", 2, 10}, {"gdiplus.dll", "GdipSaveImageToFile", 4, 1},
+        {"gdiplus.dll", "GdipGetImageEncodersSize", 2, 1}, {"gdiplus.dll", "GdipGetImageEncoders", 3, 1},
     };
     for (auto& s : stubs) reg_import_stub(s.d, s.n, s.a, s.v);
 }
@@ -751,6 +793,12 @@ void register_misc() {
     reg_import("steam_api.dll", "SteamAPI_Shutdown", SteamAPI_Shutdown);
     reg_import("steam_api.dll", "SteamAPI_RunCallbacks", SteamAPI_RunCallbacks);
     reg_import("steam_api.dll", "SteamAPI_RegisterCallback", SteamAPI_RegisterCallback);
+    // Steam isn't running: no pipe, no user, no interfaces, and call results never come
+    for (const char* n : {"SteamAPI_IsSteamRunning", "SteamAPI_GetHSteamPipe", "SteamAPI_GetHSteamUser"})
+        reg_import("steam_api.dll", n, SteamRunning);
+    for (const char* n : {"SteamInternal_CreateInterface", "SteamAPI_RegisterCallResult", "SteamAPI_UnregisterCallResult"})
+        reg_import("steam_api.dll", n, SteamNull);
+    reg_import("steam_api.dll", "SteamInternal_ContextInit", SteamInternal_ContextInit);
     reg_import("steam_api.dll", "SteamAPI_UnregisterCallback", SteamAPI_UnregisterCallback);
     reg_import("steam_api.dll", "SteamUtils", SteamNull);
     reg_import("steam_api.dll", "SteamUser", SteamUser);

@@ -1,0 +1,14 @@
+{
+  "id": "dmc4se-steam",
+  "title": "Devil May Cry 4 Special Edition",
+  "in_progress": true,
+  "platform": "win32-x86",
+  "exe": "DevilMayCry4SpecialEdition.exe",
+  "sha1": "6b25220393fed6bd318f706f639f56331e65fa89",
+  "steam_app": 329050,
+  "steam_running": true,
+  "extra_entries": [
+    "0x00E94A1E"
+  ],
+  "notes": "In progress, not listed in the app yet: MT Framework (Capcom), 32-bit, Direct3D 10. Reaches Direct3D 10 start-up on the desktop runner; the Direct3D 10 layer is next. Steam is reported running (the game quits without it). Cutscenes are WMV (Windows Media), not played yet."
+}
