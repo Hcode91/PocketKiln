@@ -22,6 +22,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace krt {
 
@@ -452,7 +453,19 @@ static void CreateFileA(KCpu* c) {
     // KILN_TRACE_AFTER=<text>: start import tracing once a file whose name contains <text> is opened
     static const char* trace_after = kiln_switch("KILN_TRACE_AFTER");
     if (trace_after && n.find(trace_after) != std::string::npos) g_trace_imports = 1;
-    if (g_trace_imports || file_log || h == 0xFFFFFFFFu) log("CreateFileA(\"%s\") -> %X", n.c_str(), h);
+    if (g_trace_imports || file_log) log("CreateFileA(\"%s\") -> %X", n.c_str(), h);
+    else if (h == 0xFFFFFFFFu) {
+        // a missing file once each: some games look for the same missing picture every frame (GTR2's results
+        // screen), which would push everything else out of the log
+        static std::mutex mu;
+        static std::unordered_set<std::string> seen;
+        bool first;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            first = seen.size() < 20000 && seen.insert(n).second;
+        }
+        if (first) log("CreateFileA(\"%s\") -> %X", n.c_str(), h);
+    }
     ret(c, 7, h);
 }
 static void CreateFileW(KCpu* c) {
