@@ -126,6 +126,7 @@ Mouse mouse_take() {
     return m;
 }
 bool quit_requested() { return g_quit; }
+bool paused() { return g_paused; }
 bool display_size(int* w, int* h) {
     std::unique_lock<std::mutex> lk(g_win_mu);
     g_win_cv.wait_for(lk, std::chrono::seconds(3), [] { return g_window != nullptr || g_quit; });

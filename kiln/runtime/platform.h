@@ -32,6 +32,7 @@ Mouse mouse_take();
 // The display the game is shown on (pixels, landscape), or false if not known. May wait briefly for the window.
 bool display_size(int* w, int* h);
 bool quit_requested();
+bool paused();                // the app is in the background (the game waits in poll)
 
 // Audio: interleaved stereo int16
 void audio_init(int rate);

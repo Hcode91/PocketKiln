@@ -29,6 +29,7 @@ void cheat_add(uint32_t addr, uint32_t size, uint32_t value);
 void tasks_configure(uint32_t current_ptr, uint32_t sp_offset, uint32_t scheduler, uint32_t exit_handler, KCpu* cpu);
 void register_d3dx9();
 void register_d3dx9_shader();
+void stall_watch_start();
 }
 
 namespace krt {
@@ -413,6 +414,7 @@ int kiln_start(const KilnStartInfo& si) {
     register_audio_input();
     register_winsock();
     register_gmotor_net();
+    stall_watch_start();
 
     // imports: another of the game's modules' exports, or host functions
     for (auto& m : mods)

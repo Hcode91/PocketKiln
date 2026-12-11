@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "kiln/debug_switches.h"
 #include "rt_host.h"
+#include "platform.h"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <thread>
 #include <condition_variable>
 #include <cmath>
 #include <cstdio>
@@ -500,12 +502,65 @@ static constexpr uint32_t kCacheSlots = 4096;
 static thread_local uint32_t t_cache_va[kCacheSlots];
 static thread_local KFunc t_cache_fn[kCacheSlots];
 
+// ------------------------------------------------------------------ stall reporter
+// Each thread notes which Windows function it is in (or last called) and from where. If the game shows no new frame
+// for a while, a watchdog writes that down for every thread: where a game that stopped is waiting.
+struct ThreadWatch { std::atomic<uint32_t> tid{0}, thunk{0}, ret{0}; std::atomic<bool> inside{false}, used{false}; };
+static constexpr int kWatchSlots = 64;
+static ThreadWatch g_watch[kWatchSlots + 1];   // the last one is shared by threads past the first 64
+static std::atomic<int> g_watch_n{0};
+static thread_local ThreadWatch* t_watch = nullptr;
+static inline ThreadWatch* watch_slot(KCpu* c) {
+    if (!t_watch) {
+        int i = g_watch_n.fetch_add(1);
+        t_watch = &g_watch[i < kWatchSlots ? i : kWatchSlots];
+        t_watch->tid.store(c->thread_id, std::memory_order_relaxed);
+        t_watch->used.store(true, std::memory_order_relaxed);
+    }
+    return t_watch;
+}
+extern std::atomic<uint32_t> g_presents;   // rt_d3d9.cpp
+void stall_watch_start() {
+    std::thread([] {
+        uint32_t last = g_presents.load();
+        double since = now_seconds();
+        bool reported = false;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            double now = now_seconds();
+            uint32_t p = g_presents.load();
+            if (p != last || kplat::paused()) { last = p; since = now; reported = false; continue; }
+            if (p == 0 || reported || now - since < 5.0) continue;
+            reported = true;
+            log("stall: no new frame for %.0f s (after frame %u; a long load does this too). What each game thread is doing:", now - since, p);
+            std::lock_guard<std::mutex> lk(g_thunk_mu);
+            for (int k = 0; k <= kWatchSlots; ++k) {
+                ThreadWatch& w = g_watch[k];
+                if (!w.used.load()) continue;
+                uint32_t idx = w.thunk.load();
+                const char* name = idx < g_thunks.size() ? g_thunks[idx].name.c_str() : "?";
+                log("  thread %u: %s %s (called from %08X)%s", w.tid.load(), w.inside.load() ? "in" : "running game code; last called", name,
+                    w.ret.load(), k == kWatchSlots ? " [one of several threads]" : "");
+            }
+        }
+    }).detach();
+}
+
 void seh_try_resume_any(KCpu* c, uint32_t t);
 static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     if (t >= KTHUNK_BASE) {
         uint32_t idx = (t - KTHUNK_BASE) / 4;
         if (idx >= g_thunks.size()) fatal("%s to bad thunk 0x%08X", how, t);
-        if (g_thunks[idx].cheap && !g_trace_imports) { t_current_thunk = t; g_thunks[idx].fn(c); return; }
+        ThreadWatch* w = watch_slot(c);
+        w->thunk.store(idx, std::memory_order_relaxed);
+        w->ret.store(rd32(c->esp), std::memory_order_relaxed);
+        w->inside.store(true, std::memory_order_relaxed);
+        if (g_thunks[idx].cheap && !g_trace_imports) {
+            t_current_thunk = t;
+            g_thunks[idx].fn(c);
+            w->inside.store(false, std::memory_order_relaxed);
+            return;
+        }
         if (g_trace_imports) log("-> %s (esp=%08X ret=%08X)", g_thunks[idx].name.c_str(), c->esp, rd32(c->esp));
         if (g_thunks[idx].fn == missing_import) log("missing: %s", g_thunks[idx].name.c_str());
         t_current_thunk = t;
@@ -521,6 +576,7 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
             g_thunks[idx].fn(c);
         }
         --t_perf_depth;
+        w->inside.store(false, std::memory_order_relaxed);
         return;
     }
     // KILN_DBG_WSTR=<addr>: log the wide string in the first (or, for methods, second) stack argument whenever that

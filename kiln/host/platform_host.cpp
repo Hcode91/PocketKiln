@@ -134,6 +134,7 @@ Pad pad() { return g_pad; }
 Mouse mouse_take() { Mouse m = g_mouse; g_mouse.dx = g_mouse.dy = g_mouse.wheel = 0; g_mouse.abs = false; return m; }
 bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
 bool quit_requested() { return false; }
+bool paused() { return false; }
 // KILN_DISPLAY=<w>x<h>: the display size to report (the phone's, for testing a game that fills the screen)
 bool display_size(int* w, int* h) {
     const char* e = getenv("KILN_DISPLAY");
