@@ -50,6 +50,9 @@ data class GameConfig(
     val fpsGestures: Map<String, String> = emptyMap(),
     /** Godot games: the Godot version the game was made with ("4.7"); the exe's own data pack must be from it. */
     val godotVersion: String = "",
+    /** Mods: folders a mod can come as on their own that live inside one of the game's folders, lower-case name ->
+     *  that folder ("teams" -> "GameData": a GTR2 car mod packed as Teams/... goes into GameData/Teams/...). */
+    val modFolders: Map<String, String> = emptyMap(),
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -117,6 +120,9 @@ object GameCatalog {
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
                         } ?: emptyList(),
                         godotVersion = j.optString("godot_version"),
+                        modFolders = j.optJSONObject("mod_folders")?.let { o ->
+                            o.keys().asSequence().associate { it.lowercase() to o.getString(it) }
+                        } ?: emptyMap(),
                         steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
                     )
                 }.getOrNull()

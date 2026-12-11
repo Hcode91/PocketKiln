@@ -12,6 +12,8 @@ import java.util.zip.ZipFile
  *   storage (files/games/<id>/mods/<name>/). Switching it on copies its files into the game folder, keeping the
  *   originals (files/games/<id>/mods/.originals/); switching it off puts the originals back, or removes a file the game
  *   didn't have. The runtime notices the change and stops using its saved copies of those files.
+ *   A game's config can name folders that a mod may come as on their own and that go inside one of the game's folders
+ *   (GTR2: Teams and Locations, which go into GameData).
  * - A folder mod has a folder of its own beside the game's (SWAT: Elite Force: SEF, with SEF/System/Swat4X.ini). It
  *   lives in the game folder and the original game isn't touched: switched on, the game starts inside it.
  *
@@ -100,17 +102,26 @@ object Mods {
             }
             val top = gameDir.listFiles()?.filter { it.isDirectory }?.map { it.name.lowercase() }?.toSet() ?: emptySet()
             // where the mod's files start: the shallowest folder holding one of the game folder's own folders
-            // (a file mod: Content, ContentExpansion...) or a folder mod's folder
-            fun find(d: File, depth: Int): Pair<File, File?>? {
+            // (a file mod: Content, ContentExpansion...) or a folder mod's folder, or else one holding folders that
+            // go inside one of the game's (GTR2: Teams or Locations on their own, for GameData) - "inside" is true then
+            class Found(val base: File, val folder: File?, val inside: Boolean = false)
+            fun find(d: File, depth: Int, inside: Boolean): Found? {
                 val kids = d.listFiles()?.filter { it.isDirectory } ?: return null
-                kids.firstOrNull { isFolderMod(it, cfg) }?.let { return d to it }
-                if (kids.any { it.name.lowercase() in top }) return d to null
+                if (!inside) {
+                    kids.firstOrNull { isFolderMod(it, cfg) }?.let { return Found(d, it) }
+                    if (kids.any { it.name.lowercase() in top }) return Found(d, null)
+                } else if (kids.any { it.name.lowercase() in cfg.modFolders }) return Found(d, null, true)
                 if (depth >= 4) return null
-                for (k in kids) find(k, depth + 1)?.let { return it }
+                for (k in kids) find(k, depth + 1, inside)?.let { return it }
                 return null
             }
-            val (base, folder) = find(src, 0) ?: (if (isFolderMod(src, cfg)) src.parentFile!! to src else null)
-                ?: throw Failed("Couldn't work out where this mod goes: it has none of the game's folders (like Content) and no folder of its own with System/${exeIni(cfg)}.")
+            val found = find(src, 0, false) ?: (if (isFolderMod(src, cfg)) Found(src.parentFile!!, src) else null)
+                ?: (if (cfg.modFolders.isNotEmpty()) find(src, 0, true) else null)
+                ?: throw Failed(if (cfg.modFolders.isNotEmpty())
+                    "Couldn't work out where this mod goes: it has none of the game's folders (like ${cfg.modFolders.values.first()}), and none of the folders that go in them (${cfg.modFolders.keys.sorted().joinToString(", ")})."
+                else "Couldn't work out where this mod goes: it has none of the game's folders (like Content) and no folder of its own with System/${exeIni(cfg)}.")
+            val base = found.base
+            val folder = found.folder
             val s = load(files, cfg)
             val mods = s.obj("mods")
             var skipped = 0
@@ -132,7 +143,12 @@ object Mods {
                 if (mods.optJSONObject(name)?.optBoolean("on") == true) throw Failed("$name is on: switch it off before adding it again.")
                 val dest = File(root(files, cfg), "files/$name").apply { deleteRecursively(); mkdirs() }
                 progress("Keeping $name…")
-                for (k in base.listFiles() ?: emptyArray()) skipped += copyTree(k, File(dest, k.name))
+                for (k in base.listFiles() ?: emptyArray()) {
+                    if (!found.inside) { skipped += copyTree(k, File(dest, k.name)); continue }
+                    // folders that go inside one of the game's: there (a readme beside them stays out)
+                    val into = cfg.modFolders[k.name.lowercase()] ?: continue
+                    if (k.isDirectory) skipped += copyTree(k, File(dest, "$into/${k.name}"))
+                }
                 if (dest.walkTopDown().none { it.isFile }) { dest.deleteRecursively(); throw Failed("The mod has no files PocketKiln can use.") }
                 mods.put(name, JSONObject().put("on", false))
             }
