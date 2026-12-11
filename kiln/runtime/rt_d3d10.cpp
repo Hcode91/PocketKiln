@@ -1,0 +1,1615 @@
+// PocketKiln runtime - Direct3D 10 and DXGI on OpenGL ES 3, for 32-bit games (Devil May Cry 4 Special Edition).
+//
+// Built like the 64-bit runtime's Direct3D 11 (runtime64/k64_d3d11.cpp), with Direct3D 10's interfaces: the device
+// draws itself (there's no device context), resources map themselves, and a few structures differ (blend
+// descriptions, viewports in integers). Shaders are shader model 4 bytecode, translated to GLSL by the same translator
+// (runtime64/k64_dxbc.cpp).
+//
+// Guest memory: everything the game reads or writes through a pointer (mapped buffers, staging textures) lives in
+// guest memory, so buffers keep their data there.
+// SPDX-License-Identifier: MIT
+#include "kiln/debug_switches.h"
+#include "rt_host.h"
+#include "platform.h"
+#include "k64_dxbc.h"
+
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+namespace krt {
+
+using k64::DxbcShader;
+using k64::DxbcSigElem;
+using k64::dxbc_translate;
+using k64::dxbc_varying;
+
+void com_addref_obj(uint32_t obj);   // rt_core.cpp
+
+#define A(n) arg(c, n)
+
+static constexpr uint32_t S_OK = 0, E_FAIL = 0x80004005u, E_INVALIDARG = 0x80070057u, E_NOINTERFACE = 0x80004002u,
+                          E_NOTIMPL = 0x80004001u, DXGI_ERROR_NOT_FOUND = 0x887A0002u;
+
+static int g_gl_errors = 0, g_draws = 0, g_frame_no = 0;
+static void gl_check(const char* what) {
+    GLenum e;
+    while ((e = glGetError()) != GL_NO_ERROR)
+        if (g_gl_errors++ < 25) log("GL error %#x after %s (frame %d)", e, what, g_frame_no);
+}
+
+// ================================================================ objects
+// Every interface is a guest COM object whose host object is one of these; a resource's interfaces (ID3D10Texture2D,
+// IDXGISurface...) all answer with the same object.
+struct D10Obj {
+    uint32_t com = 0;
+    virtual ~D10Obj() = default;
+    virtual bool is(uint32_t d1) const { return d1 == 0; }   // by the IID's first 32 bits; 0 is IUnknown
+};
+template <typename T> static T* H(uint32_t obj) { return obj ? dynamic_cast<T*>((D10Obj*)com_host(obj)) : nullptr; }
+static void addref(uint32_t o) { if (o) com_addref_obj(o); }
+static uint32_t wrap(D10Obj* o, ComClass& cls) { o->com = com_new(cls, o); return o->com; }
+
+// IUnknown: QueryInterface answers for the interfaces the object is; Release frees the host object at zero
+static void D10_QueryInterface(KCpu* c) {
+    D10Obj* o = (D10Obj*)com_host(A(0));
+    uint32_t d1 = A(1) ? rd32(A(1)) : 0;
+    if (o && o->is(d1)) { addref(A(0)); if (A(2)) wr32(A(2), A(0)); ret(c, 3, S_OK); return; }
+    if (A(2)) wr32(A(2), 0);
+    ret(c, 3, E_NOINTERFACE);
+}
+static void D10_Release(KCpu* c) {
+    uint32_t obj = A(0);
+    com_release(c);   // pops the argument and leaves the count in eax
+    if (c->eax == 0) {
+        if (D10Obj* o = (D10Obj*)com_host(obj)) { com_set_host(obj, nullptr); delete o; }
+    }
+}
+static void D10_GetPrivateData(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 4, DXGI_ERROR_NOT_FOUND); }
+static void D10_SetPrivateData(KCpu* c) { ret(c, 4, S_OK); }
+static void D10_SetPrivateDataInterface(KCpu* c) { ret(c, 3, S_OK); }
+
+// ================================================================ formats (DXGI_FORMAT)
+// norm16: 16-bit unsigned normalised channels (n of them), which OpenGL ES 3 only has with EXT_texture_norm16;
+// without it they're half floats, converted when uploaded
+struct Fmt { GLenum internal, format, type; int bpp; bool bgra, depth, stencil, alpha_only; int bc; bool gpu_bc; int norm16; };
+static bool g_has_s3tc = false, g_has_rgtc = false, g_has_norm16 = false;
+static void check_bc_support() {
+    GLint n = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n; ++i) {
+        const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        if (!e) continue;
+        if (!std::strcmp(e, "GL_EXT_texture_compression_s3tc")) g_has_s3tc = true;
+        if (!std::strcmp(e, "GL_EXT_texture_compression_rgtc")) g_has_rgtc = true;
+        if (!std::strcmp(e, "GL_EXT_texture_norm16")) g_has_norm16 = true;
+    }
+    log("block-compressed textures: BC1-3 %s, BC4-5 %s; 16-bit normalised textures %s", g_has_s3tc ? "on the GPU" : "decoded on the CPU",
+        g_has_rgtc ? "on the GPU" : "decoded on the CPU", g_has_norm16 ? "as they are" : "as half floats");
+}
+static GLenum gpu_bc_format(uint32_t f) {
+    if (g_has_s3tc) {
+        if (f >= 70 && f <= 72) return 0x83F1;
+        if (f >= 73 && f <= 75) return 0x83F2;
+        if (f >= 76 && f <= 78) return 0x83F3;
+    }
+    if (g_has_rgtc) {
+        if (f == 79 || f == 80) return 0x8DBB;
+        if (f == 81) return 0x8DBC;
+        if (f == 82 || f == 83) return 0x8DBD;
+        if (f == 84) return 0x8DBE;
+    }
+    return 0;
+}
+static bool format_of(uint32_t f, Fmt& o) {
+    o = {};
+    switch (f) {
+    case 27: case 28: case 29: case 30: case 31: case 32: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; return true;
+    case 87: case 88: case 90: case 91: case 92: case 93: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, true}; return true;
+    case 9: case 10: o = {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8}; return true;
+    case 1: case 2: o = {GL_RGBA32F, GL_RGBA, GL_FLOAT, 16}; return true;
+    case 15: case 16: o = {GL_RG32F, GL_RG, GL_FLOAT, 8}; return true;
+    case 33: case 34: o = {GL_RG16F, GL_RG, GL_HALF_FLOAT, 4}; return true;
+    case 26: o = {GL_R11F_G11F_B10F, GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV, 4}; return true;
+    case 41: case 43: o = {GL_R32F, GL_RED, GL_FLOAT, 4}; return true;
+    case 53: case 54: o = {GL_R16F, GL_RED, GL_HALF_FLOAT, 2}; return true;
+    case 56: case 57: o = {0x822A, GL_RED, GL_UNSIGNED_SHORT, 2}; o.norm16 = 1; return true;          // R16_UNORM
+    case 35: case 36: o = {0x822C, GL_RG, GL_UNSIGNED_SHORT, 4}; o.norm16 = 2; return true;           // R16G16_UNORM
+    case 11: case 12: o = {0x805B, GL_RGBA, GL_UNSIGNED_SHORT, 8}; o.norm16 = 4; return true;         // R16G16B16A16_UNORM
+    case 61: case 60: case 62: o = {GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1}; return true;
+    case 65: o = {GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1, false, false, false, true}; return true;
+    case 48: case 49: o = {GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2}; return true;
+    case 23: case 24: o = {GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4}; return true;
+    case 44: case 45: case 46: case 47: o = {GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, 4, false, true, true}; return true;
+    case 39: case 40: o = {GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, 4, false, true}; return true;
+    case 55: case 52: o = {GL_DEPTH_COMPONENT16, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, 2, false, true}; return true;
+    case 19: case 20: case 21: case 22: o = {GL_DEPTH32F_STENCIL8, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, 8, false, true, true}; return true;
+    case 70: case 71: case 72: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 1; return true;
+    case 73: case 74: case 75: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 2; return true;
+    case 76: case 77: case 78: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 3; return true;
+    case 79: case 80: case 81: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 4; return true;
+    case 82: case 83: case 84: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 5; return true;
+    default: return false;
+    }
+}
+// the typeless depth formats read as textures: their depth as a float (or unorm) red channel
+static uint32_t depth_read_format(uint32_t f) {
+    switch (f) { case 44: case 45: case 46: case 47: return 46; case 39: case 40: case 41: return 41; case 19: case 20: case 21: return 21; default: return f; }
+}
+static bool format_of_tex(uint32_t f, Fmt& o) {
+    if (!format_of(f, o)) return false;
+    if (o.norm16 && !g_has_norm16) {
+        o.internal = o.norm16 == 1 ? GL_R16F : o.norm16 == 2 ? GL_RG16F : GL_RGBA16F;
+        o.type = GL_HALF_FLOAT;
+    }
+    if (o.bc) if (GLenum g = gpu_bc_format(f)) { o.internal = g; o.gpu_bc = true; }
+    return true;
+}
+
+// ================================================================ resources
+struct Resource : D10Obj {};
+struct Buffer : Resource {
+    uint32_t size = 0, usage = 0, bind = 0, cpu = 0;
+    uint32_t mem = 0;            // its data, in guest memory (always current; the GL copy follows on demand)
+    GLuint gl = 0;
+    uint64_t version = 1;
+    size_t valid_lo = 0, valid_hi = 0;
+    ~Buffer() override { if (gl) glDeleteBuffers(1, &gl); if (mem) gfree(mem); }
+    bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x9B7E4C02 || d1 == 0x9B7E4C01 || d1 == 0x9B7E4C00; }
+    uint8_t* data() const { return hptr(mem); }
+    void ensure(size_t lo, size_t hi) {
+        if (!gl) return;
+        hi = std::min<size_t>(hi, size);
+        if (lo >= hi || (lo >= valid_lo && hi <= valid_hi)) return;
+        glBindBuffer(GL_ARRAY_BUFFER, gl);
+        glBufferSubData(GL_ARRAY_BUFFER, lo, hi - lo, data() + lo);
+        if (hi >= valid_lo && lo <= valid_hi && valid_hi > valid_lo) { valid_lo = std::min(valid_lo, lo); valid_hi = std::max(valid_hi, hi); }
+        else { valid_lo = lo; valid_hi = hi; }
+    }
+    void changed() { ++version; valid_lo = valid_hi = 0; }
+};
+static uint64_t g_next_serial = 1;
+struct Texture : Resource {
+    uint32_t w = 0, h = 0, mips = 1, array = 1, format = 0, usage = 0, bind = 0, cpu = 0, samples = 1, misc = 0;
+    Fmt f{};
+    GLuint gl = 0;
+    GLenum target = GL_TEXTURE_2D;   // GL_TEXTURE_2D_ARRAY for arrays, GL_TEXTURE_CUBE_MAP for cubes
+    bool swizzled_bgra = false;
+    uint32_t staging = 0;            // guest copy of mip 0 for staging and dynamic textures (row pitch w * bpp)
+    bool backbuffer = false;
+    uint64_t serial = g_next_serial++;
+    ~Texture() override;
+    bool is(uint32_t d1) const override {
+        return d1 == 0 || d1 == 0x9B7E4C04 || d1 == 0x9B7E4C01 || d1 == 0x9B7E4C00 || d1 == 0xCAFCB56C || d1 == 0x035F3AB4 || d1 == 0xAEC22FB8;
+    }
+    uint32_t mw(uint32_t m) const { return std::max(1u, w >> m); }
+    uint32_t mh(uint32_t m) const { return std::max(1u, h >> m); }
+    uint32_t pitch() const { return f.bc ? ((w + 3) / 4) * (f.bc == 1 || f.bc == 4 ? 8 : 16) : w * f.bpp; }
+    uint32_t staging_size() const { return f.bc ? pitch() * ((h + 3) / 4) : w * h * f.bpp; }
+};
+struct View : D10Obj {
+    uint32_t res = 0;   // the resource (held)
+    uint32_t format = 0, dim = 0, mip = 0, mips = 1, slice = 0, desc_raw[6] = {};
+    Texture* tex() const { return H<Texture>(res); }
+};
+struct SRV : View { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x9B7E4C07; } };
+struct RTV : View { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x9B7E4C08; } };
+struct DSV : View { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x9B7E4C09; } };
+
+struct BlendState : D10Obj { uint8_t d[68]; };
+struct DepthState : D10Obj { uint8_t d[52]; };
+struct RasterState : D10Obj { uint8_t d[40]; };
+struct SamplerState : D10Obj { uint8_t d[52]; GLuint gl = 0; ~SamplerState() override { if (gl) glDeleteSamplers(1, &gl); } };
+struct Query : D10Obj { uint32_t type = 0, misc = 0; };
+
+struct LayoutElem { std::string name; uint32_t index, format, slot, offset, instance, step; };
+struct InputLayout : D10Obj { std::vector<LayoutElem> elems; };
+struct Shader : D10Obj {
+    bool vertex = false, geometry = false;
+    std::vector<uint8_t> code;
+    std::vector<DxbcSigElem> inputs;
+    DxbcShader ps;
+    std::map<uint32_t, DxbcShader> vs;
+    uint64_t id = 0;
+};
+
+// ================================================================ device state
+struct Program {
+    GLuint gl = 0;
+    bool ok = false;
+    GLint cb_loc[2][16];
+    uint32_t cb_size[2][16];
+    uint64_t cb_version[2][16];
+    uint32_t cb_buf[2][16];
+    std::vector<std::pair<int, int>> tex[2];
+};
+static constexpr int ST_VS = 0, ST_PS = 1;
+struct State {
+    uint32_t vs = 0, ps = 0, layout = 0;
+    uint32_t vb[16] = {};
+    uint32_t vb_stride[16] = {}, vb_offset[16] = {};
+    uint32_t ib = 0, ib_format = 0, ib_offset = 0;
+    uint32_t topology = 4;
+    uint32_t cb[2][16] = {};
+    uint32_t srv[2][16] = {};
+    uint32_t sampler[2][16] = {};
+    uint32_t rtv[8] = {};
+    uint32_t dsv = 0;
+    uint32_t blend = 0, depth = 0, raster = 0;
+    float blend_factor[4] = {1, 1, 1, 1};
+    uint32_t sample_mask = 0xFFFFFFFFu, stencil_ref = 0;
+    int32_t vp[4] = {0, 0, 1, 1};
+    float vp_depth[2] = {0, 1};
+    int32_t scissor[4] = {};
+};
+static State g_st;
+static GLuint g_vao = 0, g_default_sampler = 0, g_blit_fbo = 0;
+static std::map<std::pair<uint64_t, uint64_t>, GLuint> g_fbos;
+static std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::unique_ptr<Program>> g_programs;
+static uint64_t g_next_shader_id = 1;
+static uint32_t g_device = 0, g_dxgi_device = 0, g_adapter = 0, g_factory = 0, g_output = 0, g_swapchain = 0;
+
+static ComClass c_device{"ID3D10Device"}, c_dxgi_device{"IDXGIDevice"}, c_adapter{"IDXGIAdapter"}, c_factory{"IDXGIFactory"},
+    c_output{"IDXGIOutput"}, c_swapchain{"IDXGISwapChain"}, c_texture{"ID3D10Texture2D"}, c_buffer{"ID3D10Buffer"},
+    c_srv{"ID3D10ShaderResourceView"}, c_rtv{"ID3D10RenderTargetView"}, c_dsv{"ID3D10DepthStencilView"},
+    c_blend{"ID3D10BlendState"}, c_depth{"ID3D10DepthStencilState"}, c_raster{"ID3D10RasterizerState"},
+    c_sampler{"ID3D10SamplerState"}, c_layout{"ID3D10InputLayout"}, c_vs{"ID3D10VertexShader"}, c_ps{"ID3D10PixelShader"},
+    c_gs{"ID3D10GeometryShader"}, c_query{"ID3D10Query"};
+
+struct Device : D10Obj {
+    bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x9B7E4C0F || d1 == 0x9B7E4C8F; }
+};
+struct DxgiDevice : D10Obj { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x54EC77FA || d1 == 0x77DB970F || d1 == 0xAEC22FB8; } };
+struct Adapter : D10Obj { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x2411E7E1 || d1 == 0x29038F61 || d1 == 0xAEC22FB8; } };
+struct Factory : D10Obj { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x7B7166EC || d1 == 0x770AAE78 || d1 == 0xAEC22FB8; } };
+struct Output : D10Obj { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0xAE02EEDB || d1 == 0xAEC22FB8; } };
+struct SwapChain : D10Obj {
+    uint32_t buffer = 0, w = 0, h = 0, format = 28, window = 0;
+    int frame = 0;
+    bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x310D36A0 || d1 == 0xAEC22FB8; }
+};
+
+// ================================================================ block-compressed textures to RGBA8 (CPU)
+static void bc_colors(const uint8_t* b, uint8_t out[16][4], bool bc1) {
+    uint16_t c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
+    uint8_t pal[4][4];
+    auto expand = [](uint16_t v, uint8_t* o) {
+        o[0] = (uint8_t)(((v >> 11) & 31) * 255 / 31);
+        o[1] = (uint8_t)(((v >> 5) & 63) * 255 / 63);
+        o[2] = (uint8_t)((v & 31) * 255 / 31);
+        o[3] = 255;
+    };
+    expand(c0, pal[0]);
+    expand(c1, pal[1]);
+    if (!bc1 || c0 > c1) {
+        for (int k = 0; k < 3; ++k) { pal[2][k] = (uint8_t)((2 * pal[0][k] + pal[1][k]) / 3); pal[3][k] = (uint8_t)((pal[0][k] + 2 * pal[1][k]) / 3); }
+        pal[2][3] = pal[3][3] = 255;
+    } else {
+        for (int k = 0; k < 3; ++k) pal[2][k] = (uint8_t)((pal[0][k] + pal[1][k]) / 2);
+        pal[2][3] = 255;
+        pal[3][0] = pal[3][1] = pal[3][2] = pal[3][3] = 0;
+    }
+    uint32_t idx = b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24;
+    for (int p = 0; p < 16; ++p) std::memcpy(out[p], pal[(idx >> (2 * p)) & 3], 4);
+}
+static void bc_channel(const uint8_t* b, uint8_t out[16][4], int ch) {
+    uint8_t a0 = b[0], a1 = b[1], pal[8];
+    pal[0] = a0; pal[1] = a1;
+    if (a0 > a1) for (int k = 1; k < 7; ++k) pal[k + 1] = (uint8_t)(((7 - k) * a0 + k * a1) / 7);
+    else { for (int k = 1; k < 5; ++k) pal[k + 1] = (uint8_t)(((5 - k) * a0 + k * a1) / 5); pal[6] = 0; pal[7] = 255; }
+    uint64_t bits = 0;
+    for (int k = 0; k < 6; ++k) bits |= (uint64_t)b[2 + k] << (8 * k);
+    for (int p = 0; p < 16; ++p) out[p][ch] = pal[(bits >> (3 * p)) & 7];
+}
+static void bc_block(int bc, const uint8_t* b, uint8_t out[16][4]) {
+    switch (bc) {
+    case 1: bc_colors(b, out, true); break;
+    case 2: bc_colors(b + 8, out, false); for (int p = 0; p < 16; ++p) out[p][3] = (uint8_t)(((b[p / 2] >> (4 * (p & 1))) & 15) * 17); break;
+    case 3: bc_colors(b + 8, out, false); bc_channel(b, out, 3); break;
+    case 4: bc_channel(b, out, 0); for (int p = 0; p < 16; ++p) { out[p][1] = out[p][2] = 0; out[p][3] = 255; } break;
+    case 5: bc_channel(b, out, 0); bc_channel(b + 8, out, 1); for (int p = 0; p < 16; ++p) { out[p][2] = 0; out[p][3] = 255; } break;
+    }
+}
+static std::vector<uint8_t> bc_decode(int bc, int w, int h, const uint8_t* src, uint32_t pitch) {
+    int bw = (w + 3) / 4, bh = (h + 3) / 4, bsize = bc == 1 || bc == 4 ? 8 : 16;
+    std::vector<uint8_t> out((size_t)w * h * 4);
+    uint8_t px[16][4];
+    for (int by = 0; by < bh; ++by)
+        for (int bx = 0; bx < bw; ++bx) {
+            bc_block(bc, src + (size_t)by * pitch + (size_t)bx * bsize, px);
+            for (int p = 0; p < 16; ++p) {
+                int x = bx * 4 + (p & 3), y = by * 4 + (p >> 2);
+                if (x < w && y < h) std::memcpy(&out[((size_t)y * w + x) * 4], px[p], 4);
+            }
+        }
+    return out;
+}
+
+// ================================================================ textures
+static uint16_t to_half(float f) {   // values in [0, 1]
+    uint32_t x; std::memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000, exp = (x >> 23) & 0xFF, man = x & 0x7FFFFF;
+    if (exp < 103) return (uint16_t)sign;
+    if (exp < 113) return (uint16_t)(sign | ((man | 0x800000) >> (126 - exp)));
+    if (exp > 142) return (uint16_t)(sign | 0x7C00);
+    return (uint16_t)(sign | ((exp - 112) << 10) | (man >> 13));
+}
+static void tex_params(Texture* t) {
+    glBindTexture(t->target, t->gl);
+    if (t->swizzled_bgra) {
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_B, GL_RED);
+    }
+    if (t->f.alpha_only) {
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_R, GL_ZERO);
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_G, GL_ZERO);
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_A, GL_RED);
+    }
+    glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)t->mips - 1);
+}
+// one mip (layer [layer] of an array or face of a cube) from rows [pitch] apart
+static void upload(Texture* t, uint32_t mip, uint32_t layer, int x, int y, int w, int h, const uint8_t* src, uint32_t pitch) {
+    glBindTexture(t->target, t->gl);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    auto sub = [&](GLenum fmt, GLenum type, const void* p) {
+        if (t->target == GL_TEXTURE_2D_ARRAY) glTexSubImage3D(t->target, mip, x, y, (GLint)layer, w, h, 1, fmt, type, p);
+        else if (t->target == GL_TEXTURE_CUBE_MAP) glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer, mip, x, y, w, h, fmt, type, p);
+        else glTexSubImage2D(GL_TEXTURE_2D, mip, x, y, w, h, fmt, type, p);
+    };
+    if (t->f.gpu_bc) {
+        int bw = (w + 3) / 4, bh = (h + 3) / 4, bsize = t->f.bc == 1 || t->f.bc == 4 ? 8 : 16;
+        size_t row = (size_t)bw * bsize;
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        std::vector<uint8_t> tmp;
+        const uint8_t* p = src;
+        if (pitch != row) {
+            tmp.resize(row * bh);
+            for (int r = 0; r < bh; ++r) std::memcpy(&tmp[r * row], src + (size_t)r * pitch, row);
+            p = tmp.data();
+        }
+        GLsizei n = (GLsizei)(row * bh);
+        if (t->target == GL_TEXTURE_2D_ARRAY) glCompressedTexSubImage3D(t->target, mip, x, y, (GLint)layer, w, h, 1, t->f.internal, n, p);
+        else if (t->target == GL_TEXTURE_CUBE_MAP) glCompressedTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer, mip, x, y, w, h, t->f.internal, n, p);
+        else glCompressedTexSubImage2D(GL_TEXTURE_2D, mip, x, y, w, h, t->f.internal, n, p);
+        return;
+    }
+    if (t->f.bc) {
+        std::vector<uint8_t> px = bc_decode(t->f.bc, w, h, src, pitch);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        sub(GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        return;
+    }
+    if (t->f.norm16 && t->f.type == GL_HALF_FLOAT) {   // 16-bit normalised data into half floats
+        int n = t->f.norm16;
+        std::vector<uint16_t> tmp((size_t)w * h * n);
+        for (int r = 0; r < h; ++r)
+            for (int k = 0; k < w * n; ++k) {
+                uint16_t v;
+                std::memcpy(&v, src + (size_t)r * pitch + 2 * k, 2);
+                tmp[(size_t)r * w * n + k] = to_half(v / 65535.0f);
+            }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        sub(t->f.format, GL_HALF_FLOAT, tmp.data());
+        return;
+    }
+    if (t->f.bgra && !t->swizzled_bgra) {
+        std::vector<uint8_t> tmp((size_t)w * h * 4);
+        for (int r = 0; r < h; ++r)
+            for (int k = 0; k < w; ++k) {
+                const uint8_t* s = src + (size_t)r * pitch + 4 * k;
+                uint8_t* d = &tmp[((size_t)r * w + k) * 4];
+                d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+            }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        sub(t->f.format, t->f.type, tmp.data());
+        return;
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, t->f.bpp ? (GLint)(pitch / t->f.bpp) : 0);
+    sub(t->f.format, t->f.type, src);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+}
+static bool make_texture(Texture* t) {
+    if (!format_of_tex(t->format, t->f)) { log("texture format %u isn't supported", t->format); return false; }
+    if (!t->mips) { uint32_t m = 1, s = std::max(t->w, t->h); while (s > 1) { s >>= 1; ++m; } t->mips = m; }
+    t->swizzled_bgra = t->f.bgra && !(t->bind & 0x20);
+    if (t->usage == 3) { t->staging = galloc(t->staging_size(), true); return t->staging != 0; }   // staging: CPU only
+    bool cube = (t->misc & 4) && t->array == 6;
+    t->target = cube ? GL_TEXTURE_CUBE_MAP : t->array > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+    glGenTextures(1, &t->gl);
+    glBindTexture(t->target, t->gl);
+    if (t->target == GL_TEXTURE_2D_ARRAY) glTexStorage3D(t->target, (GLsizei)t->mips, t->f.internal, (GLsizei)t->w, (GLsizei)t->h, (GLsizei)t->array);
+    else glTexStorage2D(t->target, (GLsizei)t->mips, t->f.internal, (GLsizei)t->w, (GLsizei)t->h);
+    tex_params(t);
+    if (t->usage == 2) t->staging = galloc(t->staging_size(), true);   // dynamic: written through Map
+    return true;
+}
+
+// ================================================================ framebuffers
+static GLuint fbo_for(Texture* color, Texture* depth) {
+    auto key = std::make_pair(color ? color->serial : 0, depth ? depth->serial : 0);
+    auto it = g_fbos.find(key);
+    if (it != g_fbos.end()) return it->second;
+    GLuint f;
+    glGenFramebuffers(1, &f);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    if (color && color->target == GL_TEXTURE_2D) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color->gl, 0);
+    else if (color) glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, color->gl, 0, 0);
+    else { GLenum none = GL_NONE; glDrawBuffers(1, &none); }
+    if (depth) glFramebufferTexture2D(GL_FRAMEBUFFER, depth->f.stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth->gl, 0);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) log("framebuffer incomplete (%#x)", st);
+    g_fbos[key] = f;
+    return f;
+}
+Texture::~Texture() {
+    for (auto it = g_fbos.begin(); it != g_fbos.end();) {
+        if (it->first.first == serial || it->first.second == serial) { glDeleteFramebuffers(1, &it->second); it = g_fbos.erase(it); }
+        else ++it;
+    }
+    if (gl) glDeleteTextures(1, &gl);
+    if (staging) gfree(staging);
+}
+static void bind_targets() {
+    RTV* r = H<RTV>(g_st.rtv[0]);
+    DSV* d = H<DSV>(g_st.dsv);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(r ? r->tex() : nullptr, d ? d->tex() : nullptr));
+}
+
+// ================================================================ shaders and programs
+static GLuint compile(GLenum type, const std::string& src) {
+    GLuint s = glCreateShader(type);
+    const char* p = src.c_str();
+    glShaderSource(s, 1, &p, nullptr);
+    glCompileShader(s);
+    GLint ok;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char buf[2048];
+        glGetShaderInfoLog(s, sizeof buf, nullptr, buf);
+        static int n = 0;
+        if (n++ < 10) log("shader didn't compile: %s\n%s", buf, src.c_str());
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+static bool vertex_format(uint32_t f, GLint& n, GLenum& type, GLboolean& norm, bool& bgra) {
+    bgra = false;
+    norm = GL_FALSE;
+    switch (f) {
+    case 2: n = 4; type = GL_FLOAT; return true;
+    case 6: n = 3; type = GL_FLOAT; return true;
+    case 16: n = 2; type = GL_FLOAT; return true;
+    case 41: n = 1; type = GL_FLOAT; return true;
+    case 10: n = 4; type = GL_HALF_FLOAT; return true;
+    case 34: n = 2; type = GL_HALF_FLOAT; return true;
+    case 28: n = 4; type = GL_UNSIGNED_BYTE; norm = GL_TRUE; return true;
+    case 87: n = 4; type = GL_UNSIGNED_BYTE; norm = GL_TRUE; bgra = true; return true;
+    case 30: n = 4; type = GL_UNSIGNED_BYTE; return true;
+    case 32: n = 4; type = GL_BYTE; return true;
+    case 31: n = 4; type = GL_BYTE; norm = GL_TRUE; return true;
+    case 35: n = 2; type = GL_UNSIGNED_SHORT; norm = GL_TRUE; return true;
+    case 37: n = 2; type = GL_SHORT; norm = GL_TRUE; return true;
+    case 38: n = 2; type = GL_SHORT; return true;
+    case 36: n = 2; type = GL_UNSIGNED_SHORT; return true;
+    case 11: n = 4; type = GL_UNSIGNED_SHORT; norm = GL_TRUE; return true;
+    case 13: n = 4; type = GL_SHORT; norm = GL_TRUE; return true;
+    case 14: n = 4; type = GL_SHORT; return true;
+    case 12: n = 4; type = GL_UNSIGNED_SHORT; return true;
+    case 24: n = 4; type = GL_UNSIGNED_INT_2_10_10_10_REV; norm = GL_TRUE; return true;
+    case 42: n = 1; type = GL_UNSIGNED_INT; return true;
+    case 3: n = 4; type = GL_UNSIGNED_INT; return true;
+    default: return false;
+    }
+}
+static int input_reg(Shader* vs, const LayoutElem& e) {
+    for (auto& s : vs->inputs) if (s.index == e.index && s.name == e.name) return (int)s.reg;
+    return -1;
+}
+static uint32_t bgra_mask(Shader* vs, InputLayout* il) {
+    uint32_t m = 0;
+    if (!il) return 0;
+    for (auto& e : il->elems) {
+        GLint n; GLenum t; GLboolean nm; bool bgra;
+        if (vertex_format(e.format, n, t, nm, bgra) && bgra) { int r = input_reg(vs, e); if (r >= 0) m |= 1u << r; }
+    }
+    return m;
+}
+static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
+    auto key = std::make_tuple(vs->id, ps ? ps->id : 0, bgra);
+    auto it = g_programs.find(key);
+    if (it != g_programs.end()) return it->second.get();
+    auto p = std::make_unique<Program>();
+    Program* pr = p.get();
+    g_programs[key] = std::move(p);
+    std::memset(pr->cb_loc, -1, sizeof pr->cb_loc);
+    std::memset(pr->cb_size, 0, sizeof pr->cb_size);
+    std::memset(pr->cb_version, 0, sizeof pr->cb_version);
+    std::memset(pr->cb_buf, 0, sizeof pr->cb_buf);
+    auto vit = vs->vs.find(bgra);
+    if (vit == vs->vs.end()) {
+        DxbcShader d;
+        if (!dxbc_translate(vs->code.data(), vs->code.size(), d, bgra)) log("vertex shader not translated: %s", d.error.c_str());
+        vit = vs->vs.emplace(bgra, std::move(d)).first;
+    }
+    DxbcShader& v = vit->second;
+    static DxbcShader empty_ps;
+    if (empty_ps.glsl.empty()) empty_ps.glsl = "#version 300 es\nprecision highp float;\nvoid main() {}\n";
+    DxbcShader& f = ps ? ps->ps : empty_ps;
+    if (v.glsl.empty() || f.glsl.empty()) return pr;
+    std::string vsrc = v.glsl;
+    for (auto& e : f.inputs) {
+        if (e.sysval) continue;
+        std::string name = dxbc_varying(e);
+        if (vsrc.find(" " + name + ";") == std::string::npos) {
+            int cnt = __builtin_popcount(e.mask);
+            std::string ty = cnt == 1 ? "float" : "vec" + std::to_string(cnt);
+            size_t at = vsrc.find("void k_out()");
+            if (at != std::string::npos) vsrc.insert(at, "out " + ty + " " + name + ";\n");
+        }
+    }
+    GLuint a = compile(GL_VERTEX_SHADER, vsrc), b = compile(GL_FRAGMENT_SHADER, f.glsl);
+    if (!a || !b) return pr;
+    pr->gl = glCreateProgram();
+    glAttachShader(pr->gl, a);
+    glAttachShader(pr->gl, b);
+    glLinkProgram(pr->gl);
+    glDeleteShader(a);
+    glDeleteShader(b);
+    GLint ok;
+    glGetProgramiv(pr->gl, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char buf[2048];
+        glGetProgramInfoLog(pr->gl, sizeof buf, nullptr, buf);
+        log("program didn't link: %s", buf);
+        return pr;
+    }
+    glUseProgram(pr->gl);
+    for (int s = 0; s < 2; ++s) {
+        DxbcShader& d = s == 0 ? v : f;
+        const char* pre = s == 0 ? "v" : "p";
+        for (int k = 0; k < 16; ++k) {
+            if (!d.cb_size[k]) continue;
+            pr->cb_size[s][k] = d.cb_size[k];
+            pr->cb_loc[s][k] = glGetUniformLocation(pr->gl, (std::string(pre) + "_cb" + std::to_string(k)).c_str());
+        }
+        for (auto& [t, smp] : d.tex_samplers) {
+            int unit = (int)(pr->tex[0].size() + pr->tex[1].size());
+            pr->tex[s].push_back({t, smp});
+            GLint loc = glGetUniformLocation(pr->gl, (std::string(pre) + "_t" + std::to_string(t) + "_s" + std::to_string(smp)).c_str());
+            glUniform1i(loc, unit);
+        }
+    }
+    pr->ok = true;
+    return pr;
+}
+
+// ================================================================ fixed-function state
+static GLenum blend_factor(uint32_t b) {
+    switch (b) {
+    case 1: return GL_ZERO; case 2: return GL_ONE; case 3: return GL_SRC_COLOR; case 4: return GL_ONE_MINUS_SRC_COLOR;
+    case 5: return GL_SRC_ALPHA; case 6: return GL_ONE_MINUS_SRC_ALPHA; case 7: return GL_DST_ALPHA; case 8: return GL_ONE_MINUS_DST_ALPHA;
+    case 9: return GL_DST_COLOR; case 10: return GL_ONE_MINUS_DST_COLOR; case 11: return GL_SRC_ALPHA_SATURATE;
+    case 14: return GL_CONSTANT_COLOR; case 15: return GL_ONE_MINUS_CONSTANT_COLOR;
+    default: return GL_ONE;
+    }
+}
+static GLenum blend_op(uint32_t o) {
+    switch (o) { case 2: return GL_FUNC_SUBTRACT; case 3: return GL_FUNC_REVERSE_SUBTRACT; case 4: return GL_MIN; case 5: return GL_MAX; default: return GL_FUNC_ADD; }
+}
+static GLenum compare(uint32_t f) {
+    switch (f) {
+    case 1: return GL_NEVER; case 2: return GL_LESS; case 3: return GL_EQUAL; case 4: return GL_LEQUAL;
+    case 5: return GL_GREATER; case 6: return GL_NOTEQUAL; case 7: return GL_GEQUAL; default: return GL_ALWAYS;
+    }
+}
+static GLenum stencil_op(uint32_t o) {
+    switch (o) {
+    case 2: return GL_ZERO; case 3: return GL_REPLACE; case 4: return GL_INCR; case 5: return GL_DECR;
+    case 6: return GL_INVERT; case 7: return GL_INCR_WRAP; case 8: return GL_DECR_WRAP; default: return GL_KEEP;
+    }
+}
+static uint32_t u32at(const uint8_t* p, int o) { uint32_t v; std::memcpy(&v, p + o, 4); return v; }
+
+static void apply_state() {
+    // blend (D3D10_BLEND_DESC: alpha to coverage, eight enables, one set of factors, eight write masks)
+    BlendState* b = H<BlendState>(g_st.blend);
+    if (b && u32at(b->d, 4)) {
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(blend_factor(u32at(b->d, 36)), blend_factor(u32at(b->d, 40)), blend_factor(u32at(b->d, 48)), blend_factor(u32at(b->d, 52)));
+        glBlendEquationSeparate(blend_op(u32at(b->d, 44)), blend_op(u32at(b->d, 56)));
+    } else glDisable(GL_BLEND);
+    uint8_t wm = b ? b->d[60] : 0xF;
+    glColorMask(wm & 1, (wm >> 1) & 1, (wm >> 2) & 1, (wm >> 3) & 1);
+    glBlendColor(g_st.blend_factor[0], g_st.blend_factor[1], g_st.blend_factor[2], g_st.blend_factor[3]);
+    // depth and stencil (default: depth test on, less, writes on)
+    DepthState* d = H<DepthState>(g_st.depth);
+    bool dsv = g_st.dsv != 0;
+    if (dsv && (!d || u32at(d->d, 0))) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(d ? compare(u32at(d->d, 8)) : GL_LESS);
+        glDepthMask(d ? u32at(d->d, 4) != 0 : GL_TRUE);
+    } else { glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); }
+    if (dsv && d && u32at(d->d, 12)) {
+        glEnable(GL_STENCIL_TEST);
+        uint8_t rm = d->d[16], wmk = d->d[17];
+        glStencilFuncSeparate(GL_FRONT, compare(u32at(d->d, 32)), (GLint)g_st.stencil_ref, rm);
+        glStencilFuncSeparate(GL_BACK, compare(u32at(d->d, 48)), (GLint)g_st.stencil_ref, rm);
+        glStencilOpSeparate(GL_FRONT, stencil_op(u32at(d->d, 20)), stencil_op(u32at(d->d, 24)), stencil_op(u32at(d->d, 28)));
+        glStencilOpSeparate(GL_BACK, stencil_op(u32at(d->d, 36)), stencil_op(u32at(d->d, 40)), stencil_op(u32at(d->d, 44)));
+        glStencilMask(wmk);
+    } else glDisable(GL_STENCIL_TEST);
+    // rasterizer (default: solid, cull back, clockwise front, no scissor)
+    RasterState* r = H<RasterState>(g_st.raster);
+    uint32_t cull = r ? u32at(r->d, 4) : 3;
+    if (cull == 1) glDisable(GL_CULL_FACE);
+    else { glEnable(GL_CULL_FACE); glCullFace(cull == 2 ? GL_FRONT : GL_BACK); }
+    glFrontFace(r && u32at(r->d, 8) ? GL_CW : GL_CCW);
+    if (r && u32at(r->d, 28)) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(g_st.scissor[0], g_st.scissor[1], g_st.scissor[2] - g_st.scissor[0], g_st.scissor[3] - g_st.scissor[1]);
+    } else glDisable(GL_SCISSOR_TEST);
+    if (r && (u32at(r->d, 12) || u32at(r->d, 20))) {
+        float slope; std::memcpy(&slope, r->d + 20, 4);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(slope, (float)(int32_t)u32at(r->d, 12));
+    } else glDisable(GL_POLYGON_OFFSET_FILL);
+    glViewport(g_st.vp[0], g_st.vp[1], g_st.vp[2], g_st.vp[3]);
+    glDepthRangef(g_st.vp_depth[0], g_st.vp_depth[1]);
+}
+
+// ================================================================ drawing
+static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_vertex, uint32_t instances) {
+    Shader* vs = H<Shader>(g_st.vs);
+    Shader* ps = H<Shader>(g_st.ps);
+    InputLayout* il = H<InputLayout>(g_st.layout);
+    if (!vs) return false;
+    Program* pr = program_for(vs, ps, bgra_mask(vs, il));
+    if (!pr->ok) {
+        static int n = 0;
+        if (n++ < 5) log("draw skipped: shader program not usable");
+        return false;
+    }
+    glUseProgram(pr->gl);
+    bind_targets();
+    apply_state();
+    for (int s = 0; s < 2; ++s)
+        for (int k = 0; k < 16; ++k) {
+            if (pr->cb_loc[s][k] < 0) continue;
+            Buffer* b = H<Buffer>(g_st.cb[s][k]);
+            if (!b) continue;
+            if (pr->cb_buf[s][k] == g_st.cb[s][k] && pr->cb_version[s][k] == b->version) continue;
+            uint32_t n = std::min<uint32_t>(pr->cb_size[s][k], b->size / 16);
+            if (n) glUniform4fv(pr->cb_loc[s][k], (GLsizei)n, (const float*)b->data());
+            pr->cb_buf[s][k] = g_st.cb[s][k];
+            pr->cb_version[s][k] = b->version;
+        }
+    int unit = 0;
+    for (int s = 0; s < 2; ++s)
+        for (auto& [t, smp] : pr->tex[s]) {
+            glActiveTexture(GL_TEXTURE0 + unit);
+            SRV* v = H<SRV>(g_st.srv[s][t]);
+            Texture* tx = v ? v->tex() : nullptr;
+            glBindTexture(GL_TEXTURE_2D, tx && tx->target == GL_TEXTURE_2D ? tx->gl : 0);
+            SamplerState* sm = H<SamplerState>(g_st.sampler[s][smp]);
+            glBindSampler(unit, sm ? sm->gl : g_default_sampler);
+            ++unit;
+        }
+    glActiveTexture(GL_TEXTURE0);
+    glBindVertexArray(g_vao);
+    static uint32_t enabled = 0;
+    uint32_t now = 0;
+    if (il)
+        for (auto& e : il->elems) {
+            int r = input_reg(vs, e);
+            if (r < 0 || e.slot >= 16) continue;
+            Buffer* b = H<Buffer>(g_st.vb[e.slot]);
+            if (!b) continue;
+            GLint n; GLenum type; GLboolean norm; bool bgra;
+            if (!vertex_format(e.format, n, type, norm, bgra)) { log("vertex format %u isn't supported", e.format); continue; }
+            size_t stride = g_st.vb_stride[e.slot];
+            size_t base = g_st.vb_offset[e.slot] + (e.instance ? 0 : (int64_t)base_vertex * (int64_t)stride);
+            if (e.instance) b->ensure(g_st.vb_offset[e.slot], g_st.vb_offset[e.slot] + stride * instances);
+            else if (vertex_count == ~(size_t)0) b->ensure(0, b->size);
+            else b->ensure(base + first_vertex * stride, base + (first_vertex + vertex_count) * stride);
+            glBindBuffer(GL_ARRAY_BUFFER, b->gl);
+            glVertexAttribPointer((GLuint)r, n, type, norm, (GLsizei)stride, (const void*)(uintptr_t)(base + e.offset));
+            glVertexAttribDivisor((GLuint)r, e.instance ? std::max(1u, e.step) : 0);
+            now |= 1u << r;
+        }
+    for (int r = 0; r < 16; ++r) {
+        if ((now >> r & 1) && !(enabled >> r & 1)) glEnableVertexAttribArray(r);
+        if (!(now >> r & 1) && (enabled >> r & 1)) glDisableVertexAttribArray(r);
+    }
+    enabled = now;
+    return true;
+}
+static GLenum topology() {
+    switch (g_st.topology) { case 1: return GL_POINTS; case 2: return GL_LINES; case 3: return GL_LINE_STRIP; case 5: return GL_TRIANGLE_STRIP; default: return GL_TRIANGLES; }
+}
+static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t instances) {
+    Buffer* ib = H<Buffer>(g_st.ib);
+    if (!ib || !count || !kplat::draw_enabled()) return;
+    size_t isz = g_st.ib_format == 42 ? 4 : 2;
+    size_t off = g_st.ib_offset + (size_t)start * isz;
+    if (off + count * isz > ib->size) return;
+    uint32_t lo = ~0u, hi = 0;
+    const uint8_t* ix = ib->data() + off;
+    for (uint32_t k = 0; k < count; ++k) {
+        uint32_t v = isz == 4 ? ((const uint32_t*)ix)[k] : ((const uint16_t*)ix)[k];
+        lo = std::min(lo, v); hi = std::max(hi, v);
+    }
+    if (!prepare(lo, hi - lo + 1, base, instances)) return;
+    ib->ensure(off, off + count * isz);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl);
+    GLenum t = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+    if (instances > 1) glDrawElementsInstanced(topology(), (GLsizei)count, t, (const void*)off, (GLsizei)instances);
+    else glDrawElements(topology(), (GLsizei)count, t, (const void*)off);
+    ++g_draws;
+    gl_check("DrawIndexed");
+}
+static void draw(uint32_t count, uint32_t start, uint32_t instances) {
+    if (!count || !kplat::draw_enabled()) return;
+    if (!prepare(start, count, 0, instances)) return;
+    if (instances > 1) glDrawArraysInstanced(topology(), (GLint)start, (GLsizei)count, (GLsizei)instances);
+    else glDrawArrays(topology(), (GLint)start, (GLsizei)count);
+    ++g_draws;
+    gl_check("Draw");
+}
+
+// ================================================================ ID3D10Device: drawing state
+static void Dev_DrawIndexed(KCpu* c) { draw_indexed(A(1), A(2), (int32_t)A(3), 1); ret(c, 4, 0); }
+static void Dev_Draw(KCpu* c) { draw(A(1), A(2), 1); ret(c, 3, 0); }
+static void Dev_DrawIndexedInstanced(KCpu* c) { draw_indexed(A(1), A(3), (int32_t)A(4), A(2)); ret(c, 6, 0); }
+static void Dev_DrawInstanced(KCpu* c) { draw(A(1), A(3), A(2)); ret(c, 5, 0); }
+static void Dev_DrawAuto(KCpu* c) { ret(c, 1, 0); }
+// what's bound is kept alive: a reference is taken when it's bound (and not given back, so nothing bound is freed)
+static void hold(uint32_t& slot, uint32_t o) { if (o != slot) addref(o); slot = o; }
+static void Dev_VSSetShader(KCpu* c) { hold(g_st.vs, A(1)); ret(c, 2, 0); }
+static void Dev_PSSetShader(KCpu* c) { hold(g_st.ps, A(1)); ret(c, 2, 0); }
+static void Dev_GSSetShader(KCpu* c) { if (A(1)) { static bool told = false; if (!told) { told = true; log("geometry shaders aren't drawn"); } } ret(c, 2, 0); }
+static void set_list(uint32_t* dst, KCpu* c) {   // (this, start slot, count, array)
+    uint32_t start = A(1), n = A(2), arr = A(3);
+    for (uint32_t k = 0; k < n && start + k < 16; ++k) dst[start + k] = arr ? rd32(arr + 4 * k) : 0;
+    ret(c, 4, 0);
+}
+static void get_list(const uint32_t* src, KCpu* c) {
+    uint32_t start = A(1), n = A(2), arr = A(3);
+    for (uint32_t k = 0; k < n && arr; ++k) { uint32_t o = start + k < 16 ? src[start + k] : 0; addref(o); wr32(arr + 4 * k, o); }
+    ret(c, 4, 0);
+}
+static void Dev_VSSetConstantBuffers(KCpu* c) { set_list(g_st.cb[ST_VS], c); }
+static void Dev_PSSetConstantBuffers(KCpu* c) { set_list(g_st.cb[ST_PS], c); }
+static void Dev_VSSetShaderResources(KCpu* c) { set_list(g_st.srv[ST_VS], c); }
+static void Dev_PSSetShaderResources(KCpu* c) { set_list(g_st.srv[ST_PS], c); }
+static void Dev_VSSetSamplers(KCpu* c) { set_list(g_st.sampler[ST_VS], c); }
+static void Dev_PSSetSamplers(KCpu* c) { set_list(g_st.sampler[ST_PS], c); }
+static void Dev_GSSetList(KCpu* c) { ret(c, 4, 0); }
+static void Dev_VSGetConstantBuffers(KCpu* c) { get_list(g_st.cb[ST_VS], c); }
+static void Dev_PSGetConstantBuffers(KCpu* c) { get_list(g_st.cb[ST_PS], c); }
+static void Dev_VSGetShaderResources(KCpu* c) { get_list(g_st.srv[ST_VS], c); }
+static void Dev_PSGetShaderResources(KCpu* c) { get_list(g_st.srv[ST_PS], c); }
+static void Dev_VSGetSamplers(KCpu* c) { get_list(g_st.sampler[ST_VS], c); }
+static void Dev_PSGetSamplers(KCpu* c) { get_list(g_st.sampler[ST_PS], c); }
+static void Dev_GSGetList(KCpu* c) { uint32_t n = A(2), arr = A(3); for (uint32_t k = 0; k < n && arr; ++k) wr32(arr + 4 * k, 0); ret(c, 4, 0); }
+static void out_obj(uint32_t p, uint32_t o) { if (p) { addref(o); wr32(p, o); } }
+static void Dev_VSGetShader(KCpu* c) { out_obj(A(1), g_st.vs); ret(c, 2, 0); }
+static void Dev_PSGetShader(KCpu* c) { out_obj(A(1), g_st.ps); ret(c, 2, 0); }
+static void Dev_GSGetShader(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, 0); }
+static void Dev_IASetInputLayout(KCpu* c) { g_st.layout = A(1); addref(A(1)); ret(c, 2, 0); }
+static void Dev_IAGetInputLayout(KCpu* c) { out_obj(A(1), g_st.layout); ret(c, 2, 0); }
+static void Dev_IASetVertexBuffers(KCpu* c) {   // (this, start, count, buffers, strides, offsets)
+    uint32_t start = A(1), n = A(2), bufs = A(3), strides = A(4), offs = A(5);
+    for (uint32_t k = 0; k < n && start + k < 16; ++k) {
+        g_st.vb[start + k] = bufs ? rd32(bufs + 4 * k) : 0;
+        g_st.vb_stride[start + k] = strides ? rd32(strides + 4 * k) : 0;
+        g_st.vb_offset[start + k] = offs ? rd32(offs + 4 * k) : 0;
+    }
+    ret(c, 6, 0);
+}
+static void Dev_IAGetVertexBuffers(KCpu* c) {
+    uint32_t start = A(1), n = A(2), bufs = A(3), strides = A(4), offs = A(5);
+    for (uint32_t k = 0; k < n; ++k) {
+        uint32_t s = start + k < 16 ? start + k : 15;
+        if (bufs) { addref(g_st.vb[s]); wr32(bufs + 4 * k, g_st.vb[s]); }
+        if (strides) wr32(strides + 4 * k, g_st.vb_stride[s]);
+        if (offs) wr32(offs + 4 * k, g_st.vb_offset[s]);
+    }
+    ret(c, 6, 0);
+}
+static void Dev_IASetIndexBuffer(KCpu* c) { g_st.ib = A(1); g_st.ib_format = A(2); g_st.ib_offset = A(3); ret(c, 4, 0); }
+static void Dev_IAGetIndexBuffer(KCpu* c) {
+    out_obj(A(1), g_st.ib);
+    if (A(2)) wr32(A(2), g_st.ib_format);
+    if (A(3)) wr32(A(3), g_st.ib_offset);
+    ret(c, 4, 0);
+}
+static void Dev_IASetPrimitiveTopology(KCpu* c) { g_st.topology = A(1); ret(c, 2, 0); }
+static void Dev_IAGetPrimitiveTopology(KCpu* c) { if (A(1)) wr32(A(1), g_st.topology); ret(c, 2, 0); }
+static void Dev_OMSetRenderTargets(KCpu* c) {   // (this, count, views, depth view)
+    uint32_t n = A(1), arr = A(2);
+    for (uint32_t k = 0; k < 8; ++k) g_st.rtv[k] = k < n && arr ? rd32(arr + 4 * k) : 0;
+    g_st.dsv = A(3);
+    for (uint32_t k = 0; k < 8; ++k) addref(g_st.rtv[k]);
+    addref(g_st.dsv);
+    ret(c, 4, 0);
+}
+static void Dev_OMGetRenderTargets(KCpu* c) {
+    uint32_t n = A(1), arr = A(2), dsv = A(3);
+    for (uint32_t k = 0; arr && k < n; ++k) { uint32_t o = k < 8 ? g_st.rtv[k] : 0; addref(o); wr32(arr + 4 * k, o); }
+    out_obj(dsv, g_st.dsv);
+    ret(c, 4, 0);
+}
+static void Dev_OMSetBlendState(KCpu* c) {   // (this, state, float factor[4], sample mask)
+    g_st.blend = A(1);
+    addref(A(1));
+    if (A(2)) std::memcpy(g_st.blend_factor, hptr(A(2)), 16);
+    g_st.sample_mask = A(3);
+    ret(c, 4, 0);
+}
+static void Dev_OMGetBlendState(KCpu* c) {
+    out_obj(A(1), g_st.blend);
+    if (A(2)) std::memcpy(hptr(A(2)), g_st.blend_factor, 16);
+    if (A(3)) wr32(A(3), g_st.sample_mask);
+    ret(c, 4, 0);
+}
+static void Dev_OMSetDepthStencilState(KCpu* c) { g_st.depth = A(1); addref(A(1)); g_st.stencil_ref = A(2); ret(c, 3, 0); }
+static void Dev_OMGetDepthStencilState(KCpu* c) { out_obj(A(1), g_st.depth); if (A(2)) wr32(A(2), g_st.stencil_ref); ret(c, 3, 0); }
+static void Dev_RSSetState(KCpu* c) { g_st.raster = A(1); addref(A(1)); ret(c, 2, 0); }
+static void Dev_RSGetState(KCpu* c) { out_obj(A(1), g_st.raster); ret(c, 2, 0); }
+static void Dev_RSSetViewports(KCpu* c) {   // D3D10_VIEWPORT: x, y, width, height as integers, then min and max depth
+    uint32_t n = A(1), v = A(2);
+    if (n && v) {
+        for (int k = 0; k < 4; ++k) g_st.vp[k] = (int32_t)rd32(v + 4 * k);
+        std::memcpy(g_st.vp_depth, hptr(v + 16), 8);
+    }
+    ret(c, 3, 0);
+}
+static void Dev_RSGetViewports(KCpu* c) {
+    uint32_t np = A(1), v = A(2);
+    if (v) { for (int k = 0; k < 4; ++k) wr32(v + 4 * k, (uint32_t)g_st.vp[k]); std::memcpy(hptr(v + 16), g_st.vp_depth, 8); }
+    if (np) wr32(np, 1);
+    ret(c, 3, 0);
+}
+static void Dev_RSSetScissorRects(KCpu* c) { if (A(1) && A(2)) std::memcpy(g_st.scissor, hptr(A(2)), 16); ret(c, 3, 0); }
+static void Dev_RSGetScissorRects(KCpu* c) { if (A(2)) std::memcpy(hptr(A(2)), g_st.scissor, 16); if (A(1)) wr32(A(1), 1); ret(c, 3, 0); }
+static void Dev_SetPredication(KCpu* c) { ret(c, 3, 0); }
+static void Dev_GetPredication(KCpu* c) { if (A(1)) wr32(A(1), 0); if (A(2)) wr32(A(2), 0); ret(c, 3, 0); }
+static void Dev_SOSetTargets(KCpu* c) { ret(c, 4, 0); }
+static void Dev_SOGetTargets(KCpu* c) { uint32_t n = A(1), arr = A(2); for (uint32_t k = 0; arr && k < n; ++k) wr32(arr + 4 * k, 0); ret(c, 4, 0); }
+
+// ================================================================ clears, copies, updates
+static void Dev_ClearRenderTargetView(KCpu* c) {   // (this, view, float colour[4])
+    RTV* v = H<RTV>(A(1));
+    if (v && v->tex() && A(2)) {
+        float col[4];
+        std::memcpy(col, hptr(A(2)), 16);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(v->tex(), nullptr));
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(1, 1, 1, 1);
+        glClearBufferfv(GL_COLOR, 0, col);
+        gl_check("ClearRenderTargetView");
+    }
+    ret(c, 3, 0);
+}
+static void Dev_ClearDepthStencilView(KCpu* c) {   // (this, view, flags, float depth, UINT8 stencil)
+    DSV* v = H<DSV>(A(1));
+    if (v && v->tex()) {
+        uint32_t flags = A(2);
+        float depth = argf(c, 3);
+        uint8_t stencil = (uint8_t)A(4);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(nullptr, v->tex()));
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glStencilMask(0xFF);
+        if ((flags & 3) == 3 && v->tex()->f.stencil) glClearBufferfi(GL_DEPTH_STENCIL, 0, depth, stencil);
+        else {
+            if (flags & 1) glClearBufferfv(GL_DEPTH, 0, &depth);
+            if ((flags & 2) && v->tex()->f.stencil) { GLint s = stencil; glClearBufferiv(GL_STENCIL, 0, &s); }
+        }
+        gl_check("ClearDepthStencilView");
+    }
+    ret(c, 5, 0);
+}
+static void Dev_UpdateSubresource(KCpu* c) {   // (this, resource, subresource, box, data, row pitch, depth pitch)
+    uint32_t res = A(1), sub = A(2), box = A(3), src = A(4), pitch = A(5);
+    if (Buffer* b = H<Buffer>(res)) {
+        uint32_t lo = box ? rd32(box) : 0, hi = box ? rd32(box + 12) : b->size;
+        hi = std::min(hi, b->size);
+        if (lo < hi && src) std::memcpy(b->data() + lo, hptr(src), hi - lo);
+        b->changed();
+    } else if (Texture* t = H<Texture>(res)) {
+        uint32_t mip = sub % t->mips, layer = sub / t->mips;
+        int x = 0, y = 0, w = (int)t->mw(mip), h = (int)t->mh(mip);
+        if (box) { x = (int)rd32(box); y = (int)rd32(box + 4); w = (int)rd32(box + 12) - x; h = (int)rd32(box + 16) - y; }
+        if (w > 0 && h > 0 && src) {
+            if (t->gl) upload(t, mip, layer, x, y, w, h, hptr(src), pitch);
+            else if (t->staging && !mip && !layer && !t->f.bc)
+                for (int r = 0; r < h; ++r)
+                    std::memcpy(hptr(t->staging) + ((size_t)(y + r) * t->w + x) * t->f.bpp, hptr(src) + (size_t)r * pitch, (size_t)w * t->f.bpp);
+        }
+    }
+    ret(c, 7, 0);
+}
+static void read_back(Texture* src, int sx, int sy, int w, int h, uint8_t* dst, size_t pitch, bool to_bgra) {
+    if (src->f.gpu_bc || src->target != GL_TEXTURE_2D) return;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(src, nullptr));
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    std::vector<uint8_t> tmp((size_t)w * h * 4);
+    glReadPixels(sx, sy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
+    for (int r = 0; r < h; ++r) {
+        uint8_t* d = dst + (size_t)r * pitch;
+        const uint8_t* s = &tmp[(size_t)r * w * 4];
+        for (int k = 0; k < w; ++k, d += 4, s += 4) {
+            if (to_bgra) { d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3]; }
+            else std::memcpy(d, s, 4);
+        }
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+}
+static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, int w, int h) {
+    if (!s || !d || w <= 0 || h <= 0) return;
+    if (s->f.gpu_bc || d->f.gpu_bc || s->target != GL_TEXTURE_2D || d->target != GL_TEXTURE_2D) {
+        typedef void (*CopyImage)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
+        static CopyImage copy_image = (CopyImage)eglGetProcAddress("glCopyImageSubData");
+        if (copy_image && s->gl && d->gl && s->f.internal == d->f.internal && s->target == d->target)
+            copy_image(s->gl, s->target, 0, sx, sy, 0, d->gl, d->target, 0, dx, dy, 0, w, h, 1);
+        return;
+    }
+    if (d->gl && s->gl) {
+        if (s->f.depth || d->f.depth) {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(nullptr, s));
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_for(nullptr, d));
+            glBlitFramebuffer(sx, sy, sx + w, sy + h, dx, dy, dx + w, dy + h, GL_DEPTH_BUFFER_BIT | (s->f.stencil ? GL_STENCIL_BUFFER_BIT : 0), GL_NEAREST);
+        } else {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(s, nullptr));
+            glBindTexture(GL_TEXTURE_2D, d->gl);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, dx, dy, sx, sy, w, h);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    } else if (!d->gl && s->gl && d->f.bpp == 4 && d->staging) {
+        read_back(s, sx, sy, w, h, hptr(d->staging) + ((size_t)dy * d->w + dx) * 4, (size_t)d->w * 4, d->f.bgra);
+    } else if (d->gl && !s->gl && s->staging) {
+        upload(d, 0, 0, dx, dy, w, h, hptr(s->staging) + ((size_t)sy * s->w + sx) * s->f.bpp, s->w * s->f.bpp);
+    } else if (!d->gl && !s->gl && d->staging && s->staging && !d->f.bc) {
+        for (int r = 0; r < h; ++r)
+            std::memcpy(hptr(d->staging) + ((size_t)(dy + r) * d->w + dx) * d->f.bpp, hptr(s->staging) + ((size_t)(sy + r) * s->w + sx) * s->f.bpp, (size_t)w * s->f.bpp);
+    }
+}
+static void Dev_CopyResource(KCpu* c) {   // (this, dst, src)
+    Buffer* bd = H<Buffer>(A(1)); Buffer* bs = H<Buffer>(A(2));
+    if (bd && bs) { std::memcpy(bd->data(), bs->data(), std::min(bd->size, bs->size)); bd->changed(); }
+    else {
+        Texture* d = H<Texture>(A(1)); Texture* s = H<Texture>(A(2));
+        if (d && s) copy_region(d, 0, 0, s, 0, 0, (int)std::min(d->w, s->w), (int)std::min(d->h, s->h));
+    }
+    ret(c, 3, 0);
+}
+static void Dev_CopySubresourceRegion(KCpu* c) {   // (this, dst, dst sub, x, y, z, src, src sub, box)
+    uint32_t dx = A(3), dy = A(4), box = A(8);
+    Texture* d = H<Texture>(A(1));
+    Texture* s = H<Texture>(A(6));
+    if (!d || !s) {
+        Buffer* bd = H<Buffer>(A(1)); Buffer* bs = H<Buffer>(A(6));
+        if (bd && bs) {
+            uint32_t lo = box ? rd32(box) : 0, hi = box ? rd32(box + 12) : bs->size;
+            if (dx + hi - lo <= bd->size && hi <= bs->size && lo < hi) std::memcpy(bd->data() + dx, bs->data() + lo, hi - lo);
+            bd->changed();
+        }
+    } else {
+        int sx = 0, sy = 0, w = (int)s->w, h = (int)s->h;
+        if (box) { sx = (int)rd32(box); sy = (int)rd32(box + 4); w = (int)rd32(box + 12) - sx; h = (int)rd32(box + 16) - sy; }
+        copy_region(d, (int)dx, (int)dy, s, sx, sy, w, h);
+    }
+    ret(c, 9, 0);
+}
+static void Dev_GenerateMips(KCpu* c) {
+    SRV* v = H<SRV>(A(1));
+    if (v && v->tex() && v->tex()->gl && !v->tex()->f.gpu_bc) { glBindTexture(v->tex()->target, v->tex()->gl); glGenerateMipmap(v->tex()->target); }
+    ret(c, 2, 0);
+}
+static void Dev_ResolveSubresource(KCpu* c) {   // multisampling isn't used here: a plain copy
+    Texture* d = H<Texture>(A(1)); Texture* s = H<Texture>(A(3));
+    if (d && s) copy_region(d, 0, 0, s, 0, 0, (int)std::min(d->w, s->w), (int)std::min(d->h, s->h));
+    ret(c, 6, 0);
+}
+static void Dev_ClearState(KCpu* c) { g_st = State(); ret(c, 1, 0); }
+static void Dev_Flush(KCpu* c) { glFlush(); ret(c, 1, 0); }
+
+// ================================================================ resource creation
+static void Dev_CreateBuffer(KCpu* c) {   // (this, D3D10_BUFFER_DESC*, D3D10_SUBRESOURCE_DATA*, out)
+    uint32_t desc = A(1), init = A(2), out = A(3);
+    auto* b = new Buffer;
+    b->size = rd32(desc); b->usage = rd32(desc + 4); b->bind = rd32(desc + 8); b->cpu = rd32(desc + 12);
+    b->mem = galloc(std::max(16u, (b->size + 15) & ~15u), true);
+    if (!b->mem) { delete b; ret(c, 4, 0x8007000Eu); return; }
+    if (init && rd32(init)) std::memcpy(b->data(), hptr(rd32(init)), b->size);
+    if (b->bind & 3) {   // vertex or index data goes to the GPU; constant buffers stay in memory
+        glGenBuffers(1, &b->gl);
+        glBindBuffer(GL_ARRAY_BUFFER, b->gl);
+        glBufferData(GL_ARRAY_BUFFER, b->size, b->data(), b->usage == 2 ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+        b->valid_lo = 0; b->valid_hi = b->size;
+    }
+    if (out) wr32(out, wrap(b, c_buffer));
+    ret(c, 4, S_OK);
+}
+static uint32_t new_texture(uint32_t w, uint32_t h, uint32_t mips, uint32_t array, uint32_t format, uint32_t usage, uint32_t bind, uint32_t cpu, uint32_t misc) {
+    auto* t = new Texture;
+    t->w = w; t->h = h; t->mips = mips; t->array = array ? array : 1; t->format = format; t->usage = usage; t->bind = bind; t->cpu = cpu; t->misc = misc;
+    if (!make_texture(t)) { delete t; return 0; }
+    gl_check("CreateTexture2D");
+    return wrap(t, c_texture);
+}
+static void Dev_CreateTexture2D(KCpu* c) {   // (this, D3D10_TEXTURE2D_DESC*, D3D10_SUBRESOURCE_DATA*, out)
+    uint32_t desc = A(1), init = A(2), out = A(3);
+    uint32_t o = new_texture(rd32(desc), rd32(desc + 4), rd32(desc + 8), rd32(desc + 12), rd32(desc + 16), rd32(desc + 28),
+                             rd32(desc + 32), rd32(desc + 36), rd32(desc + 40));
+    if (!o) { if (out) wr32(out, 0); ret(c, 4, E_INVALIDARG); return; }
+    Texture* t = H<Texture>(o);
+    t->samples = rd32(desc + 20);
+    if (init) {
+        for (uint32_t l = 0; l < t->array; ++l)
+            for (uint32_t m = 0; m < t->mips; ++m) {
+                uint32_t sd = init + 12 * (l * t->mips + m);
+                if (!rd32(sd)) continue;
+                if (t->gl) upload(t, m, l, 0, 0, (int)t->mw(m), (int)t->mh(m), hptr(rd32(sd)), rd32(sd + 4));
+                else if (!m && !l && t->staging) {
+                    uint32_t rows = t->f.bc ? (t->h + 3) / 4 : t->h;
+                    for (uint32_t r = 0; r < rows; ++r) std::memcpy(hptr(t->staging) + (size_t)r * t->pitch(), hptr(rd32(sd)) + (size_t)r * rd32(sd + 4), t->pitch());
+                }
+            }
+    }
+    if (out) wr32(out, o);
+    ret(c, 4, S_OK);
+}
+static void Dev_CreateTextureOther(KCpu* c) { if (A(3)) wr32(A(3), 0); log("1D and 3D textures aren't supported"); ret(c, 4, E_NOTIMPL); }
+template <typename V> static void make_view(KCpu* c, ComClass& cls) {   // (this, resource, desc, out)
+    uint32_t res = A(1), desc = A(2), out = A(3);
+    if (!H<Texture>(res)) { if (out) wr32(out, 0); ret(c, 4, E_INVALIDARG); return; }
+    auto* v = new V;
+    v->res = res;
+    addref(res);
+    if (desc) { v->format = rd32(desc); v->dim = rd32(desc + 4); for (int k = 0; k < 6; ++k) v->desc_raw[k] = rd32(desc + 8 + 4 * k); }
+    else v->format = H<Texture>(res)->format;
+    if (out) wr32(out, wrap(v, cls));
+    ret(c, 4, S_OK);
+}
+static void Dev_CreateShaderResourceView(KCpu* c) { make_view<SRV>(c, c_srv); }
+static void Dev_CreateRenderTargetView(KCpu* c) { make_view<RTV>(c, c_rtv); }
+static void Dev_CreateDepthStencilView(KCpu* c) { make_view<DSV>(c, c_dsv); }
+static void Dev_CreateInputLayout(KCpu* c) {   // (this, D3D10_INPUT_ELEMENT_DESC*, count, bytecode, length, out)
+    uint32_t descs = A(1), n = A(2), out = A(5);
+    auto* il = new InputLayout;
+    uint32_t next[16] = {};
+    for (uint32_t k = 0; k < n; ++k) {
+        uint32_t d = descs + 28 * k;
+        LayoutElem e;
+        e.name = gstr(rd32(d));
+        for (char& ch : e.name) ch = (char)toupper((unsigned char)ch);
+        e.index = rd32(d + 4); e.format = rd32(d + 8); e.slot = rd32(d + 12); e.offset = rd32(d + 16);
+        e.instance = rd32(d + 20); e.step = rd32(d + 24);
+        if (e.slot >= 16) continue;
+        if (e.offset == 0xFFFFFFFFu) e.offset = next[e.slot];
+        GLint cnt; GLenum ty; GLboolean nm; bool bg;
+        uint32_t size = 16;
+        if (vertex_format(e.format, cnt, ty, nm, bg)) size = ty == GL_UNSIGNED_INT_2_10_10_10_REV ? 4 : (uint32_t)cnt * (ty == GL_FLOAT || ty == GL_UNSIGNED_INT ? 4 : ty == GL_HALF_FLOAT || ty == GL_SHORT || ty == GL_UNSIGNED_SHORT ? 2 : 1);
+        next[e.slot] = e.offset + size;
+        il->elems.push_back(e);
+    }
+    if (out) wr32(out, wrap(il, c_layout));
+    ret(c, 6, S_OK);
+}
+static void make_shader(KCpu* c, bool vertex, int nargs) {   // (this, bytecode, length, [...], out last)
+    uint32_t code = A(1), len = A(2), out = A(nargs - 1);
+    auto* s = new Shader;
+    s->vertex = vertex;
+    s->id = g_next_shader_id++;
+    s->code.assign(hptr(code), hptr(code) + len);
+    if (vertex) {
+        DxbcShader d;
+        dxbc_translate(s->code.data(), s->code.size(), d, 0);
+        if (!d.error.empty()) log("vertex shader: %s", d.error.c_str());
+        s->inputs = d.inputs;
+        s->vs.emplace(0, std::move(d));
+    } else {
+        dxbc_translate(s->code.data(), s->code.size(), s->ps);
+        if (!s->ps.error.empty()) log("pixel shader: %s", s->ps.error.c_str());
+    }
+    if (out) wr32(out, wrap(s, vertex ? c_vs : c_ps));
+    ret(c, nargs, S_OK);
+}
+static void Dev_CreateVertexShader(KCpu* c) { make_shader(c, true, 4); }
+static void Dev_CreatePixelShader(KCpu* c) { make_shader(c, false, 4); }
+static void geometry_shader(KCpu* c, int nargs) {
+    auto* s = new Shader;
+    s->geometry = true;
+    s->id = g_next_shader_id++;
+    uint32_t out = A(nargs - 1);
+    if (out) wr32(out, wrap(s, c_gs));
+    ret(c, nargs, S_OK);
+}
+static void Dev_CreateGeometryShader(KCpu* c) { geometry_shader(c, 4); }
+static void Dev_CreateGeometryShaderWithStreamOutput(KCpu* c) { geometry_shader(c, 7); }
+template <typename T, size_t N> static void make_state(KCpu* c, ComClass& cls) {   // (this, desc, out)
+    auto* s = new T;
+    std::memcpy(s->d, hptr(A(1)), N);
+    if (A(2)) wr32(A(2), wrap(s, cls));
+    ret(c, 3, S_OK);
+}
+static void Dev_CreateBlendState(KCpu* c) { make_state<BlendState, 68>(c, c_blend); }
+static void Dev_CreateDepthStencilState(KCpu* c) { make_state<DepthState, 52>(c, c_depth); }
+static void Dev_CreateRasterizerState(KCpu* c) { make_state<RasterState, 40>(c, c_raster); }
+static GLenum wrap_mode(uint32_t a) {
+    switch (a) { case 2: case 5: return GL_MIRRORED_REPEAT; case 3: case 4: return GL_CLAMP_TO_EDGE; default: return GL_REPEAT; }
+}
+static void Dev_CreateSamplerState(KCpu* c) {
+    uint32_t d = A(1);
+    auto* s = new SamplerState;
+    std::memcpy(s->d, hptr(d), 52);
+    glGenSamplers(1, &s->gl);
+    uint32_t filter = rd32(d);
+    bool aniso = (filter & 0x55) == 0x55;
+    bool min_lin = aniso || (filter & 0x10), mag_lin = aniso || (filter & 0x04), mip_lin = aniso || (filter & 0x01);
+    glSamplerParameteri(s->gl, GL_TEXTURE_MIN_FILTER, min_lin ? (mip_lin ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST) : (mip_lin ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST));
+    glSamplerParameteri(s->gl, GL_TEXTURE_MAG_FILTER, mag_lin ? GL_LINEAR : GL_NEAREST);
+    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_S, wrap_mode(rd32(d + 4)));
+    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_T, wrap_mode(rd32(d + 8)));
+    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_R, wrap_mode(rd32(d + 12)));
+    float minlod, maxlod;
+    std::memcpy(&minlod, hptr(d + 44), 4);
+    std::memcpy(&maxlod, hptr(d + 48), 4);
+    glSamplerParameterf(s->gl, GL_TEXTURE_MIN_LOD, minlod);
+    glSamplerParameterf(s->gl, GL_TEXTURE_MAX_LOD, std::min(maxlod, 1000.0f));
+    if (filter & 0x80) {   // comparison filters: shadow maps
+        glSamplerParameteri(s->gl, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glSamplerParameteri(s->gl, GL_TEXTURE_COMPARE_FUNC, compare(rd32(d + 24)));
+    }
+    if (A(2)) wr32(A(2), wrap(s, c_sampler));
+    ret(c, 3, S_OK);
+}
+static void Dev_CreateQuery(KCpu* c) {   // (this, D3D10_QUERY_DESC*, out); also predicates and counters
+    auto* q = new Query;
+    q->type = A(1) ? rd32(A(1)) : 0;
+    if (A(2)) wr32(A(2), wrap(q, c_query));
+    ret(c, 3, S_OK);
+}
+static void Dev_CreateCounter(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, E_INVALIDARG); }
+static void Dev_CheckFormatSupport(KCpu* c) {
+    Fmt f;
+    bool ok = format_of(A(1), f);
+    if (A(2)) wr32(A(2), ok ? (f.depth ? 0x10000 | 0x20 | 0x1 | 0x2 : 0x1 | 0x2 | 0x20 | 0x80 | 0x100 | 0x4000 | 0x8000 | 0x40000) : 0);
+    ret(c, 3, ok ? S_OK : E_FAIL);
+}
+static void Dev_CheckMultisampleQualityLevels(KCpu* c) { if (A(3)) wr32(A(3), A(2) == 1 ? 1 : 0); ret(c, 4, S_OK); }
+static void Dev_CheckCounterInfo(KCpu* c) { if (A(1)) std::memset(hptr(A(1)), 0, 12); ret(c, 2, 0); }
+static void Dev_CheckCounter(KCpu* c) { ret(c, 10, E_INVALIDARG); }
+static void Dev_GetCreationFlags(KCpu* c) { ret(c, 1, 0); }
+static void Dev_OpenSharedResource(KCpu* c) { if (A(3)) wr32(A(3), 0); ret(c, 4, E_NOTIMPL); }
+static void Dev_SetTextFilterSize(KCpu* c) { ret(c, 3, 0); }
+static void Dev_GetTextFilterSize(KCpu* c) { if (A(1)) wr32(A(1), 0); if (A(2)) wr32(A(2), 0); ret(c, 3, 0); }
+static void Dev_GetDeviceRemovedReason(KCpu* c) { ret(c, 1, S_OK); }
+static void Dev_SetExceptionMode(KCpu* c) { ret(c, 2, S_OK); }
+static void Dev_GetExceptionMode(KCpu* c) { ret(c, 1, 0); }
+
+// ================================================================ resources' and views' own methods
+static void Child_GetDevice(KCpu* c) { out_obj(A(1), g_device); ret(c, 2, 0); }
+static void Res_GetType(KCpu* c) { if (A(1)) wr32(A(1), H<Buffer>(A(0)) ? 1 : 3); ret(c, 2, 0); }
+static void Res_SetEvictionPriority(KCpu* c) { ret(c, 2, 0); }
+static void Res_GetEvictionPriority(KCpu* c) { ret(c, 1, 0); }
+static void Buf_Map(KCpu* c) {   // (this, map type, flags, void** data)
+    Buffer* b = H<Buffer>(A(0));
+    if (!b) { ret(c, 4, E_INVALIDARG); return; }
+    if (A(1) == 4) b->changed();   // WRITE_DISCARD
+    if (A(3)) wr32(A(3), b->mem);
+    ret(c, 4, S_OK);
+}
+static void Buf_Unmap(KCpu* c) { if (Buffer* b = H<Buffer>(A(0))) b->changed(); ret(c, 1, 0); }
+static void Buf_GetDesc(KCpu* c) {
+    Buffer* b = H<Buffer>(A(0));
+    uint32_t d = A(1);
+    if (b && d) { wr32(d, b->size); wr32(d + 4, b->usage); wr32(d + 8, b->bind); wr32(d + 12, b->cpu); wr32(d + 16, 0); }
+    ret(c, 2, 0);
+}
+static void Tex_Map(KCpu* c) {   // (this, subresource, map type, flags, D3D10_MAPPED_TEXTURE2D*)
+    Texture* t = H<Texture>(A(0));
+    uint32_t out = A(4);
+    if (!t || !t->staging || A(1)) { if (out) wr32(out, 0); ret(c, 5, E_INVALIDARG); return; }
+    if (out) { wr32(out, t->staging); wr32(out + 4, t->pitch()); }
+    ret(c, 5, S_OK);
+}
+static void Tex_Unmap(KCpu* c) {
+    Texture* t = H<Texture>(A(0));
+    if (t && t->gl && t->staging) upload(t, 0, 0, 0, 0, (int)t->w, (int)t->h, hptr(t->staging), t->pitch());
+    ret(c, 2, 0);
+}
+static void Tex_GetDesc(KCpu* c) {
+    Texture* t = H<Texture>(A(0));
+    uint32_t d = A(1);
+    if (t && d) {
+        wr32(d, t->w); wr32(d + 4, t->h); wr32(d + 8, t->mips); wr32(d + 12, t->array); wr32(d + 16, t->format);
+        wr32(d + 20, t->samples ? t->samples : 1); wr32(d + 24, 0); wr32(d + 28, t->usage); wr32(d + 32, t->bind); wr32(d + 36, t->cpu);
+        wr32(d + 40, t->misc);
+    }
+    ret(c, 2, 0);
+}
+static void View_GetResource(KCpu* c) { View* v = H<View>(A(0)); out_obj(A(1), v ? v->res : 0); ret(c, 2, 0); }
+static void View_GetDesc(KCpu* c) {
+    View* v = H<View>(A(0));
+    uint32_t d = A(1);
+    if (v && d) { wr32(d, v->format); wr32(d + 4, v->dim ? v->dim : 4); for (int k = 0; k < 4; ++k) wr32(d + 8 + 4 * k, v->desc_raw[k]); }
+    ret(c, 2, 0);
+}
+static void Blend_GetDesc(KCpu* c) { if (BlendState* s = H<BlendState>(A(0))) if (A(1)) std::memcpy(hptr(A(1)), s->d, 68); ret(c, 2, 0); }
+static void Depth_GetDesc(KCpu* c) { if (DepthState* s = H<DepthState>(A(0))) if (A(1)) std::memcpy(hptr(A(1)), s->d, 52); ret(c, 2, 0); }
+static void Raster_GetDesc(KCpu* c) { if (RasterState* s = H<RasterState>(A(0))) if (A(1)) std::memcpy(hptr(A(1)), s->d, 40); ret(c, 2, 0); }
+static void Sampler_GetDesc(KCpu* c) { if (SamplerState* s = H<SamplerState>(A(0))) if (A(1)) std::memcpy(hptr(A(1)), s->d, 52); ret(c, 2, 0); }
+// queries finish at once: events are done, occlusion counts a sample, timestamps run off the clock
+static void Query_Begin(KCpu* c) { ret(c, 1, 0); }
+static void Query_End(KCpu* c) { ret(c, 1, 0); }
+static void Query_GetData(KCpu* c) {   // (this, data, size, flags)
+    uint32_t data = A(1), size = A(2);
+    if (data && size) {
+        std::memset(hptr(data), 0, size);
+        if (size >= 4) wr32(data, 1);
+    }
+    ret(c, 4, S_OK);
+}
+static void Query_GetDataSize(KCpu* c) { Query* q = H<Query>(A(0)); ret(c, 1, q && (q->type == 1 || q->type == 2) ? 8 : 4); }
+static void Query_GetDesc(KCpu* c) { Query* q = H<Query>(A(0)); if (A(1)) { wr32(A(1), q ? q->type : 0); wr32(A(1) + 4, 0); } ret(c, 2, 0); }
+
+// ================================================================ DXGI
+static void Obj_GetParent(KCpu* c) {   // (this, riid, out): device -> adapter -> factory; swap chain -> factory
+    uint32_t self = A(0), out = A(2);
+    uint32_t d1 = A(1) ? rd32(A(1)) : 0;
+    uint32_t r = 0;
+    if (H<DxgiDevice>(self)) r = g_adapter;
+    else if (H<Adapter>(self) || H<SwapChain>(self) || H<Output>(self)) r = d1 == 0x2411E7E1 || d1 == 0x29038F61 ? g_adapter : g_factory;
+    if (!r) { if (out) wr32(out, 0); ret(c, 3, E_NOINTERFACE); return; }
+    out_obj(out, r);
+    ret(c, 3, S_OK);
+}
+static void Obj_GetPrivateData(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 4, DXGI_ERROR_NOT_FOUND); }
+static void Obj_SetPrivateData(KCpu* c) { ret(c, 4, S_OK); }
+static void Obj_SetPrivateDataInterface(KCpu* c) { ret(c, 3, S_OK); }
+static void DxDev_GetAdapter(KCpu* c) { out_obj(A(1), g_adapter); ret(c, 2, S_OK); }
+static void DxDev_CreateSurface(KCpu* c) { if (A(5)) wr32(A(5), 0); ret(c, 6, E_NOTIMPL); }
+static void DxDev_QueryResourceResidency(KCpu* c) { uint32_t st = A(2), n = A(3); for (uint32_t k = 0; st && k < n; ++k) wr32(st + 4 * k, 1); ret(c, 4, S_OK); }
+static void DxDev_SetGPUThreadPriority(KCpu* c) { ret(c, 2, S_OK); }
+static void DxDev_GetGPUThreadPriority(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, S_OK); }
+static void Adp_EnumOutputs(KCpu* c) {
+    if (A(1) != 0) { if (A(2)) wr32(A(2), 0); ret(c, 3, DXGI_ERROR_NOT_FOUND); return; }
+    out_obj(A(2), g_output);
+    ret(c, 3, S_OK);
+}
+static void Adp_GetDesc(KCpu* c) {   // DXGI_ADAPTER_DESC (32-bit): description, ids, memory sizes, LUID
+    uint32_t d = A(1);
+    std::memset(hptr(d), 0, 292);
+    gputws(d, u"PocketKiln OpenGL ES");
+    wr32(d + 256, 0x1414); wr32(d + 260, 0x8c);
+    wr32(d + 272, 1024u << 20);   // dedicated video memory
+    wr32(d + 280, 1024u << 20);   // shared system memory
+    wr32(d + 284, 1);
+    ret(c, 2, S_OK);
+}
+static void Adp_CheckInterfaceSupport(KCpu* c) { if (A(2)) { wr32(A(2), 0); wr32(A(2) + 4, 0x000A0000); } ret(c, 3, S_OK); }
+static int screen_w() { int w = 0, h = 0; if (!kplat::display_size(&w, &h)) w = 1280; return w; }
+static int screen_h() { int w = 0, h = 0; if (!kplat::display_size(&w, &h)) h = 720; return h; }
+static void Out_GetDesc(KCpu* c) {   // DXGI_OUTPUT_DESC (32-bit)
+    uint32_t d = A(1);
+    std::memset(hptr(d), 0, 92);
+    gputws(d, u"\\\\.\\DISPLAY1");
+    wr32(d + 72, (uint32_t)screen_w()); wr32(d + 76, (uint32_t)screen_h());
+    wr32(d + 80, 1); wr32(d + 84, 1); wr32(d + 88, 0x50001);
+    ret(c, 2, S_OK);
+}
+static void mode_desc(uint32_t d, uint32_t fmt) {
+    wr32(d, (uint32_t)screen_w()); wr32(d + 4, (uint32_t)screen_h());
+    wr32(d + 8, 60); wr32(d + 12, 1); wr32(d + 16, fmt); wr32(d + 20, 0); wr32(d + 24, 0);
+}
+static void Out_GetDisplayModeList(KCpu* c) {   // (this, format, flags, count*, DXGI_MODE_DESC*)
+    uint32_t num = A(3), desc = A(4);
+    if (!desc) { if (num) wr32(num, 1); ret(c, 5, S_OK); return; }
+    if (num && rd32(num) >= 1) mode_desc(desc, A(1));
+    if (num) wr32(num, 1);
+    ret(c, 5, S_OK);
+}
+static void Out_FindClosestMatchingMode(KCpu* c) { mode_desc(A(2), A(1) && rd32(A(1) + 16) ? rd32(A(1) + 16) : 28); ret(c, 4, S_OK); }
+static void Out_WaitForVBlank(KCpu* c) { ret(c, 1, S_OK); }
+static void Fac_EnumAdapters(KCpu* c) {
+    if (A(1) != 0) { if (A(2)) wr32(A(2), 0); ret(c, 3, DXGI_ERROR_NOT_FOUND); return; }
+    out_obj(A(2), g_adapter);
+    ret(c, 3, S_OK);
+}
+static void Fac_MakeWindowAssociation(KCpu* c) { ret(c, 3, S_OK); }
+static void Fac_GetWindowAssociation(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, S_OK); }
+static uint32_t make_swapchain(uint32_t desc);
+static void Fac_CreateSwapChain(KCpu* c) { if (A(3)) wr32(A(3), make_swapchain(A(2))); ret(c, 4, S_OK); }
+static void Fac_CreateSoftwareAdapter(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, E_NOTIMPL); }
+
+// ================================================================ swap chain and Present
+static GLuint g_blit_prog = 0, g_blit_vbo = 0;
+static void present(SwapChain* sc) {
+    Texture* bb = H<Texture>(sc->buffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    int sw = kplat::surface_width(), sh = kplat::surface_height();
+    glViewport(0, 0, sw, sh);
+    glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glDisable(GL_STENCIL_TEST);
+    glColorMask(1, 1, 1, 1);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (bb && bb->gl) {
+        // keep the game's shape, bars at the sides or top and bottom; row 0 of the back buffer is the top
+        float s = std::min((float)sw / bb->w, (float)sh / bb->h);
+        int dw = (int)(bb->w * s), dh = (int)(bb->h * s), dx = (sw - dw) / 2, dy = (sh - dh) / 2;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(bb, nullptr));
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(0, 0, (GLint)bb->w, (GLint)bb->h, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        gl_check("Present");
+        if (g_frame_no == 30 || g_frame_no == 120 || g_frame_no == 300 || g_frame_no == 900)
+            log("frame %d: %d draws, back buffer %ux%u, surface %dx%d", g_frame_no, g_draws, bb->w, bb->h, sw, sh);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    kplat::gl_swap();
+    kplat::on_frame(sc->frame++);
+    ++g_frame_no;
+    g_draws = 0;
+}
+static void Swap_Present(KCpu* c) { if (SwapChain* sc = H<SwapChain>(A(0))) present(sc); ret(c, 3, S_OK); }
+static void Swap_GetBuffer(KCpu* c) {   // (this, index, riid, out)
+    SwapChain* sc = H<SwapChain>(A(0));
+    out_obj(A(3), sc ? sc->buffer : 0);
+    ret(c, 4, sc ? S_OK : E_FAIL);
+}
+static void Swap_SetFullscreenState(KCpu* c) { ret(c, 3, S_OK); }
+static void Swap_GetFullscreenState(KCpu* c) { if (A(1)) wr32(A(1), 1); if (A(2)) wr32(A(2), 0); ret(c, 3, S_OK); }
+static void Swap_GetDesc(KCpu* c) {   // DXGI_SWAP_CHAIN_DESC (32-bit)
+    SwapChain* sc = H<SwapChain>(A(0));
+    uint32_t d = A(1);
+    if (sc && d) {
+        std::memset(hptr(d), 0, 60);
+        wr32(d, sc->w); wr32(d + 4, sc->h); wr32(d + 8, 60); wr32(d + 12, 1); wr32(d + 16, sc->format);
+        wr32(d + 28, 1); wr32(d + 36, 0x20); wr32(d + 40, 1); wr32(d + 44, sc->window); wr32(d + 48, 1);
+    }
+    ret(c, 2, S_OK);
+}
+static void Swap_ResizeBuffers(KCpu* c) {   // (this, count, width, height, format, flags)
+    SwapChain* sc = H<SwapChain>(A(0));
+    if (sc) {
+        uint32_t w = A(2) ? A(2) : sc->w, h = A(3) ? A(3) : sc->h, f = A(4) ? A(4) : sc->format;
+        if (w != sc->w || h != sc->h || f != sc->format) {
+            uint32_t nb = new_texture(w, h, 1, 1, f, 0, 0x28, 0, 0);
+            if (nb) {
+                H<Texture>(nb)->backbuffer = true;
+                sc->buffer = nb;
+                sc->w = w; sc->h = h; sc->format = f;
+                log("swap chain resized to %ux%u format %u", w, h, f);
+            }
+        }
+    }
+    ret(c, 6, S_OK);
+}
+static void Swap_ResizeTarget(KCpu* c) { ret(c, 2, S_OK); }
+static void Swap_GetContainingOutput(KCpu* c) { out_obj(A(1), g_output); ret(c, 2, S_OK); }
+static void Swap_GetFrameStatistics(KCpu* c) { if (A(1)) std::memset(hptr(A(1)), 0, 28); ret(c, 2, 0x887A000Bu); }
+static void Swap_GetLastPresentCount(KCpu* c) { SwapChain* sc = H<SwapChain>(A(0)); if (A(1)) wr32(A(1), sc ? (uint32_t)sc->frame : 0); ret(c, 2, S_OK); }
+static void Swap_GetDevice(KCpu* c) { out_obj(A(2), g_device); ret(c, 3, S_OK); }
+
+static uint32_t make_swapchain(uint32_t d) {
+    auto* sc = new SwapChain;
+    sc->w = d && rd32(d) ? rd32(d) : (uint32_t)screen_w();
+    sc->h = d && rd32(d + 4) ? rd32(d + 4) : (uint32_t)screen_h();
+    sc->format = d && rd32(d + 16) ? rd32(d + 16) : 28;
+    sc->window = d ? rd32(d + 44) : 0;
+    sc->buffer = new_texture(sc->w, sc->h, 1, 1, sc->format, 0, 0x28, 0, 0);   // render target + shader resource
+    if (sc->buffer) H<Texture>(sc->buffer)->backbuffer = true;
+    log("swap chain %ux%u format %u", sc->w, sc->h, sc->format);
+    g_swapchain = wrap(sc, c_swapchain);
+    return g_swapchain;
+}
+
+// ================================================================ D3D10CreateDeviceAndSwapChain
+static void build_classes();
+static bool g_gl_ready = false;
+static bool device_init(uint32_t w, uint32_t h) {
+    if (!g_gl_ready) {
+        if (!kplat::gl_init((int)w, (int)h)) return false;
+        g_gl_ready = true;
+        log("Direct3D 10 on OpenGL ES: %s / %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+        check_bc_support();
+        glGenVertexArrays(1, &g_vao);
+        glGenSamplers(1, &g_default_sampler);
+        glSamplerParameteri(g_default_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glSamplerParameteri(g_default_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+    build_classes();
+    if (!g_device) {
+        g_device = wrap(new Device, c_device);
+        g_dxgi_device = wrap(new DxgiDevice, c_dxgi_device);
+        g_adapter = wrap(new Adapter, c_adapter);
+        g_factory = wrap(new Factory, c_factory);
+        g_output = wrap(new Output, c_output);
+    }
+    return true;
+}
+// the device answers for IDXGIDevice with the DXGI device object, which answers for the device in turn
+static void Dev_QueryInterface(KCpu* c) {
+    uint32_t d1 = A(1) ? rd32(A(1)) : 0;
+    uint32_t r = 0;
+    if (d1 == 0 || d1 == 0x9B7E4C0F || d1 == 0x9B7E4C8F) r = g_device;
+    else if (d1 == 0x54EC77FA || d1 == 0x77DB970F || d1 == 0xAEC22FB8) r = g_dxgi_device;
+    else if (d1 == 0x9B7E4E00) r = g_device;   // ID3D10Multithread: the calls are already serialised here
+    if (!r) { if (A(2)) wr32(A(2), 0); ret(c, 3, E_NOINTERFACE); return; }
+    out_obj(A(2), r);
+    ret(c, 3, S_OK);
+}
+static void DxDev_QueryInterface(KCpu* c) {
+    uint32_t d1 = A(1) ? rd32(A(1)) : 0;
+    uint32_t r = d1 == 0x9B7E4C0F || d1 == 0x9B7E4C8F ? g_device : d1 == 0 || d1 == 0x54EC77FA || d1 == 0x77DB970F || d1 == 0xAEC22FB8 ? g_dxgi_device : 0;
+    if (!r) { if (A(2)) wr32(A(2), 0); ret(c, 3, E_NOINTERFACE); return; }
+    out_obj(A(2), r);
+    ret(c, 3, S_OK);
+}
+static void D3D10CreateDeviceAndSwapChain(KCpu* c) {   // (adapter, driver type, software, flags, SDK version, desc, swap chain**, device**)
+    uint32_t desc = A(5), psc = A(6), pdev = A(7);
+    uint32_t w = desc && rd32(desc) ? rd32(desc) : 1280, h = desc && rd32(desc + 4) ? rd32(desc + 4) : 720;
+    log("D3D10CreateDeviceAndSwapChain %ux%u format %u windowed %u flags %X", w, h, desc ? rd32(desc + 16) : 0, desc ? rd32(desc + 48) : 0, A(3));
+    if (!device_init(w, h)) { if (psc) wr32(psc, 0); if (pdev) wr32(pdev, 0); ret(c, 8, E_FAIL); return; }
+    if (psc) wr32(psc, make_swapchain(desc));
+    if (pdev) { addref(g_device); wr32(pdev, g_device); }
+    ret(c, 8, S_OK);
+}
+static void D3D10CreateDevice(KCpu* c) {   // (adapter, driver type, software, flags, SDK version, device**)
+    if (!device_init(1280, 720)) { if (A(5)) wr32(A(5), 0); ret(c, 6, E_FAIL); return; }
+    if (A(5)) { addref(g_device); wr32(A(5), g_device); }
+    ret(c, 6, S_OK);
+}
+static void CreateDXGIFactory(KCpu* c) {   // (riid, out)
+    build_classes();
+    if (!g_factory) g_factory = wrap(new Factory, c_factory);
+    if (!g_adapter) g_adapter = wrap(new Adapter, c_adapter);
+    if (!g_output) g_output = wrap(new Output, c_output);
+    out_obj(A(1), g_factory);
+    ret(c, 2, S_OK);
+}
+static void D3D10_NotImplemented3(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, E_NOTIMPL); }
+static void D3D10_NotImplemented5(KCpu* c) { if (A(4)) wr32(A(4), 0); ret(c, 5, E_NOTIMPL); }
+
+#undef A
+
+// ================================================================ method tables
+static std::vector<ComMethod> unknown(HostFn qi = D10_QueryInterface) {
+    return {{"QueryInterface", 3, qi}, {"AddRef", 1, com_addref}, {"Release", 1, D10_Release}};
+}
+static void add(std::vector<ComMethod>& v, std::initializer_list<ComMethod> m) { v.insert(v.end(), m.begin(), m.end()); }
+static std::vector<ComMethod> device_child() {   // ID3D10DeviceChild
+    auto v = unknown();
+    add(v, {{"GetDevice", 2, Child_GetDevice}, {"GetPrivateData", 4, D10_GetPrivateData}, {"SetPrivateData", 4, D10_SetPrivateData},
+            {"SetPrivateDataInterface", 3, D10_SetPrivateDataInterface}});
+    return v;
+}
+static std::vector<ComMethod> dxgi_object(HostFn qi = D10_QueryInterface) {   // IDXGIObject
+    auto v = unknown(qi);
+    add(v, {{"SetPrivateData", 4, Obj_SetPrivateData}, {"SetPrivateDataInterface", 3, Obj_SetPrivateDataInterface},
+            {"GetPrivateData", 4, Obj_GetPrivateData}, {"GetParent", 3, Obj_GetParent}});
+    return v;
+}
+static void build_classes() {
+    static bool built = false;
+    if (built) return;
+    built = true;
+    // ID3D10Device: in d3d10.h's order
+    auto d = unknown(Dev_QueryInterface);
+    add(d, {{"VSSetConstantBuffers", 4, Dev_VSSetConstantBuffers}, {"PSSetShaderResources", 4, Dev_PSSetShaderResources},
+            {"PSSetShader", 2, Dev_PSSetShader}, {"PSSetSamplers", 4, Dev_PSSetSamplers}, {"VSSetShader", 2, Dev_VSSetShader},
+            {"DrawIndexed", 4, Dev_DrawIndexed}, {"Draw", 3, Dev_Draw}, {"PSSetConstantBuffers", 4, Dev_PSSetConstantBuffers},
+            {"IASetInputLayout", 2, Dev_IASetInputLayout}, {"IASetVertexBuffers", 6, Dev_IASetVertexBuffers},
+            {"IASetIndexBuffer", 4, Dev_IASetIndexBuffer}, {"DrawIndexedInstanced", 6, Dev_DrawIndexedInstanced},
+            {"DrawInstanced", 5, Dev_DrawInstanced}, {"GSSetConstantBuffers", 4, Dev_GSSetList}, {"GSSetShader", 2, Dev_GSSetShader},
+            {"IASetPrimitiveTopology", 2, Dev_IASetPrimitiveTopology}, {"VSSetShaderResources", 4, Dev_VSSetShaderResources},
+            {"VSSetSamplers", 4, Dev_VSSetSamplers}, {"SetPredication", 3, Dev_SetPredication},
+            {"GSSetShaderResources", 4, Dev_GSSetList}, {"GSSetSamplers", 4, Dev_GSSetList},
+            {"OMSetRenderTargets", 4, Dev_OMSetRenderTargets}, {"OMSetBlendState", 4, Dev_OMSetBlendState},
+            {"OMSetDepthStencilState", 3, Dev_OMSetDepthStencilState}, {"SOSetTargets", 4, Dev_SOSetTargets},
+            {"DrawAuto", 1, Dev_DrawAuto}, {"RSSetState", 2, Dev_RSSetState}, {"RSSetViewports", 3, Dev_RSSetViewports},
+            {"RSSetScissorRects", 3, Dev_RSSetScissorRects}, {"CopySubresourceRegion", 9, Dev_CopySubresourceRegion},
+            {"CopyResource", 3, Dev_CopyResource}, {"UpdateSubresource", 7, Dev_UpdateSubresource},
+            {"ClearRenderTargetView", 3, Dev_ClearRenderTargetView}, {"ClearDepthStencilView", 5, Dev_ClearDepthStencilView},
+            {"GenerateMips", 2, Dev_GenerateMips}, {"ResolveSubresource", 6, Dev_ResolveSubresource},
+            {"VSGetConstantBuffers", 4, Dev_VSGetConstantBuffers}, {"PSGetShaderResources", 4, Dev_PSGetShaderResources},
+            {"PSGetShader", 2, Dev_PSGetShader}, {"PSGetSamplers", 4, Dev_PSGetSamplers}, {"VSGetShader", 2, Dev_VSGetShader},
+            {"PSGetConstantBuffers", 4, Dev_PSGetConstantBuffers}, {"IAGetInputLayout", 2, Dev_IAGetInputLayout},
+            {"IAGetVertexBuffers", 6, Dev_IAGetVertexBuffers}, {"IAGetIndexBuffer", 4, Dev_IAGetIndexBuffer},
+            {"GSGetConstantBuffers", 4, Dev_GSGetList}, {"GSGetShader", 2, Dev_GSGetShader},
+            {"IAGetPrimitiveTopology", 2, Dev_IAGetPrimitiveTopology}, {"VSGetShaderResources", 4, Dev_VSGetShaderResources},
+            {"VSGetSamplers", 4, Dev_VSGetSamplers}, {"GetPredication", 3, Dev_GetPredication},
+            {"GSGetShaderResources", 4, Dev_GSGetList}, {"GSGetSamplers", 4, Dev_GSGetList},
+            {"OMGetRenderTargets", 4, Dev_OMGetRenderTargets}, {"OMGetBlendState", 4, Dev_OMGetBlendState},
+            {"OMGetDepthStencilState", 3, Dev_OMGetDepthStencilState}, {"SOGetTargets", 4, Dev_SOGetTargets},
+            {"RSGetState", 2, Dev_RSGetState}, {"RSGetViewports", 3, Dev_RSGetViewports}, {"RSGetScissorRects", 3, Dev_RSGetScissorRects},
+            {"GetDeviceRemovedReason", 1, Dev_GetDeviceRemovedReason}, {"SetExceptionMode", 2, Dev_SetExceptionMode},
+            {"GetExceptionMode", 1, Dev_GetExceptionMode}, {"GetPrivateData", 4, D10_GetPrivateData},
+            {"SetPrivateData", 4, D10_SetPrivateData}, {"SetPrivateDataInterface", 3, D10_SetPrivateDataInterface},
+            {"ClearState", 1, Dev_ClearState}, {"Flush", 1, Dev_Flush}, {"CreateBuffer", 4, Dev_CreateBuffer},
+            {"CreateTexture1D", 4, Dev_CreateTextureOther}, {"CreateTexture2D", 4, Dev_CreateTexture2D},
+            {"CreateTexture3D", 4, Dev_CreateTextureOther}, {"CreateShaderResourceView", 4, Dev_CreateShaderResourceView},
+            {"CreateRenderTargetView", 4, Dev_CreateRenderTargetView}, {"CreateDepthStencilView", 4, Dev_CreateDepthStencilView},
+            {"CreateInputLayout", 6, Dev_CreateInputLayout}, {"CreateVertexShader", 4, Dev_CreateVertexShader},
+            {"CreateGeometryShader", 4, Dev_CreateGeometryShader},
+            {"CreateGeometryShaderWithStreamOutput", 7, Dev_CreateGeometryShaderWithStreamOutput},
+            {"CreatePixelShader", 4, Dev_CreatePixelShader}, {"CreateBlendState", 3, Dev_CreateBlendState},
+            {"CreateDepthStencilState", 3, Dev_CreateDepthStencilState}, {"CreateRasterizerState", 3, Dev_CreateRasterizerState},
+            {"CreateSamplerState", 3, Dev_CreateSamplerState}, {"CreateQuery", 3, Dev_CreateQuery}, {"CreatePredicate", 3, Dev_CreateQuery},
+            {"CreateCounter", 3, Dev_CreateCounter}, {"CheckFormatSupport", 3, Dev_CheckFormatSupport},
+            {"CheckMultisampleQualityLevels", 4, Dev_CheckMultisampleQualityLevels}, {"CheckCounterInfo", 2, Dev_CheckCounterInfo},
+            {"CheckCounter", 10, Dev_CheckCounter}, {"GetCreationFlags", 1, Dev_GetCreationFlags},
+            {"OpenSharedResource", 4, Dev_OpenSharedResource}, {"SetTextFilterSize", 3, Dev_SetTextFilterSize},
+            {"GetTextFilterSize", 3, Dev_GetTextFilterSize}});
+    c_device.methods = d;
+
+    auto res = device_child();
+    add(res, {{"GetType", 2, Res_GetType}, {"SetEvictionPriority", 2, Res_SetEvictionPriority}, {"GetEvictionPriority", 1, Res_GetEvictionPriority}});
+    c_buffer.methods = res;
+    add(c_buffer.methods, {{"Map", 4, Buf_Map}, {"Unmap", 1, Buf_Unmap}, {"GetDesc", 2, Buf_GetDesc}});
+    c_texture.methods = res;
+    add(c_texture.methods, {{"Map", 5, Tex_Map}, {"Unmap", 2, Tex_Unmap}, {"GetDesc", 2, Tex_GetDesc}});
+    for (ComClass* v : {&c_srv, &c_rtv, &c_dsv}) {
+        v->methods = device_child();
+        add(v->methods, {{"GetResource", 2, View_GetResource}, {"GetDesc", 2, View_GetDesc}});
+    }
+    c_blend.methods = device_child(); add(c_blend.methods, {{"GetDesc", 2, Blend_GetDesc}});
+    c_depth.methods = device_child(); add(c_depth.methods, {{"GetDesc", 2, Depth_GetDesc}});
+    c_raster.methods = device_child(); add(c_raster.methods, {{"GetDesc", 2, Raster_GetDesc}});
+    c_sampler.methods = device_child(); add(c_sampler.methods, {{"GetDesc", 2, Sampler_GetDesc}});
+    c_layout.methods = device_child();
+    c_vs.methods = device_child();
+    c_ps.methods = device_child();
+    c_gs.methods = device_child();
+    c_query.methods = device_child();
+    add(c_query.methods, {{"Begin", 1, Query_Begin}, {"End", 1, Query_End}, {"GetData", 4, Query_GetData},
+                          {"GetDataSize", 1, Query_GetDataSize}, {"GetDesc", 2, Query_GetDesc}});
+
+    c_dxgi_device.methods = dxgi_object(DxDev_QueryInterface);
+    add(c_dxgi_device.methods, {{"GetAdapter", 2, DxDev_GetAdapter}, {"CreateSurface", 6, DxDev_CreateSurface},
+                                {"QueryResourceResidency", 4, DxDev_QueryResourceResidency},
+                                {"SetGPUThreadPriority", 2, DxDev_SetGPUThreadPriority}, {"GetGPUThreadPriority", 2, DxDev_GetGPUThreadPriority},
+                                {"SetMaximumFrameLatency", 2, DxDev_SetGPUThreadPriority}, {"GetMaximumFrameLatency", 2, DxDev_GetGPUThreadPriority}});
+    c_adapter.methods = dxgi_object();
+    add(c_adapter.methods, {{"EnumOutputs", 3, Adp_EnumOutputs}, {"GetDesc", 2, Adp_GetDesc}, {"CheckInterfaceSupport", 3, Adp_CheckInterfaceSupport}});
+    c_factory.methods = dxgi_object();
+    add(c_factory.methods, {{"EnumAdapters", 3, Fac_EnumAdapters}, {"MakeWindowAssociation", 3, Fac_MakeWindowAssociation},
+                            {"GetWindowAssociation", 2, Fac_GetWindowAssociation}, {"CreateSwapChain", 4, Fac_CreateSwapChain},
+                            {"CreateSoftwareAdapter", 3, Fac_CreateSoftwareAdapter}});
+    c_output.methods = dxgi_object();
+    add(c_output.methods, {{"GetDesc", 2, Out_GetDesc}, {"GetDisplayModeList", 5, Out_GetDisplayModeList},
+                           {"FindClosestMatchingMode", 4, Out_FindClosestMatchingMode}, {"WaitForVBlank", 1, Out_WaitForVBlank},
+                           {"TakeOwnership", 3, nullptr}, {"ReleaseOwnership", 1, nullptr}, {"GetGammaControlCapabilities", 2, nullptr},
+                           {"SetGammaControl", 2, nullptr}, {"GetGammaControl", 2, nullptr}, {"SetDisplaySurface", 2, nullptr},
+                           {"GetDisplaySurfaceData", 2, nullptr}, {"GetFrameStatistics", 2, nullptr}});
+    c_swapchain.methods = dxgi_object();
+    add(c_swapchain.methods, {{"GetDevice", 3, Swap_GetDevice}, {"Present", 3, Swap_Present}, {"GetBuffer", 4, Swap_GetBuffer},
+                              {"SetFullscreenState", 3, Swap_SetFullscreenState}, {"GetFullscreenState", 3, Swap_GetFullscreenState},
+                              {"GetDesc", 2, Swap_GetDesc}, {"ResizeBuffers", 6, Swap_ResizeBuffers}, {"ResizeTarget", 2, Swap_ResizeTarget},
+                              {"GetContainingOutput", 2, Swap_GetContainingOutput}, {"GetFrameStatistics", 2, Swap_GetFrameStatistics},
+                              {"GetLastPresentCount", 2, Swap_GetLastPresentCount}});
+}
+
+void register_d3d10() {
+    reg_import("d3d10.dll", "D3D10CreateDeviceAndSwapChain", D3D10CreateDeviceAndSwapChain);
+    reg_import("d3d10.dll", "D3D10CreateDevice", D3D10CreateDevice);
+    reg_import("d3d10.dll", "D3D10ReflectShader", D3D10_NotImplemented3);
+    reg_import("d3d10.dll", "D3D10DisassembleShader", D3D10_NotImplemented5);
+    reg_import("dxgi.dll", "CreateDXGIFactory", CreateDXGIFactory);
+    reg_import("dxgi.dll", "CreateDXGIFactory1", CreateDXGIFactory);
+}
+
+} // namespace krt

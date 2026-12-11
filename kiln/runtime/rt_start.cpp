@@ -415,6 +415,7 @@ int kiln_start(const KilnStartInfo& si) {
     register_user32();
     register_misc();
     register_d3d9();
+    register_d3d10();
     register_d3dx9();
     register_d3dx9_shader();
     register_audio_input();

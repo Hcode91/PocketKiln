@@ -38,13 +38,13 @@ static void CoTaskMemFree(KCpu* c) { ret(c, 1, 0); }
 
 // ------------------------------------------------------------------ steam_api (cdecl). Run without Steam.
 static void SteamAPI_RestartAppIfNecessary(KCpu* c) { ret_cdecl(c, 0); }
-// A game that quits without Steam ("steam_running" in its config) finds it running and signed in, with no interfaces
-// to talk to yet: its accessors (SteamUser() and the like) come back empty
+// A game that quits without Steam ("steam_running" in its config) finds it running and signed in, with stand-in
+// interfaces (rt_steam.cpp) behind SteamInternal_CreateInterface
 static bool g_steam_running = false;
 static uint32_t g_steam_app = 0;
 void steam_running(uint32_t app) { g_steam_running = true; g_steam_app = app; }
 static void SteamAPI_Init(KCpu* c) {
-    if (g_steam_running) { log("SteamAPI_Init -> true (Steam stand-in: running, no interfaces)"); ret_cdecl(c, 1); return; }
+    if (g_steam_running) { log("SteamAPI_Init -> true (Steam stand-in)"); ret_cdecl(c, 1); return; }
     log("SteamAPI_Init -> false (running without Steam)");
     ret_cdecl(c, 0);
 }
@@ -54,6 +54,12 @@ static void SteamAPI_RunCallbacks(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamAPI_RegisterCallback(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamAPI_UnregisterCallback(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamNull(KCpu* c) { ret_cdecl(c, 0); }
+static void SteamInternal_CreateInterface(KCpu* c) {   // (version): only ISteamClient is asked for this way
+    std::string v = A(0) ? gstr(A(0)) : "";
+    uint32_t r = g_steam_running && v.compare(0, 11, "SteamClient") == 0 ? steam_client_interface(g_steam_app) : 0;
+    log("SteamInternal_CreateInterface(%s) -> %08X", v.c_str(), r);
+    ret_cdecl(c, r);
+}
 // newer steam_api (SDK 1.37+): the game's SteamUser() and the like go through a context that SteamInternal_ContextInit
 // fills by calling the game's own init function; with Steam not there it gets no interfaces (the game checks)
 static void SteamInternal_ContextInit(KCpu* c) {   // ({init function, counter, context})
@@ -796,7 +802,8 @@ void register_misc() {
     // Steam isn't running: no pipe, no user, no interfaces, and call results never come
     for (const char* n : {"SteamAPI_IsSteamRunning", "SteamAPI_GetHSteamPipe", "SteamAPI_GetHSteamUser"})
         reg_import("steam_api.dll", n, SteamRunning);
-    for (const char* n : {"SteamInternal_CreateInterface", "SteamAPI_RegisterCallResult", "SteamAPI_UnregisterCallResult"})
+    reg_import("steam_api.dll", "SteamInternal_CreateInterface", SteamInternal_CreateInterface);
+    for (const char* n : {"SteamAPI_RegisterCallResult", "SteamAPI_UnregisterCallResult"})
         reg_import("steam_api.dll", n, SteamNull);
     reg_import("steam_api.dll", "SteamInternal_ContextInit", SteamInternal_ContextInit);
     reg_import("steam_api.dll", "SteamAPI_UnregisterCallback", SteamAPI_UnregisterCallback);

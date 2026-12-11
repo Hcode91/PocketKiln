@@ -8,7 +8,21 @@
   "steam_app": 329050,
   "steam_running": true,
   "extra_entries": [
-    "0x00E94A1E"
+    "0x00E94A1E",
+    "0x00E852E8",
+    "0x00E852F0",
+    "0x00E852F8",
+    "0x00E85300",
+    "0x00E85308",
+    "0x00E85310",
+    "0x00E85318",
+    "0x00E88718",
+    "0x00E88720",
+    "0x00E88728",
+    "0x00E88730",
+    "0x00E88738",
+    "0x00E88740",
+    "0x00E88748"
   ],
-  "notes": "In progress, not listed in the app yet: MT Framework (Capcom), 32-bit, Direct3D 10. Reaches Direct3D 10 start-up on the desktop runner; the Direct3D 10 layer is next. Steam is reported running (the game quits without it). Cutscenes are WMV (Windows Media), not played yet."
+  "notes": "In progress, not listed in the app yet: MT Framework (Capcom), 32-bit, Direct3D 10. On the desktop runner it starts Direct3D 10 and presents frames; it needs more of its data files (rom/gui, rom_pc/gui) before it draws. Steam is reported running with stand-in interfaces (the game quits without it). extra_entries: an exit handler and the CRT memcpy jump-table targets the recompiler misses. Cutscenes are WMV (Windows Media), not played yet."
 }

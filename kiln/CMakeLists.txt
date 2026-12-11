@@ -80,6 +80,8 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_dsound.cpp
         runtime/rt_winsock.cpp runtime/rt_netstub.cpp
         runtime/rt_d3d9.cpp
+        runtime/rt_d3d10.cpp
+        runtime/rt_steam.cpp
         runtime/rt_d3d9_shader.cpp
         runtime/rt_d3dx9.cpp
         runtime/rt_d3dx9_shader.cpp
@@ -87,6 +89,8 @@ if(KILN_BUILD_RUNTIME)
     )
     target_include_directories(kiln_runtime PUBLIC runtime include)
     target_include_directories(kiln_runtime PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../third_party/vkd3d/include)
+    # Direct3D 10 (rt_d3d10.cpp) uses the 64-bit runtime's shader translator (runtime64/k64_dxbc.cpp)
+    target_include_directories(kiln_runtime PRIVATE runtime64)
     if(KILN_GL_INCLUDE)
         target_include_directories(kiln_runtime PUBLIC ${KILN_GL_INCLUDE})
     endif()
@@ -129,7 +133,7 @@ if(KILN_BUILD_RUNTIME)
         add_executable(kiln-run host/kiln_run.cpp host/platform_host.cpp)
         # the whole game library: a game split over DLLs has k_modules.c (its DLLs' tables), which nothing references
         # directly; a single-exe game has none (kiln_run.cpp's reference is weak)
-        target_link_libraries(kiln-run PRIVATE -Wl,--start-group kiln_runtime kiln_core Zydis Zycore
+        target_link_libraries(kiln-run PRIVATE -Wl,--start-group kiln_runtime kiln_runtime64 kiln_core Zydis Zycore
                               -Wl,--whole-archive ${KILN_GAME_LIB} -Wl,--no-whole-archive -Wl,--end-group ${EGL_LIB} ${GLES_LIB} pthread m)
     endif()
 endif()
