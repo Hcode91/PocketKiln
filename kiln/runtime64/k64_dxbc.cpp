@@ -346,16 +346,18 @@ struct Translator {
         case 55: {   // movc
             Operand d = operand(), c = operand(), a = operand(), b = operand();
             int nn = popcount4(d.mask);
-            std::string cc = src(c, d.mask, I), x = src(a, d.mask, I), y = src(b, d.mask, I);
+            // the values move untyped, but a negate or abs modifier on them is a float one (as mov's)
+            Ty vt = (a.mod || b.mod) ? F : I;
+            std::string cc = src(c, d.mask, I), x = src(a, d.mask, vt), y = src(b, d.mask, vt);
             std::string e;
             if (nn == 1) e = "(" + cc + " != 0 ? " + x + " : " + y + ")";
             else {
-                e = vtype(I, nn) + "(";
+                e = vtype(vt, nn) + "(";
                 for (int k = 0; k < nn; ++k)
                     e += (k ? ", " : "") + comp(cc, nn, k) + " != 0 ? " + comp(x, nn, k) + " : " + comp(y, nn, k);
                 e += ")";
             }
-            write(d, I, e, false);
+            write(d, vt, e, false);
             if (sat) fail("movc_sat");
             break;
         }

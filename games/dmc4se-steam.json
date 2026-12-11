@@ -108,5 +108,5 @@
     "0x00EA903E",
     "0x00F00040"
   ],
-  "notes": "In progress, not listed in the app yet: MT Framework (Capcom), 32-bit, Direct3D 10. On the desktop runner it starts Direct3D 10 and presents frames; it loads its menus and fonts and needs its sound files next; nothing is drawn yet. Steam is reported running with stand-in interfaces (the game quits without it). extra_entries: an exit handler and the CRT memcpy jump-table targets the recompiler misses. Cutscenes are WMV (Windows Media), not played yet."
+  "notes": "In progress, not listed in the app yet: MT Framework (Capcom), 32-bit, Direct3D 10. On the desktop runner it shows the Capcom logo and autosave notice, and pad A moves on to loading the title screen. Steam is reported running with stand-in interfaces (the game quits without it). extra_entries: an exit handler, the CRT memcpy jump-table targets and code addresses stored as pointers, which the recompiler misses. Cutscenes are WMV (Windows Media), not played yet."
 }

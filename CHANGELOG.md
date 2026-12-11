@@ -4,11 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Fix: shaders (Direct3D 10 and 11) that pick between two values with a negate or abs on them got wrong results
 - Started: Devil May Cry 4 Special Edition (Steam, 32-bit, Direct3D 10). Not in the app yet: on the desktop runner it
-  starts, finds Steam, opens its window, starts Direct3D 10 and presents frames; it doesn't draw anything yet because
-  it's still missing some of its data files (it now loads its menus and fonts, and asks for its sound files next). For it, the 32-bit runtime gained Direct3D 10 and DXGI on OpenGL ES
+  starts, finds Steam and shows the Capcom logo and the autosave notice, and goes on to load the title screen
+  (which needs more of its data files). For it, the 32-bit runtime gained Direct3D 10 and DXGI on OpenGL ES
   (built like the 64-bit runtime's Direct3D 11, with the same shader translator), stand-in Steam interfaces
-  (signed in, offline, English), 1D and 3D textures, ReadFileEx with completion routines (how MT Framework
+  (signed in, offline, English), textures and buffers made on loading threads (made on the GL thread when
+  first used), 1D and 3D textures, ReadFileEx with completion routines (how MT Framework
   loads its files), and SSE2 conversions and min/max/byte shifts, semaphores, .ini file reading and
   writing, SetFilePointerEx and other KERNEL32 functions, a "Steam running" option for games that quit without
   Steam, and stand-ins for its window menus, movie capture and network adapter queries
