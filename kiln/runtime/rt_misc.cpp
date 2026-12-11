@@ -7,7 +7,9 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
+#include <mutex>
 #include <sched.h>
 #include <chrono>
 #include <thread>
@@ -50,9 +52,53 @@ static void SteamAPI_Init(KCpu* c) {
 }
 static void SteamRunning(KCpu* c) { ret_cdecl(c, g_steam_running ? 1 : 0); }
 static void SteamAPI_Shutdown(KCpu* c) { ret_cdecl(c, 0); }
-static void SteamAPI_RunCallbacks(KCpu* c) { ret_cdecl(c, 0); }
-static void SteamAPI_RegisterCallback(KCpu* c) { ret_cdecl(c, 0); }
-static void SteamAPI_UnregisterCallback(KCpu* c) { ret_cdecl(c, 0); }
+// Steam callbacks (with the Steam stand-in): the game registers callback objects by callback id; what the stand-in
+// posts (stats received, stats stored) reaches them in SteamAPI_RunCallbacks, as from Steam. A callback object is
+// CCallbackBase: its vtable's second entry is Run(void* param) (MSVC puts the three-argument Run first), thiscall.
+static std::mutex g_cb_mu;
+static std::vector<std::pair<uint32_t, int>> g_callbacks;          // (object, callback id)
+static std::vector<std::pair<int, std::vector<uint8_t>>> g_posted; // (callback id, data)
+void steam_post(int id, const void* data, size_t size) {
+    std::lock_guard<std::mutex> l(g_cb_mu);
+    g_posted.push_back({id, std::vector<uint8_t>((const uint8_t*)data, (const uint8_t*)data + size)});
+}
+static void SteamAPI_RunCallbacks(KCpu* c) {
+    std::vector<std::pair<int, std::vector<uint8_t>>> q;
+    std::vector<std::pair<uint32_t, int>> cbs;
+    {
+        std::lock_guard<std::mutex> l(g_cb_mu);
+        q.swap(g_posted);
+        cbs = g_callbacks;
+    }
+    for (auto& [id, data] : q) {
+        uint32_t param = galloc((uint32_t)data.size() + 16, true);
+        std::memcpy(hptr(param), data.data(), data.size());
+        for (auto& [obj, cid] : cbs) {
+            if (cid != id) continue;
+            uint32_t saved_ecx = c->ecx;
+            c->ecx = obj;
+            call_guest(c, rd32(rd32(obj) + 4), {param}, false);
+            c->ecx = saved_ecx;
+        }
+        gfree(param);
+    }
+    ret_cdecl(c, 0);
+}
+static void SteamAPI_RegisterCallback(KCpu* c) {   // (callback object, callback id)
+    if (getenv("KILN_STEAMLOG")) log("Steam: callback %u registered (object %08X)", A(1), A(0));
+    {
+        std::lock_guard<std::mutex> l(g_cb_mu);
+        g_callbacks.push_back({A(0), (int)A(1)});
+    }
+    ret_cdecl(c, 0);
+}
+static void SteamAPI_UnregisterCallback(KCpu* c) {   // (callback object)
+    {
+        std::lock_guard<std::mutex> l(g_cb_mu);
+        for (auto it = g_callbacks.begin(); it != g_callbacks.end();) it = it->first == A(0) ? g_callbacks.erase(it) : it + 1;
+    }
+    ret_cdecl(c, 0);
+}
 static void SteamNull(KCpu* c) { ret_cdecl(c, 0); }
 static void SteamInternal_CreateInterface(KCpu* c) {   // (version): only ISteamClient is asked for this way
     std::string v = A(0) ? gstr(A(0)) : "";

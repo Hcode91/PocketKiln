@@ -158,7 +158,8 @@ void register_user32();
 void register_misc();
 bool run_apcs(KCpu* c);   // rt_kernel32.cpp: runs the thread's queued I/O completion routines
 void steam_running(uint32_t app);   // rt_misc.cpp: GameConfig::steam_running (before the game starts)
-uint32_t steam_client_interface(uint32_t app);   // rt_steam.cpp: the stand-in ISteamClient
+uint32_t steam_client_interface(uint32_t app);
+void steam_post(int id, const void* data, size_t size);   // rt_misc.cpp: a callback for SteamAPI_RunCallbacks   // rt_steam.cpp: the stand-in ISteamClient
 void register_d3d9();
 void register_d3d10();   // rt_d3d10.cpp: Direct3D 10 and DXGI
 void register_audio_input();

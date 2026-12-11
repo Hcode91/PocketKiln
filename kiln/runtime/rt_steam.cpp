@@ -93,15 +93,27 @@ std::vector<std::pair<int, HostFn>> utils() {
             {26, R<0, 0>}, {27, R<0, 0>}};
 }
 
-// ---------------------------------------------------------------- ISteamUserStats011 (stats and achievements stay
-// unloaded: requests are "sent" and never answer, reads fail)
+// ---------------------------------------------------------------- ISteamUserStats011: stats arrive at once (all 0,
+// no achievements unlocked), and setting and storing them works (nothing is kept yet)
+void post_stats(int id) {   // UserStatsReceived_t (1101) / UserStatsStored_t (1102): game id, result OK, user
+    uint8_t d[24] = {};
+    std::memcpy(d, &g_app, 4);
+    uint32_t ok = 1;
+    std::memcpy(d + 8, &ok, 4);
+    if (id == 1101) std::memcpy(d + 16, &k_steam_id, 8);
+    steam_post(id, d, id == 1101 ? 24 : 16);
+}
+void Stats_Request(KCpu* c) { post_stats(1101); ret(c, 0, 1); }
+void Stats_Store(KCpu* c) { post_stats(1102); ret(c, 0, 1); }
+void Stats_Get(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, 1); }                                   // (name, value*)
+void Stats_GetAchievementAndTime(KCpu* c) { if (A(1)) wr8(A(1), 0); if (A(2)) wr32(A(2), 0); ret(c, 3, 1); }
 std::vector<std::pair<int, HostFn>> user_stats() {
-    // RequestCurrentStats, GetStat (float), GetStat (int32), SetStat (float), SetStat (int32), UpdateAvgRateStat,
-    // GetAchievement, SetAchievement, ClearAchievement, GetAchievementAndUnlockTime, StoreStats, GetAchievementIcon,
+    // RequestCurrentStats, GetStat (two: float and int32), SetStat (two), UpdateAvgRateStat, GetAchievement,
+    // SetAchievement, ClearAchievement, GetAchievementAndUnlockTime, StoreStats, GetAchievementIcon,
     // GetAchievementDisplayAttribute, IndicateAchievementProgress, GetNumAchievements, GetAchievementName
-    return {{0, R<0, 1>}, {1, R<2, 0>}, {2, R<2, 0>}, {3, R<2, 0>}, {4, R<2, 0>}, {5, R<4, 0>}, {6, R<2, 0>}, {7, R<1, 0>},
-            {8, R<1, 0>}, {9, R<3, 0>}, {10, R<0, 1>}, {11, R<1, 0>}, {12, R<2, 0>}, {13, R<3, 0>}, {14, R<0, 0>},
-            {15, R<1, 0>}};
+    return {{0, Stats_Request}, {1, Stats_Get}, {2, Stats_Get}, {3, R<2, 1>}, {4, R<2, 1>}, {5, R<4, 1>},
+            {6, Stats_Get}, {7, R<1, 1>}, {8, R<1, 1>}, {9, Stats_GetAchievementAndTime}, {10, Stats_Store}, {11, R<1, 0>},
+            {12, R<2, 0>}, {13, R<3, 1>}, {14, R<0, 0>}, {15, R<1, 0>}};
 }
 
 // ---------------------------------------------------------------- ISteamFriends015 (the start of it)
@@ -144,7 +156,9 @@ template <int I> uint32_t make_iface(std::vector<std::pair<int, HostFn>> known) 
     static ComClass cls{k_ifaces[I]};
     std::vector<HostFn> fns = traps<I>(std::make_integer_sequence<int, k_nmethods>{});
     for (auto& [m, f] : known) fns[m] = f;
-    for (int m = 0; m < k_nmethods; ++m) cls.methods.push_back({k_ifaces[I], 0, fns[m]});
+    static std::vector<std::string> names;   // "ISteamUtils#11": what the call reports show
+    for (int m = 0; m < k_nmethods; ++m) names.push_back(std::string(k_ifaces[I]) + "#" + std::to_string(m));
+    for (int m = 0; m < k_nmethods; ++m) cls.methods.push_back({names[m].c_str(), 0, fns[m]});
     return com_new(cls, nullptr);
 }
 template <int... I> void make_all(std::integer_sequence<int, I...>) {
