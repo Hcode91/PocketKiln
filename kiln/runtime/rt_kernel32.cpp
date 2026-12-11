@@ -600,7 +600,13 @@ static void GetFileAttributesA(KCpu* c) {
     std::string n = gstr(A(0));
     std::string hp = host_path(n);
     struct stat st;
-    if (hp.empty() || stat(hp.c_str(), &st) != 0) { set_last_error(2); ret(c, 1, 0xFFFFFFFFu); return; }
+    if (hp.empty() || stat(hp.c_str(), &st) != 0) {
+        static std::atomic<int> misses{0};
+        if (++misses <= 50) log("GetFileAttributesA(\"%s\"): not found", n.c_str());
+        set_last_error(2);
+        ret(c, 1, 0xFFFFFFFFu);
+        return;
+    }
     ret(c, 1, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
 }
 static void fill_find(uint32_t fd, FindObj* f) {
