@@ -35,8 +35,9 @@ import kotlin.math.min
  *      Tilt:  turn the phone like a steering wheel
  *      Slide: put a thumb down anywhere on the left and slide it left or right
  *    Throttle and Brake pedals bottom right (they press down while held), gear up and down above them, Esc top centre
- *    (the pit monitor and the game's menu), View top right (the next camera). A quick tap where there's no control
- *    clicks there: the game's boxes in the car (a Driving School lesson's result) take the mouse with no pointer shown.
+ *    (the pit monitor and the game's menu), View top right (the next camera). Where there's no control, a tap is
+ *    Enter and a slide up or down the Up and Down keys: the game's menus in the car (a Driving School lesson's "Try
+ *    again / Replay / Return to Garage") are worked with those (its Menu Select, Menu Up and Menu Down).
  * What it sends is a controller's: steering on the left stick's X, throttle up and brake down on its Y (the game's own
  * settings for an Xbox 360 pad, which the runtime's DirectInput controller is), A and B to shift up and down; Esc and
  * View are keys.
@@ -376,9 +377,9 @@ class RacingControls(
                     wheelAngle = wheelDrawn   // caught while still springing back
                     steer = (wheelAngle / WHEEL_LOCK).coerceIn(-1f, 1f)
                 }
-                // nothing here: a quick tap clicks there (boxes the game shows while driving, like a Driving School
-                // lesson's result, are clicked with the mouse though the pointer stays hidden)
-                else { freeTaps[id] = floatArrayOf(x, y); freeTapAt[id] = e.eventTime }
+                // nothing here: the game's menus in the car (a Driving School lesson's "Try again / Replay / Return
+                // to Garage") are worked with keys: slide up or down to move, tap to choose
+                else { freeTaps[id] = floatArrayOf(x, y, y, 0f); freeTapAt[id] = e.eventTime }
             }
         }
         report()
@@ -421,6 +422,13 @@ class RacingControls(
             invalidate()
             return
         }
+        // a finger where there's no control: each short slide up or down is a Menu Up / Menu Down key press
+        freeTaps[id]?.let { p0 ->
+            val step = unit * 0.8f
+            while (y - p0[2] <= -step) { p0[2] -= step; p0[3] = 1f; tapKey(VK_UP) }
+            while (y - p0[2] >= step) { p0[2] += step; p0[3] = 1f; tapKey(VK_DOWN) }
+            return
+        }
         // a finger can slide between the pedals
         val now = held[id]
         if (now == PEDAL_GAS || now == PEDAL_BRAKE) {
@@ -442,11 +450,8 @@ class RacingControls(
         if (id == steerPointer) { steerPointer = -1; wheelAngle = 0f; steer = 0f }
         freeTaps.remove(id)?.let { p0 ->
             val t0 = freeTapAt.remove(id) ?: 0L
-            if (hypot(x - p0[0], y - p0[1]) <= unit * 0.4f && android.os.SystemClock.uptimeMillis() - t0 <= TAP_MS) {
-                Kiln.mouseTo(x, y)
-                postDelayed({ Kiln.mouseButton(0, true) }, CLICK_DELAY_MS)
-                postDelayed({ Kiln.mouseButton(0, false) }, CLICK_DELAY_MS + CLICK_MS)
-            }
+            // a tap (not a slide): Menu Select
+            if (p0[3] == 0f && hypot(x - p0[0], y - p0[1]) <= unit * 0.4f && android.os.SystemClock.uptimeMillis() - t0 <= TAP_MS) tapKey(VK_RETURN)
         }
         held.remove(id)
         report()
@@ -520,6 +525,12 @@ class RacingControls(
         }, KEY_HOLD_MS)
     }
 
+    // a key pressed and let go (held long enough for a game that reads the keyboard once a frame to see it)
+    private fun tapKey(vk: Int) {
+        Kiln.setKey(vk, true)
+        postDelayed({ Kiln.setKey(vk, false) }, KEY_HOLD_MS)
+    }
+
     private fun releaseAll() {
         held.clear()
         freeTaps.clear()
@@ -561,9 +572,11 @@ class RacingControls(
         const val STEER_UNITS = 2.6f   // full lock this many units (a tenth of the screen's short side) from the start
         const val VK_ESCAPE = 0x1B
         const val VK_SHIFT = 0x10
+        const val VK_UP = 0x26
+        const val VK_DOWN = 0x28
         const val CLICK_DELAY_MS = 50L   // after the pointer moves, so the game sees it there before the button
         const val CLICK_MS = 80L
-        const val TAP_MS = 400L   // driving: a touch where there's no control, let go within this, is a click
+        const val TAP_MS = 400L   // driving: a touch where there's no control, let go within this, is Menu Select
         const val VK_BACK = 0x08
         const val VK_RETURN = 0x0D
         const val KEY_HOLD_MS = 60L
