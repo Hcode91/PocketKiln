@@ -6,8 +6,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 - Fix (likely) for Unity games freezing after a few screens on the phone: 64-bit game code now keeps x86's memory order
   between threads (loads as acquires, stores as releases; LDAPR on phones that have it). Unity's job system lost
-  wake-ups without it: every worker asleep while the main thread waited for their work. 64-bit games have to be
-  rebuilt once for it, and may run a little slower
+  wake-ups without it: every worker asleep while the main thread waited for their work. Unity games (several DLLs)
+  have to be rebuilt once for it; other 64-bit games (GameMaker) keep running as they are and show the optional
+  rebuild for improvements. Rebuilt games may run a little slower
 - New: quit a game. The back gesture asks "Quit the game?" (in games played by touching the game itself, where back
   opens the game's pause menu, a second back within 2 seconds asks). The game is asked to close as on a PC, so it can
   save, and its process ends within 3 seconds either way, freeing its memory

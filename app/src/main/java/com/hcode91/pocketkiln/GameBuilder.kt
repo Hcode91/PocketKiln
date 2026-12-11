@@ -32,21 +32,29 @@ object GameBuilder {
     const val LIB_NAME = "libkiln_game.so"
 
     /** The game's library, if it was built on this phone for the runtime in this version of the app. */
-    fun builtLibrary(gameDir: File, win64: Boolean = false): File? {
+    fun builtLibrary(gameDir: File, win64: Boolean = false, beforeMemoryOrderOk: Boolean = false): File? {
         val lib = File(gameDir, LIB_NAME)
         val info = File(gameDir, "build.json")
         if (!lib.exists() || !info.exists()) return null
-        val runtime = runCatching { JSONObject(info.readText()).getString("runtime") }.getOrNull()
-        return if (runtime == (if (win64) Kiln.runtime64Id() else Kiln.runtimeId())) lib else null
+        val runtime = builtRuntime(gameDir) ?: return null
+        if (runtime == (if (win64) Kiln.runtime64Id() else Kiln.runtimeId())) return lib
+        return if (win64 && beforeMemoryOrderOk && runtime == Kiln.runtime64IdBeforeMemoryOrder()) lib else null
     }
+    private fun builtRuntime(gameDir: File) = runCatching { JSONObject(File(gameDir, "build.json").readText()).getString("runtime") }.getOrNull()
+
+    // A 64-bit game built before game code kept x86's memory order still runs as it did, except a game made of
+    // several DLLs (Unity): those pass work between threads in ways that freeze without it, so they're rebuilt.
+    private fun mayKeepBeforeMemoryOrder(cfg: GameConfig) = cfg.isWin64 && cfg.modules.isEmpty()
 
     /** The library for [cfg] built on this phone for this version of the app, if there is one. */
     fun builtFor(gameDir: File, cfg: GameConfig): File? =
-        if (cfg.isIphone) builtIosLibrary(gameDir) else builtLibrary(gameDir, cfg.isWin64)
+        if (cfg.isIphone) builtIosLibrary(gameDir) else builtLibrary(gameDir, cfg.isWin64, mayKeepBeforeMemoryOrder(cfg))
 
     /** The game runs, but was built by an older recompiler: building it again would bring in the improvements. */
     fun canImprove(gameDir: File, cfg: GameConfig): Boolean {
         if (builtFor(gameDir, cfg) == null) return false
+        // built before game code kept x86's memory order: building again brings that in
+        if (cfg.isWin64 && builtRuntime(gameDir) != Kiln.runtime64Id()) return true
         val recomp = runCatching { JSONObject(File(gameDir, "build.json").readText()).optString("recomp") }.getOrNull() ?: return false
         // "v<n>": the recompiler version it was built with. Builds from before versions were kept (no value, or a
         // fingerprint) count as version 1.

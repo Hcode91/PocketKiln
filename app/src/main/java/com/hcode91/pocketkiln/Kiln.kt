@@ -51,6 +51,10 @@ object Kiln {
     @JvmStatic
     external fun runtime64Id(): String
 
+    /** The 64-bit runtime id of builds from before game code kept x86's memory order (they still run). */
+    @JvmStatic
+    external fun runtime64IdBeforeMemoryOrder(): String
+
     /** Loads a recompiled 64-bit game library [lib] and runs the game on a native thread. Logs go to [logDir]. */
     @JvmStatic
     external fun startGame64(lib: String, exe: String, gameDir: String, saveDir: String, logDir: String, dlls: Array<String>): Boolean

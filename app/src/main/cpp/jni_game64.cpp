@@ -127,15 +127,49 @@ Java_com_hcode91_pocketkiln_Kiln_recompile64(JNIEnv* env, jclass, jstring exePat
 }
 
 // Identifies the 64-bit runtime's interface with game code: a game built against another must be rebuilt.
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_hcode91_pocketkiln_Kiln_runtime64Id(JNIEnv* env, jclass) {
+static std::string runtime64_id(const std::string& header) {
     uint64_t h = 1469598103934665603ull;
     auto mix = [&h](const char* p) { for (; *p; ++p) { h ^= (unsigned char)*p; h *= 1099511628211ull; } };
-    mix(kiln_k64_header);
+    mix(header.c_str());
     mix(RECOMP64_VERSION);
     char buf[24];
     std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)h);
-    return env->NewStringUTF(buf);
+    return buf;
+}
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_runtime64Id(JNIEnv* env, jclass) {
+    return env->NewStringUTF(runtime64_id(kiln_k64_header).c_str());
+}
+
+// The runtime id that 64-bit games built before game code kept x86's memory order were made for. That change was
+// only to how game code reads and writes memory (k64_rt.h's memory section), so those builds still run with this
+// runtime as they did; the app decides which games may keep them. This is that section as it was.
+static const char K64_MEMORY_BEFORE_ORDER[] = R"KILN(/* ---------- memory (identity-mapped) ---------- */
+static inline uint8_t m8(uint64_t a) { return *(const volatile uint8_t*)(uintptr_t)a; }
+static inline uint16_t m16(uint64_t a) { uint16_t v; memcpy(&v, (const void*)(uintptr_t)a, 2); return v; }
+static inline uint32_t m32(uint64_t a) { uint32_t v; memcpy(&v, (const void*)(uintptr_t)a, 4); return v; }
+static inline uint64_t m64(uint64_t a) { uint64_t v; memcpy(&v, (const void*)(uintptr_t)a, 8); return v; }
+static inline float mf32(uint64_t a) { float v; memcpy(&v, (const void*)(uintptr_t)a, 4); return v; }
+static inline double mf64(uint64_t a) { double v; memcpy(&v, (const void*)(uintptr_t)a, 8); return v; }
+static inline void w8(uint64_t a, uint8_t v) { *(volatile uint8_t*)(uintptr_t)a = v; }
+static inline void w16(uint64_t a, uint16_t v) { memcpy((void*)(uintptr_t)a, &v, 2); }
+static inline void w32(uint64_t a, uint32_t v) { memcpy((void*)(uintptr_t)a, &v, 4); }
+static inline void w64(uint64_t a, uint64_t v) { memcpy((void*)(uintptr_t)a, &v, 8); }
+static inline void wf32(uint64_t a, float v) { memcpy((void*)(uintptr_t)a, &v, 4); }
+static inline void wf64(uint64_t a, double v) { memcpy((void*)(uintptr_t)a, &v, 8); }
+static inline void m128(uint64_t a, KX* x) { memcpy(x, (const void*)(uintptr_t)a, 16); }
+static inline void w128(uint64_t a, const KX* x) { memcpy((void*)(uintptr_t)a, x, 16); }
+
+static inline void kpush64(K64* c, uint64_t v) { RSP -= 8; w64(RSP, v); }
+static inline uint64_t kpop64(K64* c) { uint64_t v = m64(RSP); RSP += 8; return v; }
+
+)KILN";
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_runtime64IdBeforeMemoryOrder(JNIEnv* env, jclass) {
+    std::string h = kiln_k64_header;
+    size_t a = h.find("/* ---------- memory (identity-mapped) ---------- */"), b = h.find("/* ---------- runtime entry points ---------- */");
+    if (a == std::string::npos || b == std::string::npos || b < a) return env->NewStringUTF("");
+    return env->NewStringUTF(runtime64_id(h.substr(0, a) + K64_MEMORY_BEFORE_ORDER + h.substr(b)).c_str());
 }
 
 // The game's Steam achievement API names, in list order (k64_steam.cpp)
