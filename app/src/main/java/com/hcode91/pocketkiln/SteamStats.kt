@@ -27,7 +27,8 @@ import java.util.concurrent.TimeUnit
  */
 object SteamStats {
     /** An achievement: [bit] of stat [statId]. */
-    class Ach(val statId: Int, val bit: Int, val api: String, val name: String, val desc: String)
+    class Ach(val statId: Int, val bit: Int, val api: String, val name: String, val desc: String,
+              val progressStat: String = "", val progressMax: String = "")
     /** A plain stat the game reads and writes by [name]. */
     class Stat(val id: Int, val name: String, val isFloat: Boolean)
 
@@ -72,7 +73,10 @@ object SteamStats {
                     val bit = b.name?.toIntOrNull() ?: continue
                     val api = b["name"].value ?: continue
                     val d = b["display"]
-                    achs += Ach(id, bit, api, text(d["name"]).ifEmpty { api }, text(d["desc"]))
+                    // unlocked by Steam itself once a stat reaches a value
+                    val pr = b["progress"]
+                    achs += Ach(id, bit, api, text(d["name"]).ifEmpty { api }, text(d["desc"]),
+                        pr["value"]["operand1"].value ?: "", pr["max_val"].value ?: "")
                     times[id]?.getOrNull(bit)?.takeIf { it != 0 }?.let { unlockTimes[api] = it.toLong() and 0xffffffffL }
                 }
             } else {
@@ -81,7 +85,15 @@ object SteamStats {
             }
         }
         achs.sortWith(compareBy({ it.statId }, { it.bit }))
-        return Snapshot(cb.crcStats, values, achs, stats, unlockTimes)
+        val snap = Snapshot(cb.crcStats, values, achs, stats, unlockTimes)
+        note(client, "app $appId: ${cb.result}, ${cb.stats.size} stats (${cb.stats.joinToString { "${it.statId}=${it.statValue}" }}), " +
+            "${cb.achievementBlocks.size} achievement blocks (${cb.achievementBlocks.joinToString { b -> "${b.achievementId}: ${b.unlockTime.count { it != 0 }} unlocked" }}), " +
+            "schema: ${achs.size} achievements, ${stats.size} stats (${stats.joinToString { "${it.id} ${it.name}" }})")
+        achs.forEach { a ->
+            note(client, "  ${a.api} (stat ${a.statId} bit ${a.bit}${if (a.progressStat.isNotEmpty()) ", at ${a.progressStat} >= ${a.progressMax}" else ""}): " +
+                if (snap.unlocked(a)) "unlocked" else "locked")
+        }
+        return snap
     }
 
     private fun readStats(save: File): MutableMap<String, String> {
@@ -111,7 +123,7 @@ object SteamStats {
      * Before the game starts: Steam's achievements and stats into the save folder [save]. Returns how many
      * achievements Steam has unlocked for this account. Nothing is written once [stillWanted] is false.
      */
-    fun pull(ctx: Context, cfg: GameConfig, save: File, stillWanted: () -> Boolean = { true }): Int = SteamAccount.withSession(ctx) { client ->
+    fun pull(ctx: Context, cfg: GameConfig, save: File, stillWanted: () -> Boolean = { true }): Int = SteamAccount.withSession(ctx.also { logFile(it) }) { client ->
         val snap = fetch(client, cfg.steamApp)
         // the game started without waiting any longer: its files are its own now
         if (!stillWanted()) return@withSession 0
@@ -124,6 +136,9 @@ object SteamStats {
                 listOf(a.api, a.name, a.desc).joinToString("\t") { it.replace('\t', ' ').replace('\n', ' ') } + "\n"
             })
         }
+        // achievements Steam unlocks from a stat, for the game's runtime to unlock the same way
+        File(save, "steam_progress.txt").writeText(snap.achs.filter { it.progressStat.isNotEmpty() && it.progressMax.isNotEmpty() }
+            .joinToString("") { "${it.api}\t${it.progressStat}\t${it.progressMax}\n" })
         val local = readStats(save)
         var got = 0
         for (a in snap.achs) if (snap.unlocked(a)) { local["ach:${a.api}"] = "1"; got++ }
@@ -144,6 +159,8 @@ object SteamStats {
             if (i !in have && snap.unlocked(a)) add.append("$i ${snap.times[api] ?: (System.currentTimeMillis() / 1000)}\n")
         }
         if (add.isNotEmpty()) File(save, "achievements.txt").appendText(add.toString())
+        note(client, "before playing: $got unlocked on Steam, ${add.lines().count { it.isNotBlank() }} new in PocketKiln's list; " +
+            "stats now ${snap.stats.joinToString { "${it.name}=${local[it.name] ?: "-"}" }}")
         got
     }
 
@@ -151,7 +168,7 @@ object SteamStats {
      * After playing: what the game unlocked or raised in [save] that Steam doesn't have yet is sent to Steam.
      * Returns how many achievements and stats Steam kept, or 0 when there was nothing new.
      */
-    fun push(ctx: Context, cfg: GameConfig, save: File): Int = SteamAccount.withSession(ctx) { client ->
+    fun push(ctx: Context, cfg: GameConfig, save: File): Int = SteamAccount.withSession(ctx.also { logFile(it) }) { client ->
         val snap = fetch(client, cfg.steamApp)
         val local = readStats(save)
         val names = order(ctx, cfg, snap)
@@ -166,7 +183,8 @@ object SteamStats {
             if (greater(st, mine, steam)) want[st.id] = mine
         }
         val changed = want.filter { (id, v) -> snap.values[id] != v }
-        if (changed.isEmpty()) return@withSession 0
+        if (changed.isEmpty()) { note(client, "after playing: nothing new for Steam"); return@withSession 0 }
+        note(client, "after playing: sending ${changed.entries.joinToString { "stat ${it.key}: ${snap.values[it.key] ?: 0} -> ${it.value}" }}")
         val msg = ClientMsgProtobuf<CMsgClientStoreUserStats2.Builder>(CMsgClientStoreUserStats2::class.java, EMsg.ClientStoreUserStats2)
         msg.sourceJobID = client.getNextJobID()
         val me = client.steamID!!.convertToUInt64()
@@ -177,7 +195,26 @@ object SteamStats {
         // what Steam kept
         Thread.sleep(2000)
         val after = fetch(client, cfg.steamApp)
-        changed.count { (id, v) -> after.values[id] == v }
+        val kept = changed.count { (id, v) -> after.values[id] == v }
+        note(client, "Steam kept $kept of ${changed.size}")
+        kept
+    }
+
+    // ---------------------------------------------------------------- the log (in Share Log)
+
+    private var logFile: File? = null
+    /** The file what happens here is written to, kept to its last 300 lines. */
+    fun logFile(ctx: Context) = File(ctx.filesDir, "logs/steam.txt").also { logFile = it }
+    private fun note(@Suppress("UNUSED_PARAMETER") client: SteamClient?, msg: String) { logFile?.let { write(it, msg) } }
+    /** A line for the Steam log. */
+    fun note(ctx: Context, msg: String) = write(logFile(ctx), msg)
+    @Synchronized private fun write(f: File, msg: String) {
+        runCatching {
+            f.parentFile?.mkdirs()
+            val stamp = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.UK).format(java.util.Date())
+            val lines = (if (f.exists()) f.readLines() else emptyList()) + "$stamp $msg"
+            f.writeText(lines.takeLast(300).joinToString("\n", postfix = "\n"))
+        }
     }
 
     // ---------------------------------------------------------------- when to send

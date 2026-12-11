@@ -1535,7 +1535,8 @@ class MainActivity : Activity() {
                 SteamStats.pull(this, cfg, save) { state.compareAndSet(0, 1) }
             }
             if (r.isSuccess && state.get() == 1) SteamStats.markSynced(this, cfg, save)
-            r.exceptionOrNull()?.let { android.util.Log.w("PocketKiln", "Steam achievements: ${it.message}") }
+            r.exceptionOrNull()?.let { SteamStats.note(this, "${cfg.title}, before playing: ${it.message ?: it.javaClass.simpleName}") }
+            if (state.get() == 2) SteamStats.note(this, "${cfg.title}: started without waiting longer for Steam")
             runOnUiThread { start() }
         }.start()
         window.decorView.postDelayed({ if (state.compareAndSet(0, 2)) start() }, 10000)
@@ -1555,7 +1556,7 @@ class MainActivity : Activity() {
                 r.onSuccess { n ->
                     SteamStats.markSynced(this, g, save)
                     if (n > 0) runOnUiThread { Toast.makeText(this, "${g.title}: progress sent to Steam", Toast.LENGTH_SHORT).show() }
-                }.onFailure { android.util.Log.w("PocketKiln", "Steam achievements for ${g.id}: ${it.message}") }
+                }.onFailure { SteamStats.note(this, "${g.title}, after playing: ${it.message ?: it.javaClass.simpleName}") }
             }
             steamPushing = false
         }.start()

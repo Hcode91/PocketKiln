@@ -16,6 +16,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   driver takes them, and otherwise are decoded on four threads. Cats' main room had about 110 million texture pixels
   to decode each time
 - Runtime: CreateWaitableTimerExW and SetWaitableTimerEx
+- Steam achievements that Steam unlocks from a stat (Cats' "Click 1 time" and "Click 1000 time") unlock on the phone
+  too, with the pop-up, when the stat gets there
+- Share Log has a Steam section: what Steam sent before playing (each achievement, locked or unlocked, and the stats),
+  what was sent after, and any error
+- Game log: the number of frames shown every 30 seconds, and when no new frame has been shown for 8 seconds (with the
+  app in front), what each of the game's threads is doing, once, so a frozen game's log says where it stopped
 
 - Builds: the phone's temperature is checked every second, and the number of files compiled at once follows Android's
   forecast of how close the phone is to being throttled, stepping down gradually instead of dropping from 8 to 3. The

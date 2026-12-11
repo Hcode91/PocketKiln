@@ -6,6 +6,7 @@
 #include "kiln/pe64.h"
 #include "kiln/modules64.h"
 #include "kiln/gm.h"
+#include "platform.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -18,6 +19,12 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <dlfcn.h>
+#include <unwind.h>
+#include <chrono>
+#include <cstring>
+#include <thread>
+#include <vector>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -98,6 +105,8 @@ uint64_t make_thunk(const std::string& name, HostFn fn) {
     g_thunk_name.push_back(name);
     return g_thunk_base + (g_thunk_fn.size() - 1) * 16;
 }
+static int import_enter(int i);   // the thread's current host function, for the stall report
+static void import_leave(int prev);
 bool is_thunk(uint64_t a) { return a >= g_thunk_base && a < g_thunk_base + THUNK_MAX * 16; }
 static inline void run_thunk(K64* c, uint64_t a) {
     size_t i = (a - g_thunk_base) / 16;
@@ -110,7 +119,9 @@ static inline void run_thunk(K64* c, uint64_t a) {
     }
     if (g_trace_imports) log("-> %s(%#llx, %#llx, %#llx, %#llx)", g_thunk_name[i].c_str(), (unsigned long long)c->r[1],
                              (unsigned long long)c->r[2], (unsigned long long)c->r[8], (unsigned long long)c->r[9]);
+    int prev = import_enter((int)i);
     g_thunk_fn[i](c);
+    import_leave(prev);
     c->r[4] += 8;   // pop the return address the caller pushed
 }
 
@@ -177,8 +188,14 @@ struct ThreadInfo {
     pthread_t pt{};
     std::atomic<int> suspends{0};    // SuspendThread count
     std::atomic<int> parked{0};      // 1 while the thread waits in the suspend signal handler
+    std::atomic<int> in_import{-1};  // the host function (thunk index) it's in, for the stall report
+    uintptr_t bt[32] = {};           // its native call stack, taken for the stall report
+    int bt_n = 0;
+    std::atomic<int> bt_done{0};
 };
 static thread_local ThreadInfo* t_self;
+static int import_enter(int i) { return t_self ? t_self->in_import.exchange(i, std::memory_order_relaxed) : -1; }
+static void import_leave(int prev) { if (t_self) t_self->in_import.store(prev, std::memory_order_relaxed); }
 
 // ---------------------------------------------------------------- suspending threads (SuspendThread / GetThreadContext)
 // A garbage collector (Unity's IL2CPP) stops the other threads to read their registers and stacks. A suspended thread
@@ -235,6 +252,130 @@ K64* thread_cpu(uint32_t tid) {
     ThreadInfo* t = thread_by_tid(tid);
     return t ? &t->cpu : nullptr;
 }
+// ---------------------------------------------------------------- stall report
+// When the game shows no new frame for 8 seconds (and the app isn't in the background), what each game thread is
+// doing goes in the log once: the host function it's in, if any, and its native call stack with recompiled code
+// named by the game function it's in. A frame count goes in the log every 30 seconds too.
+static std::atomic<uint64_t> g_frames_shown{0};
+void frame_shown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
+static int stack_signal() { return SIGRTMIN + 7; }
+struct BtState { uintptr_t* pcs; int n, max; };
+static _Unwind_Reason_Code bt_step(_Unwind_Context* ctx, void* arg) {
+    auto* s = (BtState*)arg;
+    uintptr_t pc = _Unwind_GetIP(ctx);
+    if (pc && s->n < s->max) s->pcs[s->n++] = pc;
+    return s->n < s->max ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+static void stack_handler(int) {
+    ThreadInfo* t = t_self;
+    if (!t) return;
+    int saved = errno;
+    BtState st{t->bt, 0, (int)(sizeof t->bt / sizeof t->bt[0])};
+    _Unwind_Backtrace(bt_step, &st);
+    t->bt_n = st.n;
+    t->bt_done.store(1);
+    errno = saved;
+}
+// a code address as "f_<game address>+offset" (recompiled code), "symbol" or "library+offset"
+static std::string code_name(uintptr_t pc) {
+    static std::vector<std::pair<uintptr_t, uint64_t>> by_host;   // host function -> game address, sorted
+    static const void* game_lib = nullptr;
+    if (by_host.empty()) {
+        for (int t = 0; t < g_ntables; ++t)
+            for (uint64_t k = 0; k < g_tables[t].n; ++k) by_host.push_back({(uintptr_t)g_tables[t].f[k].fn, g_tables[t].f[k].va});
+        std::sort(by_host.begin(), by_host.end());
+        Dl_info gi{};
+        if (!by_host.empty() && dladdr((void*)by_host[0].first, &gi)) game_lib = gi.dli_fbase;
+    }
+    char buf[160];
+    Dl_info di{};
+    if (dladdr((void*)pc, &di) && di.dli_fbase) {
+        if (di.dli_fbase == game_lib && !by_host.empty()) {
+            auto it = std::upper_bound(by_host.begin(), by_host.end(), std::pair<uintptr_t, uint64_t>(pc, ~(uint64_t)0));
+            if (it != by_host.begin()) {
+                --it;
+                std::snprintf(buf, sizeof buf, "f_%llX+%#llx", (unsigned long long)it->second, (unsigned long long)(pc - it->first));
+                return buf;
+            }
+        }
+        if (di.dli_sname) {
+            std::snprintf(buf, sizeof buf, "%s+%#llx", di.dli_sname, (unsigned long long)(pc - (uintptr_t)di.dli_saddr));
+            return buf;
+        }
+        const char* f = di.dli_fname ? std::strrchr(di.dli_fname, '/') : nullptr;
+        std::snprintf(buf, sizeof buf, "%s+%#llx", f ? f + 1 : (di.dli_fname ? di.dli_fname : "?"), (unsigned long long)(pc - (uintptr_t)di.dli_fbase));
+        return buf;
+    }
+    std::snprintf(buf, sizeof buf, "%#llx", (unsigned long long)pc);
+    return buf;
+}
+static void report_threads() {
+    std::vector<ThreadInfo*> ts;
+    {
+        std::lock_guard<std::mutex> lk(g_threads_mu);
+        for (auto& [tid, t] : g_threads) ts.push_back(t);
+    }
+    for (ThreadInfo* t : ts) {
+        t->bt_done.store(0);
+        t->bt_n = 0;
+        pthread_kill(t->pt, stack_signal());
+    }
+    timespec ts10{0, 10000000};
+    for (int k = 0; k < 50; ++k) {
+        bool all = true;
+        for (ThreadInfo* t : ts) if (!t->bt_done.load()) all = false;
+        if (all) break;
+        nanosleep(&ts10, nullptr);
+    }
+    // one line per kind of thread: the host function it's in and the game functions that led there (threads in the
+    // same place are counted together)
+    std::vector<std::pair<std::string, int>> lines;
+    for (ThreadInfo* t : ts) {
+        int imp = t->in_import.load();
+        std::string line;
+        {
+            std::lock_guard<std::mutex> lk(g_thunk_mu);
+            if (imp >= 0 && (size_t)imp < g_thunk_name.size()) line = "in " + g_thunk_name[imp];
+        }
+        if (t->suspends.load() > 0) line += line.empty() ? "suspended" : " (suspended)";
+        if (!t->bt_done.load()) line += ", its stack couldn't be read";
+        else {
+            std::string host, game;
+            int shown = 0;
+            for (int k = 0; k < t->bt_n && shown < 8; ++k) {
+                std::string n = code_name(t->bt[k] - (k ? 1 : 0));
+                if (n.rfind("f_", 0) == 0) { game += (shown++ ? " <- " : "") + n; }
+                else if (game.empty() && line.empty() && host.empty()) host = n;   // where a thread outside the game's imports is
+            }
+            if (!host.empty()) line += (line.empty() ? "at " : ", at ") + host;
+            line += game.empty() ? ", not in game code" : ", from " + game;
+        }
+        auto it = std::find_if(lines.begin(), lines.end(), [&](auto& l) { return l.first == line; });
+        if (it == lines.end()) lines.push_back({line, 1}); else it->second++;
+    }
+    for (auto& [line, n] : lines) log("  %d thread%s %s", n, n == 1 ? "" : "s", line.c_str());
+}
+static void watchdog() {
+    uint64_t last = g_frames_shown.load(), at30 = last;
+    int still = 0, tick = 0;
+    bool told = false;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        uint64_t now = g_frames_shown.load();
+        if (++tick % 30 == 0) { log("running: %llu frames shown, %llu in the last 30 s", (unsigned long long)now, (unsigned long long)(now - at30)); at30 = now; }
+        if (now != last || kplat::paused() || now == 0) {
+            if (told && now != last) log("frames are being shown again (%llu)", (unsigned long long)now);
+            told = false;
+            still = 0;
+        } else if (++still == 8 && !told) {
+            told = true;
+            log("no new frame for 8 seconds (%llu shown so far); the game's threads:", (unsigned long long)now);
+            report_threads();
+        }
+        last = now;
+    }
+}
+
 static std::atomic<uint32_t> g_next_tid{0x1000};
 K64* cur() { return t_self ? &t_self->cpu : nullptr; }
 uint64_t teb_of_current() { return t_self ? t_self->teb : 0; }
@@ -734,6 +875,12 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = SA_RESTART;
         sigaction(SUSPEND_SIGNAL, &sa, nullptr);
+        struct sigaction sb{};
+        sb.sa_handler = stack_handler;
+        sigemptyset(&sb.sa_mask);
+        sb.sa_flags = SA_RESTART;
+        sigaction(stack_signal(), &sb, nullptr);
+        std::thread(watchdog).detach();
     }
     log("%s: image %#llx-%#llx, entry %#llx, %zu modules, %llu functions", g_proc.exe_name.c_str(), (unsigned long long)g_proc.image_base,
         (unsigned long long)(g_proc.image_base + g_proc.image_size), (unsigned long long)g_proc.entry, g_mods.size(),

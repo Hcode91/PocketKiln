@@ -1924,6 +1924,7 @@ FN(Sc_Present) {
         kplat::gl_swap();
         kplat::on_frame(sc->frame++);
         ++g_frame_no;
+        frame_shown();
         g_draws = 0;
     }
     user32_frame();

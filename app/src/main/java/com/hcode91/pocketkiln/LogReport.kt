@@ -84,6 +84,11 @@ object LogReport {
             else w.appendLine("(no game log - the game hasn't been started since installing)")
             w.appendLine()
 
+            w.appendLine("################ STEAM ACHIEVEMENTS AND STATS ################")
+            val steam = File(dir, "steam.txt")
+            w.appendLine(if (steam.exists()) steam.readText().trimEnd() else "(nothing yet)")
+            w.appendLine()
+
             w.appendLine("################ LOGCAT (this app only) ################")
             runCatching {
                 val p = ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", MAX_LOGCAT_LINES.toString())

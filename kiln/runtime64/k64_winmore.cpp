@@ -390,9 +390,30 @@ static std::mutex g_stats_mu;
 static std::map<std::string, std::string> g_stats;
 static bool g_stats_loaded = false;
 static std::string stats_file() { return g_proc.save_dir + "/steam_stats.txt"; }
+// Achievements Steam unlocks by itself when a stat reaches a value (from the game's Steam list, which the app keeps in
+// steam_progress.txt: "achievement<TAB>stat<TAB>value" per line). They're unlocked here the same way.
+struct Progress { std::string ach, stat; double at; };
+static std::vector<Progress> g_progress;
+static void unlock_locked(const std::string& n);
+static void check_progress(const std::string& stat) {
+    for (auto& p : g_progress) {
+        if (p.stat != stat || g_stats.count("ach:" + p.ach)) continue;
+        if (std::strtod(g_stats[stat].c_str(), nullptr) >= p.at) unlock_locked(p.ach);
+    }
+}
 static void stats_load() {
     if (g_stats_loaded) return;
     g_stats_loaded = true;
+    if (FILE* f = std::fopen((g_proc.save_dir + "/steam_progress.txt").c_str(), "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof line, f)) {
+            std::string l = line;
+            while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+            size_t a = l.find('\t'), b = a == std::string::npos ? a : l.find('\t', a + 1);
+            if (b != std::string::npos) g_progress.push_back({l.substr(0, a), l.substr(a + 1, b - a - 1), std::strtod(l.c_str() + b + 1, nullptr)});
+        }
+        std::fclose(f);
+    }
     if (FILE* f = std::fopen(stats_file().c_str(), "r")) {
         char line[1024];
         while (std::fgets(line, sizeof line, f)) {
@@ -412,6 +433,14 @@ static void stats_save() {
     std::fclose(f);
     std::rename(tmp.c_str(), stats_file().c_str());
 }
+// (g_stats_mu held)
+static void unlock_locked(const std::string& n) {
+    if (g_stats.count("ach:" + n)) return;
+    log("Steam achievement unlocked: %s", n.c_str());
+    g_stats["ach:" + n] = "1";
+    stats_save();            // kept at once: a game that's ended from outside never reaches StoreStats
+    steam_unlocked(n);       // PocketKiln's list and pop-up, when the game's list is known
+}
 FN(Stats_GetInt) {
     std::lock_guard<std::mutex> lk(g_stats_mu);
     stats_load();
@@ -422,7 +451,9 @@ FN(Stats_GetInt) {
 FN(Stats_SetInt) {
     std::lock_guard<std::mutex> lk(g_stats_mu);
     stats_load();
-    g_stats[gstr(A(1))] = std::to_string((int32_t)A(2));
+    std::string n = gstr(A(1));
+    g_stats[n] = std::to_string((int32_t)A(2));
+    check_progress(n);
     ret(c, 1);
 }
 FN(Stats_GetFloat) {
@@ -438,7 +469,9 @@ FN(Stats_SetFloat) {
     stats_load();
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.9g", (double)fargf(c, 2));
-    g_stats[gstr(A(1))] = buf;
+    std::string n = gstr(A(1));
+    g_stats[n] = buf;
+    check_progress(n);
     ret(c, 1);
 }
 FN(Stats_GetAchievement) {
@@ -450,13 +483,7 @@ FN(Stats_GetAchievement) {
 FN(Stats_SetAchievement) {
     std::lock_guard<std::mutex> lk(g_stats_mu);
     stats_load();
-    std::string n = gstr(A(1));
-    if (!g_stats.count("ach:" + n)) {
-        log("Steam achievement unlocked: %s", n.c_str());
-        g_stats["ach:" + n] = "1";
-        stats_save();            // kept at once: a game that's ended from outside never reaches StoreStats
-        steam_unlocked(n);       // PocketKiln's list and pop-up, when the game's list is known
-    }
+    unlock_locked(gstr(A(1)));
     ret(c, 1);
 }
 FN(Stats_ClearAchievement) { std::lock_guard<std::mutex> lk(g_stats_mu); stats_load(); g_stats.erase("ach:" + gstr(A(1))); ret(c, 1); }
