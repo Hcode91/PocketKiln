@@ -1938,4 +1938,37 @@ void register_kernel32() {
 #undef R
 }
 
+// what a handle is and its state, for the stall report (the locks are only tried: the report never waits)
+std::string describe_handle(uint64_t h) {
+    KObject* o = handle_get(h);
+    char buf[96];
+    if (!o) { std::snprintf(buf, sizeof buf, "handle %#llx (not open)", (unsigned long long)h); return buf; }
+    if (auto* e = dynamic_cast<EventObj*>(o)) {
+        std::unique_lock<std::mutex> lk(e->mu, std::try_to_lock);
+        std::snprintf(buf, sizeof buf, "%s %#llx (%s reset, %s)", dynamic_cast<TimerObj*>(o) ? "timer" : "event", (unsigned long long)h,
+                      e->manual ? "manual" : "auto", !lk ? "busy" : e->state ? "set" : "not set");
+        return buf;
+    }
+    if (auto* sm = dynamic_cast<SemObj*>(o)) {
+        std::unique_lock<std::mutex> lk(sm->mu, std::try_to_lock);
+        if (lk) std::snprintf(buf, sizeof buf, "semaphore %#llx (count %lld)", (unsigned long long)h, (long long)sm->count);
+        else std::snprintf(buf, sizeof buf, "semaphore %#llx (busy)", (unsigned long long)h);
+        return buf;
+    }
+    if (auto* t = dynamic_cast<ThreadObj*>(o)) {
+        std::unique_lock<std::mutex> lk(t->mu, std::try_to_lock);
+        std::snprintf(buf, sizeof buf, "thread %#x (%s)", t->tid, !lk ? "busy" : t->done ? "ended" : "running");
+        return buf;
+    }
+    if (auto* m = dynamic_cast<MutexObj*>(o)) {
+        std::unique_lock<std::mutex> lk(m->mu, std::try_to_lock);
+        if (lk) std::snprintf(buf, sizeof buf, "mutex %#llx (owner thread %#x)", (unsigned long long)h, m->owner);
+        else std::snprintf(buf, sizeof buf, "mutex %#llx (busy)", (unsigned long long)h);
+        return buf;
+    }
+    if (auto* lt = dynamic_cast<LiveThreadObj*>(o)) { std::snprintf(buf, sizeof buf, "thread %#x (its own handle)", lt->tid); return buf; }
+    std::snprintf(buf, sizeof buf, "handle %#llx", (unsigned long long)h);
+    return buf;
+}
+
 } // namespace k64

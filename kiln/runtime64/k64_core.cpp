@@ -257,6 +257,8 @@ K64* thread_cpu(uint32_t tid) {
 // doing goes in the log once: the host function it's in, if any, and its native call stack with recompiled code
 // named by the game function it's in. A frame count goes in the log every 30 seconds too.
 static std::atomic<uint64_t> g_frames_shown{0};
+static uint32_t g_main_tid = 0;
+static std::string module_addr(uint64_t va);   // "UnityPlayer.dll+0x1234" for a game address, "" otherwise
 void frame_shown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
 static int stack_signal() { return SIGRTMIN + 7; }
 struct BtState { uintptr_t* pcs; int n, max; };
@@ -327,33 +329,49 @@ static void report_threads() {
         if (all) break;
         nanosleep(&ts10, nullptr);
     }
-    // one line per kind of thread: the host function it's in and the game functions that led there (threads in the
-    // same place are counted together)
-    std::vector<std::pair<std::string, int>> lines;
+    // per thread: the host function it's in (with what it waits for), where in the game it was called from, and the
+    // game addresses further up its stack (return addresses, found by looking for code addresses on the game's stack)
     for (ThreadInfo* t : ts) {
         int imp = t->in_import.load();
-        std::string line;
+        std::string name;
         {
             std::lock_guard<std::mutex> lk(g_thunk_mu);
-            if (imp >= 0 && (size_t)imp < g_thunk_name.size()) line = "in " + g_thunk_name[imp];
+            if (imp >= 0 && (size_t)imp < g_thunk_name.size()) name = g_thunk_name[imp];
         }
-        if (t->suspends.load() > 0) line += line.empty() ? "suspended" : " (suspended)";
-        if (!t->bt_done.load()) line += ", its stack couldn't be read";
-        else {
-            std::string host, game;
-            int shown = 0;
-            for (int k = 0; k < t->bt_n && shown < 8; ++k) {
-                std::string n = code_name(t->bt[k] - (k ? 1 : 0));
-                if (n.rfind("f_", 0) == 0) { game += (shown++ ? " <- " : "") + n; }
-                else if (game.empty() && line.empty() && host.empty()) host = n;   // where a thread outside the game's imports is
+        const K64& cpu = t->cpu;
+        std::string line = name.empty() ? "in game code" : "in " + name;
+        if (name.find("WaitForSingleObject") != std::string::npos) line += " on " + describe_handle(cpu.r[1]);
+        else if (name.find("WaitForMultipleObjects") != std::string::npos) {
+            uint32_t n = (uint32_t)cpu.r[1];
+            line += " on " + std::to_string(n) + " (" + (cpu.r[8] & 0xffffffff ? "all" : "any") + "):";
+            for (uint32_t k = 0; k < n && k < 4; ++k) line += " " + describe_handle(m64(cpu.r[2] + 8 * k)) + (k + 1 < n ? "," : "");
+        }
+        if (t->suspends.load() > 0) line += " (suspended)";
+        uint64_t sp = cpu.r[4], top = t->stack + t->stack_size;
+        std::string up;
+        int found = 0;
+        if (sp >= t->stack && sp < top) {
+            if (!name.empty()) {
+                std::string m = module_addr(m64(sp));
+                if (!m.empty()) { up = m; found = 1; sp += 8; }
             }
-            if (!host.empty()) line += (line.empty() ? "at " : ", at ") + host;
-            line += game.empty() ? ", not in game code" : ", from " + game;
+            for (uint64_t a = sp; a + 8 <= top && a < sp + 0x4000 && found < 8; a += 8) {
+                std::string m = module_addr(m64(a));
+                if (!m.empty()) { up += (found++ ? " <- " : "") + m; }
+            }
         }
-        auto it = std::find_if(lines.begin(), lines.end(), [&](auto& l) { return l.first == line; });
-        if (it == lines.end()) lines.push_back({line, 1}); else it->second++;
+        line += up.empty() ? ", no game addresses on its stack" : (name.empty() ? ", on its stack: " : ", called from ") + up;
+        if (name.empty() && t->bt_done.load()) {
+            std::string game;
+            int shown = 0;
+            for (int k = 0; k < t->bt_n && shown < 6; ++k) {
+                std::string n = code_name(t->bt[k] - (k ? 1 : 0));
+                if (n.rfind("f_", 0) == 0) game += (shown++ ? " <- " : "") + n;
+            }
+            if (!game.empty()) line += "; recompiled code: " + game;
+        }
+        log("  thread %#x%s %s", t->tid, t->tid == g_main_tid ? " (main)" : "", line.c_str());
     }
-    for (auto& [line, n] : lines) log("  %d thread%s %s", n, n == 1 ? "" : "s", line.c_str());
 }
 static void watchdog() {
     uint64_t last = g_frames_shown.load(), at30 = last;
@@ -404,6 +422,15 @@ struct GuestModule {
     std::atomic<int> state{0};       // 0 not loaded, 1 loading, 2 loaded
 };
 static std::vector<GuestModule*> g_mods;
+static std::string module_addr(uint64_t va) {
+    for (GuestModule* m : g_mods)
+        if (va >= m->base && va < m->base + m->size) {
+            char buf[96];
+            std::snprintf(buf, sizeof buf, "%s+%#llx", m->file.c_str(), (unsigned long long)(va - m->base));
+            return buf;
+        }
+    return "";
+}
 static std::recursive_mutex g_load_mu;
 
 static void setup_tls(ThreadInfo* t) {
@@ -869,6 +896,7 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     ThreadInfo* t = new_thread_info(16 << 20);
     t_self = t;
     threads_add(t);
+    g_main_tid = t->tid;
     {
         struct sigaction sa{};
         sa.sa_handler = suspend_handler;
