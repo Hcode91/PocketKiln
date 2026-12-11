@@ -97,7 +97,8 @@ uint64_t mask_of(int bits) { return bits >= 64 ? ~0ull : (1ull << bits) - 1; }
 
 // imports that never return: decoding stops after a call to them
 bool noreturn_import(const std::string& n) {
-    return n == "ExitProcess" || n == "TerminateProcess" || n == "ExitThread" || n == "RaiseException" ||
+    // (RaiseException isn't one: a continuable exception, such as naming a thread for the debugger, comes back)
+    return n == "ExitProcess" || n == "TerminateProcess" || n == "ExitThread" ||
            n == "FreeLibraryAndExitThread" || n == "_CxxThrowException" || n == "abort" || n == "exit" || n == "_exit" ||
            n == "RtlUnwindEx" || n == "RtlUnwind";
 }
@@ -165,9 +166,9 @@ struct Program {
     std::unordered_map<uint64_t, uint32_t> iat_index;              // IAT slot va -> import index
     std::unordered_set<uint64_t> noreturn_iat;
     uint64_t text_lo = ~0ull, text_hi = 0;
-    explicit Program(const Pe64Image& p) : pe(p) {
+    explicit Program(const Pe64Image& p, uint32_t import_base = 0) : pe(p) {
         for (uint32_t k = 0; k < pe.imports().size(); ++k) {
-            iat_index[pe.imports()[k].iat_va] = k;
+            iat_index[pe.imports()[k].iat_va] = import_base + k;
             if (noreturn_import(pe.imports()[k].name)) noreturn_iat.insert(pe.imports()[k].iat_va);
         }
         for (auto& s : pe.sections())
@@ -201,15 +202,21 @@ public:
     // decodes the body; returns call targets found
     void discover(std::vector<uint64_t>& calls, uint64_t& bad);
     std::string emit(Recomp64Stats& st, const std::map<uint64_t, std::string>& hooks);
-    const std::map<uint64_t, Insn>& insns() const { return insns_; }
+    // the addresses of its instructions, in order (kept small: they're decoded again when the C is written)
+    const std::vector<uint64_t>& insns() const { return vas_; }
 
     std::string emit_insn(const Insn& i, bool& term, Recomp64Stats& st);
 
 private:
     Program& p_;
     uint64_t start_;
-    std::map<uint64_t, Insn> insns_;
+    std::map<uint64_t, uint8_t> found_;     // while discovering: address -> length
+    std::vector<uint64_t> vas_;             // afterwards: the addresses, sorted
     std::set<uint64_t> labels_;
+    bool has(uint64_t va) const {
+        if (!found_.empty()) return found_.count(va) != 0;
+        return std::binary_search(vas_.begin(), vas_.end(), va);
+    }
 
     void find_table(uint64_t jmp_va);
     std::string ea_expr(const Insn& i, const ZydisDecodedOperand& o, bool with_seg = true);
@@ -278,7 +285,7 @@ std::string Func::wr(const Insn& i, int k, const std::string& v) {
 }
 
 std::string Func::goto_or_tail(uint64_t t) {
-    if (insns_.count(t) && !(t != start_ && p_.fstarts.count(t))) {
+    if (has(t) && !(t != start_ && p_.fstarts.count(t))) {
         labels_.insert(t);
         return "goto " + lname(t) + ";";
     }
@@ -290,11 +297,16 @@ std::string Func::goto_or_tail(uint64_t t) {
 // indexed through a byte table `movzx idx, byte [base + idx + bytes_rva]`, bounded by `cmp idx, n; ja`.
 void Func::find_table(uint64_t jmp_va) {
     const uint64_t base = p_.pe.image_base();
-    std::vector<const Insn*> prev;
-    for (auto it = insns_.find(jmp_va); it != insns_.begin() && prev.size() < 16;) {
+    std::vector<Insn> prev_insns;
+    prev_insns.reserve(16);
+    for (auto it = found_.find(jmp_va); it != found_.begin() && prev_insns.size() < 16;) {
         --it;
-        prev.push_back(&it->second);
+        Insn in;
+        if (!decode(p_.pe.ptr_va(it->first), 15, it->first, in)) break;
+        prev_insns.push_back(in);
     }
+    std::vector<const Insn*> prev;
+    for (const Insn& in : prev_insns) prev.push_back(&in);
     const Insn* load = nullptr;
     const Insn* bytes = nullptr;
     int64_t bound = -1;
@@ -384,12 +396,12 @@ void Func::discover(std::vector<uint64_t>& calls, uint64_t& bad) {
         uint64_t va = work.front();
         work.pop_front();
         while (true) {
-            if (insns_.count(va) || !p_.code(va)) break;
+            if (found_.count(va) || !p_.code(va)) break;
             if (va != start_ && p_.fstarts.count(va)) break;       // ran into another function: a tail call
             Insn in;
             const uint8_t* q = p_.pe.ptr_va(va);
             if (!decode(q, 15, va, in)) { bad++; break; }
-            insns_.emplace(va, in);
+            found_.emplace(va, (uint8_t)in.d.length);
             auto m = in.d.mnemonic;
             uint64_t next = va + in.d.length;
             if (ends_flow(m)) break;
@@ -423,6 +435,10 @@ void Func::discover(std::vector<uint64_t>& calls, uint64_t& bad) {
             va = next;
         }
     }
+    vas_.clear();
+    vas_.reserve(found_.size());
+    for (auto& kv : found_) vas_.push_back(kv.first);
+    found_.clear();
 }
 
 // ------------------------------------------------------------------ vector instructions
@@ -754,7 +770,7 @@ std::string Func::emit_insn(const Insn& i, bool& term, Recomp64Stats& st) {
             b += "switch(t){";
             std::set<uint64_t> done;
             for (uint64_t t : it->second)
-                if (done.insert(t).second && insns_.count(t)) { labels_.insert(t); b += "case " + hx(t) + ":goto " + lname(t) + ";"; }
+                if (done.insert(t).second && has(t)) { labels_.insert(t); b += "case " + hx(t) + ":goto " + lname(t) + ";"; }
             b += "default:break;}";
             st.jump_tables++;
         } else {
@@ -1079,21 +1095,22 @@ std::string Func::emit(Recomp64Stats& st, const std::map<uint64_t, std::string>&
     // first pass: bodies (they decide which labels exist)
     std::vector<std::pair<uint64_t, std::string>> body;
     std::string tail;
-    for (auto it = insns_.begin(); it != insns_.end(); ++it) {
+    for (size_t k = 0; k < vas_.size(); ++k) {
         bool term = false;
-        std::string s = emit_insn(it->second, term, st);
-        uint64_t next = it->first + it->second.d.length;
-        auto nx = std::next(it);
-        if (!term && (nx == insns_.end() || nx->first != next)) {
+        Insn in;
+        decode(p_.pe.ptr_va(vas_[k]), 15, vas_[k], in);    // decoded once before, so this succeeds
+        std::string s = emit_insn(in, term, st);
+        uint64_t next = vas_[k] + in.d.length;
+        if (!term && (k + 1 == vas_.size() || vas_[k + 1] != next)) {
             // falls through to code that isn't next in address order (or belongs to another function)
-            if (insns_.count(next) && !(next != start_ && p_.fstarts.count(next))) { labels_.insert(next); s += "goto " + lname(next) + ";"; }
+            if (has(next) && !(next != start_ && p_.fstarts.count(next))) { labels_.insert(next); s += "goto " + lname(next) + ";"; }
             else if (p_.fstarts.count(next)) s += "{" + fname(next) + "(c);return;}";
             else s += "{k64_jump(c," + hx(next) + ");return;}";
         }
-        body.push_back({it->first, s});
+        body.push_back({vas_[k], s});
     }
     std::string out = "void " + fname(start_) + "(K64* c){uint64_t fa=0,fb=0,fr=0,fx=0;int fk=KF64(K64F_LOGIC,3);(void)fa;(void)fb;(void)fr;(void)fx;(void)fk;\n";
-    if (insns_.begin()->first != start_) out += "goto " + lname(start_) + ";\n", labels_.insert(start_);
+    if (vas_.front() != start_) out += "goto " + lname(start_) + ";\n", labels_.insert(start_);
     for (auto& [va, s] : body) {
         auto h = hooks.find(va);
         if (labels_.count(va) || h != hooks.end()) out += lname(va) + ":;\n";
@@ -1101,7 +1118,160 @@ std::string Func::emit(Recomp64Stats& st, const std::map<uint64_t, std::string>&
         out += s + "\n";
     }
     out += "}\n";
+    labels_.clear();
     return out;
+}
+
+// ------------------------------------------------------------------ exception handling metadata
+// Functions whose unwind information names an exception handler (they can be the frame execution carries on in after
+// an exception), and the addresses execution carries on at: a __try's __except block (__C_specific_handler's scope
+// table) and the code after a catch (__CxxFrameHandler4's metadata; with the older handler, the catch funclet returns
+// that address with a lea, which discovery already follows).
+struct EhInfo { std::set<uint64_t> frames; std::set<uint64_t> continuations; };
+
+// FH4's compressed unsigned integers: the low bits of the first byte give the length
+static bool fh4_unsigned(const Pe64Image& pe, uint64_t& at, uint32_t& v) {
+    static const int neg[16] = {1, 2, 1, 3, 1, 2, 1, 4, 1, 2, 1, 3, 1, 2, 1, 5};
+    static const int shift[16] = {25, 18, 25, 11, 25, 18, 25, 4, 25, 18, 25, 11, 25, 18, 25, 0};
+    const uint8_t* q = pe.ptr_va(at);
+    if (!q) return false;
+    int n = neg[*q & 15];
+    const uint8_t* e = pe.ptr_va(at + n - 4);
+    if (!e || !pe.ptr_va(at + n - 1)) return false;
+    uint32_t raw;
+    std::memcpy(&raw, e, 4);
+    v = raw >> shift[*q & 15];
+    at += n;
+    return true;
+}
+static bool fh4_int(const Pe64Image& pe, uint64_t& at, int32_t& v) {
+    const uint8_t* q = pe.ptr_va(at);
+    if (!q || !pe.ptr_va(at + 3)) return false;
+    std::memcpy(&v, q, 4);
+    at += 4;
+    return true;
+}
+// FuncInfo4 at [fi] for the function starting at [fstart]: its catch continuations. False if it doesn't parse as one.
+static bool fh4_continuations(const Pe64Image& pe, const std::set<uint64_t>& pdata, uint64_t fi, uint64_t fstart,
+                              std::vector<uint64_t>& out, bool& separated) {
+    const uint64_t base = pe.image_base();
+    const uint8_t* h = pe.ptr_va(fi);
+    if (!h || (*h & 0x80)) return false;
+    separated = *h & 2;
+    uint64_t at = fi + 1;
+    uint32_t u;
+    int32_t try_map = 0, i;
+    if ((*h & 4) && !fh4_unsigned(pe, at, u)) return false;                // BBT flags
+    if ((*h & 8) && (!fh4_int(pe, at, i) || !pe.ptr_va(base + (uint32_t)i))) return false;   // unwind map
+    if ((*h & 16) && (!fh4_int(pe, at, try_map) || !pe.ptr_va(base + (uint32_t)try_map))) return false;
+    if (!(*h & 16)) return true;
+    uint64_t t = base + (uint32_t)try_map;
+    uint32_t ntry;
+    if (!fh4_unsigned(pe, t, ntry) || ntry > 4096) return false;
+    for (uint32_t k = 0; k < ntry; ++k) {
+        uint32_t lo, hi, high;
+        int32_t handlers;
+        if (!fh4_unsigned(pe, t, lo) || !fh4_unsigned(pe, t, hi) || !fh4_unsigned(pe, t, high) || !fh4_int(pe, t, handlers)) return false;
+        uint64_t q = base + (uint32_t)handlers;
+        uint32_t nh;
+        if (!fh4_unsigned(pe, q, nh) || nh > 256) return false;
+        for (uint32_t j = 0; j < nh; ++j) {
+            const uint8_t* hh = pe.ptr_va(q);
+            if (!hh) return false;
+            uint8_t f = *hh;
+            q++;
+            if ((f & 1) && !fh4_unsigned(pe, q, u)) return false;      // adjectives
+            if ((f & 2) && !fh4_int(pe, q, i)) return false;           // type
+            if ((f & 4) && !fh4_unsigned(pe, q, u)) return false;      // catch object
+            int32_t funclet;
+            if (!fh4_int(pe, q, funclet) || !pdata.count(base + (uint32_t)funclet)) return false;   // the catch funclet
+            for (int c = 0; c < ((f >> 4) & 3); ++c) {
+                uint64_t cont;
+                if (f & 8) { if (!fh4_int(pe, q, i)) return false; cont = base + (uint32_t)i; }
+                else { if (!fh4_unsigned(pe, q, u)) return false; cont = fstart + u; }
+                if (!pe.is_code_va(cont)) return false;
+                out.push_back(cont);
+            }
+        }
+    }
+    return true;
+}
+static EhInfo collect_eh(const Pe64Image& pe, Recomp64Stats& st) {
+    EhInfo eh;
+    const uint64_t base = pe.image_base();
+    std::set<uint64_t> pdata;
+    for (const auto& f : pe.functions()) pdata.insert(base + f.begin);
+    // each function with a handler, grouped by handler: (function start, handler data)
+    struct Fn { uint64_t start, end, data; };
+    std::map<uint64_t, std::vector<Fn>> by_handler;
+    for (const auto& f : pe.functions()) {
+        const uint8_t* u = pe.ptr_va(base + (f.unwind & ~1u));
+        if (!u) continue;
+        uint8_t flags = u[0] >> 3, count = u[2];
+        if (!(flags & 3) || (flags & 4)) continue;          // no handler, or a chained chunk
+        uint64_t hp = base + (f.unwind & ~1u) + 4 + ((count + 1u) & ~1u) * 2;
+        const uint8_t* q = pe.ptr_va(hp);
+        if (!q) continue;
+        uint32_t handler;
+        std::memcpy(&handler, q, 4);
+        eh.frames.insert(base + f.begin);
+        by_handler[base + handler].push_back({base + f.begin, base + f.end, hp + 4});
+    }
+    // __C_specific_handler's scope table: a count, then {begin, end, handler, jump target} per scope, all inside the
+    // function (other handlers' data, such as the stack cookie check's, doesn't hold together as one)
+    auto scope_table = [&](const Fn& f, std::vector<uint64_t>* jumps) {
+        const uint8_t* q = pe.ptr_va(f.data);
+        if (!q) return false;
+        uint32_t n;
+        std::memcpy(&n, q, 4);
+        if (n < 1 || n > 256) return false;
+        for (uint32_t k = 0; k < n; ++k) {
+            const uint8_t* e = pe.ptr_va(f.data + 4 + 16 * k);
+            if (!e || !pe.ptr_va(f.data + 4 + 16 * k + 15)) return false;
+            uint32_t v[4];
+            std::memcpy(v, e, 16);
+            if (!(f.start <= base + v[0] && base + v[0] < base + v[1] && base + v[1] <= f.end)) return false;
+            if (v[3] && !(f.start <= base + v[3] && base + v[3] < f.end)) return false;
+            if (v[3] && jumps) jumps->push_back(base + v[3]);
+        }
+        return true;
+    };
+    for (auto& [handler, fns] : by_handler) {
+        // what kind of handler: its first functions' data decides
+        int fh4 = 0, scope = 0, n = 0;
+        for (auto& f : fns) {
+            if (n++ >= 8) break;
+            const uint8_t* q = pe.ptr_va(f.data);
+            if (!q) continue;
+            uint32_t v;
+            std::memcpy(&v, q, 4);
+            std::vector<uint64_t> tmp;
+            bool sep;
+            if (scope_table(f, nullptr)) scope++;
+            else if (pe.ptr_va(base + v) && !pe.is_code_va(base + v) && fh4_continuations(pe, pdata, base + v, f.start, tmp, sep)) fh4++;
+        }
+        int seen = std::min<int>(8, (int)fns.size());
+        for (auto& f : fns) {
+            const uint8_t* q = pe.ptr_va(f.data);
+            if (!q) continue;
+            uint32_t v;
+            std::memcpy(&v, q, 4);
+            uint64_t fstart = f.start;
+            std::vector<uint64_t> jumps;
+            if (scope * 2 > seen) {
+                // a jump target is an __except block
+                if (scope_table(f, &jumps)) for (uint64_t j : jumps) eh.continuations.insert(j);
+            } else if (fh4 * 2 > seen) {
+                std::vector<uint64_t> conts;
+                bool sep = false;
+                if (pe.ptr_va(base + v) && !pe.is_code_va(base + v) && fh4_continuations(pe, pdata, base + v, fstart, conts, sep) && !sep)
+                    for (uint64_t c : conts) eh.continuations.insert(c);
+            }
+        }
+    }
+    st.eh_frames = eh.frames.size();
+    st.eh_continuations = eh.continuations.size();
+    return eh;
 }
 
 } // namespace
@@ -1109,11 +1279,20 @@ std::string Func::emit(Recomp64Stats& st, const std::map<uint64_t, std::string>&
 // ------------------------------------------------------------------ whole program
 
 bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats& st, std::string& err) {
-    Program p(pe);
+    Program p(pe, opt.import_base);
     const uint64_t base = pe.image_base();
+    const std::string pre = opt.module.empty() ? "k64_" : "k64_" + opt.module + "_";
+    const std::string decls = pre + "decls.h";
     std::deque<uint64_t> todo;
     auto add = [&](uint64_t va) { if (p.code(va) && p.fstarts.insert(va).second) todo.push_back(va); };
     add(pe.entry_va());
+    EhInfo eh;
+    if (opt.eh) {
+        eh = collect_eh(pe, st);
+        for (uint64_t c : eh.continuations) add(c);
+    }
+    for (const auto& e : pe.exports())     // a DLL's exports are called from other modules and through GetProcAddress
+        if (e.rva) add(base + e.rva);
     for (const auto& f : pe.functions())
         if (!f.parent) add(base + f.begin);
     // function pointers in data (vtables, callbacks): aligned qwords pointing at a known function start, or at
@@ -1155,7 +1334,7 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
     // a function discovered before a later one was found may have walked into it: rediscover those
     for (auto& [va, f] : funcs) {
         bool overlap = false;
-        for (auto& [a, in] : f->insns()) if (a != va && p.fstarts.count(a)) { overlap = true; break; }
+        for (uint64_t a : f->insns()) if (a != va && p.fstarts.count(a)) { overlap = true; break; }
         if (overlap) {
             auto g = std::make_unique<Func>(p, va);
             std::vector<uint64_t> calls;
@@ -1170,8 +1349,13 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
     {
         std::string h = "/* generated by PocketKiln: declarations of the recompiled functions */\n#include \"k64_rt.h\"\n";
         for (auto& [va, f] : funcs) h += "void " + fname(va) + "(K64* c);\n";
+        if (opt.eh)
+            h += "/* a resume point for Windows exceptions (k64_seh.cpp) */\n"
+                 "typedef struct K64EhFrame { __attribute__((aligned(16))) unsigned char jb[512]; uint64_t rsp, resume; struct K64EhFrame* prev; } K64EhFrame;\n"
+                 "int _setjmp(void* env) __attribute__((returns_twice));\n"
+                 "void k64_eh_enter(K64* c, K64EhFrame* e);\nvoid k64_eh_leave(K64* c, K64EhFrame* e);\nvoid k64_eh_resume(K64* c, K64EhFrame* e);\n";
         h += opt.extra_decls;
-        FILE* o = std::fopen((opt.out_dir + "/k64_decls.h").c_str(), "wb");
+        FILE* o = std::fopen((opt.out_dir + "/" + decls).c_str(), "wb");
         if (!o) { err = "can't write to " + opt.out_dir; return false; }
         std::fwrite(h.data(), 1, h.size(), o);
         std::fclose(o);
@@ -1182,10 +1366,10 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
     auto flush = [&]() -> bool {
         if (cur.empty()) return true;
         char name[64];
-        std::snprintf(name, sizeof name, "/k64_funcs_%03llu.c", (unsigned long long)st.files);
-        FILE* o = std::fopen((opt.out_dir + name).c_str(), "wb");
-        if (!o) { err = "can't write " + std::string(name); return false; }
-        std::string head = "#include \"k64_decls.h\"\n";
+        std::snprintf(name, sizeof name, "funcs_%03llu.c", (unsigned long long)st.files);
+        FILE* o = std::fopen((opt.out_dir + "/" + pre + name).c_str(), "wb");
+        if (!o) { err = "can't write " + pre + name; return false; }
+        std::string head = "#include \"" + decls + "\"\n";
         std::fwrite(head.data(), 1, head.size(), o);
         std::fwrite(cur.data(), 1, cur.size(), o);
         std::fclose(o);
@@ -1196,6 +1380,16 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
     };
     for (auto& [va, f] : funcs) {
         if (f->insns().empty()) continue;
+        if (opt.eh && eh.frames.count(va)) {
+            // the body under another name, and a function that sets the resume point around it
+            std::string body = f->emit(st, opt.hooks);
+            std::string name = fname(va), inner = "eb_" + name.substr(2);
+            // (kept apart: inlined into the function that calls _setjmp, it would be compiled far worse)
+            body.replace(0, 5 + name.size(), "static __attribute__((noinline)) void " + inner);
+            cur += body;
+            cur += "void " + name + "(K64* c){K64EhFrame e_;k64_eh_enter(c,&e_);if(_setjmp(e_.jb))k64_eh_resume(c,&e_);else " + inner +
+                   "(c);k64_eh_leave(c,&e_);}\n";
+        } else
         cur += f->emit(st, opt.hooks);
         cur_insns += f->insns().size();
         st.instructions += f->insns().size();
@@ -1206,11 +1400,13 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
     if (!flush()) return false;
     // address -> function table, sorted for binary search
     {
-        std::string t = "#include \"k64_decls.h\"\nconst struct { uint64_t va; K64Func fn; } k64_funcs[] = {\n";
+        std::string sym = opt.module.empty() ? "k64_funcs" : "k64_funcs_" + opt.module;
+        std::string nsym = opt.module.empty() ? "k64_nfuncs" : "k64_nfuncs_" + opt.module;
+        std::string t = "#include \"" + decls + "\"\nconst struct { uint64_t va; K64Func fn; } " + sym + "[] = {\n";
         for (auto& [va, f] : funcs)
             if (!f->insns().empty()) t += "{" + hx(va) + "," + fname(va) + "},\n";
-        t += "};\nconst uint64_t k64_nfuncs = sizeof k64_funcs / sizeof *k64_funcs;\n";
-        FILE* o = std::fopen((opt.out_dir + "/k64_table.c").c_str(), "wb");
+        t += "};\nconst uint64_t " + nsym + " = sizeof " + sym + " / sizeof *" + sym + ";\n";
+        FILE* o = std::fopen((opt.out_dir + "/" + pre + "table.c").c_str(), "wb");
         if (!o) { err = "can't write k64_table.c"; return false; }
         std::fwrite(t.data(), 1, t.size(), o);
         std::fclose(o);

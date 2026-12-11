@@ -1,0 +1,31 @@
+{
+  "id": "cats-steam",
+  "title": "Cats (Steam)",
+  "platform": "win64-x64",
+  "exe": "Cats.exe",
+  "sha1": "e7f2d64ad28dc56154933d34d3f3714e84d3bf0f",
+  "version": "the Steam version (Unity 2022.3.27)",
+  "steam_app": 2977660,
+  "modules": [
+    "UnityPlayer.dll",
+    "GameAssembly.dll",
+    "baselib.dll"
+  ],
+  "requires": [
+    "UnityPlayer.dll",
+    "GameAssembly.dll",
+    "baselib.dll"
+  ],
+  "touch_layout": "mouse",
+  "notes": "Work in progress: the first Unity game. A Unity 2022.3 game built with IL2CPP: Cats.exe, Unity's player (UnityPlayer.dll), the game's code (GameAssembly.dll) and baselib.dll are all recompiled; Cats_Data is read from the game folder. Graphics are Direct3D 11, drawn with OpenGL ES; sound is WASAPI. Steam isn't running on the phone, so the game plays without it.",
+  "controls": [
+    {
+      "do": "Tap",
+      "does": "Click"
+    },
+    {
+      "do": "Drag",
+      "does": "Move the mouse with the button held"
+    }
+  ]
+}

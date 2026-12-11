@@ -13,10 +13,12 @@
 
 #include "kiln/pe64.h"
 #include "kiln/recomp64.h"
+#include "kiln/modules64.h"
 #include "kiln/gm_native.h"
 
 extern "C" const char kiln_k64_header[];
 extern "C" void k64_set_function_table(const void* table, uint64_t count);
+extern "C" void k64_add_function_table(const void* table, uint64_t count);
 extern "C" void pocketkiln_install_crash_handler(const char* path);
 extern "C" void pocketkiln_thread_altstack();
 
@@ -24,6 +26,7 @@ namespace k64 {
 void log(const char* fmt, ...);
 void log_set_file(const char* path);
 int run_game(const std::string& exe, const std::string& game_dir, const std::string& save_dir);
+void set_game_dlls(const std::vector<std::string>& dlls);
 std::string gm_touch_tap(float x, float y);
 void set_achievement_names(const std::vector<std::string>& names);
 void gm_touch_ui(const std::vector<std::string>& prompts, const std::string& controls_sprite,
@@ -42,7 +45,7 @@ std::string jstr(JNIEnv* env, jstring s) {
     return out;
 }
 
-struct Start64 { std::string lib, exe, game_dir, save_dir; };
+struct Start64 { std::string lib, exe, game_dir, save_dir; std::vector<std::string> dlls; };
 
 void* game_thread(void* p) {
     Start64* a = (Start64*)p;
@@ -53,7 +56,10 @@ void* game_thread(void* p) {
     const uint64_t* count = (const uint64_t*)dlsym(h, "k64_nfuncs");
     if (!table || !count) { k64::log("the game library has no function table"); return nullptr; }
     k64_set_function_table(table, *count);
-    k64::log("game library loaded: %llu functions", (unsigned long long)*count);
+    // a game split over DLLs: their tables (k64_modules.c)
+    if (auto reg = (void (*)(void (*)(const void*, uint64_t)))dlsym(h, "k64_register_modules")) reg(k64_add_function_table);
+    k64::set_game_dlls(a->dlls);
+    k64::log("game library loaded: %llu functions in the exe, %zu DLLs", (unsigned long long)*count, a->dlls.size());
     int rc = k64::run_game(a->exe, a->game_dir, a->save_dir);
     k64::log("game exited with %d", rc);
     return nullptr;
@@ -64,7 +70,8 @@ void* game_thread(void* p) {
 // k64_rt.h). With [dataWin] (a GameMaker game) the game's bytecode becomes C too (gm_native_*.c), run by the
 // recompiled runner's interpreter loop. Returns "" on success or an error message.
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_hcode91_pocketkiln_Kiln_recompile64(JNIEnv* env, jclass, jstring exePath, jstring dataWin, jstring outDir, jobject listener) {
+Java_com_hcode91_pocketkiln_Kiln_recompile64(JNIEnv* env, jclass, jstring exePath, jstring dataWin, jstring outDir, jobjectArray dllArr,
+                                              jobject listener) {
     jmethodID onProgress = nullptr;
     if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;JJ)V");
     kiln::Pe64Image pe;
@@ -98,7 +105,18 @@ Java_com_hcode91_pocketkiln_Kiln_recompile64(JNIEnv* env, jclass, jstring exePat
                                 (unsigned long long)gs.blobs, (unsigned long long)gs.unique, (unsigned long long)gs.instructions);
         }
     }
-    if (!kiln::recompile64(pe, opt, st, err)) return env->NewStringUTF(("Recompiling: " + err).c_str());
+    std::vector<std::string> dlls;
+    for (jsize i = 0, n = dllArr ? env->GetArrayLength(dllArr) : 0; i < n; i++) {
+        auto s = (jstring)env->GetObjectArrayElement(dllArr, i);
+        dlls.push_back(jstr(env, s));
+        env->DeleteLocalRef(s);
+    }
+    if (!dlls.empty()) {
+        // a game split over an exe and DLLs (Unity): each recompiled, and k64_modules.c listing the DLLs' tables
+        kiln::Modules64Stats ms;
+        if (!kiln::recompile_game_modules64(jstr(env, exePath), dlls, opt, ms, err)) return env->NewStringUTF(("Recompiling: " + err).c_str());
+        st = ms.total;
+    } else if (!kiln::recompile64(pe, opt, st, err)) return env->NewStringUTF(("Recompiling: " + err).c_str());
     FILE* f = std::fopen((opt.out_dir + "/k64_rt.h").c_str(), "wb");
     if (!f) return env->NewStringUTF("Couldn't write k64_rt.h");
     std::fputs(kiln_k64_header, f);
@@ -158,13 +176,14 @@ Java_com_hcode91_pocketkiln_Kiln_setTouchMode64(JNIEnv*, jclass, jboolean on) { 
 
 // Loads the recompiled game library and runs the game on a native thread; logs and crash reports go to [logDir].
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_hcode91_pocketkiln_Kiln_startGame64(JNIEnv* env, jclass, jstring lib, jstring exe, jstring gameDir, jstring saveDir, jstring logDir) {
+Java_com_hcode91_pocketkiln_Kiln_startGame64(JNIEnv* env, jclass, jstring lib, jstring exe, jstring gameDir, jstring saveDir, jstring logDir,
+                                             jobjectArray dlls) {
     std::string logs = jstr(env, logDir);
     if (!logs.empty()) {
         k64::log_set_file((logs + "/game.log").c_str());
         pocketkiln_install_crash_handler((logs + "/crash.txt").c_str());
     }
-    auto* a = new Start64{jstr(env, lib), jstr(env, exe), jstr(env, gameDir), jstr(env, saveDir)};
+    auto* a = new Start64{jstr(env, lib), jstr(env, exe), jstr(env, gameDir), jstr(env, saveDir), strings(env, dlls)};
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 16u << 20);

@@ -116,7 +116,8 @@ static uint64_t vtable(const char* iface, std::initializer_list<const char*> nam
 }
 
 // ---------------------------------------------------------------- formats
-struct Fmt { GLenum internal, format, type; int bpp; bool bgra, depth, stencil, alpha_only; };
+// bc: a block-compressed format (1 BC1, 2 BC2, 3 BC3, 4 BC4, 5 BC5), decoded to RGBA8 when uploaded
+struct Fmt { GLenum internal, format, type; int bpp; bool bgra, depth, stencil, alpha_only; int bc; };
 static bool format_of(uint32_t f, Fmt& o) {
     o = {};
     switch (f) {
@@ -135,6 +136,13 @@ static bool format_of(uint32_t f, Fmt& o) {
     case 44: case 45: case 46: o = {GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, 4, false, true, true}; return true;
     case 39: case 40: case 41 + 1000: o = {GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, 4, false, true}; return true;
     case 55: o = {GL_DEPTH_COMPONENT16, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, 2, false, true}; return true;
+    // 32-bit float depth with 8-bit stencil (typeless, depth-stencil, and its depth read as a texture)
+    case 19: case 20: case 21: o = {GL_DEPTH32F_STENCIL8, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, 8, false, true, true}; return true;
+    case 70: case 71: case 72: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 1; return true;
+    case 73: case 74: case 75: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 2; return true;
+    case 76: case 77: case 78: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 3; return true;
+    case 79: case 80: case 81: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 4; return true;
+    case 82: case 83: case 84: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 5; return true;
     default: return false;
     }
 }
@@ -294,10 +302,92 @@ static void tex_params(Texture* t) {
     }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)t->mips - 1);
 }
+// ---------------------------------------------------------------- block-compressed textures (BC1-BC5) to RGBA8
+static void bc_colors(const uint8_t* b, uint8_t out[16][4], bool bc1) {
+    uint16_t c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
+    uint8_t pal[4][4];
+    auto expand = [](uint16_t v, uint8_t* o) {
+        o[0] = (uint8_t)(((v >> 11) & 31) * 255 / 31);
+        o[1] = (uint8_t)(((v >> 5) & 63) * 255 / 63);
+        o[2] = (uint8_t)((v & 31) * 255 / 31);
+        o[3] = 255;
+    };
+    expand(c0, pal[0]);
+    expand(c1, pal[1]);
+    if (!bc1 || c0 > c1) {
+        for (int k = 0; k < 3; ++k) {
+            pal[2][k] = (uint8_t)((2 * pal[0][k] + pal[1][k]) / 3);
+            pal[3][k] = (uint8_t)((pal[0][k] + 2 * pal[1][k]) / 3);
+        }
+        pal[2][3] = pal[3][3] = 255;
+    } else {
+        for (int k = 0; k < 3; ++k) pal[2][k] = (uint8_t)((pal[0][k] + pal[1][k]) / 2);
+        pal[2][3] = 255;
+        pal[3][0] = pal[3][1] = pal[3][2] = pal[3][3] = 0;
+    }
+    uint32_t idx = b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24;
+    for (int p = 0; p < 16; ++p) std::memcpy(out[p], pal[(idx >> (2 * p)) & 3], 4);
+}
+// a BC4-style channel: two endpoints and 3-bit indices
+static void bc_channel(const uint8_t* b, uint8_t out[16][4], int ch) {
+    uint8_t a0 = b[0], a1 = b[1], pal[8];
+    pal[0] = a0;
+    pal[1] = a1;
+    if (a0 > a1) for (int k = 1; k < 7; ++k) pal[k + 1] = (uint8_t)(((7 - k) * a0 + k * a1) / 7);
+    else {
+        for (int k = 1; k < 5; ++k) pal[k + 1] = (uint8_t)(((5 - k) * a0 + k * a1) / 5);
+        pal[6] = 0;
+        pal[7] = 255;
+    }
+    uint64_t bits = 0;
+    for (int k = 0; k < 6; ++k) bits |= (uint64_t)b[2 + k] << (8 * k);
+    for (int p = 0; p < 16; ++p) out[p][ch] = pal[(bits >> (3 * p)) & 7];
+}
+static void bc_block(int bc, const uint8_t* b, uint8_t out[16][4]) {
+    switch (bc) {
+    case 1: bc_colors(b, out, true); break;
+    case 2:
+        bc_colors(b + 8, out, false);
+        for (int p = 0; p < 16; ++p) out[p][3] = (uint8_t)(((b[p / 2] >> (4 * (p & 1))) & 15) * 17);
+        break;
+    case 3: bc_colors(b + 8, out, false); bc_channel(b, out, 3); break;
+    case 4:
+        bc_channel(b, out, 0);
+        for (int p = 0; p < 16; ++p) { out[p][1] = out[p][2] = 0; out[p][3] = 255; }
+        break;
+    case 5:
+        bc_channel(b, out, 0);
+        bc_channel(b + 8, out, 1);
+        for (int p = 0; p < 16; ++p) { out[p][2] = 0; out[p][3] = 255; }
+        break;
+    }
+}
+// decodes a w x h pixel area of blocks (pitch: bytes per row of blocks) into tightly packed RGBA8
+static std::vector<uint8_t> bc_decode(int bc, int w, int h, const uint8_t* src, uint32_t pitch) {
+    int bw = (w + 3) / 4, bh = (h + 3) / 4, bsize = bc == 1 || bc == 4 ? 8 : 16;
+    std::vector<uint8_t> out((size_t)w * h * 4);
+    uint8_t px[16][4];
+    for (int by = 0; by < bh; ++by)
+        for (int bx = 0; bx < bw; ++bx) {
+            bc_block(bc, src + (size_t)by * pitch + (size_t)bx * bsize, px);
+            for (int p = 0; p < 16; ++p) {
+                int x = bx * 4 + (p & 3), y = by * 4 + (p >> 2);
+                if (x < w && y < h) std::memcpy(&out[((size_t)y * w + x) * 4], px[p], 4);
+            }
+        }
+    return out;
+}
+
 // converts BGRA rows to RGBA when the texture stores real RGBA (render targets)
 static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const uint8_t* src, uint32_t pitch) {
     glBindTexture(GL_TEXTURE_2D, t->gl);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (t->f.bc) {
+        std::vector<uint8_t> px = bc_decode(t->f.bc, w, h, src, pitch);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glTexSubImage2D(GL_TEXTURE_2D, mip, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        return;
+    }
     if (t->f.bgra && !t->swizzled_bgra) {
         std::vector<uint8_t> tmp((size_t)w * h * 4);
         for (int r = 0; r < h; ++r)
@@ -1800,6 +1890,21 @@ FN(Sc_GetFullscreenState) { if (A(1)) w32(A(1), 1); if (A(2)) w64(A(2), 0); ret(
 FN(Sc_GetContainingOutput) { addref(g_output); w64(A(1), g_output); ret(c, S_OK); }
 
 // ================================================================ D3D11CreateDevice
+// views' descriptions: the texture's format, as a 2D view of all its mips (the only kind made here)
+static void view_desc(K64* c, uint32_t size, uint32_t dim) {
+    auto* v = host<View>(A(0));
+    uint64_t d = A(1);
+    if (!d) return;
+    std::memset((void*)(uintptr_t)d, 0, size);
+    Texture* t = v ? v->tex() : nullptr;
+    w32(d, t ? t->format : 0);
+    w32(d + 4, dim);
+    if (dim == 4) { w32(d + 8, 0); w32(d + 12, t ? t->mips : 1); }   // SRV: MostDetailedMip, MipLevels
+}
+FN(srv_desc) { view_desc(c, 40, 4); }   // D3D11_SRV_DIMENSION_TEXTURE2D
+FN(rtv_desc) { view_desc(c, 20, 4); }   // D3D11_RTV_DIMENSION_TEXTURE2D
+FN(dsv_desc) { view_desc(c, 24, 3); }   // D3D11_DSV_DIMENSION_TEXTURE2D
+
 static void setup() {
     if (g_device) return;
     glGenVertexArrays(1, &g_vao);
@@ -1822,9 +1927,9 @@ static void setup() {
             w32(d + 20, 1); w32(d + 28, t->usage); w32(d + 32, t->bind); w32(d + 36, t->cpu);
         }}});
     auto view_get = [](K64* c) { View* v = host<View>(A(0)); addref(v->res); w64(A(1), v->res); };
-    vt_srv = vtable("ID3D11ShaderResourceView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}});
-    vt_rtv = vtable("ID3D11RenderTargetView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}});
-    vt_dsv = vtable("ID3D11DepthStencilView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}});
+    vt_srv = vtable("ID3D11ShaderResourceView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}, {"GetDesc", srv_desc}});
+    vt_rtv = vtable("ID3D11RenderTargetView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}, {"GetDesc", rtv_desc}});
+    vt_dsv = vtable("ID3D11DepthStencilView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}, {"GetDesc", dsv_desc}});
     vt_blend = vtable("ID3D11BlendState", {CHILD, "GetDesc"}, child);
     vt_depth = vtable("ID3D11DepthStencilState", {CHILD, "GetDesc"}, child);
     vt_raster = vtable("ID3D11RasterizerState", {CHILD, "GetDesc"}, child);

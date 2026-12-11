@@ -1,0 +1,136 @@
+// PocketKiln - 64-bit games split over an exe and DLLs
+// SPDX-License-Identifier: MIT
+#include "kiln/modules64.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <dirent.h>
+
+namespace kiln {
+
+static std::string lower(std::string s) {
+    for (auto& ch : s) ch = (char)std::tolower((unsigned char)ch);
+    return s;
+}
+
+static std::string stem_of(const std::string& file) {
+    std::string s = file.substr(file.find_last_of("/\\") == std::string::npos ? 0 : file.find_last_of("/\\") + 1);
+    size_t dot = s.find_last_of('.');
+    if (dot != std::string::npos) s = s.substr(0, dot);
+    for (auto& ch : s) ch = std::isalnum((unsigned char)ch) ? (char)std::tolower((unsigned char)ch) : '_';
+    return s;
+}
+
+// [rel] (folders separated by /) under [dir], each part matched without regard to case ("" if missing)
+static std::string find_ci(const std::string& dir, const std::string& rel) {
+    std::string cur = dir;
+    size_t i = 0;
+    while (i <= rel.size()) {
+        size_t j = rel.find('/', i);
+        if (j == std::string::npos) j = rel.size();
+        std::string part = rel.substr(i, j - i), found;
+        if (!part.empty()) {
+            DIR* d = opendir(cur.c_str());
+            if (!d) return "";
+            while (dirent* e = readdir(d))
+                if (lower(e->d_name) == lower(part)) { found = e->d_name; break; }
+            closedir(d);
+            if (found.empty()) return "";
+            cur += "/" + found;
+        }
+        i = j + 1;
+    }
+    return cur;
+}
+
+bool load_game_modules64(const std::string& exe_path, const std::vector<std::string>& dlls, std::vector<GameModule64>& out,
+                         std::string& err) {
+    out.clear();
+    size_t slash = exe_path.find_last_of('/');
+    std::string dir = slash == std::string::npos ? "." : exe_path.substr(0, slash);
+    auto add = [&](const std::string& file, const std::string& path) {
+        GameModule64 m;
+        m.file = file;
+        m.name = lower(file.substr(file.find_last_of("/\\") == std::string::npos ? 0 : file.find_last_of("/\\") + 1));
+        m.stem = out.empty() ? "" : stem_of(file);
+        m.path = path;
+        m.pe = std::make_shared<Pe64Image>();
+        if (!m.pe->load(path)) { err = file + ": " + m.pe->error(); return false; }
+        for (auto& o : out)
+            if (o.name == m.name || (!m.stem.empty() && o.stem == m.stem)) { err = file + ": two modules named " + m.name; return false; }
+        out.push_back(std::move(m));
+        return true;
+    };
+    if (!add(exe_path.substr(slash == std::string::npos ? 0 : slash + 1), exe_path)) return false;
+    for (const auto& f : dlls) {
+        std::string p = find_ci(dir, f);
+        if (p.empty()) { err = "the game folder has no " + f; return false; }
+        if (!add(f, p)) return false;
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> taken;
+    auto clashes = [&](uint64_t lo, uint64_t hi) {
+        for (auto& [a, b] : taken) if (lo < b && a < hi) return true;
+        return false;
+    };
+    uint64_t top = 0;
+    for (auto& m : out) {
+        uint64_t size = ((uint64_t)m.pe->size_of_image() + 0xFFFF) & ~0xFFFFull;
+        uint64_t at = m.pe->image_base();
+        if (clashes(at, at + size)) {
+            if (&m == &out[0] || !m.pe->has_relocs()) { err = m.file + " can't be moved and overlaps another module"; return false; }
+            at = (top + 0xFFFFFF) & ~0xFFFFFFull;    // 16 MB aligned, after the last one placed
+            while (clashes(at, at + size)) at += 0x1000000;
+            if (!m.pe->rebase(at)) { err = m.file + ": " + m.pe->error(); return false; }
+        }
+        taken.push_back({at, at + size});
+        top = std::max(top, at + size);
+    }
+    uint32_t n = 0;
+    for (auto& m : out) { m.import_base = n; n += (uint32_t)m.pe->imports().size(); }
+    return true;
+}
+
+bool recompile_game_modules64(const std::string& exe_path, const std::vector<std::string>& dlls, Recomp64Options opt,
+                              Modules64Stats& stats, std::string& err) {
+    std::vector<GameModule64> mods;
+    if (!load_game_modules64(exe_path, dlls, mods, err)) return false;
+    stats.modules = mods.size();
+    auto progress = opt.progress;
+    for (size_t k = 0; k < mods.size(); ++k) {
+        const auto& m = mods[k];
+        Recomp64Options o = opt;
+        o.module = m.stem;
+        o.import_base = m.import_base;
+        o.eh = true;     // games split over DLLs are newer: their C++ and IL2CPP code throws and catches
+        // hooks are given for the exe's addresses; a DLL's are its own
+        if (k) { o.hooks.clear(); o.extra_decls.clear(); }
+        if (progress)
+            o.progress = [&, k](const char* phase, uint64_t done, uint64_t total) {
+                // each module's share of the whole, by its size
+                progress(phase, k * 1000 + (total ? done * 1000 / total : 0), mods.size() * 1000);
+            };
+        Recomp64Stats st;
+        if (!recompile64(*m.pe, o, st, err)) { err = m.file + ": " + err; return false; }
+        auto& t = stats.total;
+        t.functions += st.functions; t.instructions += st.instructions; t.files += st.files;
+        t.eh_frames += st.eh_frames; t.eh_continuations += st.eh_continuations;
+        t.jump_tables += st.jump_tables; t.unresolved_jumps += st.unresolved_jumps; t.bad_decodes += st.bad_decodes;
+        for (auto& [n, c] : st.unimplemented) t.unimplemented[n] += c;
+        for (auto& [n, c] : st.via_runtime) t.via_runtime[n] += c;
+    }
+    FILE* f = std::fopen((opt.out_dir + "/k64_modules.c").c_str(), "wb");
+    if (!f) { err = "can't write k64_modules.c"; return false; }
+    std::fprintf(f, "/* generated by PocketKiln: the game's DLLs' function tables */\n#include \"k64_rt.h\"\n");
+    for (size_t k = 1; k < mods.size(); ++k)
+        std::fprintf(f, "extern const char k64_funcs_%s[];\nextern const uint64_t k64_nfuncs_%s;\n", mods[k].stem.c_str(), mods[k].stem.c_str());
+    std::fprintf(f, "void k64_register_modules(void (*add)(const void* table, uint64_t count)) {\n");
+    for (size_t k = 1; k < mods.size(); ++k)
+        std::fprintf(f, "    add(k64_funcs_%s, k64_nfuncs_%s);\n", mods[k].stem.c_str(), mods[k].stem.c_str());
+    std::fprintf(f, "}\n");
+    std::fclose(f);
+    stats.total.files++;
+    return true;
+}
+
+} // namespace kiln

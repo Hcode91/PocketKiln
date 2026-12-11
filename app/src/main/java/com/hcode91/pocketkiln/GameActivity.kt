@@ -66,6 +66,7 @@ class GameActivity : Activity() {
         })
         cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
         controls = if (cfg?.touchLayout == "fps") FpsControls(this, cfg?.fpsButtons ?: emptyList(), cfg?.fpsMore ?: emptyList(), cfg?.fpsGestures ?: emptyMap())
+        else if (cfg?.touchLayout == "mouse") MouseControls(this)
         else if (cfg?.touchLayout == "racing") RacingControls(this) { b, x, y, ry -> touchButtons = b; touchLx = x; touchLy = y; touchRy = ry; push() }
         else TouchControls(this, { b, x, y -> touchButtons = b; touchLx = x; touchLy = y; push() },
             { vk, down -> Kiln.setKey(vk, down) }, cfg?.touchLayout ?: "sadx")
@@ -117,7 +118,7 @@ class GameActivity : Activity() {
             }
             if (win64) Kiln.startGame64(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
-                i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "",
+                i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "", (cfg?.modules ?: emptyList()).toTypedArray(),
             ) else Kiln.startGame(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("config") ?: "",

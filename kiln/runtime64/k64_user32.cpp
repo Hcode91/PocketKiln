@@ -267,8 +267,37 @@ FN(CallNextHookEx) { ret(c, 0); }
 
 // ================================================================ messages
 static bool g_quit_posted = false;
+// The mouse as window messages (WM_MOUSEMOVE and the button messages), for games that read it that way (Unity):
+// a touch puts the cursor where it lands and holds the left button
+static bool g_mouse_msgs = false;
+static uint32_t g_mouse_buttons = 0;
+void set_mouse_messages(bool on) { g_mouse_msgs = on; }
+static void mouse_messages() {
+    if (!g_mouse_msgs || !g_main) return;
+    kplat::Mouse m = kplat::mouse_take();
+    int x = g_mouse_x, y = g_mouse_y;
+    if (m.abs) { x = (int)m.ax; y = (int)m.ay; }
+    else { x += m.dx; y += m.dy; }
+    if (g_sw) { x = std::max(0, std::min(x, g_sw - 1)); y = std::max(0, std::min(y, g_sh - 1)); }
+    uint64_t lp = ((uint64_t)(uint16_t)y << 16) | (uint16_t)x;
+    auto keys = [&](uint32_t b) { return (uint64_t)((b & 1 ? 1 : 0) | (b & 2 ? 2 : 0) | (b & 4 ? 0x10 : 0)); };   // MK_LBUTTON, MK_RBUTTON, MK_MBUTTON
+    if (x != g_mouse_x || y != g_mouse_y) {
+        g_mouse_x = x;
+        g_mouse_y = y;
+        post(g_main, 0x200, keys(g_mouse_buttons), lp);    // WM_MOUSEMOVE
+    }
+    static const uint32_t down[3] = {0x201, 0x204, 0x207}, up[3] = {0x202, 0x205, 0x208};
+    for (int b = 0; b < 3; ++b) {
+        bool was = g_mouse_buttons >> b & 1, is = m.buttons >> b & 1;
+        if (was == is) continue;
+        g_mouse_buttons ^= 1u << b;
+        post(g_main, is ? down[b] : up[b], keys(g_mouse_buttons), lp);
+    }
+    if (m.wheel) post(g_main, 0x20A, ((uint64_t)(uint16_t)(int16_t)(m.wheel * 120) << 16) | keys(g_mouse_buttons), lp);   // WM_MOUSEWHEEL
+}
 static void pump_platform() {
     kplat::poll();
+    mouse_messages();
     if (kplat::quit_requested() && !g_quit_posted && g_main) {
         g_quit_posted = true;
         post(g_main, 0x10, 0, 0);   // WM_CLOSE
@@ -399,6 +428,120 @@ FN(CreateRectRgnIndirect) { ret(c, 0x60004); }
 FN(CombineRgn) { ret(c, 2); }   // SIMPLEREGION
 FN(GetRgnBox) { put_rect(A(1), 0, 0, g_sw, g_sh); ret(c, 2); }
 
+// ================================================================ more of USER32 (Unity's player)
+FN(RegisterClassW) { RegisterClassExW(c); }     // WNDCLASSW has the same layout from lpfnWndProc on
+FN(UnregisterClassW) { ret(c, 1); }
+FN(PeekMessageA) { PeekMessageW(c); }
+FN(DispatchMessageA) { DispatchMessageW(c); }
+FN(GetMessageW) {
+    // waits for a message; 0 for WM_QUIT
+    for (;;) {
+        pump_platform();
+        if (take(A(0), A(1), (uint32_t)A(2), (uint32_t)A(3), true)) { ret(c, m32(A(0) + 8) == 0x12 ? 0 : 1); return; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+FN(GetMessageA) { GetMessageW(c); }
+FN(GetWindowLongA) { GetWindowLongW(c); }
+FN(SetWindowLongPtrA) { SetWindowLongPtrW(c); }
+FN(SetWindowLongA) { SetWindowLongPtrW(c); c->r[0] = (uint32_t)c->r[0]; }
+FN(SetWindowLongW) { SetWindowLongPtrW(c); c->r[0] = (uint32_t)c->r[0]; }
+FN(LoadCursorA) { ret(c, 0x20001); }
+FN(LoadIconA) { ret(c, 0x20003); }
+FN(LoadIconW) { ret(c, 0x20003); }
+FN(DestroyCursor) { ret(c, 1); }
+FN(DestroyIcon) { ret(c, 1); }
+static int g_cursor_count = 0;
+FN(ShowCursor) { g_cursor_count += A32(0) ? 1 : -1; ret(c, (uint32_t)g_cursor_count); }
+FN(ClipCursor) { ret(c, 1); }
+FN(TrackMouseEvent) { ret(c, 1); }
+FN(GetKeyboardLayout) { ret(c, 0x04090409); }
+FN(GetKeyboardLayoutNameW) { put_wstr(A(0), 9, u"00000409"); ret(c, 1); }
+FN(MapVirtualKeyW) { ret(c, 0); }
+FN(ToUnicode) { ret(c, 0); }
+FN(GetKeyNameTextW) { if (A(1) && A32(2)) w16(A(1), 0); ret(c, 0); }
+FN(SystemParametersInfoW) {
+    uint32_t action = (uint32_t)A(0);
+    screen_init();
+    if (action == 0x30 && A(2)) { put_rect(A(2), 0, 0, g_sw, g_sh); ret(c, 1); return; }   // SPI_GETWORKAREA
+    if (A(2) && A32(1) && A32(1) <= 4096) std::memset((void*)(uintptr_t)A(2), 0, A32(1));
+    else if (A(2) && (action & 0xF000) == 0) w32(A(2), 0);
+    ret(c, 1);
+}
+FN(GetDesktopWindow) { ret(c, DESKTOP); }
+FN(GetFocus) { ret(c, g_focus); }
+FN(GetParent) { Window* w = win(A(0)); ret(c, w ? w->parent : 0); }
+FN(GetMonitorInfoA) {
+    screen_init();
+    uint64_t p = A(1);
+    uint32_t size = m32(p);
+    put_rect(p + 4, 0, 0, g_sw, g_sh);
+    put_rect(p + 20, 0, 0, g_sw, g_sh);
+    w32(p + 36, 1);
+    if (size >= 72) put_str(p + 40, 32, "\\\\.\\DISPLAY1");
+    ret(c, 1);
+}
+FN(EnumDisplayMonitors) {
+    screen_init();
+    uint64_t r = vmalloc(16);
+    put_rect(r, 0, 0, g_sw, g_sh);
+    if (A(2)) call_guest(A(2), {MONITOR, 0, r, A(3)});
+    ret(c, 1);
+}
+FN(EnumDisplayDevicesA) {
+    if (A32(1) != 0) { ret(c, 0); return; }
+    uint64_t p = A(2);
+    put_str(p + 4, 32, "\\\\.\\DISPLAY1");
+    put_str(p + 36, 128, "PocketKiln Display");
+    w32(p + 164, 5);
+    ret(c, 1);
+}
+FN(MonitorFromRect) { ret(c, MONITOR); }
+FN(RegisterRawInputDevices) { ret(c, 1); }
+FN(GetRawInputData) { ret(c, ~0u); }
+FN(GetRawInputBuffer) { ret(c, 0); }
+FN(GetRawInputDeviceInfoW) { ret(c, ~0u); }
+FN(RegisterDeviceNotificationW) { ret(c, 0x70001); }
+FN(UnregisterDeviceNotification) { ret(c, 1); }
+FN(MsgWaitForMultipleObjects) {
+    uint32_t n = (uint32_t)A(0), ms = (uint32_t)A(3);
+    pump_platform();
+    { std::lock_guard<std::mutex> lk(g_qmu); if (!g_queue.empty()) { ret(c, n); return; } }
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(ms, 2)));
+    ret(c, 0x102);
+}
+FN(PostQuitMessage) { post(0, 0x12, A32(0), 0); ret(c, 0); }
+static std::atomic<uint64_t> g_timer_id{1};
+FN(SetTimer) { ret(c, A(1) ? A(1) : g_timer_id++); }
+FN(KillTimer) { ret(c, 1); }
+FN(ValidateRect) { ret(c, 1); }
+FN(PtInRect) {
+    int x = (int32_t)(A(1) & 0xFFFFFFFF), y = (int32_t)(A(1) >> 32);
+    uint64_t r = A(0);
+    ret(c, x >= (int32_t)m32(r) && x < (int32_t)m32(r + 8) && y >= (int32_t)m32(r + 4) && y < (int32_t)m32(r + 12));
+}
+FN(OffsetRect) {
+    uint64_t r = A(0);
+    int dx = (int32_t)A(1), dy = (int32_t)A(2);
+    put_rect(r, (int32_t)m32(r) + dx, (int32_t)m32(r + 4) + dy, (int32_t)m32(r + 8) + dx, (int32_t)m32(r + 12) + dy);
+    ret(c, 1);
+}
+FN(CopyRect) { if (A(0) && A(1)) std::memcpy((void*)(uintptr_t)A(0), (void*)(uintptr_t)A(1), 16); ret(c, 1); }
+FN(GetDoubleClickTime) { ret(c, 500); }
+FN(GetCaretBlinkTime) { ret(c, 530); }
+FN(GetMessageExtraInfo) { ret(c, 0); }
+FN(GetThreadDesktop) { ret(c, 0x80001); }
+FN(GetUserObjectInformationA) { ret(c, 0); }
+FN(AllowSetForegroundWindow) { ret(c, 1); }
+FN(DragDetect) { ret(c, 0); }
+FN(SendDlgItemMessageW) { ret(c, 0); }
+FN(SendMessageTimeoutA) { uint64_t r = send(A(0), (uint32_t)A(1), A(2), A(3)); if (A(6)) w64(A(6), r); ret(c, 1); }
+static std::atomic<uint32_t> g_wm_next{0xC100};
+FN(RegisterWindowMessageA) { ret(c, g_wm_next++); }
+FN(RegisterWindowMessageW) { ret(c, g_wm_next++); }
+FN(IsWindow) { ret(c, win(A(0)) != nullptr); }
+FN(GetWindowThreadProcessId) { if (A(1)) w32(A(1), 1); ret(c, 1); }
+
 // called by the D3D11 layer after each Present, so the window gets input and the platform its frame hook
 void user32_frame() { pump_platform(); }
 
@@ -418,6 +561,20 @@ void register_user32() {
     R(GetRawInputDeviceList); R(GetRawInputDeviceInfoA); R(MonitorFromWindow); R(MonitorFromPoint); R(IsIconic); R(InvalidateRect); R(SetLayeredWindowAttributes); R(GetMonitorInfoW); R(EnumDisplaySettingsW);
     R(EnumDisplaySettingsA); R(EnumDisplayDevicesW); R(GetSystemMetrics); R(OpenClipboard); R(CloseClipboard); R(EmptyClipboard);
     R(IsClipboardFormatAvailable); R(GetClipboardData); R(SetClipboardData);
+    R(RegisterClassW); R(UnregisterClassW); R(PeekMessageA); R(DispatchMessageA); R(GetMessageW); R(GetMessageA);
+    R(GetWindowLongA); R(SetWindowLongPtrA); R(SetWindowLongA); R(SetWindowLongW); R(LoadCursorA); R(LoadIconA); R(LoadIconW);
+    R(DestroyCursor); R(DestroyIcon); R(ShowCursor); R(ClipCursor); R(TrackMouseEvent); R(GetKeyboardLayout);
+    R(GetKeyboardLayoutNameW); R(MapVirtualKeyW); R(ToUnicode); R(GetKeyNameTextW); R(SystemParametersInfoW);
+    R(GetDesktopWindow); R(GetFocus); R(GetParent); R(GetMonitorInfoA); R(EnumDisplayMonitors); R(EnumDisplayDevicesA);
+    R(MonitorFromRect); R(RegisterRawInputDevices); R(GetRawInputData); R(GetRawInputBuffer); R(GetRawInputDeviceInfoW);
+    R(RegisterDeviceNotificationW); R(UnregisterDeviceNotification); R(MsgWaitForMultipleObjects); R(PostQuitMessage);
+    R(SetTimer); R(KillTimer); R(ValidateRect); R(PtInRect); R(OffsetRect); R(CopyRect); R(GetDoubleClickTime);
+    R(GetCaretBlinkTime); R(GetMessageExtraInfo); R(GetThreadDesktop); R(GetUserObjectInformationA); R(AllowSetForegroundWindow);
+    R(DragDetect); R(SendDlgItemMessageW); R(SendMessageTimeoutA); R(RegisterWindowMessageA); R(RegisterWindowMessageW);
+    R(IsWindow); R(GetWindowThreadProcessId);
+    reg_import("user32.dll", "MapVirtualKeyA", MapVirtualKeyW);
+    reg_import("user32.dll", "MapVirtualKeyExA", MapVirtualKeyW);
+    reg_import("user32.dll", "MapVirtualKeyExW", MapVirtualKeyW);
 #undef R
 #define G(name) reg_import("gdi32.dll", #name, name)
     G(SelectObject); G(DeleteObject); G(GetStockObject); G(CreateRectRgnIndirect); G(CombineRgn); G(GetRgnBox); G(GetDeviceCaps);

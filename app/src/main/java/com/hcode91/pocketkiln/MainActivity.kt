@@ -669,7 +669,8 @@ class MainActivity : Activity() {
         val dir = gameDir(cfg.id)
         val task: ((String, Int) -> Unit) -> String = when {
             cfg.isIphone -> { val exe = iosExe(cfg); { progress -> GameBuilder.buildIos(app, cfg, dir, exe, progress) } }
-            cfg.isWin64 -> { val exe = File(dir, cfg.exe); val data = gameMakerData(cfg); { progress -> GameBuilder.build64(app, cfg, dir, exe, data, progress) } }
+            // a game split over an exe and DLLs (Unity) is read from its folder, where the DLLs are
+            cfg.isWin64 -> { val exe = if (cfg.hasModules) gameFolderExe(cfg) else File(dir, cfg.exe); val data = gameMakerData(cfg); { progress -> GameBuilder.build64(app, cfg, dir, exe, data, progress) } }
             cfg.hasModules -> { val c = configFile(cfg); val exe = gameFolderExe(cfg); { progress -> GameBuilder.build(app, cfg, dir, c, progress, exe) } }
             else -> { val c = configFile(cfg); { progress -> GameBuilder.build(app, cfg, dir, c, progress) } }
         }

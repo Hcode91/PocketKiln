@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace kiln {
@@ -113,6 +114,8 @@ bool Pe64Image::load_from_memory(const uint8_t* d, size_t n) {
     // continues another function, whose RUNTIME_FUNCTION follows its unwind codes
     uint32_t erva, esize;
     dir(3, erva, esize);
+    pdata_rva_ = erva;
+    pdata_size_ = esize;
     functions_.clear();
     for (uint32_t o = erva; erva && o + 12 <= erva + esize && o + 12 <= mn; o += 12) {
         Pe64Function f;
@@ -133,8 +136,55 @@ bool Pe64Image::load_from_memory(const uint8_t* d, size_t n) {
     }
     std::sort(functions_.begin(), functions_.end(), [](const Pe64Function& a, const Pe64Function& b) { return a.begin < b.begin; });
 
+    // exports
+    exports_.clear();
+    uint32_t xrva, xsize;
+    dir(0, xrva, xsize);
+    if (xrva && xrva + 40 <= mn) {
+        uint32_t ord_base = 0, nfuncs = 0, nnames = 0, funcs = 0, names = 0, ords = 0;
+        rd(m, mn, xrva + 16, ord_base);
+        rd(m, mn, xrva + 20, nfuncs);
+        rd(m, mn, xrva + 24, nnames);
+        rd(m, mn, xrva + 28, funcs);
+        rd(m, mn, xrva + 32, names);
+        rd(m, mn, xrva + 36, ords);
+        auto str = [&](uint32_t r) { return r < mn ? std::string(reinterpret_cast<const char*>(m + r), strnlen(reinterpret_cast<const char*>(m + r), mn - r)) : std::string(); };
+        nfuncs = std::min<uint32_t>(nfuncs, 0x100000);
+        std::vector<std::string> by_index(nfuncs);
+        for (uint32_t k = 0; k < nnames && k < 0x100000; ++k) {
+            uint32_t nr = 0;
+            uint16_t ix = 0;
+            if (!rd(m, mn, names + k * 4, nr) || !rd(m, mn, ords + k * 2, ix)) break;
+            if (ix < nfuncs) by_index[ix] = str(nr);
+        }
+        for (uint32_t k = 0; k < nfuncs; ++k) {
+            uint32_t r = 0;
+            if (!rd(m, mn, funcs + k * 4, r) || !r) continue;
+            Pe64Export e;
+            e.name = by_index[k];
+            e.ordinal = static_cast<uint16_t>(ord_base + k);
+            if (r >= xrva && r < xrva + xsize) e.forward = str(r);
+            else e.rva = r;
+            exports_.push_back(e);
+        }
+    }
+
     uint32_t rr;
     dir(5, rr, reloc_size_);
+    relocs_.clear();
+    for (uint32_t o = rr; rr && o + 8 <= rr + reloc_size_ && o + 8 <= mn;) {
+        uint32_t page = 0, bsize = 0;
+        rd(m, mn, o, page);
+        rd(m, mn, o + 4, bsize);
+        if (bsize < 8) break;
+        for (uint32_t k = 8; k + 2 <= bsize && o + k + 2 <= mn; k += 2) {
+            uint16_t e = 0;
+            rd(m, mn, o + k, e);
+            uint8_t type = e >> 12;
+            if (type == 10 || type == 3) relocs_.push_back({page + (e & 0xFFF), type});
+        }
+        o += bsize;
+    }
     uint32_t ts;
     dir(9, tls_rva_, ts);
     return true;
@@ -150,6 +200,40 @@ bool Pe64Image::is_code_va(uint64_t va) const {
     if (!contains_va(va)) return false;
     const Pe64Section* s = section_for_rva(static_cast<uint32_t>(va - base_));
     return s && s->executable();
+}
+
+uint64_t Pe64Image::export_va(const std::string& name) const {
+    bool ord = !name.empty() && name[0] == '#';
+    uint32_t want = ord ? static_cast<uint32_t>(std::strtoul(name.c_str() + 1, nullptr, 10)) : 0;
+    for (const auto& e : exports_)
+        if (ord ? e.ordinal == want : e.name == name) return e.rva ? base_ + e.rva : 0;
+    return 0;
+}
+
+bool Pe64Image::rebase(uint64_t new_base) {
+    if (new_base == base_) return true;
+    if (relocs_.empty()) { error_ = "no relocations: can't move the image"; return false; }
+    uint64_t delta = new_base - base_;
+    for (auto [r, type] : relocs_) {
+        if (type == 10 && r + 8 <= image_.size()) {
+            uint64_t v;
+            std::memcpy(&v, image_.data() + r, 8);
+            v += delta;
+            std::memcpy(image_.data() + r, &v, 8);
+        } else if (type == 3 && r + 4 <= image_.size()) {
+            uint32_t v;
+            std::memcpy(&v, image_.data() + r, 4);
+            v += (uint32_t)delta;
+            std::memcpy(image_.data() + r, &v, 4);
+        }
+    }
+    for (auto& im : imports_) im.iat_va += delta;
+    // the headers' ImageBase too, for code that reads its own
+    uint32_t pe_off = 0;
+    std::memcpy(&pe_off, image_.data() + 0x3C, 4);
+    if (pe_off + 24 + 32 <= image_.size()) std::memcpy(image_.data() + pe_off + 24 + 24, &new_base, 8);
+    base_ = new_base;
+    return true;
 }
 
 const Pe64Import* Pe64Image::import_for_iat(uint64_t va) const {

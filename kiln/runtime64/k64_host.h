@@ -58,6 +58,11 @@ void set_last_error(uint32_t e);
 uint32_t last_error();
 // Starts a guest thread running fn(param); returns its id. The handle is managed by kernel32.
 uint32_t start_thread(uint64_t fn, uint64_t param, bool suspended, struct ThreadObj* obj);
+// SuspendThread / ResumeThread by thread id: the previous suspend count, or -1 if there's no such thread; and a
+// thread's guest registers (while it's suspended, they hold still)
+int thread_suspend(uint32_t tid);
+int thread_resume(uint32_t tid);
+K64* thread_cpu(uint32_t tid);
 // Runs [body] on a new game thread (it may call game code with call_guest).
 void start_host_thread(std::function<void()> body);
 
@@ -89,6 +94,8 @@ std::string win_cwd();
 
 // ---------- memory ----------
 uint64_t vmalloc(uint64_t size);            // page-aligned, zeroed
+uint64_t local_alloc(uint64_t size, bool zero);   // from the process heap: freed with LocalFree or HeapFree
+bool stack_region_at(uint64_t a, uint64_t* guard, uint64_t* lo, uint64_t* hi);   // a thread's guest stack and its guard page
 void vmfree(uint64_t p);
 
 // ---------- COM ----------
@@ -110,6 +117,11 @@ void register_kernel32();
 void register_user32();
 void register_misc();
 void register_d3d11();
+void register_winmore();
+HostFn steam_api_function(const std::string& name);   // steam_api64.dll functions made on request (k64_winmore.cpp)
+void register_seh();              // k64_seh.cpp: RaiseException, RtlUnwindEx and stack unwinding
+void seh_enable(bool on);         // exceptions are dispatched (games built with resume points: those split over DLLs)
+void set_mouse_messages(bool on);   // user32: the mouse (touch) as window messages, for games that read it so (Unity)   // k64_winmore.cpp: the registry, known folders, COM basics, Steam not running
 // Steam achievements (k64_steam.cpp): the game's API names in list order, set before run_game
 void set_achievement_names(const std::vector<std::string>& names);
 void register_steam(const std::string& save_dir);
@@ -129,6 +141,19 @@ void gm_touch_mode(bool on);
 namespace kiln::gm { struct SpriteFrame; }
 namespace k64 {
 void gm_touch_load(const std::vector<kiln::gm::SpriteFrame>& frames);
+
+// A game split over an exe and DLLs (Unity): the DLLs to load with it, as the game's config lists them; set before run_game
+void set_game_dlls(const std::vector<std::string>& dlls);
+// The game's own modules (exe and DLLs): by name (0 if it isn't one, or isn't loaded yet); loading one (running its
+// DllMain, after the modules it imports); the one holding an address; its file in the game folder; an export
+uint64_t game_module(const std::string& name);
+uint64_t game_module_load(const std::string& name);
+uint64_t game_module_at(uint64_t addr);
+std::string game_module_file(uint64_t base);
+uint64_t game_module_size(uint64_t base);
+uint64_t game_module_export(uint64_t base, const std::string& name);
+// the RUNTIME_FUNCTION covering pc in the game's modules (0 if none), and the module's base
+uint64_t lookup_function_entry(uint64_t pc, uint64_t* image_base);
 
 int run_game(const std::string& exe, const std::string& game_dir, const std::string& save_dir);
 

@@ -4,6 +4,7 @@
 #include "k64_host.h"
 
 #include "kiln/pe64.h"
+#include "kiln/modules64.h"
 #include "kiln/gm.h"
 
 #include <algorithm>
@@ -11,7 +12,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <cerrno>
+#include <csignal>
+#include <ctime>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -20,13 +25,23 @@
 #include <android/log.h>
 #endif
 
-// the recompiled game: address -> function, sorted (k64_funcs / k64_nfuncs in the game's library)
+// the recompiled game: address -> function, sorted (k64_funcs / k64_nfuncs in the game's library), and one table
+// more for each of its DLLs (k64_modules.c)
 struct K64FuncEntry { uint64_t va; K64Func fn; };
-static const K64FuncEntry* k64_funcs;
+struct K64Table { const K64FuncEntry* f; uint64_t n; };
+static K64Table g_tables[16];
+static int g_ntables;
 static uint64_t k64_nfuncs;
 extern "C" void k64_set_function_table(const void* table, uint64_t count) {
-    k64_funcs = (const K64FuncEntry*)table;
-    k64_nfuncs = count;
+    g_tables[0] = {(const K64FuncEntry*)table, count};
+    if (!g_ntables) g_ntables = 1;
+    k64_nfuncs = 0;
+    for (int k = 0; k < g_ntables; ++k) k64_nfuncs += g_tables[k].n;
+}
+extern "C" void k64_add_function_table(const void* table, uint64_t count) {
+    if (g_ntables == 0) g_ntables = 1;     // slot 0 is the exe's
+    if (g_ntables < 16) g_tables[g_ntables++] = {(const K64FuncEntry*)table, count};
+    k64_nfuncs += count;
 }
 
 namespace k64 {
@@ -108,22 +123,31 @@ HostFn find_import(const std::string& dll, const std::string& name) {
     return it == g_imports.end() ? nullptr : it->second;
 }
 
-static std::vector<uint64_t> g_import_thunks;   // per IAT index of the game
+static std::vector<uint64_t> g_import_thunks;   // per import of the game's modules, in order: a thunk or a function
 
+static void dispatch(K64* c, uint64_t t, const char* how);
 extern "C" void k64_import(K64* c, uint32_t index) {
     if (index >= g_import_thunks.size()) fatal("bad import index %u", index);
-    run_thunk(c, g_import_thunks[index]);
+    uint64_t t = g_import_thunks[index];
+    if (is_thunk(t)) run_thunk(c, t);
+    else dispatch(c, t, "call to another module");
 }
 
 // ---------------------------------------------------------------- function lookup and dispatch
 static K64Func find_func(uint64_t va) {
-    size_t lo = 0, hi = k64_nfuncs;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (k64_funcs[mid].va < va) lo = mid + 1;
-        else hi = mid;
+    for (int t = 0; t < g_ntables; ++t) {
+        const K64FuncEntry* f = g_tables[t].f;
+        size_t n = g_tables[t].n;
+        if (!n || va < f[0].va || va > f[n - 1].va) continue;
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (f[mid].va < va) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < n && f[lo].va == va) return f[lo].fn;
     }
-    return lo < k64_nfuncs && k64_funcs[lo].va == va ? k64_funcs[lo].fn : nullptr;
+    return nullptr;
 }
 
 static constexpr uint64_t RET_MAGIC = 0xFEEDFACEDEADBEEFull;   // return address of host -> guest calls
@@ -150,8 +174,67 @@ struct ThreadInfo {
     K64 cpu{};
     uint64_t teb = 0, stack = 0, stack_size = 0;
     uint32_t tid = 0;
+    pthread_t pt{};
+    std::atomic<int> suspends{0};    // SuspendThread count
+    std::atomic<int> parked{0};      // 1 while the thread waits in the suspend signal handler
 };
 static thread_local ThreadInfo* t_self;
+
+// ---------------------------------------------------------------- suspending threads (SuspendThread / GetThreadContext)
+// A garbage collector (Unity's IL2CPP) stops the other threads to read their registers and stacks. A suspended thread
+// waits in a signal handler; its guest registers are in its K64, which the recompiled code keeps up to date.
+static std::mutex g_threads_mu;
+static std::unordered_map<uint32_t, ThreadInfo*> g_threads;
+static constexpr int SUSPEND_SIGNAL = SIGUSR2;
+static void suspend_handler(int) {
+    ThreadInfo* t = t_self;
+    if (!t) return;
+    int saved = errno;
+    t->parked.store(1);
+    timespec ts{0, 100000};
+    while (t->suspends.load() > 0) nanosleep(&ts, nullptr);
+    t->parked.store(0);
+    errno = saved;
+}
+static void threads_add(ThreadInfo* t) {
+    t->pt = pthread_self();
+    std::lock_guard<std::mutex> lk(g_threads_mu);
+    g_threads[t->tid] = t;
+}
+static void threads_remove(ThreadInfo* t) {
+    std::lock_guard<std::mutex> lk(g_threads_mu);
+    g_threads.erase(t->tid);
+}
+static ThreadInfo* thread_by_tid(uint32_t tid) {
+    std::lock_guard<std::mutex> lk(g_threads_mu);
+    auto it = g_threads.find(tid);
+    return it == g_threads.end() ? nullptr : it->second;
+}
+// returns the previous suspend count, or -1 if there's no such thread
+int thread_suspend(uint32_t tid) {
+    ThreadInfo* t = thread_by_tid(tid);
+    if (!t) return -1;
+    if (t == t_self) { log("a thread tried to suspend itself"); return t->suspends.load(); }
+    int prev = t->suspends.fetch_add(1);
+    if (prev == 0) {
+        pthread_kill(t->pt, SUSPEND_SIGNAL);
+        // Windows suspends at once; wait until the thread is parked (its registers are then settled)
+        for (int k = 0; k < 200000 && !t->parked.load(); ++k) sched_yield();
+        if (!t->parked.load()) log("thread %u didn't stop when suspended", tid);
+    }
+    return prev;
+}
+int thread_resume(uint32_t tid) {
+    ThreadInfo* t = thread_by_tid(tid);
+    if (!t) return -1;
+    int prev = t->suspends.load();
+    if (prev > 0) t->suspends.fetch_sub(1);
+    return prev;
+}
+K64* thread_cpu(uint32_t tid) {
+    ThreadInfo* t = thread_by_tid(tid);
+    return t ? &t->cpu : nullptr;
+}
 static std::atomic<uint32_t> g_next_tid{0x1000};
 K64* cur() { return t_self ? &t_self->cpu : nullptr; }
 uint64_t teb_of_current() { return t_self ? t_self->teb : 0; }
@@ -165,24 +248,55 @@ uint64_t vmalloc(uint64_t size) {
 }
 void vmfree(uint64_t p) { (void)p; /* sizes aren't tracked here; VirtualFree in kernel32 tracks them */ }
 
-// implicit TLS from the image's TLS directory
-static uint64_t g_tls_start, g_tls_end, g_tls_zero, g_tls_index_addr, g_tls_callbacks;
+// the game's modules: the exe first, then its DLLs in the order the game's config lists them
+struct GuestModule {
+    std::string file, name;          // file as in the game folder; name lowercase, as LoadLibrary asks for it
+    uint64_t base = 0, size = 0, entry = 0;
+    bool dll = false;
+    std::vector<std::string> deps;   // the other modules it imports from
+    std::unordered_map<std::string, uint64_t> exports;   // name or "#ordinal" -> address
+    // implicit TLS from its TLS directory: its slot in ThreadLocalStoragePointer
+    uint64_t tls_start = 0, tls_end = 0, tls_zero = 0, tls_callbacks = 0;
+    uint64_t pdata = 0;              // its RUNTIME_FUNCTION table, and how many
+    uint32_t npdata = 0;
+    int tls_slot = -1;
+    std::atomic<int> state{0};       // 0 not loaded, 1 loading, 2 loaded
+};
+static std::vector<GuestModule*> g_mods;
+static std::recursive_mutex g_load_mu;
 
 static void setup_tls(ThreadInfo* t) {
-    if (!g_tls_start && !g_tls_zero) return;
-    uint64_t data = g_tls_end - g_tls_start, total = data + g_tls_zero;
-    uint64_t block = vmalloc(total + 16);
-    if (data) std::memcpy((void*)(uintptr_t)block, (const void*)(uintptr_t)g_tls_start, data);
-    uint64_t array = vmalloc(4096);
-    w64(array, block);
-    w64(t->teb + 0x58, array);                // ThreadLocalStoragePointer
+    uint64_t array = 0;
+    for (GuestModule* m : g_mods) {
+        if (m->tls_slot < 0) continue;
+        if (!array) array = vmalloc(4096);
+        uint64_t data = m->tls_end - m->tls_start, total = data + m->tls_zero;
+        uint64_t block = vmalloc(total + 16);
+        if (data) std::memcpy((void*)(uintptr_t)block, (const void*)(uintptr_t)m->tls_start, data);
+        w64(array + 8 * m->tls_slot, block);
+    }
+    if (array) w64(t->teb + 0x58, array);     // ThreadLocalStoragePointer
+}
+
+// threads' guest stacks, for VirtualQuery: a guard page, then the stack (a garbage collector finds a stack's end by
+// walking down until it meets the guard page, as on Windows)
+struct StackRegion { uint64_t guard, lo, hi; };
+static std::mutex g_stacks_mu;
+static std::vector<StackRegion> g_stacks;
+bool stack_region_at(uint64_t a, uint64_t* guard, uint64_t* lo, uint64_t* hi) {
+    std::lock_guard<std::mutex> lk(g_stacks_mu);
+    for (auto& r : g_stacks)
+        if (a >= r.guard && a < r.hi) { *guard = r.guard; *lo = r.lo; *hi = r.hi; return true; }
+    return false;
 }
 
 static ThreadInfo* new_thread_info(uint64_t stack_size) {
     auto* t = new ThreadInfo;
     t->tid = g_next_tid.fetch_add(4);
     t->stack_size = stack_size;
-    t->stack = vmalloc(stack_size);
+    uint64_t guard = vmalloc(stack_size + 4096);
+    t->stack = guard + 4096;
+    { std::lock_guard<std::mutex> lk(g_stacks_mu); g_stacks.push_back({guard, t->stack, t->stack + stack_size}); }
     t->teb = vmalloc(0x2000);
     uint64_t teb = t->teb;
     w64(teb + 0x08, t->stack + stack_size);    // StackBase
@@ -222,9 +336,17 @@ uint64_t call_guest(uint64_t fn, std::initializer_list<uint64_t> args) {
     return r;
 }
 
-static void run_tls_callbacks(uint64_t reason) {
-    if (!g_tls_callbacks) return;
-    for (uint64_t p = g_tls_callbacks; m64(p); p += 8) call_guest(m64(p), {g_proc.image_base, reason, 0});
+static void run_tls_callbacks(GuestModule* m, uint64_t reason) {
+    if (!m->tls_callbacks) return;
+    for (uint64_t p = m->tls_callbacks; m64(p); p += 8) call_guest(m64(p), {m->base, reason, 0});
+}
+// a new thread: what Windows does for each loaded module (TLS callbacks, then a DLL's DllMain)
+static void thread_attach() {
+    for (GuestModule* m : g_mods) {
+        if (m->state != 2) continue;
+        run_tls_callbacks(m, 2);   // DLL_THREAD_ATTACH
+        if (m->dll && m->entry) call_guest(m->entry, {m->base, 2, 0});
+    }
 }
 
 struct ThreadStart { ThreadInfo* t; uint64_t fn, param; ThreadObj* obj; };
@@ -234,9 +356,11 @@ extern void thread_wait_resume(ThreadObj* obj);                  // kernel32: bl
 static void* thread_main(void* p) {
     auto* s = (ThreadStart*)p;
     t_self = s->t;
+    threads_add(s->t);
     thread_wait_resume(s->obj);
-    run_tls_callbacks(2);    // DLL_THREAD_ATTACH
+    thread_attach();
     uint64_t code = call_guest(s->fn, {s->param});
+    threads_remove(s->t);
     thread_finished(s->obj, (uint32_t)code);
     delete s;
     return nullptr;
@@ -259,7 +383,9 @@ struct HostStart { ThreadInfo* t; std::function<void()> body; };
 static void* host_thread_main(void* p) {
     auto* s = (HostStart*)p;
     t_self = s->t;
+    threads_add(s->t);
     s->body();
+    threads_remove(s->t);
     delete s;
     return nullptr;
 }
@@ -376,6 +502,89 @@ void com_addref(K64* c) { auto* o = (ComObj*)(uintptr_t)arg(c, 0); ret(c, ++o->r
 void com_release_noop(K64* c) { auto* o = (ComObj*)(uintptr_t)arg(c, 0); ret(c, o->refs > 1 ? --o->refs : 1u); }
 uint32_t com_release(uint64_t obj) { auto* o = (ComObj*)(uintptr_t)obj; return o->refs > 1 ? --o->refs : 0; }
 
+// ---------------------------------------------------------------- the game's modules
+static std::vector<std::string> g_dlls;
+void set_game_dlls(const std::vector<std::string>& dlls) { g_dlls = dlls; }
+
+static std::string lower_name(std::string n) {
+    for (auto& ch : n) ch = (char)tolower((unsigned char)ch);
+    size_t slash = n.find_last_of("\\/");
+    if (slash != std::string::npos) n = n.substr(slash + 1);
+    if (n.find('.') == std::string::npos) n += ".dll";
+    return n;
+}
+static GuestModule* mod_by_name(const std::string& name) {
+    std::string n = lower_name(name);
+    for (GuestModule* m : g_mods) if (m->name == n) return m;
+    return nullptr;
+}
+static GuestModule* mod_by_base(uint64_t base) {
+    for (GuestModule* m : g_mods) if (m->base == base) return m;
+    return nullptr;
+}
+uint64_t game_module(const std::string& name) {
+    GuestModule* m = mod_by_name(name);
+    return m && m->state == 2 ? m->base : 0;
+}
+uint64_t game_module_at(uint64_t a) {
+    for (GuestModule* m : g_mods) if (a >= m->base && a < m->base + m->size) return m->base;
+    return 0;
+}
+std::string game_module_file(uint64_t base) {
+    GuestModule* m = mod_by_base(base);
+    return m ? m->file : std::string();
+}
+uint64_t game_module_size(uint64_t base) {
+    GuestModule* m = mod_by_base(base);
+    return m ? m->size : 0;
+}
+// RtlLookupFunctionEntry: the RUNTIME_FUNCTION covering [pc] (0 if none: a leaf function, or not the game's code)
+uint64_t lookup_function_entry(uint64_t pc, uint64_t* image_base) {
+    for (GuestModule* m : g_mods) {
+        if (pc < m->base || pc >= m->base + m->size) continue;
+        if (image_base) *image_base = m->base;
+        uint32_t rva = (uint32_t)(pc - m->base);
+        size_t lo = 0, hi = m->npdata;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            uint64_t rf = m->pdata + 12 * mid;
+            if (rva < m32(rf)) hi = mid;
+            else if (rva >= m32(rf + 4)) lo = mid + 1;
+            else return rf;
+        }
+        return 0;
+    }
+    if (image_base) *image_base = 0;
+    return 0;
+}
+uint64_t game_module_export(uint64_t base, const std::string& name) {
+    GuestModule* m = mod_by_base(base);
+    if (!m) return 0;
+    auto it = m->exports.find(name);
+    return it == m->exports.end() ? 0 : it->second;
+}
+// Runs a module's initialisation (its imports' first, as Windows does): TLS callbacks and DllMain(PROCESS_ATTACH).
+static bool init_module(GuestModule* m) {
+    std::lock_guard<std::recursive_mutex> lk(g_load_mu);
+    if (m->state != 0) return true;     // loaded, or being loaded further up this chain
+    m->state = 1;
+    for (auto& d : m->deps)
+        if (GuestModule* dm = mod_by_name(d)) init_module(dm);
+    log("loading %s at %#llx", m->file.c_str(), (unsigned long long)m->base);
+    run_tls_callbacks(m, 1);     // DLL_PROCESS_ATTACH
+    if (m->dll && m->entry) {
+        uint64_t ok = call_guest(m->entry, {m->base, 1, 0});
+        if (!(uint32_t)ok) { log("%s: DllMain failed", m->file.c_str()); m->state = 0; return false; }
+    }
+    m->state = 2;
+    return true;
+}
+uint64_t game_module_load(const std::string& name) {
+    GuestModule* m = mod_by_name(name);
+    if (!m) return 0;
+    return init_module(m) ? m->base : 0;
+}
+
 // ---------------------------------------------------------------- loading and running the game
 int run_game(const std::string& exe, const std::string& game_dir, const std::string& save_dir) {
     g_trace_imports = std::getenv("KILN_TRACE") ? 1 : 0;
@@ -383,25 +592,45 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     g_proc.game_dir = game_dir;
     g_proc.save_dir = save_dir;
     g_proc.exe_name = exe.substr(exe.find_last_of('/') + 1);
-    kiln::Pe64Image pe;
-    if (!pe.load(exe)) fatal("can't load %s: %s", exe.c_str(), pe.error().c_str());
-    if (pe.has_relocs()) log("note: the image has relocations; it's loaded at its preferred address anyway");
+    std::vector<kiln::GameModule64> loaded;
+    std::string err;
+    if (!kiln::load_game_modules64(exe, g_dlls, loaded, err)) fatal("can't load the game: %s", err.c_str());
+    const kiln::Pe64Image& pe = *loaded[0].pe;
     g_proc.image_base = pe.image_base();
     g_proc.image_size = pe.size_of_image();
     g_proc.entry = pe.entry_va();
 
-    // the image at its own address (code is never run from it, so it only needs to be readable and writable)
-    void* want = (void*)(uintptr_t)g_proc.image_base;
-    size_t size = (g_proc.image_size + 0xFFFF) & ~0xFFFFull;
-    void* got = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (got != want) fatal("can't map the game at %#llx (got %p)", (unsigned long long)g_proc.image_base, got);
-    std::memcpy(got, pe.mapped(), pe.size_of_image());
+    // each image at its own address (code is never run from it, so it only needs to be readable and writable)
+    for (auto& lm : loaded) {
+        void* want = (void*)(uintptr_t)lm.pe->image_base();
+        size_t size = ((uint64_t)lm.pe->size_of_image() + 0xFFFF) & ~0xFFFFull;
+        void* got = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got != want) fatal("can't map %s at %#llx (got %p)", lm.file.c_str(), (unsigned long long)lm.pe->image_base(), got);
+        std::memcpy(got, lm.pe->mapped(), lm.pe->size_of_image());
+        auto* m = new GuestModule;
+        m->file = lm.file;
+        m->name = lm.name;
+        m->base = lm.pe->image_base();
+        m->size = lm.pe->size_of_image();
+        m->entry = lm.pe->has_entry() ? lm.pe->entry_va() : 0;
+        m->dll = &lm != &loaded[0];
+        if (lm.pe->pdata_rva()) { m->pdata = m->base + lm.pe->pdata_rva(); m->npdata = lm.pe->pdata_size() / 12; }
+        for (const auto& e : lm.pe->exports()) {
+            if (!e.rva) continue;
+            if (!e.name.empty()) m->exports[e.name] = m->base + e.rva;
+            m->exports["#" + std::to_string(e.ordinal)] = m->base + e.rva;
+        }
+        g_mods.push_back(m);
+    }
 
     thunks_init();
     register_kernel32();
     register_user32();
     register_misc();
     register_d3d11();
+    register_winmore();
+    register_seh();
+    seh_enable(g_mods.size() > 1);
     register_steam(save_dir);
     // a GameMaker game: its sprites, so taps can be matched to what's drawn under them
     {
@@ -414,24 +643,46 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
         }
     }
 
-    // imports: each IAT slot gets a thunk address; k64_import uses the same thunks by index
+    // Unity's player reads the mouse from window messages
+    if (mod_by_name("unityplayer.dll")) set_mouse_messages(true);
+
+    // imports: each IAT slot gets a thunk address, or the function when another of the game's modules exports it;
+    // k64_import uses the same targets by number (numbered across the modules, as the recompiler numbered them)
     std::unordered_map<std::string, int> missing;
-    for (const auto& im : pe.imports()) {
-        std::string name = im.name.empty() ? "#" + std::to_string(im.ordinal) : im.name;
-        HostFn fn = find_import(im.dll, name);
-        uint64_t th;
-        if (fn) th = make_thunk(im.dll + "!" + name, fn);
-        else {
-            missing[im.dll + "!" + name]++;
-            th = make_thunk(im.dll + "!" + name + " (missing)", [](K64* c) { ret(c, 0); });
+    for (size_t k = 0; k < loaded.size(); ++k) {
+        GuestModule* m = g_mods[k];
+        if (g_import_thunks.size() != loaded[k].import_base) fatal("import numbering is off for %s", m->file.c_str());
+        for (const auto& im : loaded[k].pe->imports()) {
+            std::string name = im.name.empty() ? "#" + std::to_string(im.ordinal) : im.name;
+            uint64_t th = 0;
+            if (GuestModule* other = mod_by_name(im.dll)) {
+                if (std::find(m->deps.begin(), m->deps.end(), other->name) == m->deps.end()) m->deps.push_back(other->name);
+                auto it = other->exports.find(name);
+                if (it != other->exports.end()) th = it->second;
+                else {
+                    missing[im.dll + "!" + name]++;
+                    th = make_thunk(im.dll + "!" + name + " (missing)", [](K64* c) { ret(c, 0); });
+                }
+            } else if (HostFn fn = find_import(im.dll, name)) th = make_thunk(im.dll + "!" + name, fn);
+            else {
+                missing[im.dll + "!" + name]++;
+                th = make_thunk(im.dll + "!" + name + " (missing)", [](K64* c) { ret(c, 0); });
+            }
+            g_import_thunks.push_back(th);
+            w64(im.iat_va, th);
         }
-        g_import_thunks.push_back(th);
-        w64(im.iat_va, th);
     }
     if (!missing.empty()) {
-        std::string names;
-        for (const auto& m : missing) names += (names.empty() ? "" : ", ") + m.first;
-        log("%zu imports not implemented yet: %s", missing.size(), names.c_str());
+        std::vector<std::string> sorted;
+        for (const auto& m : missing) sorted.push_back(m.first);
+        std::sort(sorted.begin(), sorted.end());
+        log("%zu imports not implemented yet:", sorted.size());
+        std::string line;
+        for (const auto& n : sorted) {      // in lines that fit the log
+            if (line.size() + n.size() > 1500) { log("  %s", line.c_str()); line.clear(); }
+            line += (line.empty() ? "" : ", ") + n;
+        }
+        if (!line.empty()) log("  %s", line.c_str());
     }
 
     // PEB
@@ -440,24 +691,58 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     w64(g_proc.peb + 0x30, 0x0000000000500000);  // ProcessHeap (a token; HeapAlloc ignores the handle)
     w32(g_proc.peb + 0x118, 10);                 // OSMajorVersion
     w32(g_proc.peb + 0x120, 19045);              // OSBuildNumber
+    // RTL_USER_PROCESS_PARAMETERS, which C runtimes read directly: its image path and command line
+    {
+        uint64_t pp = vmalloc(0x1000);
+        w32(pp, 0x400);                          // MaximumLength
+        w32(pp + 4, 0x400);                      // Length
+        w32(pp + 8, 1);                          // Flags: RTL_USER_PROC_PARAMS_NORMALIZED
+        std::u16string path = utf8_to_utf16("C:\\Game\\" + g_proc.exe_name), cmd = u"\"" + path + u"\"";
+        auto ustr = [&](uint64_t at, const std::u16string& v, uint64_t buf) {
+            put_wstr(buf, v.size() + 1, v);
+            w16(at, (uint16_t)(v.size() * 2));
+            w16(at + 2, (uint16_t)(v.size() * 2 + 2));
+            w64(at + 8, buf);
+        };
+        ustr(pp + 0x60, path, pp + 0x400);       // ImagePathName
+        ustr(pp + 0x70, cmd, pp + 0x800);        // CommandLine
+        w64(g_proc.peb + 0x20, pp);
+    }
 
-    // TLS directory
-    if (pe.tls_rva()) {
-        uint64_t d = g_proc.image_base + pe.tls_rva();
-        g_tls_start = m64(d);
-        g_tls_end = m64(d + 8);
-        g_tls_index_addr = m64(d + 16);
-        g_tls_callbacks = m64(d + 24);
-        g_tls_zero = m32(d + 32);
-        if (g_tls_index_addr) w32(g_tls_index_addr, 0);
+    // TLS directories: each module with one gets a slot, written to its TLS index
+    int slots = 0;
+    for (size_t k = 0; k < loaded.size(); ++k) {
+        GuestModule* m = g_mods[k];
+        if (!loaded[k].pe->tls_rva()) continue;
+        uint64_t d = m->base + loaded[k].pe->tls_rva();
+        m->tls_start = m64(d);
+        m->tls_end = m64(d + 8);
+        uint64_t index_addr = m64(d + 16);
+        m->tls_callbacks = m64(d + 24);
+        m->tls_zero = m32(d + 32);
+        m->tls_slot = slots++;
+        if (index_addr) w32(index_addr, (uint32_t)m->tls_slot);
     }
 
     // the main thread runs on this host thread
     ThreadInfo* t = new_thread_info(16 << 20);
     t_self = t;
-    log("%s: image %#llx-%#llx, entry %#llx, %llu functions", g_proc.exe_name.c_str(), (unsigned long long)g_proc.image_base,
-        (unsigned long long)(g_proc.image_base + g_proc.image_size), (unsigned long long)g_proc.entry, (unsigned long long)k64_nfuncs);
-    run_tls_callbacks(1);    // DLL_PROCESS_ATTACH
+    threads_add(t);
+    {
+        struct sigaction sa{};
+        sa.sa_handler = suspend_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        sigaction(SUSPEND_SIGNAL, &sa, nullptr);
+    }
+    log("%s: image %#llx-%#llx, entry %#llx, %zu modules, %llu functions", g_proc.exe_name.c_str(), (unsigned long long)g_proc.image_base,
+        (unsigned long long)(g_proc.image_base + g_proc.image_size), (unsigned long long)g_proc.entry, g_mods.size(),
+        (unsigned long long)k64_nfuncs);
+    // the exe's DLLs (what it imports, and theirs), then the exe's own TLS callbacks
+    for (auto& d : g_mods[0]->deps)
+        if (GuestModule* dm = mod_by_name(d)) if (!init_module(dm)) fatal("%s failed to load", dm->file.c_str());
+    run_tls_callbacks(g_mods[0], 1);    // DLL_PROCESS_ATTACH
+    g_mods[0]->state = 2;
     uint64_t code = call_guest(g_proc.entry, {});
     log("the game's entry point returned %llu", (unsigned long long)code);
     return (int)code;

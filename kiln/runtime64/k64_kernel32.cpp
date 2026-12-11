@@ -5,6 +5,7 @@
 #include "k64_host.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -151,6 +152,7 @@ static uint64_t heap_alloc(uint64_t size, bool zero) {
     return (uint64_t)p + 16;
 }
 static void heap_free(uint64_t a) { if (a) std::free((void*)(uintptr_t)(a - 16)); }
+uint64_t local_alloc(uint64_t size, bool zero) { return heap_alloc(size, zero); }   // for blocks freed with LocalFree / HeapFree
 static uint64_t heap_size(uint64_t a) { return a ? *(uint64_t*)(uintptr_t)(a - 16) : 0; }
 static uint64_t heap_realloc(uint64_t a, uint64_t size, bool zero) {
     if (!a) return heap_alloc(size, zero);
@@ -179,21 +181,49 @@ FN(GlobalLock) { ret(c, A(0)); }
 FN(GlobalUnlock) { ret(c, 1); }
 FN(GlobalFree) { heap_free(A(0)); ret(c, 0); }
 
+static bool vquery(uint64_t a, uint64_t mbi);
+static std::mutex g_views_mu;
+static std::map<uint64_t, uint64_t> g_views;     // MapViewOfFile: address -> length
 FN(VirtualQuery) {
     // MEMORY_BASIC_INFORMATION: BaseAddress, AllocationBase, AllocationProtect, RegionSize, State, Protect, Type
     uint64_t a = A(0), mbi = A(1);
     if (!mbi || A(2) < 48) { ret(c, 0); return; }
+    if (vquery(a, mbi)) { ret(c, 48); return; }
     std::memset((void*)(uintptr_t)mbi, 0, 48);
     uint64_t base = a & ~4095ull;
+    uint64_t guard, lo, hi;
+    if (stack_region_at(a, &guard, &lo, &hi)) {
+        // a thread's stack: committed up to its top, with a guard page below
+        bool in_guard = a < lo;
+        w64(mbi, base);
+        w64(mbi + 8, guard);
+        w32(mbi + 16, 0x04);
+        w64(mbi + 24, in_guard ? lo - base : hi - base);
+        w32(mbi + 32, 0x1000);
+        w32(mbi + 36, in_guard ? 0x104 : 0x04);    // PAGE_READWRITE | PAGE_GUARD
+        w32(mbi + 40, 0x20000);
+        ret(c, 48);
+        return;
+    }
+    if (!game_module_at(a) && msync((void*)(uintptr_t)base, 4096, MS_ASYNC) != 0 && errno == ENOMEM) {
+        // nothing there
+        w64(mbi, base);
+        w64(mbi + 24, 4096);
+        w32(mbi + 32, 0x10000);      // MEM_FREE
+        w32(mbi + 36, 0x01);         // PAGE_NOACCESS
+        ret(c, 48);
+        return;
+    }
     uint64_t alloc_base = base;
-    if (a >= g_proc.image_base && a < g_proc.image_base + g_proc.image_size) alloc_base = g_proc.image_base;
+    uint64_t mod = game_module_at(a);
+    if (mod) alloc_base = mod;
     w64(mbi, base);
     w64(mbi + 8, alloc_base);
     w32(mbi + 16, 0x04);
     w64(mbi + 24, 4096);
     w32(mbi + 32, 0x1000);       // MEM_COMMIT
     w32(mbi + 36, 0x04);         // PAGE_READWRITE
-    w32(mbi + 40, alloc_base == g_proc.image_base ? 0x1000000 : 0x20000);   // MEM_IMAGE / MEM_PRIVATE
+    w32(mbi + 40, mod ? 0x1000000 : 0x20000);   // MEM_IMAGE / MEM_PRIVATE
     ret(c, 48);
 }
 
@@ -324,10 +354,17 @@ FN(CreateThread) {
     if (tid_out) w32(tid_out, t->tid);
     ret(c, h);
 }
+static uint32_t tid_of_handle(uint64_t h);
 FN(ResumeThread) {
     auto* t = handle_as<ThreadObj>(A(0));
-    if (t) { { std::lock_guard<std::mutex> lk(t->mu); t->suspended = false; } t->cv.notify_all(); }
-    ret(c, t ? 1 : ~0ull);
+    if (t) {
+        bool was;
+        { std::lock_guard<std::mutex> lk(t->mu); was = t->suspended; t->suspended = false; }
+        if (was) { t->cv.notify_all(); ret(c, 1); return; }    // created suspended: it starts now
+    }
+    uint32_t tid = tid_of_handle(A(0));
+    int prev = tid ? thread_resume(tid) : -1;
+    ret(c, prev < 0 ? (t ? 0 : ~0ull) : (uint64_t)prev);
 }
 FN(GetExitCodeThread) {
     auto* t = handle_as<ThreadObj>(A(0));
@@ -744,6 +781,7 @@ static uint64_t module_for(const std::string& name) {
     if (slash != std::string::npos) n = n.substr(slash + 1);
     if (n.find('.') == std::string::npos) n += ".dll";
     if (n == lower(g_proc.exe_name)) return g_proc.image_base;
+    if (uint64_t g = game_module(n)) return g;
     std::lock_guard<std::mutex> lk(g_mod_mu);
     for (size_t k = 0; k < g_mod_names.size(); ++k) if (g_mod_names[k] == n) return MOD_BASE + k * 0x100000;
     g_mod_names.push_back(n);
@@ -762,7 +800,8 @@ static bool known_dll(const std::string& n) {
         "mfplat.dll", "mfreadwrite.dll", "propsys.dll", "iphlpapi.dll", "rpcrt4.dll", "dbghelp.dll", "gdiplus.dll", "shcore.dll",
         "d3dcompiler_47.dll", "steam_api64.dll", "steamworks_x64.dll", "uxtheme.dll", "powrprof.dll", "setupapi.dll", "hid.dll",
         "dinput8.dll", "xaudio2_9.dll", "dsound.dll", "msvcrt.dll", "api-ms-win-core-synch-l1-2-0.dll", "api-ms-win-core-fibers-l1-1-1.dll",
-        "api-ms-win-core-localization-l1-2-1.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll"};
+        "api-ms-win-core-localization-l1-2-1.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll",
+        "bcrypt.dll", "crypt32.dll", "winhttp.dll", "opengl32.dll", "kernel32", "user32"};
     for (auto* k : known) if (n == k) return true;
     return n.rfind("api-ms-win-", 0) == 0 || n.rfind("ext-ms-win-", 0) == 0;
 }
@@ -771,6 +810,9 @@ static uint64_t load_library(const std::string& name) {
     size_t slash = n.find_last_of("\\/");
     if (slash != std::string::npos) n = n.substr(slash + 1);
     if (n.find('.') == std::string::npos) n += ".dll";
+    if (n == lower(g_proc.exe_name)) return g_proc.image_base;
+    // one of the game's own DLLs, recompiled with it
+    if (uint64_t g = game_module_load(n)) return g;
     if (!known_dll(n)) {
         log("LoadLibrary(%s): not available", name.c_str());
         set_last_error(ERROR_MOD_NOT_FOUND);
@@ -786,12 +828,25 @@ FN(FreeLibrary) { ret(c, 1); }
 FN(GetModuleHandleW) {
     if (!A(0)) { ret(c, g_proc.image_base); return; }
     std::string n = gwstr8(A(0));
+    if (uint64_t g = game_module(n)) { ret(c, g); return; }
+    if (!known_dll(lower(n.find('.') == std::string::npos ? n + ".dll" : n)) && lower(n) != lower(g_proc.exe_name)) set_last_error(ERROR_MOD_NOT_FOUND);
     ret(c, known_dll(lower(n.find('.') == std::string::npos ? n + ".dll" : n)) || lower(n) == lower(g_proc.exe_name) ? module_for(n) : 0);
+}
+FN(GetModuleHandleA) {
+    if (!A(0)) { ret(c, g_proc.image_base); return; }
+    std::string n = gstr(A(0));
+    if (uint64_t g = game_module(n)) { ret(c, g); return; }
+    bool ok = known_dll(lower(n.find('.') == std::string::npos ? n + ".dll" : n)) || lower(n) == lower(g_proc.exe_name);
+    if (!ok) set_last_error(ERROR_MOD_NOT_FOUND);
+    ret(c, ok ? module_for(n) : 0);
 }
 FN(GetModuleHandleExW) {
     uint64_t flags = A32(0), out = A(2);
     uint64_t h = g_proc.image_base;
-    if (!(flags & 4) && A(1)) {   // not GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+    if (flags & 4) {              // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+        h = game_module_at(A(1));
+        if (!h) { if (out) w64(out, 0); set_last_error(ERROR_MOD_NOT_FOUND); ret(c, 0); return; }
+    } else if (A(1)) {
         std::string n = gwstr8(A(1));
         h = module_for(n);
     }
@@ -803,9 +858,22 @@ static std::unordered_map<std::string, uint64_t> g_proc_thunks;
 FN(GetProcAddress) {
     uint64_t h = A(0), nm = A(1);
     std::string name = nm < 0x10000 ? "#" + std::to_string(nm) : gstr(nm);
+    if (game_module_at(h) == h && h) {
+        uint64_t a = game_module_export(h, name);
+        if (!a) set_last_error(ERROR_PROC_NOT_FOUND);
+        ret(c, a);
+        return;
+    }
     std::string dll = h == g_proc.image_base ? lower(g_proc.exe_name) : module_name(h);
     HostFn fn = dll.empty() ? nullptr : find_import(dll, name);
     if (!fn && dll.rfind("api-ms-win-", 0) == 0) fn = find_import("kernel32.dll", name);
+    bool stub = false;
+    if (!fn && dll == "steam_api64.dll" && game_module("unityplayer.dll")) {
+        // Steamworks.NET asks for each function as it's first called: every one is there (see k64_winmore.cpp)
+        fn = steam_api_function(name);
+        // (Steam's own functions only: a Unity plugin's entry points, which steam_api64 doesn't have, stay missing)
+        if (!fn && name.rfind("Steam", 0) == 0) { fn = [](K64* c) { ret(c, 0); }; stub = true; }
+    }
     if (!fn) {
         set_last_error(ERROR_PROC_NOT_FOUND);
         ret(c, 0);
@@ -813,11 +881,16 @@ FN(GetProcAddress) {
     }
     std::lock_guard<std::mutex> lk(g_proc_mu);
     auto& t = g_proc_thunks[dll + "!" + name];
-    if (!t) t = make_thunk(dll + "!" + name, fn);
+    if (!t) t = make_thunk(dll + "!" + name + (stub ? " (missing)" : ""), fn);
     ret(c, t);
 }
 static std::string module_path(uint64_t h) {
     if (!h || h == g_proc.image_base) return std::string(GAME_ROOT) + "\\" + g_proc.exe_name;
+    std::string f = game_module_file(h);
+    if (!f.empty()) {
+        for (auto& ch : f) if (ch == '/') ch = '\\';
+        return std::string(GAME_ROOT) + "\\" + f;
+    }
     std::string n = module_name(h);
     return n.empty() ? "" : "C:\\Windows\\System32\\" + n;
 }
@@ -836,7 +909,7 @@ FN(GetModuleFileNameW) {
 }
 FN(RtlPcToFileHeader) {
     uint64_t pc = A(0);
-    uint64_t base = pc >= g_proc.image_base && pc < g_proc.image_base + g_proc.image_size ? g_proc.image_base : 0;
+    uint64_t base = game_module_at(pc);
     w64(A(1), base);
     ret(c, base);
 }
@@ -1219,6 +1292,7 @@ FN(MapViewOfFile) {
     uint64_t off = (A32(2) << 32) | (uint32_t)A32(3), len = A(4) ? A(4) : m->size - off;
     void* p = m->fd >= 0 ? mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, m->fd, (off_t)off)
                          : mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) { std::lock_guard<std::mutex> lk(g_views_mu); g_views[(uint64_t)p] = len; }
     ret(c, p == MAP_FAILED ? 0 : (uint64_t)p);
 }
 
@@ -1361,27 +1435,446 @@ FN(FormatMessageA) {
     ret(c, msg.size());
 }
 
-// ================================================================ exceptions and stack walking
-// C++ exceptions aren't supported yet: a throw ends the game with a log line (the GameMaker runner throws
-// only on errors it would show in a message box).
-FN(RaiseException) {
-    log("RaiseException(code %#x, flags %#x, %llu args) from %#llx: exceptions aren't supported yet", (uint32_t)A(0),
-        (uint32_t)A(1), (unsigned long long)A32(2), (unsigned long long)m64(c->r[4]));
-    if (A32(2) >= 2 && (uint32_t)A(0) == 0xE06D7363) log("  (a C++ throw: object %#llx, type info %#llx)", (unsigned long long)m64(A(3) + 8),
-                                                        (unsigned long long)m64(A(3) + 16));
-    fatal("unhandled exception");
-}
-FN(RtlUnwind) { fatal("RtlUnwind isn't supported"); }
-FN(RtlUnwindEx) { fatal("RtlUnwindEx isn't supported"); }
-FN(RtlCaptureContext) { std::memset((void*)(uintptr_t)A(0), 0, 1232); ret(c, 0); }
-FN(RtlLookupFunctionEntry) {
-    uint64_t pc = A(0);
-    bool in = pc >= g_proc.image_base && pc < g_proc.image_base + g_proc.image_size;
-    if (A(1)) w64(A(1), in ? g_proc.image_base : 0);
-    ret(c, 0);   // no RUNTIME_FUNCTION: callers treat the frame as a leaf
-}
-FN(RtlVirtualUnwind) { ret(c, 0); }
+// ================================================================ stack walking (exceptions: k64_seh.cpp)
 FN(RtlCaptureStackBackTrace) { ret(c, 0); }
+
+
+// ================================================================ more of KERNEL32 (Unity's player, IL2CPP and baselib)
+// Virtual memory: reservations are inaccessible until committed, as on Windows; committing makes pages readable and
+// writable, and decommitting gives them back zeroed. Each region keeps which of its pages are committed.
+struct VRegion { uint64_t base, size; std::vector<uint8_t> committed; };
+static std::mutex g_vm_mu;
+static std::map<uint64_t, VRegion> g_vregions;
+static constexpr uint64_t VPAGE = 4096;
+static VRegion* vregion_at(uint64_t a) {
+    auto it = g_vregions.upper_bound(a);
+    if (it == g_vregions.begin()) return nullptr;
+    --it;
+    return a < it->first + it->second.size ? &it->second : nullptr;
+}
+static uint64_t vreserve(uint64_t want, uint64_t size) {
+    void* p;
+    if (want) {
+        p = mmap((void*)(uintptr_t)want, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED || (uint64_t)p != want) { if (p != MAP_FAILED) munmap(p, size); return 0; }
+    } else {
+        // 64 KB aligned, as Windows gives reservations
+        p = mmap(nullptr, size + 0x10000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) return 0;
+        uint64_t a = ((uint64_t)p + 0xFFFF) & ~0xFFFFull;
+        if (a > (uint64_t)p) munmap(p, a - (uint64_t)p);
+        uint64_t end = (uint64_t)p + size + 0x10000;
+        if (end > a + size) munmap((void*)(uintptr_t)(a + size), end - (a + size));
+        p = (void*)(uintptr_t)a;
+    }
+    VRegion r{(uint64_t)p, size, std::vector<uint8_t>(size / VPAGE, 0)};
+    g_vregions[r.base] = std::move(r);
+    return (uint64_t)p;
+}
+static bool vcommit(VRegion* r, uint64_t a, uint64_t size) {
+    uint64_t lo = a & ~(VPAGE - 1), hi = (a + size + VPAGE - 1) & ~(VPAGE - 1);
+    if (lo < r->base || hi > r->base + r->size) return false;
+    if (mprotect((void*)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE) != 0) return false;
+    for (uint64_t p = lo; p < hi; p += VPAGE) r->committed[(p - r->base) / VPAGE] = 1;
+    return true;
+}
+FN(VirtualAlloc) {
+    uint64_t addr = A(0), size = A(1);
+    uint32_t type = (uint32_t)A(2);
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    if (!size) { set_last_error(ERROR_INVALID_PARAMETER); ret(c, 0); return; }
+    if (type & 0x80000) { ret(c, addr); return; }    // MEM_RESET: the contents may be dropped; keeping them is fine
+    if (type & 0x2000) {                              // MEM_RESERVE (and maybe MEM_COMMIT with it)
+        uint64_t base = addr & ~0xFFFFull;
+        uint64_t sz = ((addr + size + VPAGE - 1) & ~(VPAGE - 1)) - (addr ? base : 0);
+        if (!addr) sz = (size + VPAGE - 1) & ~(VPAGE - 1);
+        uint64_t p = vreserve(base, sz);
+        if (!p) { set_last_error(8); ret(c, 0); return; }   // ERROR_NOT_ENOUGH_MEMORY
+        if (type & 0x1000) vcommit(&g_vregions[p], p, sz);
+        ret(c, addr ? addr : p);
+        return;
+    }
+    if (type & 0x1000) {                              // MEM_COMMIT alone: in a reservation, or a fresh one
+        if (!addr) {
+            uint64_t sz = (size + VPAGE - 1) & ~(VPAGE - 1);
+            uint64_t p = vreserve(0, sz);
+            if (!p) { set_last_error(8); ret(c, 0); return; }
+            vcommit(&g_vregions[p], p, sz);
+            ret(c, p);
+            return;
+        }
+        VRegion* r = vregion_at(addr);
+        if (!r || !vcommit(r, addr, size)) { set_last_error(487); ret(c, 0); return; }   // ERROR_INVALID_ADDRESS
+        ret(c, addr & ~(VPAGE - 1));
+        return;
+    }
+    set_last_error(ERROR_INVALID_PARAMETER);
+    ret(c, 0);
+}
+FN(VirtualFree) {
+    uint64_t addr = A(0), size = A(1);
+    uint32_t type = (uint32_t)A(2);
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    VRegion* r = vregion_at(addr);
+    if (!r) { set_last_error(487); ret(c, 0); return; }
+    if (type & 0x8000) {                              // MEM_RELEASE: the whole reservation
+        if (addr != r->base) { set_last_error(ERROR_INVALID_PARAMETER); ret(c, 0); return; }
+        munmap((void*)(uintptr_t)r->base, r->size);
+        g_vregions.erase(r->base);
+        ret(c, 1);
+        return;
+    }
+    if (type & 0x4000) {                              // MEM_DECOMMIT: back to reserved, and zeroed when committed again
+        uint64_t lo = addr & ~(VPAGE - 1);
+        uint64_t hi = size ? (addr + size + VPAGE - 1) & ~(VPAGE - 1) : r->base + r->size;
+        hi = std::min(hi, r->base + r->size);
+        mmap((void*)(uintptr_t)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+        for (uint64_t p = lo; p < hi; p += VPAGE) r->committed[(p - r->base) / VPAGE] = 0;
+        ret(c, 1);
+        return;
+    }
+    set_last_error(ERROR_INVALID_PARAMETER);
+    ret(c, 0);
+}
+// a VirtualAlloc region, for VirtualQuery: false if [a] isn't in one
+static bool vquery(uint64_t a, uint64_t mbi) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    VRegion* r = vregion_at(a);
+    if (!r) return false;
+    uint64_t page = (a & ~(VPAGE - 1));
+    size_t k = (page - r->base) / VPAGE, e = k;
+    uint8_t st = r->committed[k];
+    while (e < r->committed.size() && r->committed[e] == st) e++;
+    std::memset((void*)(uintptr_t)mbi, 0, 48);
+    w64(mbi, page);
+    w64(mbi + 8, r->base);
+    w32(mbi + 16, 0x04);
+    w64(mbi + 24, (e - k) * VPAGE);
+    w32(mbi + 32, st ? 0x1000 : 0x2000);      // MEM_COMMIT / MEM_RESERVE
+    w32(mbi + 36, st ? 0x04 : 0);
+    w32(mbi + 40, 0x20000);                   // MEM_PRIVATE
+    return true;
+}
+
+// WaitForMultipleObjects: polls the objects (a wait of 0 takes an auto-reset event or a semaphore count, as a
+// satisfied wait would)
+static uint32_t wait_many(uint32_t n, uint64_t handles, bool all, uint32_t ms) {
+    auto start = std::chrono::steady_clock::now();
+    std::vector<bool> got(n, false);
+    for (int spin = 0;; ++spin) {
+        size_t have = 0;
+        for (uint32_t k = 0; k < n; ++k) {
+            if (got[k]) { have++; continue; }
+            KObject* o = object_for(m64(handles + 8 * k));
+            if (!o) { set_last_error(ERROR_INVALID_HANDLE); return 0xFFFFFFFFu; }
+            if (o->wait(0)) {
+                if (!all) return k;
+                got[k] = true;
+                have++;
+            }
+        }
+        if (all && have == n) return 0;
+        if (ms != 0xFFFFFFFFu && std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(ms)) return 0x102;
+        if (spin < 50) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::microseconds(spin < 200 ? 100 : 1000));
+    }
+}
+FN(WaitForMultipleObjects) { ret(c, wait_many((uint32_t)A(0), A(1), A32(2), (uint32_t)A(3))); }
+FN(WaitForMultipleObjectsEx) { ret(c, wait_many((uint32_t)A(0), A(1), A32(2), (uint32_t)A(3))); }
+FN(CreateEventA) { ret(c, new_event(A32(1), A32(2))); }
+FN(OpenEventA) { set_last_error(ERROR_FILE_NOT_FOUND); ret(c, 0); }
+// mutexes: owned by one thread at a time, recursively; only the owner may release
+struct MutexObj : KObject {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint32_t owner = 0;
+    int count = 0;
+    bool wait(uint32_t ms) override {
+        uint32_t me = current_tid();
+        std::unique_lock<std::mutex> lk(mu);
+        if (owner == me) { count++; return true; }
+        auto pred = [&] { return owner == 0; };
+        bool ok = ms == 0xFFFFFFFFu ? (cv.wait(lk, pred), true) : cv.wait_for(lk, std::chrono::milliseconds(ms), pred);
+        if (ok) { owner = me; count = 1; }
+        return ok;
+    }
+    bool release() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (owner != current_tid()) return false;
+        if (--count == 0) { owner = 0; cv.notify_one(); }
+        return true;
+    }
+};
+static std::mutex g_named_mu;
+static std::map<std::string, uint64_t> g_named;     // named mutexes: the first handle made for each name
+static uint64_t new_mutex(bool own, const std::string& name) {
+    std::lock_guard<std::mutex> lk(g_named_mu);
+    if (!name.empty()) {
+        auto it = g_named.find(name);
+        if (it != g_named.end()) {
+            if (KObject* o = handle_get(it->second)) {
+                o->refs++;
+                set_last_error(ERROR_ALREADY_EXISTS);
+                return handle_new(o);
+            }
+        }
+    }
+    auto* m = new MutexObj;
+    if (own) m->wait(0xFFFFFFFFu);
+    uint64_t h = handle_new(m);
+    if (!name.empty()) g_named[name] = h;
+    set_last_error(0);
+    return h;
+}
+FN(CreateMutexA) { ret(c, new_mutex(A32(1), gstr(A(2)))); }
+FN(CreateMutexW) { ret(c, new_mutex(A32(1), gwstr8(A(2)))); }
+FN(CreateMutexExW) { ret(c, new_mutex(A32(2) & 1, gwstr8(A(1)))); }   // CREATE_MUTEX_INITIAL_OWNER
+FN(ReleaseMutex) {
+    auto* m = handle_as<MutexObj>(A(0));
+    if (!m || !m->release()) { set_last_error(288); ret(c, 0); return; }   // ERROR_NOT_OWNER
+    ret(c, 1);
+}
+FN(ReleaseSemaphore) {
+    auto* s = handle_as<SemObj>(A(0));
+    if (!s) { set_last_error(ERROR_INVALID_HANDLE); ret(c, 0); return; }
+    int64_t n = (int32_t)A(1);
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        if (A(2)) w32(A(2), (uint32_t)s->count);
+        if (s->max && s->count + n > s->max) { set_last_error(298); ret(c, 0); return; }   // ERROR_TOO_MANY_POSTS
+        s->count += n;
+    }
+    for (int64_t k = 0; k < n; ++k) s->cv.notify_one();
+    ret(c, 1);
+}
+FN(CreateSemaphoreW) {
+    auto* s = new SemObj;
+    s->count = (int32_t)A(1);
+    s->max = (int32_t)A(2);
+    ret(c, handle_new(s));
+}
+FN(AcquireSRWLockShared) { g_srw.get(A(0))->lock_shared(); ret(c, 0); }
+FN(ReleaseSRWLockShared) { g_srw.get(A(0))->unlock_shared(); ret(c, 0); }
+FN(TryAcquireSRWLockExclusive) { ret(c, g_srw.get(A(0))->try_lock() ? 1 : 0); }
+FN(TryAcquireSRWLockShared) { ret(c, g_srw.get(A(0))->try_lock_shared() ? 1 : 0); }
+FN(InterlockedPopEntrySList) {
+    std::lock_guard<std::mutex> lk(g_slist_mu);
+    uint64_t head = A(0), first = m64(head + 8);
+    if (first) {
+        w64(head + 8, m64(first));
+        w64(head, m64(head) - 1);
+    }
+    ret(c, first);
+}
+FN(QueryDepthSList) { std::lock_guard<std::mutex> lk(g_slist_mu); ret(c, m64(A(0)) & 0xFFFF); }
+
+FN(GetTickCount) {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ret(c, (uint32_t)((uint64_t)ts.tv_sec * 1000ull + ts.tv_nsec / 1000000));
+}
+FN(GetSystemTime) { put_systemtime(A(0), filetime_now(), false); ret(c, 0); }
+FN(GetLocalTime) { put_systemtime(A(0), filetime_now(), true); ret(c, 0); }
+FN(SystemTimeToFileTime) {
+    uint64_t st = A(0);
+    struct tm t{};
+    t.tm_year = m16(st) - 1900; t.tm_mon = m16(st + 2) - 1; t.tm_mday = m16(st + 6);
+    t.tm_hour = m16(st + 8); t.tm_min = m16(st + 10); t.tm_sec = m16(st + 12);
+    time_t secs = timegm(&t);
+    w64(A(1), ((uint64_t)secs + 11644473600ull) * 10000000ull + (uint64_t)m16(st + 14) * 10000ull);
+    ret(c, 1);
+}
+FN(SleepEx) { std::this_thread::sleep_for(std::chrono::milliseconds(A32(0))); ret(c, 0); }
+FN(GetEnvironmentVariableW) {
+    std::lock_guard<std::mutex> lk(g_env_mu);
+    std::string v = env_find(gwstr8(A(0)));
+    if (v == std::string("\x01", 1)) { set_last_error(ERROR_ENVVAR_NOT_FOUND); ret(c, 0); return; }
+    ret(c, put_wstr(A(1), A32(2), utf8_to_utf16(v)));
+}
+FN(GetModuleFileNameA) {
+    std::string p = module_path(A(0));
+    uint64_t cap = A32(2);
+    if (cap <= p.size()) {
+        if (cap) { std::memcpy((void*)(uintptr_t)A(1), p.data(), cap - 1); w8(A(1) + cap - 1, 0); }
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        ret(c, cap);
+        return;
+    }
+    put_str(A(1), cap, p);
+    ret(c, p.size());
+}
+FN(CreateFileA) { ret(c, open_file(gstr(A(0)), (uint32_t)A(1), (uint32_t)A(4), (uint32_t)A(5))); }
+FN(GetFileAttributesA) {
+    std::string hp = host_path(gstr(A(0)));
+    struct stat st;
+    if (hp.empty() || stat(hp.c_str(), &st) != 0) { set_last_error(ERROR_FILE_NOT_FOUND); ret(c, 0xFFFFFFFFu); return; }
+    ret(c, attrs_of(st));
+}
+FN(LocalAlloc) { ret(c, heap_alloc(A(1), A32(0) & 0x40)); }    // LMEM_ZEROINIT
+FN(UnmapViewOfFile) {
+    std::lock_guard<std::mutex> lk(g_views_mu);
+    auto it = g_views.find(A(0));
+    if (it != g_views.end()) { munmap((void*)(uintptr_t)it->first, it->second); g_views.erase(it); }
+    ret(c, 1);
+}
+static int cpu_count() { long n = sysconf(_SC_NPROCESSORS_ONLN); return n < 1 ? 4 : n > 64 ? 64 : (int)n; }
+static uint64_t cpu_mask() { int n = cpu_count(); return n >= 64 ? ~0ull : (1ull << n) - 1; }
+FN(GetLogicalProcessorInformation) {
+    // one core per processor (no hyperthreads), one package
+    int n = cpu_count();
+    uint64_t need = (uint64_t)(n + 1) * 32, len = m32(A(1));
+    w32(A(1), (uint32_t)need);
+    if (!A(0) || len < need) { set_last_error(ERROR_INSUFFICIENT_BUFFER); ret(c, 0); return; }
+    std::memset((void*)(uintptr_t)A(0), 0, need);
+    for (int k = 0; k < n; ++k) { w64(A(0) + 32 * k, 1ull << k); w32(A(0) + 32 * k + 8, 0); }   // RelationProcessorCore
+    w64(A(0) + 32 * n, cpu_mask());
+    w32(A(0) + 32 * n + 8, 3);                                                                  // RelationProcessorPackage
+    ret(c, 1);
+}
+FN(GetLogicalProcessorInformationEx) {
+    uint32_t want = (uint32_t)A(0);
+    int n = cpu_count();
+    bool cores = want == 0 || want == 0xFFFF, pkg = want == 3 || want == 0xFFFF;
+    uint64_t need = (cores ? n * 48ull : 0) + (pkg ? 48ull : 0), len = m32(A(2));
+    w32(A(2), (uint32_t)need);
+    if (!A(1) || len < need) { set_last_error(ERROR_INSUFFICIENT_BUFFER); ret(c, 0); return; }
+    uint64_t p = A(1);
+    std::memset((void*)(uintptr_t)p, 0, need);
+    auto entry = [&](uint32_t rel, uint64_t mask) {
+        w32(p, rel); w32(p + 4, 48);
+        w16(p + 8 + 22, 1);            // GroupCount
+        w64(p + 8 + 24, mask);         // GroupMask[0].Mask (group 0)
+        p += 48;
+    };
+    if (cores) for (int k = 0; k < n; ++k) entry(0, 1ull << k);
+    if (pkg) entry(3, cpu_mask());
+    ret(c, 1);
+}
+FN(GetProcessAffinityMask) { if (A(1)) w64(A(1), cpu_mask()); if (A(2)) w64(A(2), cpu_mask()); ret(c, 1); }
+FN(SetThreadAffinityMask) { ret(c, cpu_mask()); }
+FN(GetThreadPriority) { ret(c, 0); }
+// a real handle for the calling thread (DuplicateHandle of GetCurrentThread()): it runs until the game ends
+struct LiveThreadObj : KObject {
+    uint32_t tid = 0;
+    bool wait(uint32_t ms) override { if (ms && ms != 0xFFFFFFFFu) std::this_thread::sleep_for(std::chrono::milliseconds(ms)); return false; }
+};
+FN(DuplicateHandle) {
+    uint64_t src = A(1), out = A(3);
+    uint64_t h = 0;
+    if (src == CURRENT_THREAD) { auto* t = new LiveThreadObj; t->tid = current_tid(); h = handle_new(t); }
+    else if (src == CURRENT_PROCESS) h = CURRENT_PROCESS;
+    else if (KObject* o = handle_get(src)) { o->refs++; h = handle_new(o); }
+    else { set_last_error(ERROR_INVALID_HANDLE); ret(c, 0); return; }
+    if (out) w64(out, h);
+    if (A32(6) & 1) handle_close(src);    // DUPLICATE_CLOSE_SOURCE
+    ret(c, 1);
+}
+FN(GetThreadId) {
+    uint64_t h = A(0);
+    if (h == CURRENT_THREAD) { ret(c, current_tid()); return; }
+    if (auto* t = handle_as<ThreadObj>(h)) { ret(c, t->tid); return; }
+    if (auto* t = handle_as<LiveThreadObj>(h)) { ret(c, t->tid); return; }
+    ret(c, 0);
+}
+FN(OpenThread) { set_last_error(ERROR_ACCESS_DENIED); ret(c, 0); }
+static uint32_t tid_of_handle(uint64_t h) {
+    if (h == CURRENT_THREAD) return current_tid();
+    if (auto* t = handle_as<ThreadObj>(h)) return t->tid;
+    if (auto* t = handle_as<LiveThreadObj>(h)) return t->tid;
+    return 0;
+}
+FN(SuspendThread) {
+    uint32_t tid = tid_of_handle(A(0));
+    int prev = tid ? thread_suspend(tid) : -1;
+    ret(c, prev < 0 ? ~0ull : (uint64_t)prev);
+}
+// CONTEXT (x64): the integer registers and the XMM registers, from the thread's guest CPU
+FN(GetThreadContext) {
+    uint32_t tid = tid_of_handle(A(0));
+    K64* t = tid ? thread_cpu(tid) : nullptr;
+    uint64_t ctx = A(1);
+    if (!t || !ctx) { set_last_error(ERROR_INVALID_HANDLE); ret(c, 0); return; }
+    for (int k = 0; k < 16; ++k) w64(ctx + 0x78 + 8 * k, t->r[k]);   // Rax..R15, in x86 order
+    w64(ctx + 0xF8, 0);                                                // Rip: not known between instructions
+    w32(ctx + 0x44, 0x202);                                            // EFlags
+    w32(ctx + 0x34, t->mxcsr);
+    for (int k = 0; k < 16; ++k) std::memcpy((void*)(uintptr_t)(ctx + 0x1A0 + 16 * k), &t->x[k], 16);
+    ret(c, 1);
+}
+FN(GetThreadTimes) { for (int k = 1; k <= 4; ++k) if (A(k)) w64(A(k), 0); ret(c, 1); }
+static uint64_t put_path_w(uint64_t buf, uint64_t cap, const std::string& s) {
+    auto w = utf8_to_utf16(s);
+    if (cap <= w.size()) return w.size() + 1;
+    put_wstr(buf, cap, w);
+    return w.size();
+}
+FN(GetSystemDirectoryW) { ret(c, put_path_w(A(0), A32(1), "C:\\Windows\\System32")); }
+FN(GetSystemDirectoryA) { std::string s = "C:\\Windows\\System32"; ret(c, A32(1) > s.size() ? (put_str(A(0), A32(1), s), s.size()) : s.size() + 1); }
+FN(GetWindowsDirectoryW) { ret(c, put_path_w(A(0), A32(1), "C:\\Windows")); }
+FN(GetLongPathNameW) { ret(c, put_path_w(A(1), A32(2), gwstr8(A(0)))); }
+FN(GetDiskFreeSpaceExW) {
+    uint64_t free_ = 8ull << 30, total = 64ull << 30;
+    if (A(1)) w64(A(1), free_);
+    if (A(2)) w64(A(2), total);
+    if (A(3)) w64(A(3), free_);
+    ret(c, 1);
+}
+FN(GetUserDefaultLocaleName) { ret(c, put_wstr(A(0), A32(1), u"en-US") + 1); }
+FN(GetThreadLocale) { ret(c, 0x409); }
+FN(GetComputerNameW) {
+    std::u16string n = u"POCKETKILN";
+    uint32_t cap = m32(A(1));
+    if (cap <= n.size()) { w32(A(1), (uint32_t)n.size() + 1); set_last_error(111); ret(c, 0); return; }   // ERROR_BUFFER_OVERFLOW
+    put_wstr(A(0), cap, n);
+    w32(A(1), (uint32_t)n.size());
+    ret(c, 1);
+}
+FN(GetDynamicTimeZoneInformation) { std::memset((void*)(uintptr_t)A(0), 0, 432); ret(c, 0); }
+FN(GetErrorMode) { ret(c, 0); }
+FN(SetThreadErrorMode) { if (A(1)) w32(A(1), 0); ret(c, 1); }
+FN(SetDllDirectoryW) { ret(c, 1); }
+FN(GetStartupInfoA) { std::memset((void*)(uintptr_t)A(0), 0, 104); w32(A(0), 104); ret(c, 0); }
+FN(HeapQueryInformation) { ret(c, 0); }
+FN(GetSystemTimes) { for (int k = 0; k < 3; ++k) if (A(k)) w64(A(k), 0); ret(c, 1); }
+FN(GetSystemPowerStatus) {
+    uint64_t p = A(0);
+    std::memset((void*)(uintptr_t)p, 0, 12);
+    w8(p, 1);          // on mains power
+    w8(p + 1, 128);    // no battery
+    w8(p + 2, 255);
+    w32(p + 4, 0xFFFFFFFFu);
+    w32(p + 8, 0xFFFFFFFFu);
+    ret(c, 1);
+}
+FN(GetNumaHighestNodeNumber) { if (A(0)) w32(A(0), 0); ret(c, 1); }
+FN(GetProcessId) { ret(c, (uint64_t)getpid()); }
+FN(GetExitCodeProcess) { if (A(1)) w32(A(1), 259); ret(c, 1); }
+FN(AttachConsole) { ret(c, 0); }
+FN(CancelIo) { ret(c, 1); }
+FN(GetOverlappedResult) { set_last_error(ERROR_INVALID_PARAMETER); ret(c, 0); }
+FN(SetHandleInformation) { ret(c, 1); }
+FN(GetLogicalDrives) { ret(c, 4); }    // C:
+FN(DisableThreadLibraryCalls) { ret(c, 1); }
+FN(IsWow64Process) { if (A(1)) w32(A(1), 0); ret(c, 1); }
+FN(GetFileTime) { ret(c, 0); }
+FN(SetFileTime) { ret(c, 1); }
+FN(CopyFileW) {
+    std::string from = host_path(gwstr8(A(0))), to = host_path(gwstr8(A(1)), true);
+    FILE* a = from.empty() ? nullptr : std::fopen(from.c_str(), "rb");
+    if (!a) { set_last_error(ERROR_FILE_NOT_FOUND); ret(c, 0); return; }
+    FILE* b = std::fopen(to.c_str(), "wb");
+    if (!b) { std::fclose(a); set_last_error(ERROR_ACCESS_DENIED); ret(c, 0); return; }
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, a)) > 0) std::fwrite(buf, 1, n, b);
+    std::fclose(a);
+    std::fclose(b);
+    ret(c, 1);
+}
+FN(ReplaceFileW) {
+    std::string to = host_path(gwstr8(A(0)), true), from = host_path(gwstr8(A(1)));
+    ret(c, !from.empty() && ::rename(from.c_str(), to.c_str()) == 0);
+}
 
 // ================================================================ registration
 void register_kernel32() {
@@ -1411,7 +1904,7 @@ void register_kernel32() {
     R(EncodePointer); R(DecodePointer); R(SetUnhandledExceptionFilter); R(UnhandledExceptionFilter); R(SetConsoleCtrlHandler);
     R(GetStartupInfoW); R(GetCommandLineW); R(GetCommandLineA); R(GetEnvironmentStringsW); R(FreeEnvironmentStringsW);
     R(GetEnvironmentVariableA); R(SetEnvironmentVariableA); R(SetEnvironmentVariableW); R(ExpandEnvironmentStringsW);
-    R(LoadLibraryA); R(LoadLibraryW); R(LoadLibraryExW); R(LoadLibraryExA); R(FreeLibrary); R(GetModuleHandleW); R(GetModuleHandleExW);
+    R(LoadLibraryA); R(LoadLibraryW); R(LoadLibraryExW); R(LoadLibraryExA); R(FreeLibrary); R(GetModuleHandleW); R(GetModuleHandleA); R(GetModuleHandleExW);
     R(GetProcAddress); R(GetModuleFileNameW); R(RtlPcToFileHeader);
     R(GetStdHandle); R(SetStdHandle); R(CreateFileW); R(ReadFile); R(WriteFile); R(WriteConsoleW); R(ReadConsoleW);
     R(GetConsoleMode); R(GetConsoleOutputCP); R(GetConsoleWindow); R(PeekNamedPipe); R(SetFilePointer); R(SetFilePointerEx);
@@ -1424,8 +1917,20 @@ void register_kernel32() {
     R(GetACP); R(GetOEMCP); R(IsValidCodePage); R(GetCPInfo); R(MultiByteToWideChar); R(WideCharToMultiByte); R(lstrlenA);
     R(LCMapStringW); R(LCMapStringEx); R(CompareStringW); R(CompareStringEx); R(GetStringTypeW); R(GetUserDefaultLCID);
     R(IsValidLocale); R(EnumSystemLocalesW); R(GetLocaleInfoW); R(GetLocaleInfoEx); R(FormatMessageW); R(FormatMessageA);
-    R(RaiseException); R(RtlUnwind); R(RtlUnwindEx); R(RtlCaptureContext); R(RtlLookupFunctionEntry); R(RtlVirtualUnwind);
     R(RtlCaptureStackBackTrace);
+    R(VirtualAlloc); R(VirtualFree); R(WaitForMultipleObjects); R(WaitForMultipleObjectsEx); R(CreateEventA); R(OpenEventA);
+    R(CreateMutexA); R(CreateMutexW); R(CreateMutexExW); R(ReleaseMutex); R(ReleaseSemaphore); R(CreateSemaphoreW);
+    R(AcquireSRWLockShared); R(ReleaseSRWLockShared); R(TryAcquireSRWLockExclusive); R(TryAcquireSRWLockShared);
+    R(InterlockedPopEntrySList); R(QueryDepthSList); R(GetTickCount); R(GetSystemTime); R(GetLocalTime); R(SystemTimeToFileTime);
+    R(SleepEx); R(GetEnvironmentVariableW); R(GetModuleFileNameA); R(CreateFileA); R(GetFileAttributesA); R(LocalAlloc);
+    R(UnmapViewOfFile); R(GetLogicalProcessorInformation); R(GetLogicalProcessorInformationEx); R(GetProcessAffinityMask);
+    R(SetThreadAffinityMask); R(GetThreadPriority); R(DuplicateHandle); R(GetThreadId); R(OpenThread); R(SuspendThread);
+    R(GetThreadContext); R(GetThreadTimes); R(GetSystemDirectoryW); R(GetSystemDirectoryA); R(GetWindowsDirectoryW);
+    R(GetLongPathNameW); R(GetDiskFreeSpaceExW); R(GetUserDefaultLocaleName); R(GetThreadLocale); R(GetComputerNameW);
+    R(GetDynamicTimeZoneInformation); R(GetErrorMode); R(SetThreadErrorMode); R(SetDllDirectoryW); R(GetStartupInfoA);
+    R(HeapQueryInformation); R(GetSystemTimes); R(GetSystemPowerStatus); R(GetNumaHighestNodeNumber); R(GetProcessId);
+    R(GetExitCodeProcess); R(AttachConsole); R(CancelIo); R(GetOverlappedResult); R(SetHandleInformation); R(GetLogicalDrives);
+    R(DisableThreadLibraryCalls); R(IsWow64Process); R(GetFileTime); R(SetFileTime); R(CopyFileW); R(ReplaceFileW);
 #undef R
 }
 

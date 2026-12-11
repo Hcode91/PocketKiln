@@ -23,6 +23,7 @@ add_library(kiln_core STATIC
     src/gm.cpp
     src/gm_native.cpp
     src/recomp64.cpp
+    src/modules64.cpp
     src/inno.cpp
 )
 # LZMA SDK decoder (public domain), for unpacking Inno Setup (GOG) installers
@@ -102,6 +103,8 @@ if(KILN_BUILD_RUNTIME)
         runtime64/k64_dxbc.cpp
         runtime64/k64_audio.cpp
         runtime64/k64_steam.cpp
+        runtime64/k64_winmore.cpp
+        runtime64/k64_seh.cpp
     )
     target_include_directories(kiln_runtime64 PUBLIC runtime64 runtime include)
     if(KILN_GL_INCLUDE)
@@ -113,7 +116,9 @@ if(KILN_BUILD_RUNTIME)
         find_library(EGL_LIB64 NAMES EGL libEGL.so.1 PATHS /usr/lib/x86_64-linux-gnu)
         find_library(GLES_LIB64 NAMES GLESv2 libGLESv2.so.2 PATHS /usr/lib/x86_64-linux-gnu)
         add_executable(kiln-run64 host/kiln_run64.cpp host/platform_host.cpp)
-        target_link_libraries(kiln-run64 PRIVATE -Wl,--start-group kiln_runtime64 kiln_core Zydis Zycore ${KILN_GAME64_LIB} -Wl,--end-group ${EGL_LIB64} ${GLES_LIB64} pthread m)
+        # the whole game library: a game split over DLLs has k64_modules.c (its DLLs' tables), referenced only weakly
+        target_link_libraries(kiln-run64 PRIVATE -Wl,--start-group kiln_runtime64 kiln_core Zydis Zycore
+                              -Wl,--whole-archive ${KILN_GAME64_LIB} -Wl,--no-whole-archive -Wl,--end-group ${EGL_LIB64} ${GLES_LIB64} pthread m)
     endif()
 
     # Desktop test runner: links a game library produced by kiln-recomp + clang

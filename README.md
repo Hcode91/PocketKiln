@@ -47,6 +47,12 @@ From 0.11.0 the current Steam version, 1.2.4.0, is supported (with all four achi
 From 0.11.1, while you play by touch, the game's controller button prompts show a finger instead, and its
 controls screen lists the touch controls (a controller brings the game's own back).
 
+**Unity games** (work in progress, first test): Cats (Steam), a Unity 2022.3 game built with IL2CPP. The exe, Unity's
+player (`UnityPlayer.dll`), the game's code (`GameAssembly.dll`) and `baselib.dll` are all recompiled into one library;
+the game's data is read from its folder. Windows exceptions (C++ throw/catch, which IL2CPP uses for C# exceptions) run
+as they do on Windows, through the game's own unwind information. Steam appears signed in and offline: stats and
+achievements are kept on the phone.
+
 ## Getting started
 
 1. Install the APK from the Releases page (it's large, about 75 MB, because it carries a

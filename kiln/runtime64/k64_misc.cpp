@@ -57,9 +57,6 @@ FN(UuidToStringW) {
 }
 
 // ================================================================ ADVAPI32: no registry keys; random numbers
-FN(RegOpenKeyExW) { if (A(4)) w64(A(4), 0); ret(c, 2); }    // ERROR_FILE_NOT_FOUND
-FN(RegQueryValueExW) { ret(c, 2); }
-FN(RegCloseKey) { ret(c, 0); }
 FN(CryptAcquireContextA) { if (A(0)) w64(A(0), 0xC0DE); ret(c, 1); }
 FN(CryptReleaseContext) { ret(c, 1); }
 FN(CryptGenRandom) {
@@ -179,7 +176,21 @@ FN(MFFail) { ret(c, E_NOTIMPL); }
 
 // ================================================================ networking: offline
 static constexpr uint64_t SOCKET_ERROR = 0xFFFFFFFFu, INVALID_SOCKET = ~0ull;
-FN(WSAStartup) { ret(c, 10091); }            // WSASYSNOTREADY
+// GameMaker's runner carries on without sockets when this fails. Unity's IL2CPP won't start without them, so for a Unity
+// game it succeeds (and the sockets themselves still fail, as with no network)
+FN(WSAStartup) {
+    if (!game_module("unityplayer.dll")) { ret(c, 10091); return; }   // WSASYSNOTREADY
+    uint64_t d = A(1);
+    if (d) {
+        std::memset((void*)(uintptr_t)d, 0, 408);
+        w16(d, 0x0202);
+        w16(d + 2, 0x0202);
+        w16(d + 4, 0);     // iMaxSockets
+        put_str(d + 16, 257, "WinSock 2.0");
+        put_str(d + 273, 129, "Running");
+    }
+    ret(c, 0);
+}
 FN(WSACleanup) { ret(c, 0); }
 FN(WSAGetLastError) { ret(c, 10050); }       // WSAENETDOWN
 FN(SockFail) { set_last_error(10050); ret(c, SOCKET_ERROR); }
@@ -206,7 +217,6 @@ void register_misc() {
     R("ole32.dll", CoTaskMemFree); R("ole32.dll", PropVariantClear);
     R("propsys.dll", PropVariantToUInt32); R("propsys.dll", PropVariantToInt64);
     R("rpcrt4.dll", UuidCreate); R("rpcrt4.dll", UuidToStringW);
-    R("advapi32.dll", RegOpenKeyExW); R("advapi32.dll", RegQueryValueExW); R("advapi32.dll", RegCloseKey);
     R("advapi32.dll", CryptAcquireContextA); R("advapi32.dll", CryptReleaseContext); R("advapi32.dll", CryptGenRandom);
     R("shell32.dll", SHGetFolderPathW); R("shell32.dll", ShellExecuteW);
     R("winmm.dll", timeGetTime); R("winmm.dll", timeBeginPeriod); R("winmm.dll", timeEndPeriod); R("winmm.dll", timeGetDevCaps);

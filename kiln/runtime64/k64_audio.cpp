@@ -31,6 +31,7 @@ struct AudioClient {
 };
 static AudioClient g_client;
 static uint64_t g_enum = 0, g_device = 0, g_client_com = 0, g_render = 0, vt_enum, vt_dev, vt_client, vt_render;
+static uint64_t g_outputs = 0, g_inputs = 0, g_props = 0, g_endpoint = 0, vt_coll, vt_props, vt_endpoint;
 
 static void addref(uint64_t o) { ++((ComObj*)(uintptr_t)o)->refs; }
 static void Rel(K64* c) { ret(c, com_release(A(0))); }   // these objects live for the whole game
@@ -66,9 +67,51 @@ FN(Enum_GetDefaultAudioEndpoint) {
     w64(A(3), g_device);
     ret(c, S_OK);
 }
-FN(Enum_EnumAudioEndpoints) { w64(A(3), 0); ret(c, E_NOTIMPL); }
+// the devices: one output (the phone's), no inputs
+FN(Enum_EnumAudioEndpoints) {
+    uint64_t coll = A32(1) == 1 ? g_inputs : A32(1) <= 2 ? g_outputs : 0;   // eRender, eCapture, eAll
+    if (!coll) { w64(A(3), 0); ret(c, E_NOTIMPL); return; }
+    addref(coll);
+    w64(A(3), coll);
+    ret(c, S_OK);
+}
+FN(Coll_QI) { qi_generic(c, {0x0BD7A1BE}); }
+FN(Coll_GetCount) { w32(A(1), A(0) == g_outputs ? 1 : 0); ret(c, S_OK); }
+FN(Coll_Item) {
+    if (A(0) != g_outputs || A32(1) != 0) { w64(A(2), 0); ret(c, 0x80070057u); return; }   // E_INVALIDARG
+    addref(g_device);
+    w64(A(2), g_device);
+    ret(c, S_OK);
+}
+// IPropertyStore: the device's name and its format, as audio engines ask for them
+FN(Props_QI) { qi_generic(c, {0x886D8EEB}); }
+FN(Props_GetCount) { w32(A(1), 2); ret(c, S_OK); }
+FN(Props_GetValue) {
+    uint64_t key = A(1), pv = A(2);
+    std::memset((void*)(uintptr_t)pv, 0, 24);
+    uint32_t d1 = m32(key), pid = m32(key + 16);
+    if ((d1 == 0xA45C254E && pid == 14) || (d1 == 0x026E516E && pid == 2) || (d1 == 0xA45C254E && pid == 2)) {
+        // PKEY_Device_FriendlyName, PKEY_DeviceInterface_FriendlyName, PKEY_Device_DeviceDesc
+        uint64_t s = vmalloc(64);
+        put_wstr(s, 32, u"Speakers (PocketKiln)");
+        w16(pv, 31);           // VT_LPWSTR
+        w64(pv + 8, s);
+    } else if (d1 == 0xF19F064D && pid == 0) {   // PKEY_AudioEngine_DeviceFormat
+        w16(pv, 65);           // VT_BLOB
+        w32(pv + 8, 40);
+        w64(pv + 16, mix_format());
+    }
+    ret(c, S_OK);   // anything else: VT_EMPTY
+}
+FN(Dev_OpenPropertyStore) { addref(g_props); w64(A(2), g_props); ret(c, S_OK); }
 FN(Enum_Register) { ret(c, S_OK); }
-FN(Dev_QI) { qi_generic(c, {0xD666063F}); }
+FN(Enum_GetDevice) { addref(g_device); w64(A(2), g_device); ret(c, S_OK); }   // by its id: there's only the one
+FN(Dev_QI) {
+    if (m32(A(1)) == 0x1BE09788) { addref(g_endpoint); w64(A(2), g_endpoint); ret(c, S_OK); return; }   // IMMEndpoint
+    qi_generic(c, {0xD666063F});
+}
+FN(Ep_QI) { qi_generic(c, {0x1BE09788}); }
+FN(Ep_GetDataFlow) { w32(A(1), 0); ret(c, S_OK); }   // eRender
 FN(Dev_Activate) {
     uint32_t d1 = m32(A(1));
     if (d1 != 0x1CB9AD4C && d1 != 0x726778CD && d1 != 0x7ED4EE07) {   // IAudioClient, 2, 3
@@ -183,10 +226,15 @@ static void setup() {
     auto vt = [](const char* iface, std::initializer_list<std::pair<const char*, HostFn>> m) { return com_vtable(iface, m); };
     vt_enum = vt("IMMDeviceEnumerator", {{"QueryInterface", Enum_QI}, {"AddRef", com_addref}, {"Release", Rel},
         {"EnumAudioEndpoints", Enum_EnumAudioEndpoints}, {"GetDefaultAudioEndpoint", Enum_GetDefaultAudioEndpoint},
-        {"GetDevice", nullptr}, {"RegisterEndpointNotificationCallback", Enum_Register},
+        {"GetDevice", Enum_GetDevice}, {"RegisterEndpointNotificationCallback", Enum_Register},
         {"UnregisterEndpointNotificationCallback", Enum_Register}});
     vt_dev = vt("IMMDevice", {{"QueryInterface", Dev_QI}, {"AddRef", com_addref}, {"Release", Rel}, {"Activate", Dev_Activate},
-        {"OpenPropertyStore", nullptr}, {"GetId", Dev_GetId}, {"GetState", Dev_GetState}});
+        {"OpenPropertyStore", Dev_OpenPropertyStore}, {"GetId", Dev_GetId}, {"GetState", Dev_GetState}});
+    vt_endpoint = vt("IMMEndpoint", {{"QueryInterface", Ep_QI}, {"AddRef", com_addref}, {"Release", Rel}, {"GetDataFlow", Ep_GetDataFlow}});
+    vt_coll = vt("IMMDeviceCollection", {{"QueryInterface", Coll_QI}, {"AddRef", com_addref}, {"Release", Rel},
+        {"GetCount", Coll_GetCount}, {"Item", Coll_Item}});
+    vt_props = vt("IPropertyStore", {{"QueryInterface", Props_QI}, {"AddRef", com_addref}, {"Release", Rel},
+        {"GetCount", Props_GetCount}, {"GetAt", nullptr}, {"GetValue", Props_GetValue}, {"SetValue", nullptr}, {"Commit", nullptr}});
     vt_client = vt("IAudioClient", {{"QueryInterface", Cl_QI}, {"AddRef", com_addref}, {"Release", Rel},
         {"Initialize", Cl_Initialize}, {"GetBufferSize", Cl_GetBufferSize}, {"GetStreamLatency", Cl_GetStreamLatency},
         {"GetCurrentPadding", Cl_GetCurrentPadding}, {"IsFormatSupported", Cl_IsFormatSupported}, {"GetMixFormat", Cl_GetMixFormat},
@@ -201,6 +249,10 @@ static void setup() {
     g_device = com_new(vt_dev, nullptr);
     g_client_com = com_new(vt_client, nullptr);
     g_render = com_new(vt_render, nullptr);
+    g_outputs = com_new(vt_coll, nullptr);
+    g_inputs = com_new(vt_coll, nullptr);
+    g_props = com_new(vt_props, nullptr);
+    g_endpoint = com_new(vt_endpoint, nullptr);
 }
 
 // CoCreateInstance(CLSID_MMDeviceEnumerator) lands here

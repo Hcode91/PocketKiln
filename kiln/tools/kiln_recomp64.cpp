@@ -1,9 +1,11 @@
 // PocketKiln - host command-line recompiler for 64-bit Windows games
 // Usage: kiln-recomp64 <game.exe> <out_dir> [--gm <data.win>] [--hook <hex va> <C code>]... [--decl <C declaration>]...
+// --dll <file>: a DLL of the game, recompiled with it (path relative to the exe's folder; repeat for each)
 // --gm: a GameMaker game: its bytecode is translated to C too (gm_native_*.c) and the runner's interpreter runs it
 // SPDX-License-Identifier: MIT
 #include "kiln/pe64.h"
 #include "kiln/recomp64.h"
+#include "kiln/modules64.h"
 #include "kiln/gm_native.h"
 
 #include <chrono>
@@ -19,9 +21,11 @@ int main(int argc, char** argv) {
     kiln::Recomp64Options opt;
     opt.out_dir = argv[2];
     std::string gm_path;
+    std::vector<std::string> dlls;
     for (int a = 3; a < argc; ++a) {
         std::string k = argv[a];
         if (k == "--hook" && a + 2 < argc) { opt.hooks[std::strtoull(argv[a + 1], nullptr, 16)] = argv[a + 2]; a += 2; }
+        else if (k == "--dll" && a + 1 < argc) { dlls.push_back(argv[a + 1]); a += 1; }
         else if (k == "--gm" && a + 1 < argc) { gm_path = argv[a + 1]; a += 1; }
         else if (k == "--decl" && a + 1 < argc) { opt.extra_decls += std::string(argv[a + 1]) + "\n"; a += 1; }
         else { std::fprintf(stderr, "unknown option %s\n", argv[a]); return 2; }
@@ -47,7 +51,13 @@ int main(int argc, char** argv) {
         }
     }
     auto t0 = std::chrono::steady_clock::now();
-    if (!kiln::recompile64(pe, opt, st, err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
+    if (!dlls.empty()) {
+        kiln::Modules64Stats ms;
+        if (!kiln::recompile_game_modules64(argv[1], dlls, opt, ms, err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
+        st = ms.total;
+        std::printf("%zu modules, %llu functions with exception handlers, %llu catch continuations\n", ms.modules,
+                    (unsigned long long)st.eh_frames, (unsigned long long)st.eh_continuations);
+    } else if (!kiln::recompile64(pe, opt, st, err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%llu functions, %llu instructions, %llu files, %llu jump tables, %llu unresolved jumps, %llu bad decodes (%.1fs)\n",
                 (unsigned long long)st.functions, (unsigned long long)st.instructions, (unsigned long long)st.files,

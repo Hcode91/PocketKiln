@@ -20,9 +20,17 @@ struct Recomp64Options {
     // the same function, written L_<hex address>), and declarations added to k64_decls.h for them
     std::map<uint64_t, std::string> hooks;
     std::string extra_decls;
+    // A game split over an exe and DLLs: each DLL is written as k64_<module>_*.c with its table k64_funcs_<module>,
+    // and its imports numbered from import_base (the modules' import tables follow one another in the runtime)
+    std::string module;
+    uint32_t import_base = 0;
+    // Windows exceptions (C++ throw/catch, __try/__except): functions with an exception handler can be resumed in
+    // (each sets a resume point when entered), and the places execution carries on after a catch become functions
+    bool eh = false;
 };
 
 struct Recomp64Stats {
+    uint64_t eh_frames = 0, eh_continuations = 0;
     uint64_t functions = 0, instructions = 0, files = 0, jump_tables = 0, unresolved_jumps = 0, bad_decodes = 0;
     std::map<std::string, uint64_t> unimplemented;   // mnemonic -> count (translated to a runtime trap)
     std::map<std::string, uint64_t> via_runtime;     // vector mnemonics handed to k64_vec

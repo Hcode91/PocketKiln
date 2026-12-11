@@ -1,5 +1,6 @@
 // PocketKiln - desktop test runner for a recompiled 64-bit game.
 // Usage: kiln-run64 <game.exe> <game_dir> <save_dir>
+// KILN_DLLS=UnityPlayer.dll,GameAssembly.dll: the game's DLLs it was recompiled with (k64_modules.c)
 // KILN_ACHIEVEMENTS=ACH_A,ACH_B: the game's Steam achievement API names, in list order
 // KILN_TOUCH_UI="prompt_sprite,...|controls_sprite|do=does;do=does": touch prompts; KILN_TOUCH_MODE=1 turns them on
 // SPDX-License-Identifier: MIT
@@ -19,12 +20,21 @@ extern "C" {
 extern const char k64_funcs[];
 extern const uint64_t k64_nfuncs;
 void k64_set_function_table(const void* table, uint64_t count);
+void k64_add_function_table(const void* table, uint64_t count);
+__attribute__((weak)) void k64_register_modules(void (*add)(const void* table, uint64_t count));
 }
 
 int main(int argc, char** argv) {
     if (argc < 4) { std::fprintf(stderr, "usage: %s <game.exe> <game_dir> <save_dir>\n", argv[0]); return 2; }
     if (const char* l = std::getenv("KILN_LOG")) k64::log_set_file(l);
     k64_set_function_table(k64_funcs, k64_nfuncs);
+    if (k64_register_modules) k64_register_modules(k64_add_function_table);
+    if (const char* d = std::getenv("KILN_DLLS")) {
+        std::vector<std::string> dlls;
+        std::stringstream ss(d);
+        for (std::string n; std::getline(ss, n, ',');) if (!n.empty()) dlls.push_back(n);
+        k64::set_game_dlls(dlls);
+    }
     if (const char* a = std::getenv("KILN_ACHIEVEMENTS")) {
         std::vector<std::string> names;
         std::stringstream ss(a);

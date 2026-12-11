@@ -123,7 +123,7 @@ object GameBuilder {
         if (dataWin != null && !dataWin.exists()) throw Failed("The game's ${dataWin.name} is missing. Add the game folder again.")
         return buildWith(ctx, cfg, gameDir, progress,
             recompile = { gen ->
-                Kiln.recompile64(exe.path, dataWin?.path ?: "", gen.path) { phase, done, total ->
+                Kiln.recompile64(exe.path, dataWin?.path ?: "", gen.path, cfg.modules.toTypedArray()) { phase, done, total ->
                     val pct = if (total > 0) (done * 100 / total).toInt() else 0
                     progress(when {
                         phase == "bytecode" -> "Writing the game's scripts as C"
@@ -133,7 +133,9 @@ object GameBuilder {
                 }
             },
             flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING"),
-            hidden = { it.startsWith("k64_funcs_") || it.startsWith("gm_native_") },
+            // the recompiled functions (the exe's k64_funcs_NNN.c, a DLL's k64_<dll>_funcs_NNN.c) are only called from
+            // the game library itself; its tables stay visible
+            hidden = { it.startsWith("k64_funcs_") || (it.startsWith("k64_") && it.contains("_funcs_")) || it.startsWith("gm_native_") },
             // the game's scripts as C: long chains of calls and branches, very slow to optimise for little gain
             optimise = { name -> if (name.startsWith("gm_native_") && name != "gm_native_table.c") "-O0" else "-O2" },
             linkWith = listOf("libpocketkiln.so"), system = true,

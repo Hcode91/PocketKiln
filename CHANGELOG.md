@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New, a first test: Unity games, starting with Cats (Steam, free). Unity's player and the game's IL2CPP code are
+  recompiled from the game's own DLLs; Direct3D 11 is drawn with OpenGL ES and FMOD's sound goes through WASAPI.
+  A finger is the mouse (the "mouse" touch layout). Steam appears signed in and offline: the click count and other
+  stats are kept on the phone. The first build takes a long time (about ten million instructions to compile)
+
 ## 0.15.0
 
 - New: GTR 2 – FIA GT Racing Game (Steam), a work in progress: menus, Open Practice and Driving School are playable

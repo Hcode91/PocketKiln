@@ -25,6 +25,13 @@ struct Pe64Import {
     uint64_t iat_va = 0;       // absolute address of the IAT slot
 };
 
+struct Pe64Export {
+    std::string name;          // empty if exported by ordinal only
+    uint16_t ordinal = 0;      // biased by the export directory's base, as callers use it
+    uint32_t rva = 0;          // 0 for a forwarder
+    std::string forward;       // "DLL.Name" for a forwarder
+};
+
 // One RUNTIME_FUNCTION: a function (or a chunk of one) and its unwind information.
 struct Pe64Function {
     uint32_t begin = 0, end = 0, unwind = 0;   // RVAs
@@ -39,13 +46,22 @@ public:
 
     uint64_t image_base() const { return base_; }
     uint64_t entry_va() const { return base_ + entry_rva_; }
+    bool has_entry() const { return entry_rva_ != 0; }
     uint32_t size_of_image() const { return size_of_image_; }
     bool has_relocs() const { return reloc_size_ != 0; }
     uint32_t tls_rva() const { return tls_rva_; }
+    // the exception directory (.pdata): RUNTIME_FUNCTIONs sorted by address
+    uint32_t pdata_rva() const { return pdata_rva_; }
+    uint32_t pdata_size() const { return pdata_size_; }
 
     const std::vector<Pe64Section>& sections() const { return sections_; }
     const std::vector<Pe64Import>& imports() const { return imports_; }
     const std::vector<Pe64Function>& functions() const { return functions_; }
+    const std::vector<Pe64Export>& exports() const { return exports_; }
+    // An export's absolute address by name ("#n" for ordinal n), 0 if absent or forwarded
+    uint64_t export_va(const std::string& name) const;
+    // Moves the image to [new_base], applying its base relocations (false if it has none)
+    bool rebase(uint64_t new_base);
 
     // The image as it is mapped (index = RVA)
     const uint8_t* mapped() const { return image_.data(); }
@@ -61,8 +77,10 @@ private:
     std::vector<Pe64Section> sections_;
     std::vector<Pe64Import> imports_;
     std::vector<Pe64Function> functions_;
+    std::vector<Pe64Export> exports_;
+    std::vector<std::pair<uint32_t, uint8_t>> relocs_;   // RVA and type (10 = 64-bit, 3 = 32-bit)
     uint64_t base_ = 0;
-    uint32_t entry_rva_ = 0, size_of_image_ = 0, reloc_size_ = 0, tls_rva_ = 0;
+    uint32_t entry_rva_ = 0, size_of_image_ = 0, reloc_size_ = 0, tls_rva_ = 0, pdata_rva_ = 0, pdata_size_ = 0;
 };
 
 } // namespace kiln

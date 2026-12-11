@@ -45,7 +45,7 @@ object Kiln {
      * its bytecode too. "" on success, else the error.
      */
     @JvmStatic
-    external fun recompile64(exePath: String, dataWin: String, outDir: String, listener: ProgressListener?): String
+    external fun recompile64(exePath: String, dataWin: String, outDir: String, dlls: Array<String>, listener: ProgressListener?): String
 
     /** Like [runtimeId], for the 64-bit Windows runtime. */
     @JvmStatic
@@ -53,7 +53,7 @@ object Kiln {
 
     /** Loads a recompiled 64-bit game library [lib] and runs the game on a native thread. Logs go to [logDir]. */
     @JvmStatic
-    external fun startGame64(lib: String, exe: String, gameDir: String, saveDir: String, logDir: String): Boolean
+    external fun startGame64(lib: String, exe: String, gameDir: String, saveDir: String, logDir: String, dlls: Array<String>): Boolean
 
     /**
      * What a tap at screen pixel ([x], [y]) presses in a 64-bit GameMaker game, from what's drawn under it: L R U D for
