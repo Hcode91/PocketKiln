@@ -4,6 +4,26 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+## 0.15.0
+
+- New: GTR 2 – FIA GT Racing Game (Steam), a work in progress: menus, Open Practice and Driving School are playable
+- GTR 2 touch controls, in the car:
+  - steering by a wheel to turn with your thumb, by tilting the phone, or by sliding (a button beside the wheel
+    switches them)
+  - throttle and brake pedals, each pressed as far as where your thumb is on it and both at once if you want;
+    a panic brake; + and − or a flick up or down to shift
+  - arrows for the menus in the car (the pit menu, a Driving School lesson's Try again / Replay / Return to
+    Garage), Pit Request, Speed Limiter, Headlights, the dash display, Mirror, Camera and Esc
+  - a tap on empty screen chooses the highlighted menu item; two fingers look left, right or behind; three
+    fingers swiped down are Esc
+  - drawn as see-through dark grey symbols
+- GTR 2: a keyboard button in its menus for typing your driver name; profiles are set up to drive with the
+  touch controls (the game's own controller settings)
+- New: Godot games, run on Godot's own Android engine; the first is Pronoun Palace (Steam), played offline
+- Games that compile shaders as they start (Direct3D 9 with D3DX) are supported
+- A game that stops drawing for five seconds writes what each of its threads is doing to the log
+- Fixed: games waiting forever on a lock that another thread had wrongly released (GTR 2 froze at its menu)
+
 ## 0.14.0
 
 - SWAT 4: The Stetchkov Syndicate sits under SWAT 4's tile, with a switch on the game page between the two

@@ -6,7 +6,7 @@
   "sha1": "43515c80bb74d98a69d5e71e941d9dc4605920bb",
   "version": "the Steam version (build 26059)",
   "steam_app": 8790,
-  "notes": "Work in progress: tested as far as Open Practice (menus, a track loading, driving). ISI gMotor2 engine (SimBin). The exe and the Miles sound and Bink video DLLs are recompiled together. Direct3D 9: the game compiles its shaders at start-up (HLSL and ps.1.x assembly in gfx.gtr) through D3DX, done here with vkd3d-shader and PocketKiln's own assembler; compiled shaders are kept in the save folder. Net.dll (online play, built against MFC 10, which the game folder doesn't include) is replaced by an offline stand-in.",
+  "notes": "Work in progress: tested as far as Open Practice and Driving School (menus, a track loading, driving, a lesson's result). ISI gMotor2 engine (SimBin). The exe and the Miles sound and Bink video DLLs are recompiled together. Direct3D 9: the game compiles its shaders at start-up (HLSL and ps.1.x assembly in gfx.gtr) through D3DX, done here with vkd3d-shader and PocketKiln's own assembler; compiled shaders are kept in the save folder. Net.dll (online play, built against MFC 10, which the game folder doesn't include) is replaced by an offline stand-in.",
   "modules": [
     "mss32.dll",
     "binkw32.dll"
