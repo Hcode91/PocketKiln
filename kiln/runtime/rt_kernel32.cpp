@@ -162,6 +162,25 @@ static std::string mod_overlay(const std::string& rel) {
     return rel;
 }
 
+// Folders made in the save folder for rel's folders (all of them, or all but the last part): an existing folder is
+// used whatever the case of its name, so that a game naming one folder in different cases ("UserData", "USERDATA")
+// gets one folder, as on Windows, and not two on a file system that tells them apart. The host path made.
+static std::string save_dirs_make(const std::string& rel, bool last_too) {
+    std::string full = g_proc.save_dir;
+    size_t i = 0;
+    while (i <= rel.size()) {
+        size_t j = rel.find('/', i);
+        if (j == std::string::npos) { if (!last_too) break; j = rel.size(); }
+        std::string seg = rel.substr(i, j - i);
+        i = j + 1;
+        if (seg.empty()) continue;
+        std::string got = resolve_ci(full, seg, false);
+        if (got.empty()) { got = full + "/" + seg; mkdir(got.c_str(), 0755); }
+        full = got;
+    }
+    return full;
+}
+
 std::string host_path(const std::string& winpath, bool for_create) {
     std::lock_guard<std::mutex> lk(g_fs_mu);
     std::string rel = mod_overlay(win_rel(winpath));
@@ -169,17 +188,10 @@ std::string host_path(const std::string& winpath, bool for_create) {
     std::string s = resolve_ci(g_proc.save_dir, rel, false);
     if (!s.empty()) return s;
     if (for_create) {
-        // create parent directories in the save dir
-        std::string full = g_proc.save_dir;
-        size_t i = 0;
-        while (true) {
-            size_t j = rel.find('/', i);
-            if (j == std::string::npos) break;
-            full += "/" + rel.substr(i, j - i);
-            mkdir(full.c_str(), 0755);
-            i = j + 1;
-        }
-        return g_proc.save_dir + "/" + rel;
+        // create parent directories in the save dir (reusing ones there already, whatever their case)
+        size_t slash = rel.rfind('/');
+        std::string dir = save_dirs_make(rel, false);
+        return dir + "/" + (slash == std::string::npos ? rel : rel.substr(slash + 1));
     }
     return resolve_game(g_proc.game_dir, rel);
 }
@@ -565,15 +577,8 @@ static void MoveFileA(KCpu* c) {
 }
 static void CreateDirectoryA(KCpu* c) {
     std::string rel = win_rel(gstr(A(0)));
-    std::string full = g_proc.save_dir;
-    size_t i = 0;
-    while (i <= rel.size()) {
-        size_t j = rel.find('/', i);
-        if (j == std::string::npos) j = rel.size();
-        full += "/" + rel.substr(i, j - i);
-        mkdir(full.c_str(), 0755);
-        i = j + 1;
-    }
+    std::lock_guard<std::mutex> lk(g_fs_mu);
+    save_dirs_make(rel, true);
     ret(c, 2, 1);
 }
 static void GetFileAttributesA(KCpu* c) {
@@ -1335,15 +1340,9 @@ static bool copy_file(const std::string& from, const std::string& to, bool fail_
 static void CopyFileA(KCpu* c) { ret(c, 3, copy_file(gstr(A(0)), gstr(A(1)), A(2) != 0)); }
 static void CopyFileW(KCpu* c) { ret(c, 3, copy_file(gwstr_utf8(A(0)), gwstr_utf8(A(1)), A(2) != 0)); }
 static void make_dirs(const std::string& win) {
-    std::string rel = win_rel(win), full = g_proc.save_dir;
-    size_t i = 0;
-    while (i <= rel.size()) {
-        size_t j = rel.find('/', i);
-        if (j == std::string::npos) j = rel.size();
-        full += "/" + rel.substr(i, j - i);
-        mkdir(full.c_str(), 0755);
-        i = j + 1;
-    }
+    std::string rel = win_rel(win);
+    std::lock_guard<std::mutex> lk(g_fs_mu);
+    save_dirs_make(rel, true);
 }
 static void CreateDirectoryW(KCpu* c) { make_dirs(gwstr_utf8(A(0))); ret(c, 2, 1); }
 static void remove_dir(KCpu* c, const std::string& n) {
