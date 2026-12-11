@@ -215,11 +215,32 @@ struct EventObj : KObject {
     void reset() { std::lock_guard<std::mutex> lk(mu); state = false; }
 };
 
+// A Windows mutex: owned by one thread, taken again by its owner without blocking, and released only by
+// its owner (ReleaseMutex from any other thread fails with ERROR_NOT_OWNER and changes nothing). Games
+// rely on that: Miles Sound System can release its lock without having taken it, which Windows refuses.
+// std::recursive_timed_mutex isn't safe for this: Android's libc++ doesn't check the owner on unlock, so
+// such a release corrupts its count and the lock never frees again.
 struct MutexObj : KObject {
-    std::recursive_timed_mutex mu;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread::id owner;
+    uint32_t count = 0;
     bool wait(uint32_t ms) override {
-        if (ms == 0xFFFFFFFFu) { mu.lock(); return true; }
-        return mu.try_lock_for(std::chrono::milliseconds(ms));
+        std::unique_lock<std::mutex> lk(mu);
+        auto me = std::this_thread::get_id();
+        if (count && owner == me) { ++count; return true; }
+        auto pred = [&] { return count == 0; };
+        if (ms == 0xFFFFFFFFu) cv.wait(lk, pred);
+        else if (!cv.wait_for(lk, std::chrono::milliseconds(ms), pred)) return false;
+        owner = me;
+        count = 1;
+        return true;
+    }
+    bool unlock() {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!count || owner != std::this_thread::get_id()) return false;
+        if (--count == 0) { owner = std::thread::id(); lk.unlock(); cv.notify_one(); }
+        return true;
     }
 };
 
@@ -628,7 +649,7 @@ static void SetEvent(KCpu* c) { if (auto* e = dynamic_cast<EventObj*>(handle_get
 static void ResetEvent(KCpu* c) { if (auto* e = dynamic_cast<EventObj*>(handle_get(A(0)))) e->reset(); ret(c, 1, 1); }
 static void CreateMutexA(KCpu* c) {
     MutexObj* m = new MutexObj();
-    if (A(1)) m->mu.lock();
+    if (A(1)) m->wait(0xFFFFFFFFu);   // created owned by this thread
     ret(c, 3, handle_new(m));
 }
 static void WaitForSingleObject(KCpu* c) {
@@ -1099,8 +1120,15 @@ static void OpenEventW(KCpu* c) { set_last_error(2); ret(c, 3, 0); }
 static void CreateMutexW(KCpu* c) { CreateMutexA(c); }
 static void ReleaseMutex(KCpu* c) {
     auto* m = dynamic_cast<MutexObj*>(handle_get(A(0)));
-    if (m) m->mu.unlock();
-    ret(c, 1, m != nullptr);
+    if (!m) { set_last_error(6); ret(c, 1, 0); return; }
+    if (!m->unlock()) {
+        static std::atomic<int> n{0};
+        if (++n <= 5) log("ReleaseMutex(%X) by a thread that doesn't own it: refused, as on Windows (caller %08X)", A(0), rd32(c->esp));
+        set_last_error(288);   // ERROR_NOT_OWNER
+        ret(c, 1, 0);
+        return;
+    }
+    ret(c, 1, 1);
 }
 static void WaitForSingleObjectEx(KCpu* c) {
     KObject* o = handle_get(A(0));
