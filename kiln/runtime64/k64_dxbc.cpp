@@ -510,6 +510,7 @@ bool dxbc_translate(const uint8_t* blob, size_t size, DxbcShader& out, uint32_t 
         const char* st = dim == 5 ? "sampler3D" : dim == 7 ? "samplerCube" : "sampler2D";
         s += std::string("uniform ") + st + " " + tr.stage + "_t" + std::to_string(ti) + "_s" + std::to_string(si) + ";\n";
         out.tex_samplers.push_back({ti, si});
+        out.tex_dims.push_back(dim);
     }
     if (!tr.icb.empty()) {
         size_t cnt = tr.icb.size() / 4;

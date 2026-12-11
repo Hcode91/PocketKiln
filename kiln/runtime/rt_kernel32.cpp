@@ -1241,7 +1241,8 @@ static void ReleaseMutex(KCpu* c) {
     }
     ret(c, 1, 1);
 }
-static void WaitForSingleObjectEx(KCpu* c) {
+static void WaitForSingleObjectEx(KCpu* c) {   // (handle, ms, alertable)
+    if (A(2) && run_apcs(c)) { ret(c, 3, 0xC0); return; }   // WAIT_IO_COMPLETION
     KObject* o = handle_get(A(0));
     if (!o) { ret(c, 3, 0xFFFFFFFFu); return; }
     ret(c, 3, o->wait(A(1)) ? 0 : 0x102);
@@ -1699,7 +1700,37 @@ static void GetModuleFileNameExA(KCpu* c) {   // (process, module, buffer, size)
     gputs(A(2), t);
     ret(c, 4, (uint32_t)t.size());
 }
-static void ReadFileEx(KCpu* c) { set_last_error(50); ret(c, 5, 0); }   // overlapped reads with a callback: not here
+// ReadFileEx: an overlapped read whose completion routine runs on the reading thread, at its next alertable wait
+// (SleepEx or WaitFor...Ex with alertable set). The read itself is done at once; only the routine waits.
+struct Apc { uint32_t fn, a0, a1, a2; };
+static thread_local std::vector<Apc> t_apcs;
+bool run_apcs(KCpu* c) {   // runs the thread's queued completion routines; true if there were any
+    if (t_apcs.empty()) return false;
+    std::vector<Apc> q;
+    q.swap(t_apcs);
+    for (auto& a : q) call_guest(c, a.fn, {a.a0, a.a1, a.a2}, false);
+    return true;
+}
+static void ReadFileEx(KCpu* c) {   // (file, buffer, bytes, OVERLAPPED*, completion routine)
+    FileObj* f = fobj(A(0));
+    uint32_t buf = A(1), n = A(2), ovl = A(3), fn = A(4);
+    if (!f || f->std_kind || !ovl) { set_last_error(6); ret(c, 5, 0); return; }
+    uint64_t off = rd32(ovl + 8) | (uint64_t)rd32(ovl + 12) << 32;
+    uint64_t got = 0;
+    if (f->map) {
+        got = off < f->size ? std::min<uint64_t>(n, f->size - off) : 0;
+        memcpy(KMEM + buf, f->map + off, (size_t)got);
+    } else {
+        ssize_t r = ::pread(f->fd, KMEM + buf, n, (off_t)off);
+        got = r > 0 ? (uint64_t)r : 0;
+    }
+    uint32_t err = got ? 0 : 38;   // ERROR_HANDLE_EOF when nothing was read
+    wr32(ovl, err ? 0xC0000011u : 0);   // Internal: the status
+    wr32(ovl + 4, (uint32_t)got);       // InternalHigh: bytes read
+    if (fn) t_apcs.push_back({fn, err, (uint32_t)got, ovl});
+    set_last_error(0);
+    ret(c, 5, 1);
+}
 static void InterlockedExchangeAdd(KCpu* c) { ret(c, 2, __atomic_fetch_add((uint32_t*)(KMEM + A(0)), A(1), __ATOMIC_SEQ_CST)); }
 static void TryEnterCriticalSection(KCpu* c) { ret(c, 1, cs_get(A(0))->try_lock() ? 1 : 0); }
 // semaphores

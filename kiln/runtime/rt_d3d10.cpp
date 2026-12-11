@@ -179,20 +179,21 @@ struct Buffer : Resource {
 };
 static uint64_t g_next_serial = 1;
 struct Texture : Resource {
-    uint32_t w = 0, h = 0, mips = 1, array = 1, format = 0, usage = 0, bind = 0, cpu = 0, samples = 1, misc = 0;
+    uint32_t w = 0, h = 0, depth = 1, mips = 1, array = 1, format = 0, usage = 0, bind = 0, cpu = 0, samples = 1, misc = 0;
     Fmt f{};
     GLuint gl = 0;
-    GLenum target = GL_TEXTURE_2D;   // GL_TEXTURE_2D_ARRAY for arrays, GL_TEXTURE_CUBE_MAP for cubes
+    GLenum target = GL_TEXTURE_2D;   // GL_TEXTURE_2D_ARRAY for arrays, GL_TEXTURE_CUBE_MAP for cubes, GL_TEXTURE_3D
     bool swizzled_bgra = false;
     uint32_t staging = 0;            // guest copy of mip 0 for staging and dynamic textures (row pitch w * bpp)
     bool backbuffer = false;
     uint64_t serial = g_next_serial++;
     ~Texture() override;
     bool is(uint32_t d1) const override {
-        return d1 == 0 || d1 == 0x9B7E4C04 || d1 == 0x9B7E4C01 || d1 == 0x9B7E4C00 || d1 == 0xCAFCB56C || d1 == 0x035F3AB4 || d1 == 0xAEC22FB8;
+        return d1 == 0 || d1 == 0x9B7E4C04 || d1 == (depth > 1 ? 0x9B7E4C05u : 0x9B7E4C03u) || d1 == 0x9B7E4C01 || d1 == 0x9B7E4C00 || d1 == 0xCAFCB56C || d1 == 0x035F3AB4 || d1 == 0xAEC22FB8;
     }
     uint32_t mw(uint32_t m) const { return std::max(1u, w >> m); }
     uint32_t mh(uint32_t m) const { return std::max(1u, h >> m); }
+    uint32_t md(uint32_t m) const { return std::max(1u, depth >> m); }
     uint32_t pitch() const { return f.bc ? ((w + 3) / 4) * (f.bc == 1 || f.bc == 4 ? 8 : 16) : w * f.bpp; }
     uint32_t staging_size() const { return f.bc ? pitch() * ((h + 3) / 4) : w * h * f.bpp; }
 };
@@ -231,6 +232,7 @@ struct Program {
     uint64_t cb_version[2][16];
     uint32_t cb_buf[2][16];
     std::vector<std::pair<int, int>> tex[2];
+    std::vector<int> dims[2];
 };
 static constexpr int ST_VS = 0, ST_PS = 1;
 struct State {
@@ -362,7 +364,7 @@ static void upload(Texture* t, uint32_t mip, uint32_t layer, int x, int y, int w
     glBindTexture(t->target, t->gl);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     auto sub = [&](GLenum fmt, GLenum type, const void* p) {
-        if (t->target == GL_TEXTURE_2D_ARRAY) glTexSubImage3D(t->target, mip, x, y, (GLint)layer, w, h, 1, fmt, type, p);
+        if (t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_3D) glTexSubImage3D(t->target, mip, x, y, (GLint)layer, w, h, 1, fmt, type, p);
         else if (t->target == GL_TEXTURE_CUBE_MAP) glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer, mip, x, y, w, h, fmt, type, p);
         else glTexSubImage2D(GL_TEXTURE_2D, mip, x, y, w, h, fmt, type, p);
     };
@@ -378,7 +380,7 @@ static void upload(Texture* t, uint32_t mip, uint32_t layer, int x, int y, int w
             p = tmp.data();
         }
         GLsizei n = (GLsizei)(row * bh);
-        if (t->target == GL_TEXTURE_2D_ARRAY) glCompressedTexSubImage3D(t->target, mip, x, y, (GLint)layer, w, h, 1, t->f.internal, n, p);
+        if (t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_3D) glCompressedTexSubImage3D(t->target, mip, x, y, (GLint)layer, w, h, 1, t->f.internal, n, p);
         else if (t->target == GL_TEXTURE_CUBE_MAP) glCompressedTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer, mip, x, y, w, h, t->f.internal, n, p);
         else glCompressedTexSubImage2D(GL_TEXTURE_2D, mip, x, y, w, h, t->f.internal, n, p);
         return;
@@ -420,14 +422,15 @@ static void upload(Texture* t, uint32_t mip, uint32_t layer, int x, int y, int w
 }
 static bool make_texture(Texture* t) {
     if (!format_of_tex(t->format, t->f)) { log("texture format %u isn't supported", t->format); return false; }
-    if (!t->mips) { uint32_t m = 1, s = std::max(t->w, t->h); while (s > 1) { s >>= 1; ++m; } t->mips = m; }
+    if (!t->mips) { uint32_t m = 1, s = std::max({t->w, t->h, t->depth}); while (s > 1) { s >>= 1; ++m; } t->mips = m; }
     t->swizzled_bgra = t->f.bgra && !(t->bind & 0x20);
     if (t->usage == 3) { t->staging = galloc(t->staging_size(), true); return t->staging != 0; }   // staging: CPU only
     bool cube = (t->misc & 4) && t->array == 6;
-    t->target = cube ? GL_TEXTURE_CUBE_MAP : t->array > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+    t->target = t->depth > 1 ? GL_TEXTURE_3D : cube ? GL_TEXTURE_CUBE_MAP : t->array > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
     glGenTextures(1, &t->gl);
     glBindTexture(t->target, t->gl);
-    if (t->target == GL_TEXTURE_2D_ARRAY) glTexStorage3D(t->target, (GLsizei)t->mips, t->f.internal, (GLsizei)t->w, (GLsizei)t->h, (GLsizei)t->array);
+    if (t->target == GL_TEXTURE_3D) glTexStorage3D(t->target, (GLsizei)t->mips, t->f.internal, (GLsizei)t->w, (GLsizei)t->h, (GLsizei)t->depth);
+    else if (t->target == GL_TEXTURE_2D_ARRAY) glTexStorage3D(t->target, (GLsizei)t->mips, t->f.internal, (GLsizei)t->w, (GLsizei)t->h, (GLsizei)t->array);
     else glTexStorage2D(t->target, (GLsizei)t->mips, t->f.internal, (GLsizei)t->w, (GLsizei)t->h);
     tex_params(t);
     if (t->usage == 2) t->staging = galloc(t->staging_size(), true);   // dynamic: written through Map
@@ -583,9 +586,11 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
             pr->cb_size[s][k] = d.cb_size[k];
             pr->cb_loc[s][k] = glGetUniformLocation(pr->gl, (std::string(pre) + "_cb" + std::to_string(k)).c_str());
         }
-        for (auto& [t, smp] : d.tex_samplers) {
+        for (size_t i = 0; i < d.tex_samplers.size(); ++i) {
+            auto [t, smp] = d.tex_samplers[i];
             int unit = (int)(pr->tex[0].size() + pr->tex[1].size());
             pr->tex[s].push_back({t, smp});
+            pr->dims[s].push_back(i < d.tex_dims.size() ? d.tex_dims[i] : 3);
             GLint loc = glGetUniformLocation(pr->gl, (std::string(pre) + "_t" + std::to_string(t) + "_s" + std::to_string(smp)).c_str());
             glUniform1i(loc, unit);
         }
@@ -696,11 +701,14 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
         }
     int unit = 0;
     for (int s = 0; s < 2; ++s)
-        for (auto& [t, smp] : pr->tex[s]) {
+        for (size_t i = 0; i < pr->tex[s].size(); ++i) {
+            auto [t, smp] = pr->tex[s][i];
             glActiveTexture(GL_TEXTURE0 + unit);
             SRV* v = H<SRV>(g_st.srv[s][t]);
             Texture* tx = v ? v->tex() : nullptr;
-            glBindTexture(GL_TEXTURE_2D, tx && tx->target == GL_TEXTURE_2D ? tx->gl : 0);
+            int dim = pr->dims[s][i];
+            GLenum want = dim == 5 ? GL_TEXTURE_3D : dim == 7 ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+            glBindTexture(want, tx && tx->target == want ? tx->gl : 0);
             SamplerState* sm = H<SamplerState>(g_st.sampler[s][smp]);
             glBindSampler(unit, sm ? sm->gl : g_default_sampler);
             ++unit;
@@ -1072,7 +1080,39 @@ static void Dev_CreateTexture2D(KCpu* c) {   // (this, D3D10_TEXTURE2D_DESC*, D3
     if (out) wr32(out, o);
     ret(c, 4, S_OK);
 }
-static void Dev_CreateTextureOther(KCpu* c) { if (A(3)) wr32(A(3), 0); log("1D and 3D textures aren't supported"); ret(c, 4, E_NOTIMPL); }
+static void init_mips(Texture* t, uint32_t init) {   // D3D10_SUBRESOURCE_DATA per mip: data, row pitch, slice pitch
+    for (uint32_t m = 0; m < t->mips; ++m) {
+        uint32_t sd = init + 12 * m;
+        if (!rd32(sd) || !t->gl) continue;
+        uint32_t rows = t->f.bc ? (t->mh(m) + 3) / 4 : t->mh(m);
+        uint32_t slice = rd32(sd + 8) ? rd32(sd + 8) : rd32(sd + 4) * rows;
+        for (uint32_t z = 0; z < t->md(m); ++z)
+            upload(t, m, z, 0, 0, (int)t->mw(m), (int)t->mh(m), hptr(rd32(sd) + z * slice), rd32(sd + 4));
+    }
+}
+static void Dev_CreateTexture1D(KCpu* c) {   // (this, D3D10_TEXTURE1D_DESC*, data, out): a texture one row high
+    uint32_t d = A(1), init = A(2), out = A(3);
+    if (rd32(d + 8) > 1) { if (out) wr32(out, 0); log("1D texture arrays aren't supported"); ret(c, 4, E_NOTIMPL); return; }
+    uint32_t o = new_texture(rd32(d), 1, rd32(d + 4), 1, rd32(d + 12), rd32(d + 16), rd32(d + 20), rd32(d + 24), rd32(d + 28));
+    if (!o) { if (out) wr32(out, 0); ret(c, 4, E_INVALIDARG); return; }
+    if (init) init_mips(H<Texture>(o), init);
+    if (out) wr32(out, o);
+    ret(c, 4, S_OK);
+}
+static void Dev_CreateTexture3D(KCpu* c) {   // (this, D3D10_TEXTURE3D_DESC*, data, out)
+    uint32_t d = A(1), init = A(2), out = A(3);
+    auto* t = new Texture;
+    t->w = rd32(d); t->h = rd32(d + 4); t->depth = std::max(1u, rd32(d + 8)); t->mips = rd32(d + 12); t->format = rd32(d + 16);
+    t->usage = rd32(d + 20); t->bind = rd32(d + 24); t->cpu = rd32(d + 28); t->misc = rd32(d + 32);
+    if (t->usage == 3 || t->usage == 2 || !make_texture(t)) {
+        if (t->usage == 3 || t->usage == 2) log("staging and dynamic 3D textures aren't supported");
+        delete t; if (out) wr32(out, 0); ret(c, 4, E_INVALIDARG); return;
+    }
+    gl_check("CreateTexture3D");
+    if (init) init_mips(t, init);
+    if (out) wr32(out, wrap(t, c_texture));
+    ret(c, 4, S_OK);
+}
 template <typename V> static void make_view(KCpu* c, ComClass& cls) {   // (this, resource, desc, out)
     uint32_t res = A(1), desc = A(2), out = A(3);
     if (!H<Texture>(res)) { if (out) wr32(out, 0); ret(c, 4, E_INVALIDARG); return; }
@@ -1358,6 +1398,7 @@ static void present(SwapChain* sc) {
         if (g_frame_no == 30 || g_frame_no == 120 || g_frame_no == 300 || g_frame_no == 900)
             log("frame %d: %d draws, back buffer %ux%u, surface %dx%d", g_frame_no, g_draws, bb->w, bb->h, sw, sh);
     }
+    if (g_frame_no && g_frame_no % 300 == 0) perf_log_top(300, 60);   // what the game called most, per frame
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     kplat::gl_swap();
     kplat::on_frame(sc->frame++);
@@ -1540,8 +1581,8 @@ static void build_classes() {
             {"GetExceptionMode", 1, Dev_GetExceptionMode}, {"GetPrivateData", 4, D10_GetPrivateData},
             {"SetPrivateData", 4, D10_SetPrivateData}, {"SetPrivateDataInterface", 3, D10_SetPrivateDataInterface},
             {"ClearState", 1, Dev_ClearState}, {"Flush", 1, Dev_Flush}, {"CreateBuffer", 4, Dev_CreateBuffer},
-            {"CreateTexture1D", 4, Dev_CreateTextureOther}, {"CreateTexture2D", 4, Dev_CreateTexture2D},
-            {"CreateTexture3D", 4, Dev_CreateTextureOther}, {"CreateShaderResourceView", 4, Dev_CreateShaderResourceView},
+            {"CreateTexture1D", 4, Dev_CreateTexture1D}, {"CreateTexture2D", 4, Dev_CreateTexture2D},
+            {"CreateTexture3D", 4, Dev_CreateTexture3D}, {"CreateShaderResourceView", 4, Dev_CreateShaderResourceView},
             {"CreateRenderTargetView", 4, Dev_CreateRenderTargetView}, {"CreateDepthStencilView", 4, Dev_CreateDepthStencilView},
             {"CreateInputLayout", 6, Dev_CreateInputLayout}, {"CreateVertexShader", 4, Dev_CreateVertexShader},
             {"CreateGeometryShader", 4, Dev_CreateGeometryShader},

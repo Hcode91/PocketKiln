@@ -6,9 +6,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 - Started: Devil May Cry 4 Special Edition (Steam, 32-bit, Direct3D 10). Not in the app yet: on the desktop runner it
   starts, finds Steam, opens its window, starts Direct3D 10 and presents frames; it doesn't draw anything yet because
-  it's still missing some of its data files. For it, the 32-bit runtime gained Direct3D 10 and DXGI on OpenGL ES
+  it's still missing some of its data files (it now loads its menus and fonts, and asks for its sound files next). For it, the 32-bit runtime gained Direct3D 10 and DXGI on OpenGL ES
   (built like the 64-bit runtime's Direct3D 11, with the same shader translator), stand-in Steam interfaces
-  (signed in, offline, English), and SSE2 conversions and min/max/byte shifts, semaphores, .ini file reading and
+  (signed in, offline, English), 1D and 3D textures, ReadFileEx with completion routines (how MT Framework
+  loads its files), and SSE2 conversions and min/max/byte shifts, semaphores, .ini file reading and
   writing, SetFilePointerEx and other KERNEL32 functions, a "Steam running" option for games that quit without
   Steam, and stand-ins for its window menus, movie capture and network adapter queries
 - Fix (likely) for Unity games freezing after a few screens on the phone: 64-bit game code now keeps x86's memory order

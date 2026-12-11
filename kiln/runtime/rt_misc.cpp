@@ -608,7 +608,8 @@ static void AccessCheck(KCpu* c) {   // (descriptor, token, desired, mapping, pr
 }
 static void LocalAlloc(KCpu* c) { ret(c, 2, galloc(A(1) ? A(1) : 1, (A(0) & 0x40) != 0)); }
 static void GlobalFree(KCpu* c) { gfree(A(0)); ret(c, 1, 0); }
-static void SleepEx(KCpu* c) {
+static void SleepEx(KCpu* c) {   // (ms, alertable): queued completion routines end an alertable sleep
+    if (A(1) && run_apcs(c)) { ret(c, 2, 0xC0); return; }
     if (A(0) == 0) sched_yield(); else std::this_thread::sleep_for(std::chrono::milliseconds(A(0)));
     ret(c, 2, 0);
 }
