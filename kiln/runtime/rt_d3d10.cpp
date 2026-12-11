@@ -1521,6 +1521,27 @@ static void Fac_CreateSoftwareAdapter(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c,
 static GLuint g_blit_prog = 0, g_blit_vbo = 0;
 static void present(SwapChain* sc) {
     drain_dead();
+    if (const char* w = kiln_switch("KILN_D10DIFF")) {   // "<pointer>,<length>,<frame a>,<frame b>": dwords that differ
+        static uint32_t pa = 0, len = 0; static int fa = 0, fb = 0; static std::vector<uint32_t> snap;
+        if (!pa) sscanf(w, "%x,%x,%d,%d", &pa, &len, &fa, &fb);
+        uint32_t base = rd32(pa);
+        if (g_frame_no == fa && base) { snap.assign(len / 4, 0); for (uint32_t k = 0; k < len / 4; ++k) snap[k] = rd32(base + 4 * k); }
+        if (g_frame_no == fb && base && kiln_switch("KILN_D10DUMP")) {
+            std::string line;
+            for (uint32_t k = 0x2e0; k < 0x320 && k < len / 4; ++k) { char t[16]; snprintf(t, sizeof t, "%08X ", rd32(base + 4 * k)); line += t; if ((k & 7) == 7) { log("dump +%X: %s", 4 * (k - 7), line.c_str()); line.clear(); } }
+        }
+        if (g_frame_no == fb && base && !snap.empty())
+            for (uint32_t k = 0; k < len / 4; ++k) if (rd32(base + 4 * k) != snap[k]) log("diff +%X: %08X -> %08X", 4 * k, snap[k], rd32(base + 4 * k));
+    }
+    if (const char* w = kiln_switch("KILN_D10WATCH")) {   // "<pointer address>,<offset>": that byte, when it changes
+        static uint32_t pa = 0, off = 0; static int last = -1;
+        if (!pa) sscanf(w, "%x,%x", &pa, &off);
+        uint32_t base = rd32(pa);
+        int64_t v = base ? (int64_t)rd32(base + off) : -2;   // 32 bits
+        static int64_t lastv = -3;
+        (void)last;
+        if (v != lastv) { log("watch: frame %d: [%08X]+%X = %08llX", g_frame_no, pa, off, (long long)v); lastv = v; }
+    }
     Texture* bb = H<Texture>(sc->buffer);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     int sw = kplat::surface_width(), sh = kplat::surface_height();

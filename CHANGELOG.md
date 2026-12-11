@@ -4,10 +4,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Fix: 32-bit games' windows now get the "you're the active window" messages when first shown, as on Windows
+  (Devil May Cry 4 ignored the controller without them)
 - Fix: shaders (Direct3D 10 and 11) that pick between two values with a negate or abs on them got wrong results
 - Started: Devil May Cry 4 Special Edition (Steam, 32-bit, Direct3D 10). Not in the app yet: on the desktop runner it
   starts, finds Steam, shows the Capcom logo and the autosave notice, and reaches the title screen with its
-  3D city background ("Press Any Button" doesn't respond yet). For it, the 32-bit runtime gained Direct3D 10 and DXGI on OpenGL ES
+  3D city background, and its menus work with the controller (Start, character, costume, difficulty). For it, the 32-bit runtime gained Direct3D 10 and DXGI on OpenGL ES
   (built like the 64-bit runtime's Direct3D 11, with the same shader translator), stand-in Steam interfaces
   (signed in, offline, English), textures and buffers made on loading threads (made on the GL thread when
   first used), 1D and 3D textures, ReadFileEx with completion routines (how MT Framework

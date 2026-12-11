@@ -230,6 +230,7 @@ static uint32_t g_xi_packet = 0;
 static void XInputGetState(KCpu* c) {
     uint32_t idx = A(0), st = A(1);
     if (idx != 0) { ret(c, 2, 1167); return; } // ERROR_DEVICE_NOT_CONNECTED
+    if (kiln_switch("KILN_XILOG")) { static int n = 0; if (n++ < 3) log("XInputGetState from %08X, state at %08X", rd32(c->esp), st); }
     kplat::Pad p = kplat::pad();
     { uint32_t b = p.buttons; menu_touch_inject(&b, &p.lx, &p.ly); p.buttons = (uint16_t)b; }
     wr32(st, ++g_xi_packet);

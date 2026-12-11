@@ -421,6 +421,20 @@ static uint32_t g_next_hwnd = 0x00010100;
 
 static Win* win(uint32_t h) { auto it = g_wins.find(h); return it == g_wins.end() ? nullptr : &it->second; }
 static uint32_t proc_of(uint32_t h) { if (Win* w = win(h)) return w->proc; return g_wndproc; }
+// The game window becomes the active, focused window when it is first shown, as on Windows: WM_ACTIVATE
+// (WA_ACTIVE), WM_ACTIVATEAPP and WM_SETFOCUS, queued for its message loop. Games that only take input while
+// active wait for them (Devil May Cry 4's controllers stay ignored without).
+static void activate_once(uint32_t h) {
+    static bool done = false;
+    if (done || !h) return;
+    done = true;
+    if (kiln_switch("KILN_WINLOG")) log("window %08X activated", h);
+    std::lock_guard<std::mutex> lk(g_msg_mu);
+    // WM_ACTIVATE first: Devil May Cry 4 treats a WM_ACTIVATE that comes while it is already active as leaving
+    queue_msg(h, 0x0006, 1, 0);    // WM_ACTIVATE (WA_ACTIVE)
+    queue_msg(h, 0x001C, 1, 0);    // WM_ACTIVATEAPP (active)
+    queue_msg(h, 0x0007, 0, 0);    // WM_SETFOCUS
+}
 static void make_main(uint32_t h) {
     Win* w = win(h);
     if (!w || w->parent || (w->style & 0x40000000)) return;   // not a child
@@ -508,7 +522,7 @@ static void create_window(KCpu* c, bool wide) {
         return;
     }
     if (Win* p = win(h)) send_size(h, *p);
-    if (style & 0x10000000) make_main(h);   // WS_VISIBLE
+    if (style & 0x10000000) { make_main(h); if (g_hwnd == h) activate_once(h); }   // WS_VISIBLE
     ret(c, 12, h);
 }
 static void CreateWindowExW(KCpu* c) { create_window(c, true); }
@@ -535,12 +549,14 @@ static void DefWindowProcW(KCpu* c) {
 }
 static void ShowWindowW(KCpu* c) {   // registered as ShowWindow: SW_HIDE (0) hides, anything else shows
     uint32_t h = A(0);
+    if (kiln_switch("KILN_WINLOG")) log("ShowWindow(%08X, %u), main %08X", h, A(1), g_hwnd);
     if (Win* w = win(h)) {
         bool was = (w->style & 0x10000000) != 0;
-        if (A(1)) { w->style |= 0x10000000; make_main(h); } else w->style &= ~0x10000000u;
+        if (A(1)) { w->style |= 0x10000000; make_main(h); if (g_hwnd == h) activate_once(h); } else w->style &= ~0x10000000u;
         ret(c, 2, was);
         return;
     }
+    if (A(1) && A(0) && A(0) == g_hwnd) activate_once(A(0));   // the window CreateWindowExA made
     ret(c, 2, 0);
 }
 static void IsWindowVisible(KCpu* c) { Win* w = win(A(0)); ret(c, 1, w ? (w->style & 0x10000000) != 0 : A(0) == g_hwnd); }
