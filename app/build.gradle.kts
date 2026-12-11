@@ -130,6 +130,10 @@ dependencies {
     implementation("in.dragonbra:javasteam-depotdownloader:1.8.0")
     // JavaSteam's cryptography on Android (it looks for SpongyCastle first), as GameNative has it (Bouncy Castle licence, MIT-style)
     implementation("com.madgag.spongycastle:prov:1.58.0.0")
+    // Steam sends many games' files packed with zstd or LZMA; JavaSteam leaves those to these two (zstd-jni's Android
+    // build carries its native library; BSD-2-Clause and 0BSD)
+    implementation("com.github.luben:zstd-jni:1.5.7-6@aar")
+    implementation("org.tukaani:xz:1.12")
     implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")   // the real org.json (android.jar only has stubs)

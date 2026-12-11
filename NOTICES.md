@@ -21,6 +21,8 @@ components, each under its own licence:
 | JavaSteam 1.8.0 and its depot downloader, to sign in to Steam and download games the player owns | MIT | https://github.com/Longi94/JavaSteam |
 | Protocol Buffers for Java (used by JavaSteam) | BSD-3-Clause | https://github.com/protocolbuffers/protobuf |
 | SpongyCastle 1.58.0.0 (Bouncy Castle for Android), JavaSteam's cryptography on Android | Bouncy Castle licence (MIT-style) | https://github.com/rtyley/spongycastle |
+| zstd-jni 1.5.7-6 (Android build), unpacks Steam downloads packed with zstd | BSD-2-Clause | https://github.com/luben/zstd-jni |
+| XZ for Java 1.12, unpacks Steam downloads packed with LZMA | 0BSD | https://github.com/tukaani-project/xz-java |
 | OkHttp and Okio, Ktor, kotlinx.coroutines and kotlinx.serialization, Apache Commons Lang (used by JavaSteam) | Apache-2.0 | https://square.github.io/okhttp, https://ktor.io, https://github.com/Kotlin, https://commons.apache.org/lang |
 | ZXing core, to draw the Steam sign-in QR code | Apache-2.0 | https://github.com/zxing/zxing |
 
