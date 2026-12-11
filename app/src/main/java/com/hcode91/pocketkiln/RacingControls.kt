@@ -1,6 +1,10 @@
 package com.hcode91.pocketkiln
 
 import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -8,12 +12,16 @@ import android.graphics.RectF
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.min
 
@@ -22,9 +30,12 @@ import kotlin.math.min
  * shows its mouse pointer (its menus do, the car doesn't):
  *  - in menus: tap to click where you tap, drag to move the pointer, two fingers up or down to scroll; the keyboard
  *    button (right edge) opens the phone's keyboard for typing names, each character sent as its key
- *  - driving: the left part of the screen steers: put a thumb down anywhere there and slide it left or right (how far
- *    from where it landed is how far the wheel turns). Throttle and Brake pedals bottom right, gear up and down above
- *    them, Esc top centre (the pit monitor and the game's menu), View top right (the next camera).
+ *  - driving: steering is one of three ways, switched with the button top left (remembered):
+ *      Wheel: a steering wheel on the left; put a thumb on it and turn it (it centres itself when let go)
+ *      Tilt:  turn the phone like a steering wheel
+ *      Slide: put a thumb down anywhere on the left and slide it left or right
+ *    Throttle and Brake pedals bottom right (they press down while held), gear up and down above them, Esc top centre
+ *    (the pit monitor and the game's menu), View top right (the next camera).
  * What it sends is a controller's: steering on the left stick's X, throttle up and brake down on its Y (the game's own
  * settings for an Xbox 360 pad, which the runtime's DirectInput controller is), A and B to shift up and down; Esc and
  * View are keys.
@@ -40,6 +51,68 @@ class RacingControls(
     private val esc = Btn(0, VK_ESCAPE, "Esc", 0x455A64)
     private val view = Btn(0, VK_SHIFT, "View", 0x455A64)
     private val buttons = listOf(shiftUp, shiftDown, esc, view)
+
+    private val modeBtn = Btn(0, 0, "", 0x455A64)   // switches how steering works
+    private var steerMode = context.getSharedPreferences("racing_controls", Context.MODE_PRIVATE).getInt("steer_mode", MODE_WHEEL)
+
+    // the wheel: where it is, how far it's turned (radians, + clockwise), and how it's drawn (springs back when let go)
+    private var wheelCx = 0f
+    private var wheelCy = 0f
+    private var wheelR = 0f
+    private var wheelAngle = 0f
+    private var wheelDrawn = 0f
+    private var grabAngle = 0f
+    private var lastWheelFrame = 0L
+    private val wheelRim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val wheelFill = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    // tilt: the phone's gravity, turned into screen terms
+    private val sensors = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private var tiltOn = false
+    private var shownOnScreen = false   // attached and the window visible: the sensor runs only then
+    private var tiltSteer = 0f
+    private val tiltListener = object : SensorEventListener {
+        override fun onSensorChanged(ev: SensorEvent) {
+            @Suppress("DEPRECATION")
+            val rot = (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.rotation
+            val vx = ev.values[0]
+            val vy = ev.values[1]
+            // the "up" direction (what an accelerometer reads at rest) in the screen's own x (right) and y (up)
+            val (sx, sy) = when (rot) {
+                Surface.ROTATION_90 -> -vy to vx
+                Surface.ROTATION_180 -> -vx to -vy
+                Surface.ROTATION_270 -> vy to -vx
+                else -> vx to vy
+            }
+            if (hypot(sx, sy) < 2f) return   // lying nearly flat: no wheel angle to read
+            // turning the phone clockwise (steering right) leans "up" towards the screen's left
+            var deg = Math.toDegrees(atan2(-sx, sy).toDouble()).toFloat()
+            deg = if (abs(deg) < TILT_DEAD_DEG) 0f else deg - TILT_DEAD_DEG * Math.signum(deg)
+            val v = (deg / (TILT_LOCK_DEG - TILT_DEAD_DEG)).coerceIn(-1f, 1f)
+            if (abs(v - tiltSteer) < 0.004f) return
+            tiltSteer = v
+            if (steerMode == MODE_TILT && !menuShown) { steer = v; report() }
+        }
+        override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+    }
+    private fun updateTilt() {
+        val want = steerMode == MODE_TILT && shownOnScreen
+        if (want == tiltOn) return
+        tiltOn = want
+        if (want) {
+            val s = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            if (s != null) sensors.registerListener(tiltListener, s, SensorManager.SENSOR_DELAY_GAME)
+        } else sensors.unregisterListener(tiltListener)
+    }
+    private fun nextSteerMode() {
+        steerMode = (steerMode + 1) % 3
+        context.getSharedPreferences("racing_controls", Context.MODE_PRIVATE).edit().putInt("steer_mode", steerMode).apply()
+        steerPointer = -1
+        wheelAngle = 0f
+        steer = if (steerMode == MODE_TILT) tiltSteer else 0f
+        updateTilt()
+        report()
+    }
 
     private val keyboardBtn = Btn(0, 0, "\u2328", 0x37474F)   // menus: opens the phone's keyboard
     private var typing = false   // the keyboard is open
@@ -72,6 +145,12 @@ class RacingControls(
     private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.argb(170, 255, 255, 255) }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 255, 255); textAlign = Paint.Align.CENTER; isFakeBoldText = true }
     private val ghost = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(45, 255, 255, 255) }
+    private val ghostRim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.argb(70, 255, 255, 255) }
+    private val ridge = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND; color = Color.argb(90, 0, 0, 0) }
+    private val pedalPath = android.graphics.Path()
+    private var gasPos = 0f
+    private var brakePos = 0f
+    private var lastPedalFrame = 0L
     private val knob = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 255, 255, 255) }
 
     private fun tint(rgb: Int, alpha: Int) = Color.argb(alpha, (rgb shr 16) and 255, (rgb shr 8) and 255, rgb and 255)
@@ -86,6 +165,10 @@ class RacingControls(
         shiftDown.apply { r = unit * 0.7f; cx = brake.centerX(); cy = brake.top - unit * 1.3f }
         esc.apply { r = unit * 0.55f; cx = w / 2f; cy = unit * 0.8f }
         view.apply { r = unit * 0.6f; cx = w - unit * 1.2f; cy = unit * 1.1f }
+        modeBtn.apply { r = unit * 0.6f; cx = unit * 1.2f; cy = unit * 1.1f }
+        wheelR = unit * 2.3f
+        wheelCx = unit * 0.7f + wheelR
+        wheelCy = h - unit * 0.7f - wheelR
         keyboardBtn.apply { r = unit * 0.6f; cx = w - unit * 0.9f; cy = h * 0.45f }
     }
 
@@ -100,18 +183,41 @@ class RacingControls(
             canvas.drawText(keyboardBtn.label, keyboardBtn.cx, keyboardBtn.cy + text.textSize * 0.36f, text)
             return
         }
-        // steering: where the thumb went down and how far it has slid; a faint hint until then
+        // steering
         val sw = unit * STEER_UNITS
-        if (steerPointer >= 0) {
+        if (steerMode == MODE_WHEEL) {
+            // held: the wheel is where the thumb turned it; let go: it springs back to the centre
+            val now = System.nanoTime()
+            if (steerPointer >= 0) wheelDrawn = wheelAngle
+            else if (wheelDrawn != 0f) {
+                val dt = if (lastWheelFrame == 0L) 16f else (now - lastWheelFrame) / 1e6f
+                val step = WHEEL_LOCK * dt / WHEEL_RETURN_MS
+                wheelDrawn = if (wheelDrawn > 0) maxOf(0f, wheelDrawn - step) else min(0f, wheelDrawn + step)
+            }
+            lastWheelFrame = if (steerPointer < 0 && wheelDrawn != 0f) now else 0L
+            drawWheel(canvas, wheelCx, wheelCy, wheelR, wheelDrawn, if (steerPointer >= 0) 210 else 150)
+            if (lastWheelFrame != 0L) postInvalidateOnAnimation()
+        } else if (steerMode == MODE_TILT) {
+            drawWheel(canvas, unit * 2.0f, height - unit * 2.0f, unit * 1.3f, steer * (PI.toFloat() / 2f), 110)
+        } else if (steerPointer >= 0) {
             canvas.drawRoundRect(steerOx - sw, steerOy - unit * 0.35f, steerOx + sw, steerOy + unit * 0.35f, unit * 0.35f, unit * 0.35f, ghost)
             canvas.drawCircle(steerOx + steer * sw, steerOy, unit * 0.6f, knob)
         } else {
             val cy = height - unit * 1.6f
             canvas.drawRoundRect(unit * 0.8f, cy - unit * 0.35f, unit * 0.8f + sw * 2f, cy + unit * 0.35f, unit * 0.35f, unit * 0.35f, ghost)
         }
+        drawBtn(canvas, modeBtn.copy(label = when (steerMode) { MODE_WHEEL -> "Wheel"; MODE_TILT -> "Tilt"; else -> "Slide" }), false)
         val holding = held.values.toSet()
-        drawPedal(canvas, gas, "GAS", 0x2E7D32, PEDAL_GAS in holding)
-        drawPedal(canvas, brake, "BRAKE", 0xC62828, PEDAL_BRAKE in holding)
+        // the pedals travel down while held and spring back up: a short ease each way
+        val now = System.nanoTime()
+        val step = if (lastPedalFrame == 0L) 1f else ((now - lastPedalFrame) / 1e6f / PEDAL_TRAVEL_MS).coerceIn(0f, 1f)
+        lastPedalFrame = now
+        gasPos = travel(gasPos, if (PEDAL_GAS in holding) 1f else 0f, step)
+        brakePos = travel(brakePos, if (PEDAL_BRAKE in holding) 1f else 0f, step)
+        drawPedal(canvas, gas, "GAS", 0x2E7D32, gasPos)
+        drawPedal(canvas, brake, "BRAKE", 0xC62828, brakePos)
+        if (gasPos != (if (PEDAL_GAS in holding) 1f else 0f) || brakePos != (if (PEDAL_BRAKE in holding) 1f else 0f)) postInvalidateOnAnimation()
+        else lastPedalFrame = 0L
         for ((i, b) in buttons.withIndex()) {
             fillPaint.color = tint(b.rgb, if (i in holding) 230 else 140)
             canvas.drawCircle(b.cx, b.cy, b.r, fillPaint)
@@ -122,13 +228,92 @@ class RacingControls(
         }
     }
 
-    private fun drawPedal(canvas: Canvas, r: RectF, label: String, rgb: Int, down: Boolean) {
-        fillPaint.color = tint(rgb, if (down) 230 else 130)
-        canvas.drawRoundRect(r, unit * 0.3f, unit * 0.3f, fillPaint)
+    private fun drawBtn(canvas: Canvas, b: Btn, down: Boolean) {
+        fillPaint.color = tint(b.rgb, if (down) 230 else 140)
+        canvas.drawCircle(b.cx, b.cy, b.r, fillPaint)
+        rim.strokeWidth = b.r * 0.07f
+        canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
+        text.textSize = if (b.label.length > 1) b.r * 0.5f else b.r * 1.1f
+        canvas.drawText(b.label, b.cx, b.cy + text.textSize * 0.36f, text)
+    }
+
+    // A steering wheel turned by a (radians, clockwise): rim, three spokes, hub and a mark at the top
+    private fun drawWheel(canvas: Canvas, cx: Float, cy: Float, r: Float, a: Float, alpha: Int) {
+        canvas.save()
+        canvas.rotate(Math.toDegrees(a.toDouble()).toFloat(), cx, cy)
+        val rimW = r * 0.17f
+        wheelRim.strokeWidth = rimW
+        wheelRim.color = Color.argb(alpha, 38, 38, 42)
+        canvas.drawCircle(cx, cy, r - rimW / 2, wheelRim)
+        wheelRim.strokeWidth = r * 0.03f
+        wheelRim.color = Color.argb(alpha, 200, 200, 210)
+        canvas.drawCircle(cx, cy, r - rimW / 2, wheelRim)   // a highlight along the rim
+        wheelFill.color = Color.argb(alpha, 70, 70, 78)
+        val sp = r * 0.09f
+        canvas.drawRoundRect(cx - r + rimW * 0.6f, cy - sp, cx + r - rimW * 0.6f, cy + sp, sp, sp, wheelFill)   // left and right
+        canvas.drawRoundRect(cx - sp, cy, cx + sp, cy + r - rimW * 0.6f, sp, sp, wheelFill)                        // down
+        wheelFill.color = Color.argb(alpha, 55, 55, 62)
+        canvas.drawCircle(cx, cy, r * 0.3f, wheelFill)
+        wheelRim.strokeWidth = r * 0.03f
+        wheelRim.color = Color.argb(alpha, 160, 160, 170)
+        canvas.drawCircle(cx, cy, r * 0.3f, wheelRim)
+        wheelFill.color = Color.argb(alpha, 230, 80, 40)   // the top mark: shows how far it's turned
+        canvas.drawRoundRect(cx - r * 0.06f, cy - r, cx + r * 0.06f, cy - r + rimW, r * 0.03f, r * 0.03f, wheelFill)
+        canvas.restore()
+    }
+
+    private fun travel(pos: Float, to: Float, step: Float) =
+        if (to > pos) min(to, pos + step) else if (to < pos) maxOf(to, pos - step) else pos
+
+    // A car pedal seen from the driver's seat, hinged at its foot: pressed (p = 1) its plate tips away, so it
+    // looks shorter and narrower at the top and its grip ridges close up; the outline shows where it rests.
+    private fun drawPedal(canvas: Canvas, r: RectF, label: String, rgb: Int, p: Float) {
+        val e = p * p * (3f - 2f * p)   // smoothstep
+        val hinge = r.bottom - unit * 0.25f
+        val plateH = (hinge - r.top) * (1f - 0.38f * e)
+        val top = hinge - plateH
+        val inset = r.width() * 0.1f * e
+        val corner = unit * 0.25f
+        // where it rests, faint, so the travel shows
+        ghostRim.strokeWidth = unit * 0.04f
+        canvas.drawRoundRect(r.left, r.top, r.right, hinge, corner, corner, ghostRim)
+        // the hinge bar
+        fillPaint.color = Color.argb(170, 40, 40, 40)
+        canvas.drawRoundRect(r.left + r.width() * 0.25f, hinge - unit * 0.05f, r.right - r.width() * 0.25f, r.bottom, unit * 0.1f, unit * 0.1f, fillPaint)
+        // the plate: a trapezoid, its top edge further away the more it's pressed
+        pedalPath.reset()
+        pedalPath.moveTo(r.left + inset, top + corner)
+        pedalPath.quadTo(r.left + inset, top, r.left + inset + corner, top)
+        pedalPath.lineTo(r.right - inset - corner, top)
+        pedalPath.quadTo(r.right - inset, top, r.right - inset, top + corner)
+        pedalPath.lineTo(r.right, hinge - corner)
+        pedalPath.quadTo(r.right, hinge, r.right - corner, hinge)
+        pedalPath.lineTo(r.left + corner, hinge)
+        pedalPath.quadTo(r.left, hinge, r.left, hinge - corner)
+        pedalPath.close()
+        val shade = 1f - 0.3f * e   // tipped away from the light
+        val cr = (((rgb shr 16) and 255) * shade).toInt()
+        val cg = (((rgb shr 8) and 255) * shade).toInt()
+        val cb = ((rgb and 255) * shade).toInt()
+        fillPaint.color = Color.argb((140 + 90 * e).toInt(), cr, cg, cb)
+        canvas.drawPath(pedalPath, fillPaint)
         rim.strokeWidth = unit * 0.06f
-        canvas.drawRoundRect(r, unit * 0.3f, unit * 0.3f, rim)
-        text.textSize = unit * 0.45f
-        canvas.drawText(label, r.centerX(), r.centerY() + text.textSize * 0.36f, text)
+        canvas.drawPath(pedalPath, rim)
+        // grip ridges across the plate
+        ridge.strokeWidth = unit * 0.07f
+        val n = 5
+        for (k in 1..n) {
+            val f = k / (n + 1f)
+            val y = hinge - (hinge - top) * f
+            val ins = inset * f + r.width() * 0.16f
+            canvas.drawLine(r.left + ins, y, r.right - ins, y, ridge)
+        }
+        text.textSize = unit * 0.42f
+        val ty = top + (hinge - top) * 0.5f + text.textSize * 0.36f
+        val bg = text.measureText(label) / 2f + unit * 0.12f
+        fillPaint.color = Color.argb(150, 0, 0, 0)
+        canvas.drawRoundRect(r.centerX() - bg, ty - text.textSize * 1.0f, r.centerX() + bg, ty + text.textSize * 0.3f, unit * 0.1f, unit * 0.1f, fillPaint)
+        canvas.drawText(label, r.centerX(), ty, text)
     }
 
     // menus come and go without a touch: redraw (and let go of everything) when that changes
@@ -140,7 +325,16 @@ class RacingControls(
         }
     }
     override fun onAttachedToWindow() { super.onAttachedToWindow(); post(menuWatch) }
-    override fun onDetachedFromWindow() { removeCallbacks(menuWatch); releaseAll(); super.onDetachedFromWindow() }
+    override fun onDetachedFromWindow() {
+        removeCallbacks(menuWatch); releaseAll()
+        shownOnScreen = false; updateTilt()
+        super.onDetachedFromWindow()
+    }
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        shownOnScreen = visibility == VISIBLE
+        updateTilt()
+    }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val i = e.actionIndex
@@ -171,7 +365,14 @@ class RacingControls(
             else -> {
                 val b = buttons.indexOfFirst { hypot(x - it.cx, y - it.cy) <= it.r * 1.2f }
                 if (b >= 0) held[id] = b
-                else if (steerPointer < 0 && x < width * 0.55f) { steerPointer = id; steerOx = x; steerOy = y; steer = 0f }
+                else if (hypot(x - modeBtn.cx, y - modeBtn.cy) <= modeBtn.r * 1.2f) { nextSteerMode(); return }
+                else if (steerPointer < 0 && x < width * 0.55f && steerMode == MODE_SLIDE) { steerPointer = id; steerOx = x; steerOy = y; steer = 0f }
+                else if (steerPointer < 0 && x < width * 0.55f && steerMode == MODE_WHEEL) {
+                    steerPointer = id
+                    grabAngle = atan2(y - wheelCy, x - wheelCx)
+                    wheelAngle = wheelDrawn   // caught while still springing back
+                    steer = (wheelAngle / WHEEL_LOCK).coerceIn(-1f, 1f)
+                }
             }
         }
         report()
@@ -194,6 +395,18 @@ class RacingControls(
                 menuMoved = true
                 Kiln.mouseTo(x, y)
             }
+            return
+        }
+        if (id == steerPointer && steerMode == MODE_WHEEL) {
+            // turn by how far the thumb went round the wheel's centre (too near the centre gives no clear angle)
+            if (hypot(x - wheelCx, y - wheelCy) < wheelR * 0.25f) return
+            val a = atan2(y - wheelCy, x - wheelCx)
+            var d = a - grabAngle
+            if (d > PI) d -= (2 * PI).toFloat() else if (d < -PI) d += (2 * PI).toFloat()
+            grabAngle = a
+            wheelAngle = (wheelAngle + d).coerceIn(-WHEEL_LOCK, WHEEL_LOCK)
+            steer = wheelAngle / WHEEL_LOCK
+            report()
             return
         }
         if (id == steerPointer) {
@@ -220,7 +433,7 @@ class RacingControls(
             if (id == menuPointer) menuPointer = -1
             return
         }
-        if (id == steerPointer) { steerPointer = -1; steer = 0f }
+        if (id == steerPointer) { steerPointer = -1; wheelAngle = 0f; steer = 0f }
         held.remove(id)
         report()
     }
@@ -296,7 +509,8 @@ class RacingControls(
     private fun releaseAll() {
         held.clear()
         steerPointer = -1
-        steer = 0f
+        wheelAngle = 0f
+        steer = if (steerMode == MODE_TILT && !inMenu()) tiltSteer else 0f
         menuPointer = -1
         report()
     }
@@ -318,8 +532,16 @@ class RacingControls(
     }
 
     private companion object {
+        const val PEDAL_TRAVEL_MS = 70f
         const val PEDAL_GAS = 100
         const val PEDAL_BRAKE = 101
+        const val MODE_WHEEL = 0
+        const val MODE_TILT = 1
+        const val MODE_SLIDE = 2
+        val WHEEL_LOCK = (PI * 0.75).toFloat()   // full lock: the wheel turned 135 degrees
+        const val WHEEL_RETURN_MS = 140f         // from full lock back to the centre
+        const val TILT_LOCK_DEG = 35f            // full lock: the phone turned this far
+        const val TILT_DEAD_DEG = 2f             // held straight: a little wobble doesn't steer
         const val STEER_UNITS = 2.6f   // full lock this many units (a tenth of the screen's short side) from the start
         const val VK_ESCAPE = 0x1B
         const val VK_SHIFT = 0x10

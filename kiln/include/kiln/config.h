@@ -50,6 +50,16 @@ struct GameConfig {
     // "ws2_sockets": true: ws2_32's sockets are real, for a game whose own networking (even single player: GTR2 runs
     // a local session) uses ws2_32. Without it they fail, which in-game advert clients (SWAT 4's) need.
     bool ws2_sockets = false;
+    // "first_open_set": settings changed in a game's own save files (Key="value" lines, as gMotor2's .PLR profiles
+    // have) once per file: the first time the game opens it for reading, and only if every "if" line still has its
+    // value (the game's defaults). Each file is then listed in the save folder's kiln_first_open_set.txt and left
+    // alone after that, so a player who changes those settings back keeps them.
+    struct FirstOpenSet {
+        std::string ext;                                        // files whose names end so (".plr"), any case
+        std::vector<std::pair<std::string, std::string>> when;  // key -> value each must have
+        std::vector<std::pair<std::string, std::string>> set;   // key -> new value
+    };
+    std::vector<FirstOpenSet> first_open_set;
     // "online_play": { "original_files": [...] }: settings files online servers check against their own copy. With
     // "online" on (set by the app, the game page's Online play switch) these are left as the game has them: the
     // runtime's changes to them (fill_screen) are skipped and its earlier changed copies dropped.

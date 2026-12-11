@@ -369,8 +369,83 @@ static uint32_t open_file(const std::string& name, uint32_t access, uint32_t dis
     return handle_new(f);
 }
 static uint32_t g_dbg_movie_handle = 0;  // KILN_MOVIELOG: the last .sfd opened
+// ---- GameConfig::first_open_set: a save file's settings changed once, the first time the game reads it
+static std::vector<FirstOpenSet> g_first_open;
+void files_first_open_set(const std::vector<FirstOpenSet>& rules) { g_first_open = rules; }
+
+// The value of a Key="value" line (at the start of a line), as [begin, end) offsets, or false.
+static bool kv_find(const std::string& t, const std::string& key, size_t& b, size_t& e) {
+    std::string pat = key + "=\"";
+    for (size_t at = t.find(pat); at != std::string::npos; at = t.find(pat, at + 1)) {
+        if (at != 0 && t[at - 1] != '\n') continue;
+        b = at + pat.size();
+        e = t.find('"', b);
+        size_t nl = t.find('\n', b);
+        if (e == std::string::npos || (nl != std::string::npos && e > nl)) return false;
+        return true;
+    }
+    return false;
+}
+
+static void first_open(const std::string& name, uint32_t access, uint32_t disp) {
+    if (g_first_open.empty() || (access & 0x50000000u) || disp != 3) return;   // read-only opens of existing files
+    std::string l = name;
+    for (auto& ch : l) ch = (char)tolower((unsigned char)ch);
+    const FirstOpenSet* rule = nullptr;
+    for (const auto& r : g_first_open)
+        if (l.size() >= r.ext.size() && l.compare(l.size() - r.ext.size(), r.ext.size(), r.ext) == 0) { rule = &r; break; }
+    if (!rule) return;
+    std::string hp = host_path(name, false);
+    if (hp.empty() || hp.rfind(g_proc.save_dir, 0) != 0) return;   // only the player's own files, in the save folder
+    std::string rel = hp.substr(g_proc.save_dir.size());
+    for (auto& ch : rel) ch = (char)tolower((unsigned char)ch);
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    std::string list_path = g_proc.save_dir + "/kiln_first_open_set.txt";
+    std::string list;
+    if (FILE* f = fopen(list_path.c_str(), "rb")) {
+        char buf[4096];
+        size_t k;
+        while ((k = fread(buf, 1, sizeof buf, f)) > 0) list.append(buf, k);
+        fclose(f);
+    }
+    if (("\n" + list).find("\n" + rel + "\n") != std::string::npos) return;   // seen before: left as the player has it
+    std::string t;
+    if (FILE* f = fopen(hp.c_str(), "rb")) {
+        char buf[65536];
+        size_t k;
+        while ((k = fread(buf, 1, sizeof buf, f)) > 0) t.append(buf, k);
+        fclose(f);
+    }
+    if (t.empty()) return;   // nothing written yet: decide when there is
+    bool match = true;
+    for (const auto& [k, v] : rule->when) {
+        size_t b, e;
+        if (!kv_find(t, k, b, e) || t.compare(b, e - b, v) != 0) { match = false; break; }
+    }
+    if (match) {
+        for (const auto& [k, v] : rule->set) {
+            size_t b, e;
+            if (kv_find(t, k, b, e)) t.replace(b, e - b, v);
+        }
+        std::string tmp = hp + ".kiln_tmp";
+        bool ok = false;
+        if (FILE* f = fopen(tmp.c_str(), "wb")) {
+            ok = fwrite(t.data(), 1, t.size(), f) == t.size();
+            ok = fclose(f) == 0 && ok;
+        }
+        if (ok) ok = rename(tmp.c_str(), hp.c_str()) == 0;
+        if (!ok) { unlink(tmp.c_str()); log("first_open_set: couldn't update %s", rel.c_str()); return; }
+        log("first_open_set: %s: %zu settings changed (once)", rel.c_str(), rule->set.size());
+    } else {
+        log("first_open_set: %s already has its own settings: left as it is", rel.c_str());
+    }
+    if (FILE* f = fopen(list_path.c_str(), "ab")) { fprintf(f, "%s\n", rel.c_str()); fclose(f); }
+}
+
 static void CreateFileA(KCpu* c) {
     std::string n = gstr(A(0));
+    first_open(n, A(1), A(4));
     uint32_t h = open_file(n, A(1), A(4));
     if (n.find(".sfd") != std::string::npos || n.find(".SFD") != std::string::npos) g_dbg_movie_handle = h;
     static const bool file_log = kiln_switch("KILN_FILELOG") != nullptr;

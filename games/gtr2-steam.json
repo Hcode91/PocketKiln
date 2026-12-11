@@ -28,15 +28,37 @@
   "ini_set_note": "GTR2 runs its set-up program instead of the game if Config.ini's video adapter isn't the one it finds: PocketKiln's renderer's fixed adapter ID. VIDEOMODE is an index into the renderer's mode list (3: 1280x720); the one from a PC's Config.ini can be past its end",
   "ws2_sockets": true,
   "ws2_sockets_note": "GTR2 runs even single-player sessions through its own network layer (HotPacket, local UDP sockets through ws2_32)",
+  "first_open_set": [
+    {
+      "ext": ".plr",
+      "if": {
+        "Control - Accelerate": "(0, 30)",
+        "Control - Brake": "(0, 44)",
+        "Control - Steer Left": "(0, 51)",
+        "Control - Steer Right": "(0, 52)",
+        "Control - Shift Up": "(0, 56)",
+        "Control - Shift Down": "(0, 184)"
+      },
+      "set": {
+        "Control - Accelerate": "(1, 4)",
+        "Control - Brake": "(1, 3)",
+        "Control - Steer Left": "(1, 2)",
+        "Control - Steer Right": "(1, 1)",
+        "Control - Shift Up": "(1, 13)",
+        "Control - Shift Down": "(1, 14)"
+      }
+    }
+  ],
+  "first_open_set_note": "A new GTR2 profile drives with the keyboard (A, Z, comma, full stop, Alt, right Alt); the touch pedals and steering are a game controller. Each profile is switched once to what the game's Controls screen sets when JOY1 (the controller) is picked, unless it has been changed already; picking the keyboard there later keeps the keyboard.",
   "touch_layout": "racing",
   "controls": [
     {
-      "do": "Left side of the screen (driving)",
-      "does": "Steer: put your thumb down and slide it left or right"
+      "do": "Steering (button top left switches it)",
+      "does": "Wheel: turn the wheel on the left with your thumb. Tilt: turn the phone like a steering wheel. Slide: put your thumb down on the left and slide it left or right"
     },
     {
       "do": "GAS / BRAKE (bottom right)",
-      "does": "Throttle and brake; slide between them"
+      "does": "Throttle and brake; hold to press the pedal down, slide between them"
     },
     {
       "do": "+ / −",

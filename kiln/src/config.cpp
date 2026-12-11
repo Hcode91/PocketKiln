@@ -109,6 +109,16 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
         if (const J* l = o->get("original_files")) for (auto& x : l->a) if (x.t == J::STR) out.online_original_files.push_back(x.s);
     if (const J* o = root.get("online")) out.online = o->t == J::BOOL && o->b;
     if (const J* o = root.get("ws2_sockets")) out.ws2_sockets = o->t == J::BOOL && o->b;
+    // "first_open_set": [ { "ext": ".plr", "if": { "key": "value" }, "set": { "key": "value" } } ]
+    if (const J* l = root.get("first_open_set"))
+        for (auto& x : l->a) {
+            GameConfig::FirstOpenSet e;
+            if (const J* v = x.get("ext"); v && v->t == J::STR) e.ext = v->s;
+            for (auto& ch : e.ext) ch = (char)tolower((unsigned char)ch);
+            if (const J* w = x.get("if")) for (auto& [k, v] : w->o) if (v.t == J::STR) e.when.emplace_back(k, v.s);
+            if (const J* w = x.get("set")) for (auto& [k, v] : w->o) if (v.t == J::STR) e.set.emplace_back(k, v.s);
+            if (!e.ext.empty() && !e.set.empty()) out.first_open_set.push_back(e);
+        }
     // "host_aliases": { "name": "address or other name" }
     if (const J* h = root.get("host_aliases")) for (auto& [k, v] : h->o) if (v.t == J::STR) {
         std::string l = k;
