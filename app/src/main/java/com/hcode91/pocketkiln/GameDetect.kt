@@ -107,6 +107,69 @@ object GameDetect {
         }
     }
 
+    /**
+     * An iPhone app (its unpacked .app folder) PocketKiln has no config for: the iPhone recompiler takes 32-bit ARM
+     * apps (old iPhone games, from a fat binary its last slice) that aren't encrypted by the App Store.
+     */
+    fun detectIos(app: File): Found {
+        val plist = File(app, "Info.plist").takeIf { it.exists() }?.readBytes()
+        val text = plist?.let { String(it, Charsets.ISO_8859_1) } ?: ""
+        fun xml(key: String) = Regex("<key>$key</key>\\s*<string>([^<]*)</string>").find(text)?.groupValues?.get(1)
+        val exe = xml("CFBundleExecutable")?.let { File(app, it) }?.takeIf { it.isFile }
+            ?: File(app, app.name.removeSuffix(".app")).takeIf { it.isFile }
+            ?: app.listFiles()?.filter { it.isFile && macho(it) != null }?.maxByOrNull { it.length() }
+            ?: return Found("iPhone", null, "PocketKiln couldn't find the app's program in it.")
+        val m = macho(exe) ?: return Found("iPhone", null, "${exe.name} isn't an iPhone program PocketKiln can read.")
+        if (!m.arm32) return Found("iPhone (64-bit)", null, "It's a 64-bit iPhone app. PocketKiln runs older, 32-bit iPhone games.")
+        if (m.encrypted) return Found("iPhone (${m.arch})", null,
+            "This copy is encrypted by the App Store, so its code can't be read. It needs a decrypted copy of the app.")
+        val sha = sha1(exe)
+        val name = xml("CFBundleDisplayName") ?: xml("CFBundleName") ?: app.name.removeSuffix(".app")
+        val engine = "iPhone (${m.arch})"
+        return Found(engine, JSONObject()
+            .put("id", "try-" + sha.take(12))
+            .put("title", "$name (trying)")
+            .put("platform", "iphone-armv6")
+            .put("bundle_id", xml("CFBundleIdentifier") ?: "")
+            .put("exe", exe.name)
+            .put("sha1", sha)
+            .put("tried", true)
+            .put("engine", engine)
+            .put("notes", "Not set up for PocketKiln: being tried on the iPhone recompiler."))
+    }
+
+    private class MachO(val arm32: Boolean, val arch: String, val encrypted: Boolean)
+    /** A Mach-O program's slice the recompiler would take (a fat binary's last), or null if it isn't one. */
+    private fun macho(f: File): MachO? = runCatching {
+        RandomAccessFile(f, "r").use { r ->
+            fun le(at: Long): Int { r.seek(at); return Integer.reverseBytes(r.readInt()) }
+            fun be(at: Long): Int { r.seek(at); return r.readInt() }
+            var base = 0L
+            if (be(0) == 0xCAFEBABE.toInt()) {
+                val n = be(4)
+                if (n < 1 || n > 16) return null
+                base = be(8 + 20L * (n - 1) + 8).toLong() and 0xFFFFFFFFL
+            }
+            val magic = le(base)
+            if (magic == 0xFEEDFACF.toInt()) return MachO(false, "arm64", false)
+            if (magic != 0xFEEDFACE.toInt()) return null
+            val cpu = le(base + 4)
+            val sub = le(base + 8)
+            if (cpu != 12) return MachO(false, "cpu $cpu", false)
+            val arch = when (sub) { 6 -> "ARMv6"; 9 -> "ARMv7"; 11 -> "ARMv7s"; else -> "ARM" }
+            // LC_ENCRYPTION_INFO with a nonzero cryptid: the App Store's encryption is still on
+            var o = base + 28
+            var encrypted = false
+            for (k in 0 until le(base + 16)) {
+                val cmd = le(o); val size = le(o + 4)
+                if (cmd == 0x21 && le(o + 16) != 0) encrypted = true
+                if (size <= 0) break
+                o += size
+            }
+            MachO(true, arch, encrypted)
+        }
+    }.getOrNull()
+
     /** The Godot version PocketKiln's Godot engine runs. */
     private const val GODOT = "4.7"
 

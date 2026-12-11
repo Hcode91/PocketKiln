@@ -990,11 +990,34 @@ class MainActivity : Activity() {
         }
     }
 
+    /** An .ipa not on the list that can be tried: its app, unpacked and set aside until the player says yes. */
+    private class TryIpa(val found: GameDetect.Found, val json: JSONObject, val app: File, val uri: String) : Exception("try")
+
+    private fun addTriedIpa(t: TryIpa) {
+        GameDetect.save(filesDir, t.json)
+        catalog = GameCatalog.load(this)
+        val cfg = catalog.firstOrNull { it.id == t.json.getString("id") } ?: return
+        val dir = gameDir(cfg.id)
+        dir.listFiles()?.filter { it.name.endsWith(".app") }?.forEach { it.deleteRecursively() }
+        File(t.app.parentFile, "iTunesArtwork").takeIf { it.exists() }?.let { art ->
+            val f = Covers.file(this, cfg.id)
+            f.parentFile?.mkdirs()
+            if (android.graphics.BitmapFactory.decodeFile(art.path) != null) art.copyTo(f, overwrite = true)
+        }
+        t.app.renameTo(File(dir, t.app.name))
+        File(filesDir, "games/.tried-ipa").deleteRecursively()
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("tree_${cfg.id}", t.uri).putString("sha1_${cfg.id}", cfg.sha1).apply()
+        section = "iphone"
+        refreshLibrary()
+        showSheet(cfg)
+    }
+
     /** Forgets a game being tried: its config, build and settings (its own folder is left alone). */
     private fun removeTried(cfg: GameConfig) {
         GameDetect.remove(filesDir, cfg.id)
         File(filesDir, "games/${cfg.id}").deleteRecursively()
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("tree_${cfg.id}").remove("path_${cfg.id}").remove("files_${cfg.id}").apply()
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("tree_${cfg.id}").remove("path_${cfg.id}").remove("files_${cfg.id}")
+            .remove("sha1_${cfg.id}").apply()
         catalog = GameCatalog.load(this)
         refreshLibrary()
     }
@@ -1344,8 +1367,17 @@ class MainActivity : Activity() {
                 val plist = File(app, "Info.plist").takeIf { it.exists() }?.readBytes() ?: error("The app has no Info.plist.")
                 // binary and XML plists both hold the identifier as plain text
                 val text = String(plist, Charsets.ISO_8859_1)
-                val cfg = catalog.filter { it.isIphone }.firstOrNull { c -> File(app, c.exe).exists() && text.contains(c.bundleId) }
-                    ?: error("This game isn't on PocketKiln's list of iPhone games yet.")
+                val cfg = catalog.filter { it.isIphone }.firstOrNull { c ->
+                    File(app, c.exe).exists() && text.contains(c.bundleId) && (!c.tried || sha1(File(app, c.exe)) in c.sha1s)
+                } ?: run {
+                    // not on the list: whether the iPhone recompiler could have a go
+                    val found = GameDetect.detectIos(app)
+                    val json = found.config ?: error("This game isn't on PocketKiln's list of iPhone games, and it can't be tried: ${found.why}")
+                    val staged = File(filesDir, "games/.tried-ipa").apply { deleteRecursively(); mkdirs() }
+                    if (!app.renameTo(File(staged, app.name))) error("Couldn't move the game into place.")
+                    File(tmp, "iTunesArtwork").takeIf { it.exists() }?.copyTo(File(staged, "iTunesArtwork"))
+                    throw TryIpa(found, json, File(staged, app.name), uri.toString())
+                }
                 post("Checking ${name(cfg)}…")
                 val sha = sha1(File(app, cfg.exe))
                 // another version is let through (iPhone games have nothing version-specific in their configs), with a note
@@ -1376,6 +1408,16 @@ class MainActivity : Activity() {
                     untestedNote?.let { AlertDialog.Builder(this).setTitle("Untested version").setMessage(it).setPositiveButton("OK", null).show() }
                 }
                     .onFailure { e ->
+                        if (e is TryIpa) {
+                            AlertDialog.Builder(this).setTitle("Try this game?")
+                                .setMessage("This iPhone game isn't on PocketKiln's list, but it's a ${e.found.engine} app, which the iPhone recompiler " +
+                                    "can take. You can try building and playing it: it may not build, start or play properly. Its page has a " +
+                                    "Share Log button, for what worked and what's missing.")
+                                .setPositiveButton("Try It") { _, _ -> addTriedIpa(e) }
+                                .setNegativeButton("Cancel") { _, _ -> File(filesDir, "games/.tried-ipa").deleteRecursively() }
+                                .setCancelable(false).show()
+                            return@onFailure
+                        }
                         AlertDialog.Builder(this).setTitle("Can't add this game").setMessage(e.message ?: e.toString())
                             .setPositiveButton("OK", null).show()
                     }

@@ -70,6 +70,39 @@ class GameDetectTest {
         assertNull(GameDetect.detect(d))
     }
 
+    // a thin 32-bit ARM Mach-O: header, then (optionally) one LC_ENCRYPTION_INFO
+    private fun macho(f: File, cpu: Int, sub: Int, cryptid: Int? = null) {
+        val b = java.nio.ByteBuffer.allocate(0x100).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        b.putInt(0xFEEDFACE.toInt()).putInt(cpu).putInt(sub).putInt(2).putInt(if (cryptid != null) 1 else 0).putInt(20).putInt(0)
+        if (cryptid != null) b.putInt(0x21).putInt(20).putInt(0x1000).putInt(0x1000).putInt(cryptid)
+        f.writeBytes(b.array())
+    }
+    private fun app(name: String, plist: String = ""): File = File(dir(), "$name.app").apply { mkdirs(); if (plist.isNotEmpty()) File(this, "Info.plist").writeText(plist) }
+
+    @Test fun oldIphoneGameIsTried() {
+        val a = app("Glide", "<plist><dict><key>CFBundleExecutable</key><string>glide</string>" +
+            "<key>CFBundleIdentifier</key><string>com.example.glide</string><key>CFBundleDisplayName</key><string>Glide</string></dict></plist>")
+        macho(File(a, "glide"), 12, 6)
+        val f = GameDetect.detectIos(a)
+        assertEquals("iPhone (ARMv6)", f.engine)
+        val c = f.config!!
+        assertEquals("glide", c.getString("exe"))
+        assertEquals("com.example.glide", c.getString("bundle_id"))
+        assertEquals("Glide (trying)", c.getString("title"))
+        assertEquals("iphone-armv6", c.getString("platform"))
+    }
+
+    @Test fun encryptedOrArm64IphoneAppsAreExplained() {
+        val a = app("Locked")
+        macho(File(a, "Locked"), 12, 9, cryptid = 1)
+        assertNull(GameDetect.detectIos(a).config)
+        val b = app("New")
+        File(b, "New").writeBytes(java.nio.ByteBuffer.allocate(32).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0xFEEDFACF.toInt()).array())
+        val f = GameDetect.detectIos(b)
+        assertEquals("iPhone (64-bit)", f.engine)
+        assertNull(f.config)
+    }
+
     @Test fun realGameIfPresent() {
         val d = File("/tmp/cats/app-2977660")
         if (!d.isDirectory) return

@@ -7,7 +7,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - New: try a game PocketKiln hasn't been set up for. When a folder (or a Steam download) has no supported game, PocketKiln
   looks at what it's made with: a 64-bit Unity IL2CPP game, a GameMaker game, a Godot 4.7 game, or any other 32- or
   64-bit Windows game is offered to be tried on the recompiler for its kind; others (Unity on Mono, for one) say why
-  they can't be yet. A game being tried builds and plays like any other, and its page has Share Log (the last build
+  they can't be yet. iPhone games too: an .ipa that isn't on the list can be tried on the iPhone recompiler if it's a
+  32-bit ARM app without the App Store's encryption (64-bit and encrypted apps say so). A game being tried builds and
+  plays like any other, and its page has Share Log (the last build
   and the last run) and Stop Trying It. Shared logs now keep the start of the game's log as well as the end
 
 - New, a first test: Unity games, starting with Cats (Steam, free). Unity's player and the game's IL2CPP code are
