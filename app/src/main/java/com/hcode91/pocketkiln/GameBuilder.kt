@@ -2,7 +2,9 @@ package com.hcode91.pocketkiln
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
 import java.io.File
@@ -243,9 +245,13 @@ object GameBuilder {
         val status = {
             val n = done.get()
             val k = kept.get()
-            val warm = if (thermal.slowed) " · phone is warm, building slower" else ""
+            val warm = thermal.note()
             progress("Compiling ($n of ${sources.size}${if (k > 0) ", $k kept from before" else ""})$warm", 10 + 85 * n / sources.size)
         }
+        // the temperature is checked every second, and the progress line with it (not only as files finish)
+        val ticker = Thread {
+            try { while (true) { Thread.sleep(1000); thermal.refresh(); status() } } catch (_: InterruptedException) {}
+        }.apply { isDaemon = true; start() }
         val jobs: List<Future<File>> = sources.map { src ->
             pool.submit<File> {
                 checkCancelled()
@@ -290,6 +296,7 @@ object GameBuilder {
         } catch (e: Failed) {
             throw if (cancelled) Failed(if (pausing) "Paused" else "Cancelled") else e
         } finally {
+            ticker.interrupt()
             pool.shutdownNow()
         }
         checkCancelled()
@@ -325,30 +332,71 @@ object GameBuilder {
             if (kept.get() > 0) " ${kept.get()} of ${sources.size} files were already compiled." else ""
     }
 
-    /** Limits how many compiles run at once by the phone's temperature: all cores while it's cool, fewer as it heats up. */
+    /**
+     * Limits how many compiles run at once by the phone's temperature: all of them while it's cool, fewer as it heats
+     * up. Android's thermal headroom (a forecast of how close the phone is to being throttled, 1.0 = throttling) gives
+     * a gradual limit; phones without it fall back to the thermal status. The limit drops at once and comes back up
+     * one compile at a time, so it doesn't swing back and forth.
+     */
     private class Thermal(ctx: Context, private val maxJobs: Int) {
         private val pm = ctx.getSystemService(PowerManager::class.java)
         private val lock = ReentrantLock()
         private val changed = lock.newCondition()
         private var active = 0
-        @Volatile var slowed = false
+        private var waiting = 0
+        private var limit = maxJobs
+        private var lastCheck = 0L
+        private var lastRaise = 0L
 
-        private fun allowed(): Int {
-            val n = when (pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) {
+        private fun target(): Int {
+            val status = pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+            val byStatus = when (status) {
                 PowerManager.THERMAL_STATUS_NONE, PowerManager.THERMAL_STATUS_LIGHT -> maxJobs
-                PowerManager.THERMAL_STATUS_MODERATE -> minOf(3, maxJobs)
+                PowerManager.THERMAL_STATUS_MODERATE -> maxOf(2, maxJobs / 2)
                 PowerManager.THERMAL_STATUS_SEVERE -> minOf(2, maxJobs)
                 else -> 1
             }
-            slowed = n < maxJobs
-            return n
+            val headroom = if (Build.VERSION.SDK_INT >= 30) runCatching { pm?.getThermalHeadroom(10) }.getOrNull() ?: Float.NaN else Float.NaN
+            if (headroom.isNaN()) return byStatus
+            val byHeadroom = when {
+                headroom < 0.75f -> maxJobs
+                headroom < 0.85f -> maxOf(2, maxJobs * 3 / 4)
+                headroom < 0.95f -> maxOf(2, maxJobs / 2)
+                headroom < 1.0f -> maxOf(1, maxJobs / 4)
+                else -> 1
+            }
+            // the forecast decides, but never above what a severe or critical status allows
+            return if (status >= PowerManager.THERMAL_STATUS_SEVERE) minOf(byHeadroom, byStatus) else byHeadroom
         }
 
-        /** Waits for a free slot; [waiting] runs about once a second meanwhile (and may throw to give up). */
-        fun enter(waiting: () -> Unit) = lock.withLock {
-            while (active >= allowed()) {
-                changed.await(1, TimeUnit.SECONDS)
-                waiting()
+        /** Looks at the temperature again (at most once a second: Android rations the forecast). */
+        fun refresh() = lock.withLock {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastCheck < 1000) return@withLock
+            lastCheck = now
+            val t = target()
+            if (t < limit) limit = t
+            else if (t > limit && now - lastRaise >= 2000) { limit++; lastRaise = now; changed.signalAll() }
+        }
+
+        /** For the progress line: said only while the temperature is actually holding compiles back. */
+        fun note(): String = lock.withLock {
+            if (limit < maxJobs && waiting > 0) " · phone is warm: $limit of $maxJobs at once" else ""
+        }
+
+        /** Waits for a free slot; [waitingFor] runs about once a second meanwhile (and may throw to give up). */
+        fun enter(waitingFor: () -> Unit) = lock.withLock {
+            refresh()
+            var held = false     // counted as waiting only while it really waits
+            try {
+                while (active >= limit) {
+                    if (!held) { held = true; waiting++ }
+                    changed.await(1, TimeUnit.SECONDS)
+                    refresh()
+                    waitingFor()
+                }
+            } finally {
+                if (held) waiting--
             }
             active++
         }

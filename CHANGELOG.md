@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Builds: the phone's temperature is checked every second, and the number of files compiled at once follows Android's
+  forecast of how close the phone is to being throttled, stepping down gradually instead of dropping from 8 to 3. The
+  "phone is warm" note shows only while it's really holding the build back, with how many run at once, and goes away
+  once the phone cools
+
 - New: try a game PocketKiln hasn't been set up for. When a folder (or a Steam download) has no supported game, PocketKiln
   looks at what it's made with: a 64-bit Unity IL2CPP game, a GameMaker game, a Godot 4.7 game, or any other 32- or
   64-bit Windows game is offered to be tried on the recompiler for its kind; others (Unity on Mono, for one) say why
