@@ -128,6 +128,8 @@ dependencies {
     // Steam: signing in, and downloading a game's files (JavaSteam, MIT); ZXing draws the sign-in QR code (Apache 2.0)
     implementation("in.dragonbra:javasteam:1.8.0")
     implementation("in.dragonbra:javasteam-depotdownloader:1.8.0")
+    // JavaSteam's cryptography on Android (it looks for SpongyCastle first), as GameNative has it (Bouncy Castle licence, MIT-style)
+    implementation("com.madgag.spongycastle:prov:1.58.0.0")
     implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")   // the real org.json (android.jar only has stubs)
