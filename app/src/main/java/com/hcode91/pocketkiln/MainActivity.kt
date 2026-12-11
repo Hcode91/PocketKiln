@@ -1065,12 +1065,16 @@ class MainActivity : Activity() {
         val account = SteamAccount.accountName(this)
         if (account != null) {
             p.addView(Ui.text(this, "Signed in as $account. Games on Steam can be downloaded from their page.", 14f, Ui.TEXT_DIM).apply { setPadding(0, dp(8f), 0, 0) })
+            p.addView(Ui.button(this, "Download Another Steam Game", R.drawable.ic_download, true) { d.dismiss(); askSteamApp() },
+                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18f) })
+            p.addView(Ui.text(this, "For a game PocketKiln doesn't support yet: its files are downloaded to look at, by its Steam app ID or store link.",
+                12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
             p.addView(Ui.button(this, "Sign Out", R.drawable.ic_account, false) {
                 AlertDialog.Builder(this).setTitle("Sign out of Steam?")
                     .setMessage("Games already downloaded stay. Downloading needs signing in again.")
                     .setPositiveButton("Sign Out") { _, _ -> io.execute { SteamAccount.signOut(applicationContext) }; d.dismiss() }
                     .setNegativeButton("Cancel", null).show()
-            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18f) })
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) })
             d.show()
             return
         }
@@ -1176,17 +1180,38 @@ class MainActivity : Activity() {
         return android.graphics.Bitmap.createBitmap(px, m.width, m.height, android.graphics.Bitmap.Config.ARGB_8888)
     }
 
+    /** Any game on the player's Steam account, by its app ID or store link (store.steampowered.com/app/<id>/...). */
+    private fun askSteamApp() {
+        val edit = EditText(this).apply { isSingleLine = true; hint = "862570 or a store link" }
+        AlertDialog.Builder(this).setTitle("Download a Steam game")
+            .setMessage("Its Steam app ID, or its Steam store page's link.")
+            .setView(FrameLayout(this).apply { setPadding(dp(20f), 0, dp(20f), 0); addView(edit) })
+            .setPositiveButton("Download") { _, _ ->
+                val t = edit.text.toString().trim()
+                val id = (Regex("/app/(\\d+)").find(t)?.groupValues?.get(1) ?: t.takeIf { it.all(Char::isDigit) })?.toIntOrNull()
+                if (id == null || id <= 0) {
+                    AlertDialog.Builder(this).setTitle("Not an app ID").setMessage("That isn't a Steam app ID or store link.").setPositiveButton("OK", null).show()
+                } else {
+                    val known = catalog.firstOrNull { it.steamApp == id && !it.isIphone }
+                    if (known != null) downloadFromSteam(known) else downloadSteamApp(id, "Steam app $id", null, "app-$id")
+                }
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
     /** Downloads a game from the player's Steam account into PocketKiln/Steam/<name>, then adds it like any folder. */
-    private fun downloadFromSteam(cfg: GameConfig) {
-        if (SteamAccount.accountName(this) == null) { showSteamAccount { downloadFromSteam(cfg) }; return }
+    private fun downloadFromSteam(cfg: GameConfig) =
+        downloadSteamApp(cfg.steamApp, name(cfg), cfg.isWin64, name(cfg).replace(Regex("[^A-Za-z0-9 ._-]"), "").trim().ifEmpty { "Game" })
+
+    private fun downloadSteamApp(appId: Int, title: String, win64: Boolean?, folder: String) {
+        if (SteamAccount.accountName(this) == null) { showSteamAccount { downloadSteamApp(appId, title, win64, folder) }; return }
         if (!Environment.isExternalStorageManager()) {
             AlertDialog.Builder(this).setTitle("File access needed")
                 .setMessage("PocketKiln writes the game's files directly on your storage. Tap \"Allow\" on the banner first, then try again.")
                 .setPositiveButton("OK", null).show()
             return
         }
-        val title = name(cfg)
-        val out = File(Environment.getExternalStorageDirectory(), "PocketKiln/Steam/" + title.replace(Regex("[^A-Za-z0-9 ._-]"), "").trim().ifEmpty { "Game" })
+        val out = File(Environment.getExternalStorageDirectory(), "PocketKiln/Steam/$folder")
         setBusy("Signing in to Steam…")
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         io.execute {
@@ -1194,7 +1219,7 @@ class MainActivity : Activity() {
             var lastUi = 0L
             val r = runCatching {
                 post("Downloading $title from Steam…")
-                SteamAccount.download(applicationContext, cfg.steamApp, cfg.isWin64, out) { pct ->
+                SteamAccount.download(applicationContext, appId, win64, out) { pct ->
                     val now = System.currentTimeMillis()
                     if (now - lastUi > 250) { lastUi = now; post("Downloading $title from Steam… $pct%") }
                 }
@@ -1203,8 +1228,11 @@ class MainActivity : Activity() {
                 window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 setIdle()
                 r.onSuccess {
-                    android.util.Log.i("PocketKiln", "downloaded $title (Steam app ${cfg.steamApp}) in ${(System.currentTimeMillis() - t0) / 1000}s")
-                    addInstalledFolder(out)
+                    android.util.Log.i("PocketKiln", "downloaded $title (Steam app $appId) in ${(System.currentTimeMillis() - t0) / 1000}s")
+                    if (win64 != null) addInstalledFolder(out)
+                    else AlertDialog.Builder(this).setTitle("Downloaded")
+                        .setMessage("$title is in ${out.path}. PocketKiln doesn't support it yet, so it isn't added to the library; its files are there to look at or share.")
+                        .setPositiveButton("OK", null).show()
                 }.onFailure { e ->
                     android.util.Log.w("PocketKiln", "Steam download of $title failed", e)
                     AlertDialog.Builder(this).setTitle("Download failed")

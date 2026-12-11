@@ -6,7 +6,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 - Steam: sign in to your Steam account (password and Steam Guard, or a QR code scanned with the Steam app) from the
   menu, and download a game you own on Steam from its page (GTR 2, Sonic Adventure DX, Pronoun Palace, NO-SKIN). It
-  goes into PocketKiln/Steam on your storage and is added like a game folder
+  goes into PocketKiln/Steam on your storage and is added like a game folder. Other games you own on Steam can be
+  downloaded by their app ID or store link (Steam account in the menu), to look at before PocketKiln supports them
 
 ## 0.15.0
 

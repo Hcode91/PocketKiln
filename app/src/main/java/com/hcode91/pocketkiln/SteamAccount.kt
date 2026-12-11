@@ -220,10 +220,11 @@ object SteamAccount {
     // ---------------------------------------------------------------- downloading
 
     /**
-     * Downloads [appId]'s Windows files (32- or 64-bit, English) into [dir]; [progress] gets 0-100. Steam's working
-     * files go in dir/.DepotDownloader, which lets a download that stopped carry on where it was.
+     * Downloads [appId]'s Windows files (English) into [dir]: 64-bit ones if [win64], 32-bit ones if not, or both if
+     * null (a game PocketKiln doesn't know yet); [progress] gets 0-100. Steam's working files go in dir/.DepotDownloader,
+     * which lets a download that stopped carry on where it was.
      */
-    fun download(ctx: Context, appId: Int, win64: Boolean, dir: File, progress: (Int) -> Unit) {
+    fun download(ctx: Context, appId: Int, win64: Boolean?, dir: File, progress: (Int) -> Unit) {
         val lic = session(ctx)
         dir.mkdirs()
         val dl = DepotDownloader(client!!, lic, androidEmulation = true)
@@ -240,7 +241,7 @@ object SteamAccount {
         })
         try {
             dl.add(AppItem(appId, installToGameNameDirectory = false, installDirectory = dir.absolutePath,
-                os = "windows", osArch = if (win64) "64" else "32", language = "english"))
+                os = "windows", osArch = win64?.let { if (it) "64" else "32" }, downloadAllArchs = win64 == null, language = "english"))
             dl.finishAdding()
             dl.getCompletion().get()
         } catch (e: Exception) {
