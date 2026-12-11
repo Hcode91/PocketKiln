@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -19,9 +20,10 @@ object ExeIcon {
 
     /** The largest icon image in [exe], or null if it has none. */
     fun largest(exe: File): Bitmap? = runCatching {
-        val raf = RandomAccessFile(exe, "r")
-        val data = raf.use { r -> ByteArray(r.length().toInt()).also { r.readFully(it) } }
-        val b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        // mapped rather than read: an exe can be hundreds of MB (a Godot game's has its whole data pack at the end)
+        val b = RandomAccessFile(exe, "r").use { r ->
+            r.channel.map(FileChannel.MapMode.READ_ONLY, 0, minOf(r.length(), Int.MAX_VALUE.toLong()))
+        }.order(ByteOrder.LITTLE_ENDIAN)
         val pe = b.getInt(0x3C)
         if (b.getInt(pe) != 0x4550) return null                      // "PE\0\0"
         val sections = b.getShort(pe + 6).toInt() and 0xFFFF
@@ -57,8 +59,11 @@ object ExeIcon {
                     val rva = b.getInt(base + leaf)
                     val size = b.getInt(base + leaf + 4)
                     val off = offset(rva)
-                    if (off < 0 || size <= 0 || off + size > data.size) continue
-                    val bmp = decode(data, off, size) ?: continue
+                    if (off < 0 || size <= 0 || off.toLong() + size > b.capacity()) continue
+                    val bytes = ByteArray(size)
+                    b.position(off)
+                    b.get(bytes)
+                    val bmp = decode(bytes, 0, size) ?: continue
                     if (best == null || bmp.width > best.width) best = bmp
                 }
             }

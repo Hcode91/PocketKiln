@@ -219,6 +219,8 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         return when {
             !prefs.contains("tree_${cfg.id}") -> State.NOT_ADDED
+            // a Godot game runs as it is once its exe is copied in: nothing to build
+            cfg.isGodot -> if (godotExe(cfg).exists()) State.READY else State.NOT_ADDED
             BuildManager.isBuilding(cfg.id) -> State.BUILDING
             GameBuilder.unfinished(this, cfg.id, gameDir(cfg.id)) != null -> State.PAUSED
             gameLibrary(cfg) != null -> State.READY
@@ -457,7 +459,7 @@ class MainActivity : Activity() {
             }
         }
         // start again without anything kept from earlier builds, in case a kept file is ever to blame for a problem
-        if (s != State.NOT_ADDED && s != State.BUILDING && (GameBuilder.hasKeptFiles(this, cfg.id) || s == State.READY)) {
+        if (!cfg.isGodot && s != State.NOT_ADDED && s != State.BUILDING && (GameBuilder.hasKeptFiles(this, cfg.id) || s == State.READY)) {
             p.addView(Ui.button(this, "Clean Rebuild", R.drawable.ic_build, false) {
                 AlertDialog.Builder(this).setTitle("Clean rebuild?")
                     .setMessage("This throws away the compiled parts kept from earlier builds and builds the whole game again from scratch. " +
@@ -489,7 +491,7 @@ class MainActivity : Activity() {
 
         // mods: each switched on and off here; off puts the game's original files back
         val folder = gameFolder(cfg)
-        if (!cfg.isIphone && s != State.NOT_ADDED && folder != null) {
+        if (!cfg.isIphone && !cfg.isGodot && s != State.NOT_ADDED && folder != null) {
             p.addView(Ui.text(this, "MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             val mods = Mods.list(filesDir, cfg, folder)
             if (mods.isEmpty()) p.addView(Ui.text(this, "No mods yet. Add one from its .zip, .7z or folder.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(4f), dp(4f), dp(4f)) })
@@ -530,7 +532,7 @@ class MainActivity : Activity() {
             })
         }
 
-        if (s == State.READY && !cfg.isIphone && !cfg.isWin64) {
+        if (s == State.READY && !cfg.isIphone && !cfg.isWin64 && !cfg.isGodot) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
@@ -860,7 +862,8 @@ class MainActivity : Activity() {
                     post("Checking ${cfg.exe.substringAfterLast('/')}…")
                     val dest = File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }
                     val hash = copyAndHash(exe.uri, dest)
-                    if (hash in cfg.sha1s) {
+                    // a Godot game: any version of the exe whose data pack is from the Godot version it runs on
+                    if (hash in cfg.sha1s || (cfg.isGodot && GodotPack.madeWith(dest, cfg.godotVersion))) {
                         // other files the game needs from its folder (a GameMaker game's data.win)
                         val missing = cfg.requires.filter { dir.findFile(it) == null }
                         if (missing.isNotEmpty()) {
@@ -906,7 +909,7 @@ class MainActivity : Activity() {
                     else AlertDialog.Builder(this).setTitle("Not supported").setMessage("No supported game found in that folder.")
                         .setPositiveButton("OK", null).show()
                 }
-            } else if (m.isWin64 || m.hasModules) {
+            } else if (m.isWin64 || m.hasModules || m.isGodot) {
                 // these recompilers read the game when it's built; nothing to analyse first
                 ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
             } else {
@@ -1157,6 +1160,7 @@ class MainActivity : Activity() {
     }
 
     private fun play(cfg: GameConfig) {
+        if (cfg.isGodot) { playGodot(cfg); return }
         val lib = gameLibrary(cfg) ?: return
         if (cfg.isIphone) {
             val app = iosApp(cfg) ?: return
@@ -1197,6 +1201,41 @@ class MainActivity : Activity() {
             return
         }
         launchPc(cfg, lib, path, prefs, fresh = running == null)
+    }
+
+    /** A Godot game's exe, copied in when its folder was added: Godot reads the data pack at its end. */
+    private fun godotExe(cfg: GameConfig) = File(gameDir(cfg.id), cfg.exe)
+
+    /** Starts a Godot game on the Godot engine, in the ":godot" process (another Godot game running there closes first). */
+    private fun playGodot(cfg: GameConfig) {
+        val lines = runCatching { File(filesDir, GodotGameActivity.RUNNING_FILE).readLines() }.getOrNull()
+        val otherId = lines?.getOrNull(0)
+        val pid = lines?.getOrNull(1)?.toIntOrNull()
+        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        val alive = pid != null && am.runningAppProcesses?.any { it.pid == pid && it.processName.endsWith(":godot") } == true
+        if (alive && otherId != cfg.id) {
+            // Godot runs one game per process: the other one has to close first
+            val other = GameCatalog.load(this).firstOrNull { it.id == otherId }?.title ?: "Another game"
+            AlertDialog.Builder(this).setTitle("$other is still running")
+                .setMessage("Close it and start ${cfg.title}? Anything not saved in $other will be lost.")
+                .setPositiveButton("Close and start") { _, _ ->
+                    val p = pid ?: return@setPositiveButton
+                    android.os.Process.killProcess(p)
+                    File(filesDir, GodotGameActivity.RUNNING_FILE).delete()
+                    whenGone(p) { launchGodot(cfg, fresh = true) }
+                }
+                .setNegativeButton("Cancel", null).show()
+            return
+        }
+        launchGodot(cfg, fresh = !alive)
+    }
+
+    private fun launchGodot(cfg: GameConfig, fresh: Boolean) {
+        val logDir = if (fresh) LogReport.prepareRun(this, cfg.id) else File(filesDir, "logs")
+        val args = arrayOf("--main-pack", godotExe(cfg).path, "--log-file", File(logDir, "game.log").path)
+        startActivity(Intent(this, GodotGameActivity::class.java)
+            .putExtra(GodotGameActivity.EXTRA_GAME_ID, cfg.id)
+            .putExtra(org.godotengine.godot.GodotActivity.EXTRA_COMMAND_LINE_PARAMS, args))
     }
 
     /** The PC game running in the game process, if that process is alive: its id and the process's pid. */

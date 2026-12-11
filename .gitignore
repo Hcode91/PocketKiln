@@ -32,3 +32,5 @@ kout*/
 *.apk
 tools/android/__pycache__/
 .kotlin/
+app/godot-libs/
+build-godot/

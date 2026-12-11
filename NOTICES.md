@@ -16,6 +16,8 @@ components, each under its own licence:
 | stb_image and stb_image_write (Sean Barrett) | MIT or Unlicense (public domain) | https://github.com/nothings/stb |
 | Icon shapes based on Google's Material icons | Apache-2.0 | https://github.com/google/material-design-icons |
 | LZMA SDK decoders (Igor Pavlov), for unpacking GOG installers | Public domain | https://www.7-zip.org/sdk.html |
+| Godot Engine 4.7.2 Android library, to run Godot games (with the third-party code listed in its COPYRIGHT.txt) | MIT (see Godot-COPYRIGHT.txt for its components) | https://github.com/godotengine/godot |
+| Godot's GDExtension C header (`third_party/gdextension`, from godot-cpp) | MIT | https://github.com/godotengine/godot-cpp |
 
 The full licence texts are in [licenses/](licenses/), and the app includes them all (About PocketKiln →
 Licences), together with the exact Termux package versions each build contains.

@@ -1,0 +1,29 @@
+{
+  "id": "pronoun-palace-steam",
+  "title": "Pronoun Palace (Steam)",
+  "platform": "godot",
+  "exe": "pronoun_palace.exe",
+  "sha1": "8aa97dd6284b0fb0a6e8cf559433a5ec037f349b",
+  "version": "the Steam version (made with Godot 4.7)",
+  "godot_version": "4.7",
+  "steam_app": 3618850,
+  "notes": "A Godot 4.7 game: its data pack (at the end of pronoun_palace.exe) runs on Godot's own Android engine, nothing compiled. Other Steam updates are accepted as long as they're still made with Godot 4.7. Steam isn't there on Android: a stand-in for the GodotSteam plugin answers as Steam does when it isn't running, so the game plays offline (no achievements, leaderboards or daily runs).",
+  "controls": [
+    {
+      "do": "Tap",
+      "does": "Click (pick and place tiles, press buttons)"
+    },
+    {
+      "do": "Drag",
+      "does": "Drag tiles"
+    },
+    {
+      "do": "Back",
+      "does": "The game's back / menu"
+    },
+    {
+      "do": "Steam features",
+      "does": "Not available on the phone: no achievements, leaderboards or daily runs"
+    }
+  ]
+}

@@ -85,7 +85,16 @@ android {
     // the app's library folder, so the libraries must be extracted on install.
     val toolchainLibs = file("toolchain-libs")
     if (toolchainLibs.exists()) sourceSets["main"].jniLibs.srcDir(toolchainLibs)
-    packaging { jniLibs { useLegacyPackaging = true } }
+    // Godot's Android engine built from source with path overrides allowed (tools/android/build_godot.sh, run by CI):
+    // it takes the place of the Maven package's copy, which only runs games packed inside the APK.
+    val godotLibs = file("godot-libs")
+    if (godotLibs.exists()) sourceSets["main"].jniLibs.srcDir(godotLibs)
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            pickFirsts += "lib/arm64-v8a/libgodot_android.so"   // the app's own (above) comes before the library's
+        }
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -109,6 +118,9 @@ dependencies {
     // mods come as .zip or .7z archives (.7z needs xz for its LZMA streams)
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
+    // Godot games run on Godot's own Android engine (MIT), at the version they were made with
+    implementation("org.godotengine:godot:4.7.2.stable")
+    implementation("androidx.fragment:fragment:1.8.6")   // GodotActivity is a FragmentActivity
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")   // the real org.json (android.jar only has stubs)
 }

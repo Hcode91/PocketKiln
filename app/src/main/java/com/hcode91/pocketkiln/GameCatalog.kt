@@ -48,6 +48,8 @@ data class GameConfig(
     val fpsMore: List<Pair<String, String>> = emptyList(),
     /** "fps" layout: the keys the gestures send ("tap", "hold", "two_tap", "pinch"... see FpsControls) */
     val fpsGestures: Map<String, String> = emptyMap(),
+    /** Godot games: the Godot version the game was made with ("4.7"); the exe's own data pack must be from it. */
+    val godotVersion: String = "",
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -56,6 +58,8 @@ data class GameConfig(
     val isIphone get() = platform.startsWith("iphone")
     /** A 64-bit Windows game, run on the 64-bit runtime. */
     val isWin64 get() = platform == "win64-x64"
+    /** A Godot game: its data pack, inside its exe, runs on Godot's own Android engine (nothing is compiled). */
+    val isGodot get() = platform == "godot"
     /** The library section it's listed in: "pc", "pc64" or "iphone". */
     val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; else -> "pc" }
 }
@@ -112,6 +116,7 @@ object GameCatalog {
                         fpsMore = j.optJSONArray("fps_more")?.let { a ->
                             (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
                         } ?: emptyList(),
+                        godotVersion = j.optString("godot_version"),
                         steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
                     )
                 }.getOrNull()
