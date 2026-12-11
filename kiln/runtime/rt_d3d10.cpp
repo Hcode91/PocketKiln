@@ -1405,7 +1405,10 @@ static void present(SwapChain* sc) {
     ++g_frame_no;
     g_draws = 0;
 }
-static void Swap_Present(KCpu* c) { if (SwapChain* sc = H<SwapChain>(A(0))) present(sc); ret(c, 3, S_OK); }
+static void Swap_Present(KCpu* c) {   // (this, sync interval, flags); DXGI_PRESENT_TEST (1) only asks whether it could
+    if (!(A(2) & 1)) if (SwapChain* sc = H<SwapChain>(A(0))) present(sc);
+    ret(c, 3, S_OK);
+}
 static void Swap_GetBuffer(KCpu* c) {   // (this, index, riid, out)
     SwapChain* sc = H<SwapChain>(A(0));
     out_obj(A(3), sc ? sc->buffer : 0);
