@@ -41,40 +41,63 @@
       },
       "set": {
         "Control - Accelerate": "(1, 4)",
-        "Control - Brake": "(1, 3)",
+        "Control - Brake": "(1, 9)",
         "Control - Steer Left": "(1, 2)",
         "Control - Steer Right": "(1, 1)",
         "Control - Shift Up": "(1, 13)",
         "Control - Shift Down": "(1, 14)"
       }
+    },
+    {
+      "ext": ".plr",
+      "repeat": true,
+      "if": {
+        "Control - Accelerate": "(1, 4)",
+        "Control - Brake": "(1, 3)"
+      },
+      "set": {
+        "Control - Brake": "(1, 9)"
+      }
     }
   ],
-  "first_open_set_note": "A new GTR2 profile drives with the keyboard (A, Z, comma, full stop, Alt, right Alt); the touch pedals and steering are a game controller. Each profile is switched once to what the game's Controls screen sets when JOY1 (the controller) is picked, unless it has been changed already; picking the keyboard there later keeps the keyboard.",
+  "first_open_set_note": "A new GTR2 profile drives with the keyboard (A, Z, comma, full stop, Alt, right Alt); the touch pedals and steering are a game controller. Each profile is switched once to what the game's Controls screen sets when JOY1 (the controller) is picked, unless it has been changed already; picking the keyboard there later keeps the keyboard. The brake goes on the right stick (down, RY+) rather than sharing the left stick's Y axis with the throttle, so the touch pedals can both be pressed at once and each by any amount; the second rule moves it there whenever a profile has the game's own controller preset (throttle on Y-, brake on Y+).",
   "touch_layout": "racing",
   "controls": [
     {
-      "do": "Steering (button top left switches it)",
+      "do": "Steering (the button above the wheel switches it)",
       "does": "Wheel: put your thumb on the wheel bottom left and turn it. Tilt: turn the phone like a steering wheel. Slide: put your thumb down on the left and slide it left or right"
     },
     {
       "do": "GAS / BRAKE (bottom right)",
-      "does": "Throttle and brake; hold to press the pedal down, slide between them"
+      "does": "Pressed as far as where your thumb is on them: low down is a light press, the top all the way. Both can be pressed at once, and a thumb can slide from one to the other"
     },
     {
-      "do": "+ / −",
+      "do": "PANIC BRAKE",
+      "does": "The brake all the way"
+    },
+    {
+      "do": "+ / −, or flick up / down where there's no control",
       "does": "Shift up / down (with automatic gears off)"
     },
     {
-      "do": "Where there's no control (in the car)",
-      "does": "Menus in the car, such as a Driving School lesson's Try again / Replay / Return to Garage: slide up or down to move the highlight, tap to choose"
+      "do": "PIT panel (top left)",
+      "does": "Arrows: the menus in the car (the pit menu, a Driving School lesson's Try again / Replay / Return to Garage). Pit Request, Speed Limiter"
     },
     {
-      "do": "Esc (top centre)",
+      "do": "HUD panel (top right)",
+      "does": "Headlights, HUD / LCD (the display in the car), Mirror, Camera"
+    },
+    {
+      "do": "Tap where there's no control",
+      "does": "Chooses the highlighted menu item"
+    },
+    {
+      "do": "Two fingers",
+      "does": "Slide left or right to look that way; tap to look behind"
+    },
+    {
+      "do": "Three fingers swiped down, or Esc (top centre)",
       "does": "Back to the pit monitor, or the game's menu"
-    },
-    {
-      "do": "View (top right)",
-      "does": "Next camera"
     },
     {
       "do": "In menus",
@@ -82,7 +105,7 @@
     },
     {
       "do": "Controller",
-      "does": "Works as well: left stick steers, up to accelerate, down to brake, A / B shift (the game's settings for an Xbox 360 pad)"
+      "does": "Works as well: left stick steers and accelerates (up), right stick down brakes, A / B shift"
     }
   ]
 }

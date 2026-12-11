@@ -163,7 +163,7 @@ void register_gmotor_net();   // rt_netstub.cpp
 void window_fit_mode(uint32_t hwnd, int w, int h);   // rt_user32.cpp
 void winsock_host_aliases(const std::map<std::string, std::string>& a);
 // GameConfig::first_open_set, as plain data: file ending, the Key="value" lines that must hold, the ones to set
-struct FirstOpenSet { std::string ext; std::vector<std::pair<std::string, std::string>> when, set; };
+struct FirstOpenSet { std::string ext; std::vector<std::pair<std::string, std::string>> when, set; bool repeat = false; };
 void files_first_open_set(const std::vector<FirstOpenSet>& rules);
 void winsock_ws2_sockets(bool on);   // GameConfig::ws2_sockets (before register_winsock)
 void winsock_async_poll();            // WSAAsyncSelect: posts the sockets' window messages (from the message pump)

@@ -117,6 +117,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
             for (auto& ch : e.ext) ch = (char)tolower((unsigned char)ch);
             if (const J* w = x.get("if")) for (auto& [k, v] : w->o) if (v.t == J::STR) e.when.emplace_back(k, v.s);
             if (const J* w = x.get("set")) for (auto& [k, v] : w->o) if (v.t == J::STR) e.set.emplace_back(k, v.s);
+            if (const J* v = x.get("repeat"); v && v->t == J::BOOL) e.repeat = v->b;
             if (!e.ext.empty() && !e.set.empty()) out.first_open_set.push_back(e);
         }
     // "host_aliases": { "name": "address or other name" }

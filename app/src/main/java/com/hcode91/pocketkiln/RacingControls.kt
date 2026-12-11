@@ -30,29 +30,50 @@ import kotlin.math.min
  * shows its mouse pointer (its menus do, the car doesn't):
  *  - in menus: tap to click where you tap, drag to move the pointer, two fingers up or down to scroll; the keyboard
  *    button (right edge) opens the phone's keyboard for typing names, each character sent as its key
- *  - driving: steering is one of three ways, switched with the button top left (remembered):
- *      Wheel: a steering wheel on the left; put a thumb on it and turn it (it centres itself when let go)
- *      Tilt:  turn the phone like a steering wheel
- *      Slide: put a thumb down anywhere on the left and slide it left or right
- *    Throttle and Brake pedals bottom right (they press down while held), gear up and down above them, Esc top centre
- *    (the pit monitor and the game's menu), View top right (the next camera). Where there's no control, a tap is
- *    Enter and a slide up or down the Up and Down keys: the game's menus in the car (a Driving School lesson's "Try
- *    again / Replay / Return to Garage") are worked with those (its Menu Select, Menu Up and Menu Down).
- * What it sends is a controller's: steering on the left stick's X, throttle up and brake down on its Y (the game's own
- * settings for an Xbox 360 pad, which the runtime's DirectInput controller is), A and B to shift up and down; Esc and
- * View are keys.
+ *  - driving:
+ *      steering, one of three ways switched with the button above it (remembered):
+ *        Wheel: a steering wheel bottom left; put a thumb on it and turn it (it centres itself when let go)
+ *        Tilt:  turn the phone like a steering wheel
+ *        Slide: put a thumb down anywhere on the left and slide it left or right
+ *      GAS and BRAKE pedals bottom right, pressed as far as where the thumb is on them (the top fifth is all the
+ *      way), both at once if wanted; PANIC BRAKE is the brake all the way; + and - shift
+ *      PIT panel top left: arrows for the game's menus in the car (the pit menu, a lesson's result), Pit Request,
+ *      Speed Limiter; HUD panel top right: Headlights, the HUD/LCD display, Mirror, Camera; Esc top centre
+ *      where there's no control: flick up or down to shift, tap for Enter (the menus' Select), two fingers slid
+ *      left or right to look that way, a two-finger tap to look behind, three fingers swiped down for Esc
+ * What it sends is a controller's (an Xbox 360 pad, which the runtime's DirectInput controller is): steering on the
+ * left stick's X, throttle on its Y (up), the brake on the right stick's Y (down), A and B to shift up and down;
+ * everything else is the key the game's controls use for it.
  */
 class RacingControls(
     context: Context,
-    private val onChange: (buttons: Int, lx: Int, ly: Int) -> Unit,
+    private val onChange: (buttons: Int, lx: Int, ly: Int, ry: Int) -> Unit,
 ) : View(context) {
-    private data class Btn(val bit: Int, val vk: Int, val label: String, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
+    // A button: round (r > 0) or a rectangle (box); held while a finger is on it
+    private data class Btn(val bit: Int, val vk: Int, val label: String, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f,
+                           var r: Float = 0f, val box: RectF = RectF()) {
+        fun hit(x: Float, y: Float) = if (r > 0f) hypot(x - cx, y - cy) <= r * 1.2f else box.contains(x, y)
+    }
 
     private val shiftUp = Btn(0x1000, 0, "+", 0x2E7D32)       // A
     private val shiftDown = Btn(0x2000, 0, "−", 0xC62828)   // B
     private val esc = Btn(0, VK_ESCAPE, "Esc", 0x455A64)
-    private val view = Btn(0, VK_SHIFT, "View", 0x455A64)
-    private val buttons = listOf(shiftUp, shiftDown, esc, view)
+    // the PIT panel: the menu keys (Menu Up / Down / Inc / Dec), Pit Request (Pit In Request), Speed Limiter
+    private val padUp = Btn(0, VK_UP, "▲", 0x37474F)
+    private val padDown = Btn(0, VK_DOWN, "▼", 0x37474F)
+    private val padLeft = Btn(0, VK_LEFT, "◀", 0x37474F)
+    private val padRight = Btn(0, VK_RIGHT, "▶", 0x37474F)
+    private val pitReq = Btn(0, VK_9, "Pit Request", 0x37474F)
+    private val limiter = Btn(0, VK_L, "Speed Limiter", 0x37474F)
+    // the HUD panel: Headlights, Display Mode (the in-car display), Toggle Mirror, Change View
+    private val lights = Btn(0, VK_H, "Headlights", 0x37474F)
+    private val hud = Btn(0, VK_SPACE, "HUD / LCD", 0x37474F)
+    private val mirror = Btn(0, VK_1, "Mirror", 0x37474F)
+    private val camera = Btn(0, VK_SHIFT, "Camera", 0x37474F)
+    private val panic = Btn(0, 0, "PANIC BRAKE", 0xB71C1C)
+    private val buttons = listOf(shiftUp, shiftDown, esc, padUp, padDown, padLeft, padRight, pitReq, limiter, lights, hud, mirror, camera, panic)
+    private val pitPanel = RectF()
+    private val hudPanel = RectF()
 
     private val modeBtn = Btn(0, 0, "", 0x455A64)   // switches how steering works
     private var steerMode = context.getSharedPreferences("racing_controls", Context.MODE_PRIVATE).getInt("steer_mode", MODE_WHEEL)
@@ -128,10 +149,16 @@ class RacingControls(
     private var steerOx = 0f
     private var steerOy = 0f
     private var steer = 0f                  // -1 (left) .. 1 (right)
-    private val freeTaps = HashMap<Int, FloatArray>()   // driving: fingers down where there's no control
+    private val freeTaps = HashMap<Int, FloatArray>()   // driving: fingers down where there's no control: x, y at the start
     private val freeTapAt = HashMap<Int, Long>()
+    private var gesture = 0              // the most fingers down together where there's no control, since the first
+    private var gestureDone = false      // what they did has been done (a look, a shift, Esc): the rest is ignored
+    private var lookKey = 0              // the look key held by a two-finger slide
     private val held = HashMap<Int, Int>()  // pointer -> what it holds: PEDAL_GAS, PEDAL_BRAKE or a button index
+    private val depth = HashMap<Int, Float>()   // pointer on a pedal -> how far it presses it, 0..1
+    private var pulseBits = 0            // pad buttons pressed for a moment (a flick's shift)
     private val keysDown = HashSet<Int>()
+    private val keyDownAt = HashMap<Int, Long>()
 
     // menu state
     private var menuPointer = -1
@@ -165,14 +192,36 @@ class RacingControls(
         val ph = unit * 4.2f
         gas.set(w - unit * 0.6f - pw, h - unit * 0.6f - ph, w - unit * 0.6f, h - unit * 0.6f)
         brake.set(gas.left - unit * 0.5f - pw * 1.15f, gas.top + unit * 0.8f, gas.left - unit * 0.5f, gas.bottom)
-        shiftUp.apply { r = unit * 0.7f; cx = gas.centerX(); cy = gas.top - unit * 1.3f }
-        shiftDown.apply { r = unit * 0.7f; cx = brake.centerX(); cy = brake.top - unit * 1.3f }
+        shiftUp.apply { r = unit * 0.6f; cx = gas.centerX(); cy = gas.top - unit * 1.0f }
+        shiftDown.apply { r = unit * 0.6f; cx = brake.centerX(); cy = brake.top - unit * 1.0f }
         esc.apply { r = unit * 0.55f; cx = w / 2f; cy = unit * 0.8f }
-        view.apply { r = unit * 0.6f; cx = w - unit * 1.2f; cy = unit * 1.1f }
-        modeBtn.apply { r = unit * 0.6f; cx = unit * 1.2f; cy = unit * 1.1f }
         wheelR = unit * 2.3f
         wheelCx = unit * 0.7f + wheelR
         wheelCy = h - unit * 0.7f - wheelR
+        modeBtn.apply { r = unit * 0.5f; cx = unit * 0.9f; cy = wheelCy - wheelR - unit * 0.3f }
+        // PIT panel, top left: the arrows, then Pit Request and Speed Limiter
+        pitPanel.set(unit * 0.3f, unit * 0.3f, unit * 7.2f, unit * 3.55f)
+        val pcx = pitPanel.left + unit * 1.75f
+        val pcy = pitPanel.top + unit * 1.85f
+        val pr = unit * 0.45f
+        padUp.apply { r = pr; cx = pcx; cy = pcy - unit * 0.95f }
+        padDown.apply { r = pr; cx = pcx; cy = pcy + unit * 0.95f }
+        padLeft.apply { r = pr; cx = pcx - unit * 0.95f; cy = pcy }
+        padRight.apply { r = pr; cx = pcx + unit * 0.95f; cy = pcy }
+        val bx = pitPanel.left + unit * 3.45f
+        pitReq.box.set(bx, pitPanel.top + unit * 0.75f, pitPanel.right - unit * 0.2f, pitPanel.top + unit * 1.95f)
+        limiter.box.set(bx, pitPanel.top + unit * 2.1f, pitPanel.right - unit * 0.2f, pitPanel.bottom - unit * 0.2f)
+        // HUD panel, top right: two by two
+        hudPanel.set(w - unit * 7.2f, unit * 0.3f, w - unit * 0.3f, unit * 3.25f)
+        val cw = (hudPanel.width() - unit * 0.5f) / 2f
+        val r1 = hudPanel.top + unit * 0.75f
+        val r2 = hudPanel.top + unit * 1.95f
+        lights.box.set(hudPanel.left + unit * 0.2f, r1, hudPanel.left + unit * 0.2f + cw, r1 + unit * 1.05f)
+        hud.box.set(hudPanel.right - unit * 0.2f - cw, r1, hudPanel.right - unit * 0.2f, r1 + unit * 1.05f)
+        mirror.box.set(hudPanel.left + unit * 0.2f, r2, hudPanel.left + unit * 0.2f + cw, r2 + unit * 1.05f)
+        camera.box.set(hudPanel.right - unit * 0.2f - cw, r2, hudPanel.right - unit * 0.2f, r2 + unit * 1.05f)
+        // PANIC BRAKE beside the brake pedal
+        panic.box.set(brake.left - unit * 3.2f, h - unit * 1.75f, brake.left - unit * 0.4f, h - unit * 0.6f)
         keyboardBtn.apply { r = unit * 0.6f; cx = w - unit * 0.9f; cy = h * 0.45f }
     }
 
@@ -216,29 +265,62 @@ class RacingControls(
         val now = System.nanoTime()
         val step = if (lastPedalFrame == 0L) 1f else ((now - lastPedalFrame) / 1e6f / PEDAL_TRAVEL_MS).coerceIn(0f, 1f)
         lastPedalFrame = now
-        gasPos = travel(gasPos, if (PEDAL_GAS in holding) 1f else 0f, step)
-        brakePos = travel(brakePos, if (PEDAL_BRAKE in holding) 1f else 0f, step)
+        val gasTo = pedalAmount(PEDAL_GAS)
+        val brakeTo = pedalAmount(PEDAL_BRAKE)
+        gasPos = travel(gasPos, gasTo, step)
+        brakePos = travel(brakePos, brakeTo, step)
         drawPedal(canvas, gas, "GAS", 0x2E7D32, gasPos)
         drawPedal(canvas, brake, "BRAKE", 0xC62828, brakePos)
-        if (gasPos != (if (PEDAL_GAS in holding) 1f else 0f) || brakePos != (if (PEDAL_BRAKE in holding) 1f else 0f)) postInvalidateOnAnimation()
+        if (gasPos != gasTo || brakePos != brakeTo) postInvalidateOnAnimation()
         else lastPedalFrame = 0L
-        for ((i, b) in buttons.withIndex()) {
-            fillPaint.color = tint(b.rgb, if (i in holding) 230 else 140)
-            canvas.drawCircle(b.cx, b.cy, b.r, fillPaint)
-            rim.strokeWidth = b.r * 0.07f
-            canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
-            text.textSize = if (b.label.length > 1) b.r * 0.55f else b.r * 1.1f
-            canvas.drawText(b.label, b.cx, b.cy + text.textSize * 0.36f, text)
-        }
+        drawPanel(canvas, pitPanel, "PIT")
+        drawPanel(canvas, hudPanel, "HUD")
+        for ((i, b) in buttons.withIndex()) drawBtn(canvas, b, i in holding)
+    }
+
+    // a dark panel with its name at the top, behind a group of buttons
+    private fun drawPanel(canvas: Canvas, r: RectF, title: String) {
+        fillPaint.color = Color.argb(95, 15, 17, 20)
+        canvas.drawRoundRect(r, unit * 0.25f, unit * 0.25f, fillPaint)
+        ghostRim.strokeWidth = unit * 0.03f
+        canvas.drawRoundRect(r, unit * 0.25f, unit * 0.25f, ghostRim)
+        text.textSize = unit * 0.32f
+        canvas.drawText(title, r.centerX(), r.top + unit * 0.5f, text)
     }
 
     private fun drawBtn(canvas: Canvas, b: Btn, down: Boolean) {
         fillPaint.color = tint(b.rgb, if (down) 230 else 140)
-        canvas.drawCircle(b.cx, b.cy, b.r, fillPaint)
-        rim.strokeWidth = b.r * 0.07f
-        canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
-        text.textSize = if (b.label.length > 1) b.r * 0.5f else b.r * 1.1f
-        canvas.drawText(b.label, b.cx, b.cy + text.textSize * 0.36f, text)
+        if (b.r > 0f) {
+            canvas.drawCircle(b.cx, b.cy, b.r, fillPaint)
+            rim.strokeWidth = b.r * 0.07f
+            canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
+            text.textSize = if (b.label.length > 1) b.r * 0.5f else b.r * 1.0f
+            canvas.drawText(b.label, b.cx, b.cy + text.textSize * 0.36f, text)
+        } else {
+            val c = unit * 0.18f
+            canvas.drawRoundRect(b.box, c, c, fillPaint)
+            rim.strokeWidth = unit * 0.04f
+            canvas.drawRoundRect(b.box, c, c, rim)
+            text.textSize = unit * 0.34f
+            while (text.textSize > unit * 0.2f && text.measureText(b.label) > b.box.width() - unit * 0.3f) text.textSize *= 0.92f
+            canvas.drawText(b.label, b.box.centerX(), b.box.centerY() + text.textSize * 0.36f, text)
+        }
+    }
+
+    // how far a pedal is pressed: the furthest of the fingers on it (PANIC BRAKE is the brake all the way)
+    private fun pedalAmount(pedal: Int): Float {
+        var v = 0f
+        for ((id, what) in held) {
+            if (what == pedal) v = maxOf(v, depth[id] ?: 1f)
+            if (pedal == PEDAL_BRAKE && what >= 0 && what < buttons.size && buttons[what] === panic) v = 1f
+        }
+        return v
+    }
+
+    // where a finger is on a pedal: its foot is a light press, the top fifth all the way
+    private fun depthAt(r: RectF, y: Float): Float {
+        val hinge = r.bottom - unit * 0.25f
+        return ((hinge - y) / ((hinge - r.top) * 0.8f)).coerceIn(MIN_PRESS, 1f)
     }
 
     // A steering wheel turned by a (radians, clockwise): rim, three spokes, hub and a mark at the top
@@ -364,10 +446,10 @@ class RacingControls(
             return
         }
         when {
-            gas.contains(x, y) -> held[id] = PEDAL_GAS
-            brake.contains(x, y) -> held[id] = PEDAL_BRAKE
+            gas.contains(x, y) -> { held[id] = PEDAL_GAS; depth[id] = depthAt(gas, y) }
+            brake.contains(x, y) -> { held[id] = PEDAL_BRAKE; depth[id] = depthAt(brake, y) }
             else -> {
-                val b = buttons.indexOfFirst { hypot(x - it.cx, y - it.cy) <= it.r * 1.2f }
+                val b = buttons.indexOfFirst { it.hit(x, y) }
                 if (b >= 0) held[id] = b
                 else if (hypot(x - modeBtn.cx, y - modeBtn.cy) <= modeBtn.r * 1.2f) { nextSteerMode(); return }
                 else if (steerPointer < 0 && x < width * 0.55f && steerMode == MODE_SLIDE) { steerPointer = id; steerOx = x; steerOy = y; steer = 0f }
@@ -377,9 +459,13 @@ class RacingControls(
                     wheelAngle = wheelDrawn   // caught while still springing back
                     steer = (wheelAngle / WHEEL_LOCK).coerceIn(-1f, 1f)
                 }
-                // nothing here: the game's menus in the car (a Driving School lesson's "Try again / Replay / Return
-                // to Garage") are worked with keys: slide up or down to move, tap to choose
-                else { freeTaps[id] = floatArrayOf(x, y, y, 0f); freeTapAt[id] = e.eventTime }
+                // nothing here: gestures (a tap, a flick, two or three fingers)
+                else {
+                    if (freeTaps.isEmpty()) { gesture = 0; gestureDone = false }
+                    freeTaps[id] = floatArrayOf(x, y)
+                    freeTapAt[id] = e.eventTime
+                    gesture = maxOf(gesture, freeTaps.size)
+                }
             }
         }
         report()
@@ -422,18 +508,14 @@ class RacingControls(
             invalidate()
             return
         }
-        // a finger where there's no control: each short slide up or down is a Menu Up / Menu Down key press
-        freeTaps[id]?.let { p0 ->
-            val step = unit * 0.8f
-            while (y - p0[2] <= -step) { p0[2] -= step; p0[3] = 1f; tapKey(VK_UP) }
-            while (y - p0[2] >= step) { p0[2] += step; p0[3] = 1f; tapKey(VK_DOWN) }
-            return
-        }
-        // a finger can slide between the pedals
+        if (id in freeTaps) { freeMove(e); return }
+        // a finger on a pedal presses it as far as where it is, and can slide across to the other
         val now = held[id]
         if (now == PEDAL_GAS || now == PEDAL_BRAKE) {
             val to = if (gas.contains(x, y)) PEDAL_GAS else if (brake.contains(x, y)) PEDAL_BRAKE else now
-            if (to != now) { held[id] = to; report() }
+            held[id] = to
+            depth[id] = depthAt(if (to == PEDAL_GAS) gas else brake, y)
+            report()
         }
     }
 
@@ -448,13 +530,57 @@ class RacingControls(
             return
         }
         if (id == steerPointer) { steerPointer = -1; wheelAngle = 0f; steer = 0f }
-        freeTaps.remove(id)?.let { p0 ->
-            val t0 = freeTapAt.remove(id) ?: 0L
-            // a tap (not a slide): Menu Select
-            if (p0[3] == 0f && hypot(x - p0[0], y - p0[1]) <= unit * 0.4f && android.os.SystemClock.uptimeMillis() - t0 <= TAP_MS) tapKey(VK_RETURN)
-        }
+        freeTaps[id]?.let { p0 -> freeUp(id, x - p0[0], y - p0[1]) }
         held.remove(id)
+        depth.remove(id)
         report()
+    }
+
+    // ---- gestures where there's no control. One finger: a tap is Enter (the game's Menu Select), a flick up or down
+    // shifts. Two: slid left or right they look that way for as long as they stay, a quick tap looks behind. Three:
+    // swiped down, Esc.
+    private fun freeMove(e: MotionEvent) {
+        if (gesture < 2 || gestureDone && gesture != 2) return
+        var dx = 0f
+        var dy = 0f
+        var n = 0
+        for (k in 0 until e.pointerCount) {
+            val p0 = freeTaps[e.getPointerId(k)] ?: continue
+            dx += e.getX(k) - p0[0]; dy += e.getY(k) - p0[1]; n++
+        }
+        if (n == 0) return
+        dx /= n; dy /= n
+        if (gesture == 2) {
+            val want = if (dx <= -LOOK_UNITS * unit) VK_LOOK_LEFT else if (dx >= LOOK_UNITS * unit) VK_LOOK_RIGHT else 0
+            if (want != 0) gestureDone = true
+            if (want != lookKey) { lookKey = want; report() }
+        } else if (gesture >= 3 && dy >= SWIPE_UNITS * unit && !gestureDone) {
+            gestureDone = true
+            tapKey(VK_ESCAPE)
+        }
+    }
+
+    private fun freeUp(id: Int, dx: Float, dy: Float) {
+        val t0 = freeTapAt.remove(id) ?: 0L
+        freeTaps.remove(id)
+        val quick = android.os.SystemClock.uptimeMillis() - t0 <= TAP_MS
+        if (gesture == 1) {
+            if (quick && hypot(dx, dy) <= unit * 0.4f) tapKey(VK_RETURN)                      // tap: Menu Select
+            else if (quick && abs(dy) >= FLICK_UNITS * unit && abs(dy) > 2f * abs(dx))          // flick: shift
+                pulse(if (dy < 0) shiftUp.bit else shiftDown.bit)
+        } else if (gesture == 2 && !gestureDone && quick && hypot(dx, dy) <= unit * 0.5f) {
+            gestureDone = true                                                                  // two-finger tap: look behind
+            Kiln.setKey(VK_LOOK_BACK, true)
+            postDelayed({ Kiln.setKey(VK_LOOK_BACK, false) }, LOOK_BACK_MS)
+        }
+        if (freeTaps.isEmpty() && lookKey != 0) { lookKey = 0; report() }
+    }
+
+    // a pad button pressed for a moment
+    private fun pulse(bit: Int) {
+        pulseBits = pulseBits or bit
+        report()
+        postDelayed({ pulseBits = pulseBits and bit.inv(); report() }, KEY_HOLD_MS * 2)
     }
 
     private fun averageY(e: MotionEvent): Float {
@@ -533,8 +659,10 @@ class RacingControls(
 
     private fun releaseAll() {
         held.clear()
+        depth.clear()
         freeTaps.clear()
         freeTapAt.clear()
+        lookKey = 0
         steerPointer = -1
         wheelAngle = 0f
         steer = if (steerMode == MODE_TILT && !inMenu()) tiltSteer else 0f
@@ -544,15 +672,22 @@ class RacingControls(
 
     private fun report() {
         val holding = held.values.toSet()
-        var bits = 0
+        var bits = pulseBits
         val keys = HashSet<Int>()
         for ((i, b) in buttons.withIndex()) if (i in holding) { bits = bits or b.bit; if (b.vk != 0) keys.add(b.vk) }
-        val throttle = PEDAL_GAS in holding
-        val braking = PEDAL_BRAKE in holding
-        val ly = if (braking) -32767 else if (throttle) 32767 else 0   // the brake wins when both are down
-        onChange(bits, (steer * 32767).toInt(), ly)
-        for (k in keysDown) if (k !in keys) Kiln.setKey(k, false)
-        for (k in keys) if (k !in keysDown) Kiln.setKey(k, true)
+        if (lookKey != 0) keys.add(lookKey)
+        // throttle up the left stick, brake down the right one: each by how far its pedal is pressed, both at once
+        val ly = (pedalAmount(PEDAL_GAS) * 32767).toInt()
+        val ry = -(pedalAmount(PEDAL_BRAKE) * 32767).toInt()
+        onChange(bits, (steer * 32767).toInt(), ly, ry)
+        val now = android.os.SystemClock.uptimeMillis()
+        for (k in keysDown) if (k !in keys) {
+            // let go: but held at least long enough for the game to see it in a frame
+            val left = KEY_HOLD_MS - (now - (keyDownAt[k] ?: 0L))
+            if (left <= 0) Kiln.setKey(k, false)
+            else postDelayed({ if (k !in keysDown) Kiln.setKey(k, false) }, left)
+        }
+        for (k in keys) if (k !in keysDown) { Kiln.setKey(k, true); keyDownAt[k] = now }
         keysDown.clear()
         keysDown.addAll(keys)
         invalidate()
@@ -572,11 +707,26 @@ class RacingControls(
         const val STEER_UNITS = 2.6f   // full lock this many units (a tenth of the screen's short side) from the start
         const val VK_ESCAPE = 0x1B
         const val VK_SHIFT = 0x10
-        const val VK_UP = 0x26
-        const val VK_DOWN = 0x28
+        const val VK_UP = 0x26      // the game's Menu Up
+        const val VK_DOWN = 0x28    // Menu Down
+        const val VK_LEFT = 0x25    // Menu Dec
+        const val VK_RIGHT = 0x27   // Menu Inc
+        const val VK_9 = 0x39       // Pit In Request
+        const val VK_L = 0x4C       // Speed Limiter
+        const val VK_H = 0x48       // Headlights
+        const val VK_SPACE = 0x20   // Display Mode
+        const val VK_1 = 0x31       // Toggle Mirror
+        const val VK_LOOK_LEFT = 0x56    // V: Look Left
+        const val VK_LOOK_RIGHT = 0x4E   // N: Look Right
+        const val VK_LOOK_BACK = 0x42    // B: Rear Look
+        const val LOOK_BACK_MS = 900L
+        const val LOOK_UNITS = 1.0f    // two fingers slid this far look left or right
+        const val SWIPE_UNITS = 1.5f   // three fingers swiped this far down: Esc
+        const val FLICK_UNITS = 1.0f   // a quick slide this far up or down: shift
+        const val MIN_PRESS = 0.08f    // the lightest press of a pedal
         const val CLICK_DELAY_MS = 50L   // after the pointer moves, so the game sees it there before the button
         const val CLICK_MS = 80L
-        const val TAP_MS = 400L   // driving: a touch where there's no control, let go within this, is Menu Select
+        const val TAP_MS = 400L   // driving: where there's no control, a touch let go within this is a tap or a flick
         const val VK_BACK = 0x08
         const val VK_RETURN = 0x0D
         const val KEY_HOLD_MS = 60L

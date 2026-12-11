@@ -379,7 +379,7 @@ int kiln_start(const KilnStartInfo& si) {
         winsock_ws2_sockets(gc.ws2_sockets);
         {
             std::vector<FirstOpenSet> rules;
-            for (const auto& r : gc.first_open_set) rules.push_back({r.ext, r.when, r.set});
+            for (const auto& r : gc.first_open_set) rules.push_back({r.ext, r.when, r.set, r.repeat});
             files_first_open_set(rules);
         }
     }

@@ -404,10 +404,12 @@ static void first_open(const std::string& name, uint32_t access, uint32_t disp) 
     if (g_first_open.empty() || (access & 0x50000000u) || disp != 3) return;   // read-only opens of existing files
     std::string l = name;
     for (auto& ch : l) ch = (char)tolower((unsigned char)ch);
-    const FirstOpenSet* rule = nullptr;
-    for (const auto& r : g_first_open)
-        if (l.size() >= r.ext.size() && l.compare(l.size() - r.ext.size(), r.ext.size(), r.ext) == 0) { rule = &r; break; }
-    if (!rule) return;
+    std::vector<size_t> rules;
+    for (size_t k = 0; k < g_first_open.size(); ++k) {
+        const auto& r = g_first_open[k];
+        if (l.size() >= r.ext.size() && l.compare(l.size() - r.ext.size(), r.ext.size(), r.ext) == 0) rules.push_back(k);
+    }
+    if (rules.empty()) return;
     std::string hp = host_path(name, false);
     if (hp.empty() || hp.rfind(g_proc.save_dir, 0) != 0) return;   // only the player's own files, in the save folder
     std::string rel = hp.substr(g_proc.save_dir.size());
@@ -422,7 +424,6 @@ static void first_open(const std::string& name, uint32_t access, uint32_t disp) 
         while ((k = fread(buf, 1, sizeof buf, f)) > 0) list.append(buf, k);
         fclose(f);
     }
-    if (("\n" + list).find("\n" + rel + "\n") != std::string::npos) return;   // seen before: left as the player has it
     std::string t;
     if (FILE* f = fopen(hp.c_str(), "rb")) {
         char buf[65536];
@@ -431,16 +432,32 @@ static void first_open(const std::string& name, uint32_t access, uint32_t disp) 
         fclose(f);
     }
     if (t.empty()) return;   // nothing written yet: decide when there is
-    bool match = true;
-    for (const auto& [k, v] : rule->when) {
-        size_t b, e;
-        if (!kv_find(t, k, b, e) || t.compare(b, e - b, v) != 0) { match = false; break; }
-    }
-    if (match) {
-        for (const auto& [k, v] : rule->set) {
+    // Each rule in order; a "once" rule is listed by the file's path (the first rule) or path#n (rule n), and a
+    // file listed for it is left as the player has it.
+    std::string listed_now;
+    size_t changed = 0;
+    for (size_t k : rules) {
+        const auto& rule = g_first_open[k];
+        std::string key = k == 0 ? rel : rel + "#" + std::to_string(k);
+        if (!rule.repeat && ("\n" + list).find("\n" + key + "\n") != std::string::npos) continue;
+        bool match = true;
+        for (const auto& [kk, v] : rule.when) {
             size_t b, e;
-            if (kv_find(t, k, b, e)) t.replace(b, e - b, v);
+            if (!kv_find(t, kk, b, e) || t.compare(b, e - b, v) != 0) { match = false; break; }
         }
+        if (match) {
+            for (const auto& [kk, v] : rule.set) {
+                size_t b, e;
+                if (kv_find(t, kk, b, e)) t.replace(b, e - b, v);
+            }
+            changed += rule.set.size();
+            log("first_open_set: %s: rule %zu: %zu settings changed%s", rel.c_str(), k, rule.set.size(), rule.repeat ? "" : " (once)");
+        } else if (!rule.repeat) {
+            log("first_open_set: %s: rule %zu: the file has its own settings: left as it is", rel.c_str(), k);
+        }
+        if (!rule.repeat) listed_now += key + "\n";
+    }
+    if (changed) {
         std::string tmp = hp + ".kiln_tmp";
         bool ok = false;
         if (FILE* f = fopen(tmp.c_str(), "wb")) {
@@ -449,11 +466,9 @@ static void first_open(const std::string& name, uint32_t access, uint32_t disp) 
         }
         if (ok) ok = rename(tmp.c_str(), hp.c_str()) == 0;
         if (!ok) { unlink(tmp.c_str()); log("first_open_set: couldn't update %s", rel.c_str()); return; }
-        log("first_open_set: %s: %zu settings changed (once)", rel.c_str(), rule->set.size());
-    } else {
-        log("first_open_set: %s already has its own settings: left as it is", rel.c_str());
     }
-    if (FILE* f = fopen(list_path.c_str(), "ab")) { fprintf(f, "%s\n", rel.c_str()); fclose(f); }
+    if (!listed_now.empty())
+        if (FILE* f = fopen(list_path.c_str(), "ab")) { fputs(listed_now.c_str(), f); fclose(f); }
 }
 
 static void CreateFileA(KCpu* c) {

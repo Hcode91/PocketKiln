@@ -58,6 +58,7 @@ struct GameConfig {
         std::string ext;                                        // files whose names end so (".plr"), any case
         std::vector<std::pair<std::string, std::string>> when;  // key -> value each must have
         std::vector<std::pair<std::string, std::string>> set;   // key -> new value
+        bool repeat = false;   // applied whenever the "if" lines hold, each time the file is read, not just once
     };
     std::vector<FirstOpenSet> first_open_set;
     // "online_play": { "original_files": [...] }: settings files online servers check against their own copy. With
