@@ -35,7 +35,8 @@ import kotlin.math.min
  *      Tilt:  turn the phone like a steering wheel
  *      Slide: put a thumb down anywhere on the left and slide it left or right
  *    Throttle and Brake pedals bottom right (they press down while held), gear up and down above them, Esc top centre
- *    (the pit monitor and the game's menu), View top right (the next camera).
+ *    (the pit monitor and the game's menu), View top right (the next camera). A quick tap where there's no control
+ *    clicks there: the game's boxes in the car (a Driving School lesson's result) take the mouse with no pointer shown.
  * What it sends is a controller's: steering on the left stick's X, throttle up and brake down on its Y (the game's own
  * settings for an Xbox 360 pad, which the runtime's DirectInput controller is), A and B to shift up and down; Esc and
  * View are keys.
@@ -126,6 +127,8 @@ class RacingControls(
     private var steerOx = 0f
     private var steerOy = 0f
     private var steer = 0f                  // -1 (left) .. 1 (right)
+    private val freeTaps = HashMap<Int, FloatArray>()   // driving: fingers down where there's no control
+    private val freeTapAt = HashMap<Int, Long>()
     private val held = HashMap<Int, Int>()  // pointer -> what it holds: PEDAL_GAS, PEDAL_BRAKE or a button index
     private val keysDown = HashSet<Int>()
 
@@ -367,12 +370,15 @@ class RacingControls(
                 if (b >= 0) held[id] = b
                 else if (hypot(x - modeBtn.cx, y - modeBtn.cy) <= modeBtn.r * 1.2f) { nextSteerMode(); return }
                 else if (steerPointer < 0 && x < width * 0.55f && steerMode == MODE_SLIDE) { steerPointer = id; steerOx = x; steerOy = y; steer = 0f }
-                else if (steerPointer < 0 && x < width * 0.55f && steerMode == MODE_WHEEL) {
+                else if (steerPointer < 0 && steerMode == MODE_WHEEL && hypot(x - wheelCx, y - wheelCy) <= wheelR * 1.25f) {
                     steerPointer = id
                     grabAngle = atan2(y - wheelCy, x - wheelCx)
                     wheelAngle = wheelDrawn   // caught while still springing back
                     steer = (wheelAngle / WHEEL_LOCK).coerceIn(-1f, 1f)
                 }
+                // nothing here: a quick tap clicks there (boxes the game shows while driving, like a Driving School
+                // lesson's result, are clicked with the mouse though the pointer stays hidden)
+                else { freeTaps[id] = floatArrayOf(x, y); freeTapAt[id] = e.eventTime }
             }
         }
         report()
@@ -434,6 +440,14 @@ class RacingControls(
             return
         }
         if (id == steerPointer) { steerPointer = -1; wheelAngle = 0f; steer = 0f }
+        freeTaps.remove(id)?.let { p0 ->
+            val t0 = freeTapAt.remove(id) ?: 0L
+            if (hypot(x - p0[0], y - p0[1]) <= unit * 0.4f && android.os.SystemClock.uptimeMillis() - t0 <= TAP_MS) {
+                Kiln.mouseTo(x, y)
+                postDelayed({ Kiln.mouseButton(0, true) }, CLICK_DELAY_MS)
+                postDelayed({ Kiln.mouseButton(0, false) }, CLICK_DELAY_MS + CLICK_MS)
+            }
+        }
         held.remove(id)
         report()
     }
@@ -508,6 +522,8 @@ class RacingControls(
 
     private fun releaseAll() {
         held.clear()
+        freeTaps.clear()
+        freeTapAt.clear()
         steerPointer = -1
         wheelAngle = 0f
         steer = if (steerMode == MODE_TILT && !inMenu()) tiltSteer else 0f
@@ -547,6 +563,7 @@ class RacingControls(
         const val VK_SHIFT = 0x10
         const val CLICK_DELAY_MS = 50L   // after the pointer moves, so the game sees it there before the button
         const val CLICK_MS = 80L
+        const val TAP_MS = 400L   // driving: a touch where there's no control, let go within this, is a click
         const val VK_BACK = 0x08
         const val VK_RETURN = 0x0D
         const val KEY_HOLD_MS = 60L

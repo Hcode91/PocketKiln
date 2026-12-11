@@ -54,7 +54,7 @@
   "controls": [
     {
       "do": "Steering (button top left switches it)",
-      "does": "Wheel: turn the wheel on the left with your thumb. Tilt: turn the phone like a steering wheel. Slide: put your thumb down on the left and slide it left or right"
+      "does": "Wheel: put your thumb on the wheel bottom left and turn it. Tilt: turn the phone like a steering wheel. Slide: put your thumb down on the left and slide it left or right"
     },
     {
       "do": "GAS / BRAKE (bottom right)",
@@ -63,6 +63,10 @@
     {
       "do": "+ / −",
       "does": "Shift up / down (with automatic gears off)"
+    },
+    {
+      "do": "Tap where there's no control (in the car)",
+      "does": "Clicks there: the boxes the game shows in the car, such as a Driving School lesson's result"
     },
     {
       "do": "Esc (top centre)",
