@@ -1,12 +1,13 @@
 {
   "id": "dmc4se-steam",
   "title": "Devil May Cry 4 Special Edition",
-  "in_progress": true,
   "platform": "win32-x86",
   "exe": "DevilMayCry4SpecialEdition.exe",
   "sha1": "6b25220393fed6bd318f706f639f56331e65fa89",
+  "version": "the Steam version",
   "steam_app": 329050,
   "steam_running": true,
+  "notes": "Work in progress: on the desktop runner it reaches the title screen (3D city background) and its menus, and starts a new game; nothing past that is tested yet. MT Framework (Capcom), 32-bit, Direct3D 10 (drawn with OpenGL ES; shaders translated from DXBC). Steam is reported running with stand-in interfaces (the game quits without it). Cutscene movies (WMV) don't play yet. extra_entries: an exit handler, the CRT memcpy jump-table targets and code addresses stored as pointers, which the recompiler misses.",
   "extra_entries": [
     "0x00E94A1E",
     "0x00E852E8",
@@ -107,6 +108,5 @@
     "0x00EA9039",
     "0x00EA903E",
     "0x00F00040"
-  ],
-  "notes": "In progress, not listed in the app yet: MT Framework (Capcom), 32-bit, Direct3D 10. On the desktop runner it shows the Capcom logo and autosave notice, and pad A moves on to loading the title screen. Steam is reported running with stand-in interfaces (the game quits without it). extra_entries: an exit handler, the CRT memcpy jump-table targets and code addresses stored as pointers, which the recompiler misses. Cutscenes are WMV (Windows Media), not played yet."
+  ]
 }
