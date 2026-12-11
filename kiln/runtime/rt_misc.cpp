@@ -609,7 +609,9 @@ static void ToAsciiEx(KCpu* c) {
     bool shift = state && (rd8(state + 0x10) & 0x80);
     uint32_t ch = 0;
     if (vk >= 'A' && vk <= 'Z') ch = shift ? vk : vk + 32;
-    else if ((vk >= '0' && vk <= '9') || vk == ' ') ch = vk;
+    else if (vk >= '0' && vk <= '9') ch = shift ? vk_char(vk, true) : vk;
+    else if (vk == ' ' || vk == 0x08 || vk == 0x0D || vk == 0x1B) ch = vk;
+    else ch = vk_char(vk, shift);
     if (!ch || !A(3)) { ret(c, 6, 0); return; }
     wr16(A(3), (uint16_t)ch);
     ret(c, 6, 1);
@@ -657,7 +659,6 @@ static void register_misc_gmotor() {
         {"kernel32.dll", "QueueUserAPC", 3, 1}, {"kernel32.dll", "OpenFile", 3, 0xFFFFFFFFu},
         {"user32.dll", "DestroyCursor", 1, 1}, {"user32.dll", "GetScrollInfo", 3, 0}, {"user32.dll", "SendDlgItemMessageA", 5, 0},
         {"user32.dll", "SetWindowTextA", 2, 1}, {"user32.dll", "EnumWindows", 2, 1}, {"user32.dll", "IsDialogMessageA", 2, 0},
-        {"user32.dll", "MapVirtualKeyExA", 3, 0},
         {"gdi32.dll", "SetMapMode", 2, 1}, {"gdi32.dll", "CreateFontIndirectA", 1, 0x50013}, {"gdi32.dll", "SetTextAlign", 2, 0},
         {"gdi32.dll", "Polyline", 3, 1}, {"gdi32.dll", "SetMapperFlags", 2, 0}, {"gdi32.dll", "GetCharABCWidthsA", 4, 0},
         {"gdi32.dll", "GetCharABCWidthsFloatA", 4, 0}, {"gdi32.dll", "GetCharWidth32A", 4, 0},

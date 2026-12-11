@@ -297,6 +297,22 @@ extern "C" int kiln_cursor_shown() {
 // Whether the game has drawn its own pointer yet (an Unreal game hasn't before its first menu: logos, intro movies).
 extern "C" int kiln_pointer_seen() { return g_drew_own.load() || kiln_soft_cursor() ? 1 : 0; }
 // MapVirtualKey: key codes <-> scan codes and the characters of letter and digit keys (games show key names with it)
+// The character a US keyboard's punctuation key types (0: not one)
+uint32_t vk_char(uint32_t vk, bool shift) {
+    static const struct { uint8_t vk; char plain, shifted; } t[] = {
+        {0xBD, '-', '_'}, {0xBB, '=', '+'}, {0xDB, '[', '{'}, {0xDD, ']', '}'}, {0xBA, ';', ':'}, {0xDE, '\'', '"'},
+        {0xC0, '`', '~'}, {0xDC, '\\', '|'}, {0xBC, ',', '<'}, {0xBE, '.', '>'}, {0xBF, '/', '?'},
+    };
+    for (auto& k : t) if (k.vk == vk) return (uint8_t)(shift ? k.shifted : k.plain);
+    if (shift && vk >= '0' && vk <= '9') return (uint8_t)")!@#$%^&*("[vk - '0'];
+    return 0;
+}
+// Scan codes (set 1) and key codes of a US keyboard's typing keys, for MapVirtualKey and ToAscii
+static const struct { uint8_t scan, vk; } k_scan_vk[] = {
+    {0x01, 0x1B}, {0x0E, 0x08}, {0x0F, 0x09}, {0x1C, 0x0D}, {0x39, 0x20}, {0x2A, 0x10}, {0x36, 0x10}, {0x1D, 0x11}, {0x38, 0x12},
+    {0x0C, 0xBD}, {0x0D, 0xBB}, {0x1A, 0xDB}, {0x1B, 0xDD}, {0x27, 0xBA}, {0x28, 0xDE}, {0x29, 0xC0}, {0x2B, 0xDC},
+    {0x33, 0xBC}, {0x34, 0xBE}, {0x35, 0xBF},
+};
 static uint32_t map_vk(uint32_t code, uint32_t type) {
     static const uint8_t scan_letters[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
                                              0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C};
@@ -305,20 +321,17 @@ static uint32_t map_vk(uint32_t code, uint32_t type) {
         if (code >= 'A' && code <= 'Z') return scan_letters[code - 'A'];
         if (code >= '1' && code <= '9') return code - '1' + 2;
         if (code == '0') return 11;
-        if (code == 0x20) return 0x39;
-        if (code == 0x0D) return 0x1C;
-        if (code == 0x1B) return 1;
-        if (code == 0x10) return 0x2A;
-        if (code == 0x11) return 0x1D;
-        if (code == 0x09) return 0x0F;
+        for (auto& k : k_scan_vk) if (k.vk == code) return k.scan;
         return 0;
-    case 1:   // scan code -> key code
+    case 1: case 3:   // scan code -> key code
         for (int k = 0; k < 26; ++k) if (scan_letters[k] == code) return 'A' + k;
         if (code >= 2 && code <= 10) return '1' + code - 2;
         if (code == 11) return '0';
+        for (auto& k : k_scan_vk) if (k.scan == code) return k.vk;
         return 0;
-    case 2:   // key code -> character
-        if ((code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == 0x20) return code;
+    case 2:   // key code -> character (unshifted)
+        if ((code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == 0x20 || code == 0x08 || code == 0x0D) return code;
+        if (uint32_t ch = vk_char(code, false)) return ch;
         return 0;
     }
     return 0;
@@ -346,7 +359,8 @@ static void GetKeyNameTextW(KCpu* c) {
     if (A(2)) gputws(A(1), u"Key");
     ret(c, 3, 3);
 }
-static void MapVirtualKeyExW(KCpu* c) { ret(c, 3, 0); }
+static void MapVirtualKeyExW(KCpu* c) { ret(c, 3, map_vk(A(0), A(1))); }
+static void MapVirtualKeyExA(KCpu* c) { ret(c, 3, map_vk(A(0), A(1))); }
 static void SetRect(KCpu* c) {
     uint32_t r = A(0);
     wr32(r, A(1)); wr32(r + 4, A(2)); wr32(r + 8, A(3)); wr32(r + 12, A(4));
@@ -742,7 +756,7 @@ void register_user32() {
     R(UnregisterDeviceNotification); R(ShowCursor); R(ClipCursor); R(SetCapture); R(ReleaseCapture); R(SetCursor);
     R(MapVirtualKeyA); R(MapVirtualKeyW); R(ShowWindow); R(UpdateWindow); R(SetForegroundWindow);
     R(SetWindowPos); R(SystemParametersInfoA); R(GetKeyboardState); R(GetKeyboardLayout); R(GetKeyNameTextW);
-    R(MapVirtualKeyExW); R(SetRect); R(wsprintfA); R(GetKeyState); R(GetSystemMetrics); R(SetCursorPos);
+    R(MapVirtualKeyExW); R(MapVirtualKeyExA); R(SetRect); R(wsprintfA); R(GetKeyState); R(GetSystemMetrics); R(SetCursorPos);
 #undef R
     register_user32_more();   // after the one-window functions: these replace some of them
 }

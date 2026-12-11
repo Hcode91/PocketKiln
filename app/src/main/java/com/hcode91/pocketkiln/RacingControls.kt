@@ -5,8 +5,14 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.text.InputType
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
@@ -14,7 +20,8 @@ import kotlin.math.min
 /**
  * Touch controls for racing games (the "racing" layout; GTR2). Menus are told apart from driving by whether the game
  * shows its mouse pointer (its menus do, the car doesn't):
- *  - in menus: tap to click where you tap, drag to move the pointer, two fingers up or down to scroll
+ *  - in menus: tap to click where you tap, drag to move the pointer, two fingers up or down to scroll; the keyboard
+ *    button (right edge) opens the phone's keyboard for typing names, each character sent as its key
  *  - driving: the left part of the screen steers: put a thumb down anywhere there and slide it left or right (how far
  *    from where it landed is how far the wheel turns). Throttle and Brake pedals bottom right, gear up and down above
  *    them, Esc top centre (the pit monitor and the game's menu), View top right (the next camera).
@@ -33,6 +40,9 @@ class RacingControls(
     private val esc = Btn(0, VK_ESCAPE, "Esc", 0x455A64)
     private val view = Btn(0, VK_SHIFT, "View", 0x455A64)
     private val buttons = listOf(shiftUp, shiftDown, esc, view)
+
+    private val keyboardBtn = Btn(0, 0, "\u2328", 0x37474F)   // menus: opens the phone's keyboard
+    private var typing = false   // the keyboard is open
 
     private val gas = RectF()
     private val brake = RectF()
@@ -76,11 +86,20 @@ class RacingControls(
         shiftDown.apply { r = unit * 0.7f; cx = brake.centerX(); cy = brake.top - unit * 1.3f }
         esc.apply { r = unit * 0.55f; cx = w / 2f; cy = unit * 0.8f }
         view.apply { r = unit * 0.6f; cx = w - unit * 1.2f; cy = unit * 1.1f }
+        keyboardBtn.apply { r = unit * 0.6f; cx = w - unit * 0.9f; cy = h * 0.45f }
     }
 
     override fun onDraw(canvas: Canvas) {
         menuShown = inMenu()
-        if (menuShown) return   // menus: the screen is the control
+        if (menuShown) {   // menus: the screen is the control, plus the keyboard button
+            fillPaint.color = tint(keyboardBtn.rgb, if (typing) 230 else 150)
+            canvas.drawCircle(keyboardBtn.cx, keyboardBtn.cy, keyboardBtn.r, fillPaint)
+            rim.strokeWidth = keyboardBtn.r * 0.07f
+            canvas.drawCircle(keyboardBtn.cx, keyboardBtn.cy, keyboardBtn.r - rim.strokeWidth / 2, rim)
+            text.textSize = keyboardBtn.r * 0.9f
+            canvas.drawText(keyboardBtn.label, keyboardBtn.cx, keyboardBtn.cy + text.textSize * 0.36f, text)
+            return
+        }
         // steering: where the thumb went down and how far it has slid; a faint hint until then
         val sw = unit * STEER_UNITS
         if (steerPointer >= 0) {
@@ -116,7 +135,7 @@ class RacingControls(
     private val menuWatch = object : Runnable {
         override fun run() {
             val m = inMenu()
-            if (m != menuShown) { releaseAll(); invalidate() }
+            if (m != menuShown) { releaseAll(); if (!m) showKeyboard(false); invalidate() }
             postDelayed(this, 200)
         }
     }
@@ -136,6 +155,11 @@ class RacingControls(
 
     private fun down(id: Int, x: Float, y: Float, e: MotionEvent) {
         if (inMenu()) {
+            if (e.pointerCount == 1 && hypot(x - keyboardBtn.cx, y - keyboardBtn.cy) <= keyboardBtn.r * 1.2f) {
+                menuPointer = -1
+                showKeyboard(!typing)
+                return
+            }
             menuFingers = e.pointerCount
             if (menuFingers == 1) { menuPointer = id; menuOx = x; menuOy = y; menuMoved = false }
             else { menuPointer = -1; scrollOy = averageY(e); scrollRem = 0f }
@@ -207,6 +231,68 @@ class RacingControls(
         return s / e.pointerCount
     }
 
+    // ---- typing: the phone's keyboard, each character pressed as the key that types it on a US keyboard
+    init { isFocusableInTouchMode = true }
+
+    private fun showKeyboard(show: Boolean) {
+        typing = show
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        if (show) { requestFocus(); imm.showSoftInput(this, 0) } else imm.hideSoftInputFromWindow(windowToken, 0)
+        invalidate()
+    }
+
+    override fun onCheckIsTextEditor() = typing
+
+    override fun onCreateInputConnection(info: EditorInfo): InputConnection {
+        info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        info.imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        return object : BaseInputConnection(this, false) {
+            override fun commitText(t: CharSequence, newCursorPosition: Int): Boolean { for (ch in t) typeChar(ch); return true }
+            override fun deleteSurroundingText(before: Int, after: Int): Boolean { repeat(maxOf(1, before)) { typeKey(VK_BACK, false) }; return true }
+            override fun performEditorAction(action: Int): Boolean { typeKey(VK_RETURN, false); showKeyboard(false); return true }
+            override fun sendKeyEvent(ev: KeyEvent): Boolean {
+                if (ev.action == KeyEvent.ACTION_DOWN) when (ev.keyCode) {
+                    KeyEvent.KEYCODE_DEL -> typeKey(VK_BACK, false)
+                    KeyEvent.KEYCODE_ENTER -> { typeKey(VK_RETURN, false); showKeyboard(false) }
+                    else -> ev.unicodeChar.takeIf { it > 0 }?.let { typeChar(it.toChar()) }
+                }
+                return true
+            }
+        }
+    }
+
+    // keys go out one after another, each held long enough for the game to see it in a frame
+    private val typeQueue = ArrayDeque<Pair<Int, Boolean>>()   // key, with shift
+    private var typeBusy = false
+    private fun typeChar(ch: Char) {
+        val shifted = "~!@#$%^&*()_+{}|:\"<>?"
+        val plain = "`1234567890-=[]\\;',./"
+        when {
+            ch in 'a'..'z' -> typeKey(ch.uppercaseChar().code, false)
+            ch in 'A'..'Z' -> typeKey(ch.code, true)
+            ch in '0'..'9' -> typeKey(ch.code, false)
+            ch == ' ' -> typeKey(0x20, false)
+            ch == '\n' -> typeKey(VK_RETURN, false)
+            ch in shifted -> typeKey(VK_OF[plain[shifted.indexOf(ch)]] ?: return, true)
+            else -> typeKey(VK_OF[ch] ?: return, false)
+        }
+    }
+    private fun typeKey(vk: Int, shift: Boolean) {
+        typeQueue.addLast(vk to shift)
+        if (!typeBusy) typeNext()
+    }
+    private fun typeNext() {
+        val (vk, shift) = typeQueue.removeFirstOrNull() ?: run { typeBusy = false; return }
+        typeBusy = true
+        if (shift) Kiln.setKey(VK_SHIFT, true)
+        Kiln.setKey(vk, true)
+        postDelayed({
+            Kiln.setKey(vk, false)
+            if (shift) Kiln.setKey(VK_SHIFT, false)
+            postDelayed({ typeNext() }, KEY_GAP_MS)
+        }, KEY_HOLD_MS)
+    }
+
     private fun releaseAll() {
         held.clear()
         steerPointer = -1
@@ -239,5 +325,14 @@ class RacingControls(
         const val VK_SHIFT = 0x10
         const val CLICK_DELAY_MS = 50L   // after the pointer moves, so the game sees it there before the button
         const val CLICK_MS = 80L
+        const val VK_BACK = 0x08
+        const val VK_RETURN = 0x0D
+        const val KEY_HOLD_MS = 60L
+        const val KEY_GAP_MS = 40L
+        // a US keyboard's punctuation keys
+        val VK_OF = mapOf('`' to 0xC0, '-' to 0xBD, '=' to 0xBB, '[' to 0xDB, ']' to 0xDD, '\\' to 0xDC, ';' to 0xBA,
+            '\'' to 0xDE, ',' to 0xBC, '.' to 0xBE, '/' to 0xBF,
+            '1' to '1'.code, '2' to '2'.code, '3' to '3'.code, '4' to '4'.code, '5' to '5'.code, '6' to '6'.code,
+            '7' to '7'.code, '8' to '8'.code, '9' to '9'.code, '0' to '0'.code)
     }
 }

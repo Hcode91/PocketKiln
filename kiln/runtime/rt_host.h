@@ -165,6 +165,7 @@ void winsock_host_aliases(const std::map<std::string, std::string>& a);
 void winsock_ws2_sockets(bool on);   // GameConfig::ws2_sockets (before register_winsock)
 void winsock_async_poll();            // WSAAsyncSelect: posts the sockets' window messages (from the message pump)
 void post_window_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);   // as PostMessage
+uint32_t vk_char(uint32_t vk, bool shift);   // a US keyboard punctuation key's character (0: none)
 
 // time
 double now_seconds();
