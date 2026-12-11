@@ -19,6 +19,7 @@ import java.util.concurrent.ExecutorService
  */
 object LogReport {
     private const val MAX_LOG_LINES = 4000
+    private const val HEAD_LINES = 300
     private const val MAX_LOGCAT_LINES = 3000
 
     private fun logRoot(ctx: Context) = File(ctx.filesDir, "logs")
@@ -71,7 +72,15 @@ object LogReport {
 
             w.appendLine("################ GAME LOG (last run) ################")
             val log = File(dir, "game.log")
-            if (log.exists()) tail(log.readLines(), MAX_LOG_LINES).forEach { w.appendLine(it) }
+            if (log.exists()) {
+                // the start says what the game is missing (imports not there yet, modules loaded), the end how it ended
+                val lines = log.readLines()
+                if (lines.size > MAX_LOG_LINES + HEAD_LINES) {
+                    lines.take(HEAD_LINES).forEach { w.appendLine(it) }
+                    w.appendLine("... (${lines.size - HEAD_LINES - MAX_LOG_LINES} lines left out) ...")
+                    lines.takeLast(MAX_LOG_LINES).forEach { w.appendLine(it) }
+                } else lines.forEach { w.appendLine(it) }
+            }
             else w.appendLine("(no game log - the game hasn't been started since installing)")
             w.appendLine()
 

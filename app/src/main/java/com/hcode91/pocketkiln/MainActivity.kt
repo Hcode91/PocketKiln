@@ -397,6 +397,9 @@ class MainActivity : Activity() {
         head.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
         head.addView(Ui.iconButton(this, R.drawable.ic_close, Ui.TEXT_DIM) { d.dismiss() })
         p.addView(head)
+        if (cfg.tried) p.addView(Ui.text(this, "Trying it: PocketKiln hasn't been set up for this game. It's made with ${cfg.engine.ifEmpty { "an engine PocketKiln knows" }}, " +
+            "so it's built with that recompiler; it may not build, start or play properly. Share the log after building or playing, " +
+            "to show what works and what's missing.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(14f), dp(4f), 0) })
 
         // a game and its expansions: a switch between them (each is built and played on its own)
         val vs = variants(cfg)
@@ -497,6 +500,18 @@ class MainActivity : Activity() {
             if (report.exists()) row.addView(Ui.button(this, "Report", R.drawable.ic_report, false) { showReport(cfg, report.readText()) },
                 LinearLayout.LayoutParams(0, -2, 1f))
             if (row.childCount > 0) p.addView(row, gap())
+        }
+        // a game being tried: its log (the last build's and the last run's), and taking it out again
+        if (cfg.tried) {
+            p.addView(Ui.button(this, "Share Log", R.drawable.ic_report, false) { LogReport.share(this, io) }, gap())
+            p.addView(Ui.text(this, "The log has the last build and the last time a game was played: share it straight after the one you want to show.",
+                12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
+            p.addView(Ui.button(this, "Stop Trying It", R.drawable.ic_close, false) {
+                AlertDialog.Builder(this).setTitle("Stop trying ${name(cfg)}?")
+                    .setMessage("This takes it out of the library and deletes its build. The game's own folder is left as it is.")
+                    .setPositiveButton("Remove") { _, _ -> d.dismiss(); removeTried(cfg) }
+                    .setNegativeButton("Cancel", null).show()
+            }, gap())
         }
 
         // mods: each switched on and off here; off puts the game's original files back
@@ -914,13 +929,12 @@ class MainActivity : Activity() {
                 if (found.isNotEmpty()) break
             }
             val m = found.firstOrNull()
-            if (m == null) {
-                ui.post {
-                    setIdle()
-                    if (wrong.isNotEmpty()) showWrongVersion(wrong)
-                    else AlertDialog.Builder(this).setTitle("Not supported").setMessage("No supported game found in that folder.")
-                        .setPositiveButton("OK", null).show()
-                }
+            if (m == null && wrong.isEmpty()) {
+                // not a game PocketKiln knows: what it's made with, and whether it can be tried
+                val dirs = candidates.mapNotNull { d -> treePath(tree, d)?.let { File(it) to d.uri.toString() } }
+                offerTry(dirs, "No supported game found in that folder.")
+            } else if (m == null) {
+                ui.post { setIdle(); showWrongVersion(wrong) }
             } else if (m.isWin64 || m.hasModules || m.isGodot) {
                 // these recompilers read the game when it's built; nothing to analyse first
                 ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
@@ -928,6 +942,61 @@ class MainActivity : Activity() {
                 runAnalysis(m)
             }
         }
+    }
+
+    /**
+     * A folder with a game PocketKiln hasn't been set up for (on the io thread): if one of its recompilers could have
+     * a go, offers to try it; otherwise says what it's made with and why it can't yet. [dirs]: (folder, tree uri).
+     */
+    private fun offerTry(dirs: List<Pair<File, String>>, notFound: String) {
+        post("Looking at what the game is made with…")
+        val hit = dirs.firstNotNullOfOrNull { (f, uri) -> runCatching { GameDetect.detect(f) }.getOrNull()?.let { Triple(f, uri, it) } }
+        ui.post {
+            setIdle()
+            if (hit == null) {
+                AlertDialog.Builder(this).setTitle("Not supported").setMessage(notFound).setPositiveButton("OK", null).show()
+                return@post
+            }
+            val (dir, uri, found) = hit
+            val cfgJson = found.config
+            if (cfgJson == null) {
+                AlertDialog.Builder(this).setTitle("Not supported yet").setMessage("This looks like a ${found.engine} game. ${found.why}")
+                    .setPositiveButton("OK", null).show()
+                return@post
+            }
+            AlertDialog.Builder(this).setTitle("Try this game?")
+                .setMessage("PocketKiln hasn't been set up for ${cfgJson.getString("exe")}, but it looks like a ${found.engine} game, " +
+                    "which PocketKiln can recompile. You can try building and playing it: it may not build, start or play properly. " +
+                    "Its page has a Share Log button, for what worked and what's missing.")
+                .setPositiveButton("Try It") { _, _ -> addTried(dir, uri, cfgJson) }
+                .setNegativeButton("Cancel", null).show()
+        }
+    }
+
+    /** Adds a game being tried, as a game folder is added. */
+    private fun addTried(dir: File, uri: String, json: JSONObject) {
+        setBusy("Adding ${json.getString("exe")}…")
+        io.execute {
+            GameDetect.save(filesDir, json)
+            catalog = GameCatalog.load(this)
+            val cfg = catalog.firstOrNull { it.id == json.getString("id") }
+            if (cfg == null) { ui.post { setIdle() }; return@execute }
+            File(dir, cfg.exe).copyTo(File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }, overwrite = true)
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("tree_${cfg.id}", uri)
+                .putString("path_${cfg.id}", dir.path).apply()
+            if (cfg.isWin64 || cfg.hasModules || cfg.isGodot) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
+            else { ui.post { section = cfg.section }; runAnalysis(cfg) }
+        }
+    }
+
+    /** Forgets a game being tried: its config, build and settings (its own folder is left alone). */
+    private fun removeTried(cfg: GameConfig) {
+        GameDetect.remove(filesDir, cfg.id)
+        File(filesDir, "games/${cfg.id}").deleteRecursively()
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("tree_${cfg.id}").remove("path_${cfg.id}").remove("files_${cfg.id}").apply()
+        catalog = GameCatalog.load(this)
+        refreshLibrary()
     }
 
     /** A file or folder below [dir] by a relative path ("Content/System/x.exe"), matching names without regard to case. */
@@ -1039,13 +1108,14 @@ class MainActivity : Activity() {
                 found += cfg
             }
             val m = found.firstOrNull()
+            if (m == null && wrong.isEmpty()) {
+                offerTry(listOf(dir to Uri.fromFile(dir).toString()), "The game was installed to ${dir.path}, but it isn't one PocketKiln supports yet.")
+                return@execute
+            }
             ui.post {
                 setIdle()
                 if (m == null) {
-                    if (wrong.isNotEmpty()) showWrongVersion(wrong, "It was installed to ${dir.path}.")
-                    else AlertDialog.Builder(this).setTitle("Not supported")
-                        .setMessage("The game was installed to ${dir.path}, but it isn't one PocketKiln supports yet.")
-                        .setPositiveButton("OK", null).show()
+                    showWrongVersion(wrong, "It was installed to ${dir.path}.")
                 } else {
                     section = m.section
                     refreshLibrary()
@@ -1230,10 +1300,7 @@ class MainActivity : Activity() {
                 setIdle()
                 r.onSuccess {
                     android.util.Log.i("PocketKiln", "downloaded $title (Steam app $appId) in ${(System.currentTimeMillis() - t0) / 1000}s")
-                    if (win64 != null) addInstalledFolder(out)
-                    else AlertDialog.Builder(this).setTitle("Downloaded")
-                        .setMessage("$title is in ${out.path}. PocketKiln doesn't support it yet, so it isn't added to the library; its files are there to look at or share.")
-                        .setPositiveButton("OK", null).show()
+                    addInstalledFolder(out)   // a game PocketKiln doesn't know is offered to be tried
                 }.onFailure { e ->
                     android.util.Log.w("PocketKiln", "Steam download of $title failed", e)
                     AlertDialog.Builder(this).setTitle("Download failed")
@@ -1353,9 +1420,7 @@ class MainActivity : Activity() {
     /** The game's config, copied out of the app's assets for the native side. */
     private fun configFile(cfg: GameConfig): File {
         val f = File(gameDir(cfg.id), "game.json")
-        assets.open(assets.list("")!!.first { name ->
-            runCatching { JSONObject(assets.open(name).bufferedReader().readText()).getString("id") == cfg.id }.getOrDefault(false)
-        }).use { input -> f.outputStream().use { input.copyTo(it) } }
+        f.writeText(GameCatalog.configText(this, cfg))
         return f
     }
 

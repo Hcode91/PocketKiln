@@ -51,6 +51,10 @@ data class GameConfig(
     val fpsGestures: Map<String, String> = emptyMap(),
     /** Godot games: the Godot version the game was made with ("4.7"); the exe's own data pack must be from it. */
     val godotVersion: String = "",
+    /** A game PocketKiln hasn't been set up for, being tried on the recompiler for its kind (see GameDetect). */
+    val tried: Boolean = false,
+    /** What it was found to be made with, in words ("Unity (IL2CPP, 64-bit)"). */
+    val engine: String = "",
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -71,57 +75,72 @@ data class Achievement(val name: String, val desc: String, val api: String = "")
 object GameCatalog {
     fun load(context: Context): List<GameConfig> {
         val assets = context.assets
-        return (assets.list("") ?: emptyArray())
+        val bundled = (assets.list("") ?: emptyArray())
             .filter { it.endsWith(".json") }
-            .mapNotNull { name ->
-                runCatching {
-                    val j = JSONObject(assets.open(name).bufferedReader().use { it.readText() })
-                    // games still being brought up on the desktop runner aren't listed in the app yet
-                    if (j.optBoolean("in_progress")) return@runCatching null
-                    GameConfig(
-                        id = j.getString("id"),
-                        title = j.getString("title"),
-                        parent = j.optString("parent"),
-                        variantName = j.optString("variant_name"),
-                        platform = j.getString("platform"),
-                        exe = j.getString("exe"),
-                        sha1 = j.getString("sha1").lowercase(),
-                        version = j.optString("version"),
-                        notes = j.optString("notes"),
-                        onlineNote = j.optJSONObject("online_play")?.optString("note").orEmpty(),
-                        cheats = j.optJSONObject("cheats")?.let { o ->
-                            o.keys().asSequence().associateWith { k -> o.getJSONObject(k).optString("name", k) }
-                        } ?: emptyMap(),
-                        achievements = j.optJSONObject("achievements")?.optJSONArray("list")?.let { a ->
-                            (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc"), it.optString("api")) } }
-                        } ?: emptyList(),
-                        bundleId = j.optString("bundle_id"),
-                        touchLayout = j.optString("touch_layout", "sadx"),
-                        requires = j.optJSONArray("requires")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
-                        controls = j.optJSONArray("controls")?.let { a ->
-                            (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("do") to it.getString("does") } }
-                        } ?: emptyList(),
-                        touchPrompts = j.optJSONObject("touch_ui")?.optJSONArray("prompts")?.let { a -> (0 until a.length()).map { a.getString(it) } }
-                            ?: emptyList(),
-                        controlsScreen = j.optJSONObject("touch_ui")?.optString("controls_screen") ?: "",
-                        otherSha1 = j.optJSONArray("other_versions")?.let { a ->
-                            (0 until a.length()).map { k -> a.getJSONObject(k).getString("sha1").lowercase() }
-                        } ?: emptyList(),
-                        modules = j.optJSONArray("modules")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
-                        fpsButtons = j.optJSONArray("fps_buttons")?.let { a ->
-                            (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
-                        } ?: emptyList(),
-                        fpsGestures = j.optJSONObject("fps_gestures")?.let { o ->
-                            o.keys().asSequence().associateWith { o.getString(it) }
-                        } ?: emptyMap(),
-                        fpsMore = j.optJSONArray("fps_more")?.let { a ->
-                            (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
-                        } ?: emptyList(),
-                        godotVersion = j.optString("godot_version"),
-                        steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
-                    )
-                }.getOrNull()
-            }
-            .sortedBy { it.title }
+            .mapNotNull { name -> runCatching { parse(assets.open(name).bufferedReader().use { it.readText() }) }.getOrNull() }
+        // games being tried: their own configs, made when they were added (a bundled one wins for the same exe)
+        val tried = GameDetect.configs(context.filesDir)
+            .mapNotNull { f -> runCatching { parse(f.readText()) }.getOrNull() }
+            .filter { t -> bundled.none { t.sha1 in it.sha1s } }
+        return (bundled + tried).sortedBy { it.title }
+    }
+
+    /** The config file of a game: bundled with the app, or (a game being tried) in the app's files. */
+    fun configText(context: Context, cfg: GameConfig): String {
+        if (cfg.tried) return java.io.File(GameDetect.dir(context.filesDir), cfg.id + ".json").readText()
+        val assets = context.assets
+        return assets.list("")!!.first { name ->
+            name.endsWith(".json") && runCatching { JSONObject(assets.open(name).bufferedReader().use { it.readText() }).getString("id") == cfg.id }.getOrDefault(false)
+        }.let { assets.open(it).bufferedReader().use { r -> r.readText() } }
+    }
+
+    private fun parse(text: String): GameConfig? {
+        val j = JSONObject(text)
+        // games still being brought up on the desktop runner aren't listed in the app yet
+        if (j.optBoolean("in_progress")) return null
+        return GameConfig(
+            id = j.getString("id"),
+            title = j.getString("title"),
+            parent = j.optString("parent"),
+            variantName = j.optString("variant_name"),
+            platform = j.getString("platform"),
+            exe = j.getString("exe"),
+            sha1 = j.getString("sha1").lowercase(),
+            version = j.optString("version"),
+            notes = j.optString("notes"),
+            onlineNote = j.optJSONObject("online_play")?.optString("note").orEmpty(),
+            cheats = j.optJSONObject("cheats")?.let { o ->
+                o.keys().asSequence().associateWith { k -> o.getJSONObject(k).optString("name", k) }
+            } ?: emptyMap(),
+            achievements = j.optJSONObject("achievements")?.optJSONArray("list")?.let { a ->
+                (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc"), it.optString("api")) } }
+            } ?: emptyList(),
+            bundleId = j.optString("bundle_id"),
+            touchLayout = j.optString("touch_layout", "sadx"),
+            requires = j.optJSONArray("requires")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+            controls = j.optJSONArray("controls")?.let { a ->
+                (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("do") to it.getString("does") } }
+            } ?: emptyList(),
+            touchPrompts = j.optJSONObject("touch_ui")?.optJSONArray("prompts")?.let { a -> (0 until a.length()).map { a.getString(it) } }
+                ?: emptyList(),
+            controlsScreen = j.optJSONObject("touch_ui")?.optString("controls_screen") ?: "",
+            otherSha1 = j.optJSONArray("other_versions")?.let { a ->
+                (0 until a.length()).map { k -> a.getJSONObject(k).getString("sha1").lowercase() }
+            } ?: emptyList(),
+            modules = j.optJSONArray("modules")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+            fpsButtons = j.optJSONArray("fps_buttons")?.let { a ->
+                (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
+            } ?: emptyList(),
+            fpsGestures = j.optJSONObject("fps_gestures")?.let { o ->
+                o.keys().asSequence().associateWith { o.getString(it) }
+            } ?: emptyMap(),
+            fpsMore = j.optJSONArray("fps_more")?.let { a ->
+                (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
+            } ?: emptyList(),
+            godotVersion = j.optString("godot_version"),
+            steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
+            tried = j.optBoolean("tried"),
+            engine = j.optString("engine"),
+        )
     }
 }

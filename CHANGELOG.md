@@ -4,6 +4,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New: try a game PocketKiln hasn't been set up for. When a folder (or a Steam download) has no supported game, PocketKiln
+  looks at what it's made with: a 64-bit Unity IL2CPP game, a GameMaker game, a Godot 4.7 game, or any other 32- or
+  64-bit Windows game is offered to be tried on the recompiler for its kind; others (Unity on Mono, for one) say why
+  they can't be yet. A game being tried builds and plays like any other, and its page has Share Log (the last build
+  and the last run) and Stop Trying It. Shared logs now keep the start of the game's log as well as the end
+
 - New, a first test: Unity games, starting with Cats (Steam, free). Unity's player and the game's IL2CPP code are
   recompiled from the game's own DLLs; Direct3D 11 is drawn with OpenGL ES and FMOD's sound goes through WASAPI.
   A finger is the mouse (the "mouse" touch layout). Steam appears signed in and offline: the click count and other
