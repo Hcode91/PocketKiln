@@ -8,6 +8,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   recompiled from the game's own DLLs; Direct3D 11 is drawn with OpenGL ES and FMOD's sound goes through WASAPI.
   A finger is the mouse (the "mouse" touch layout). Steam appears signed in and offline: the click count and other
   stats are kept on the phone. The first build takes a long time (about ten million instructions to compile)
+- Steam: sign in to your Steam account (password and Steam Guard, or a QR code scanned with the Steam app) from the
+  menu, and download a game you own on Steam from its page (GTR 2, Sonic Adventure DX, Pronoun Palace, NO-SKIN). It
+  goes into PocketKiln/Steam on your storage and is added like a game folder. Other games you own on Steam can be
+  downloaded by their app ID or store link (Steam account in the menu), to look at before PocketKiln supports them
 
 ## 0.15.0
 

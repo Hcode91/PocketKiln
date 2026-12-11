@@ -94,6 +94,10 @@ android {
             useLegacyPackaging = true
             pickFirsts += "lib/arm64-v8a/libgodot_android.so"   // the app's own (above) comes before the library's
         }
+        // Steam's libraries (JavaSteam and what it uses) bring Java-only metadata several of them share; not used on Android
+        resources {
+            excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/INDEX.LIST", "META-INF/DEPENDENCIES")
+        }
     }
 
     compileOptions {
@@ -121,6 +125,16 @@ dependencies {
     // Godot games run on Godot's own Android engine (MIT), at the version they were made with
     implementation("org.godotengine:godot:4.7.2.stable")
     implementation("androidx.fragment:fragment:1.8.6")   // GodotActivity is a FragmentActivity
+    // Steam: signing in, and downloading a game's files (JavaSteam, MIT); ZXing draws the sign-in QR code (Apache 2.0)
+    implementation("in.dragonbra:javasteam:1.8.0")
+    implementation("in.dragonbra:javasteam-depotdownloader:1.8.0")
+    // JavaSteam's cryptography on Android (it looks for SpongyCastle first), as GameNative has it (Bouncy Castle licence, MIT-style)
+    implementation("com.madgag.spongycastle:prov:1.58.0.0")
+    // Steam sends many games' files packed with zstd or LZMA; JavaSteam leaves those to these two (zstd-jni's Android
+    // build carries its native library; BSD-2-Clause and 0BSD)
+    implementation("com.github.luben:zstd-jni:1.5.7-6@aar")
+    implementation("org.tukaani:xz:1.12")
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")   // the real org.json (android.jar only has stubs)
 }
