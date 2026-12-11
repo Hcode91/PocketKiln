@@ -119,6 +119,13 @@ object GameBuilder {
             runtime = Kiln.runtimeId())
     }
 
+    // Game code's loads are acquires (k64_rt.h keeps x86's memory order): on a CPU with ARMv8.3's LDAPR they're much
+    // cheaper than with the LDAR every ARMv8 CPU has, so the phone's own clang is told when this CPU has it
+    private val rcpcFlags: List<String> by lazy {
+        if (Regex("""\blrcpc\b""").containsMatchIn(runCatching { File("/proc/cpuinfo").readText() }.getOrDefault(""))) listOf("-march=armv8-a+rcpc")
+        else emptyList()
+    }
+
     /** Builds a 64-bit Windows game: the same steps, with the x86-64 recompiler and the 64-bit runtime (also in libpocketkiln.so). */
     fun build64(ctx: Context, cfg: GameConfig, gameDir: File, exe: File, dataWin: File?, progress: (String, Int) -> Unit): String {
         if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
@@ -134,7 +141,7 @@ object GameBuilder {
                     }, 1 + pct / 12)
                 }
             },
-            flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING"),
+            flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING") + rcpcFlags,
             // the recompiled functions (the exe's k64_funcs_NNN.c, a DLL's k64_<dll>_funcs_NNN.c) are only called from
             // the game library itself; its tables stay visible
             hidden = { it.startsWith("k64_funcs_") || (it.startsWith("k64_") && it.contains("_funcs_")) || it.startsWith("gm_native_") },

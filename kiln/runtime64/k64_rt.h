@@ -99,23 +99,30 @@ typedef struct K64 {
 typedef void (*K64Func)(K64*);
 
 /* ---------- memory (identity-mapped) ---------- */
-static inline uint8_t m8(uint64_t a) { return *(const volatile uint8_t*)(uintptr_t)a; }
-static inline uint16_t m16(uint64_t a) { uint16_t v; memcpy(&v, (const void*)(uintptr_t)a, 2); return v; }
-static inline uint32_t m32(uint64_t a) { uint32_t v; memcpy(&v, (const void*)(uintptr_t)a, 4); return v; }
-static inline uint64_t m64(uint64_t a) { uint64_t v; memcpy(&v, (const void*)(uintptr_t)a, 8); return v; }
-static inline float mf32(uint64_t a) { float v; memcpy(&v, (const void*)(uintptr_t)a, 4); return v; }
-static inline double mf64(uint64_t a) { double v; memcpy(&v, (const void*)(uintptr_t)a, 8); return v; }
-static inline void w8(uint64_t a, uint8_t v) { *(volatile uint8_t*)(uintptr_t)a = v; }
-static inline void w16(uint64_t a, uint16_t v) { memcpy((void*)(uintptr_t)a, &v, 2); }
-static inline void w32(uint64_t a, uint32_t v) { memcpy((void*)(uintptr_t)a, &v, 4); }
-static inline void w64(uint64_t a, uint64_t v) { memcpy((void*)(uintptr_t)a, &v, 8); }
-static inline void wf32(uint64_t a, float v) { memcpy((void*)(uintptr_t)a, &v, 4); }
-static inline void wf64(uint64_t a, double v) { memcpy((void*)(uintptr_t)a, &v, 8); }
-static inline void m128(uint64_t a, KX* x) { memcpy(x, (const void*)(uintptr_t)a, 16); }
-static inline void w128(uint64_t a, const KX* x) { memcpy((void*)(uintptr_t)a, x, 16); }
+/* x86 keeps loads and stores in order between threads (each load acts as an acquire, each store as a release); an ARM
+   CPU doesn't, and lock-free code written for x86 (Unity's job queues, for one) loses wake-ups without it. So a load
+   is an acquire and a store a release: LDAPR/STLR when aligned, and with a barrier when not (those can't be atomic).
+   The stack's pushes and pops, which only their own thread sees, stay plain. */
+#define K64_LD(T, N) static inline T m##N(uint64_t a) {                                                           \
+        if (!(a & (sizeof(T) - 1))) return __atomic_load_n((const T*)(uintptr_t)a, __ATOMIC_ACQUIRE);          \
+        T v; memcpy(&v, (const void*)(uintptr_t)a, sizeof(T)); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
+#define K64_ST(T, N) static inline void w##N(uint64_t a, T v) {                                                   \
+        if (!(a & (sizeof(T) - 1))) { __atomic_store_n((T*)(uintptr_t)a, v, __ATOMIC_RELEASE); return; }       \
+        __atomic_thread_fence(__ATOMIC_RELEASE); memcpy((void*)(uintptr_t)a, &v, sizeof(T)); }
+K64_LD(uint8_t, 8) K64_LD(uint16_t, 16) K64_LD(uint32_t, 32) K64_LD(uint64_t, 64)
+K64_ST(uint8_t, 8) K64_ST(uint16_t, 16) K64_ST(uint32_t, 32) K64_ST(uint64_t, 64)
+#undef K64_LD
+#undef K64_ST
+static inline float mf32(uint64_t a) { uint32_t u = m32(a); float v; memcpy(&v, &u, 4); return v; }
+static inline double mf64(uint64_t a) { uint64_t u = m64(a); double v; memcpy(&v, &u, 8); return v; }
+static inline void wf32(uint64_t a, float v) { uint32_t u; memcpy(&u, &v, 4); w32(a, u); }
+static inline void wf64(uint64_t a, double v) { uint64_t u; memcpy(&u, &v, 8); w64(a, u); }
+/* 16 bytes (SSE) are never one access on x86 either: ordered against the rest by a barrier */
+static inline void m128(uint64_t a, KX* x) { memcpy(x, (const void*)(uintptr_t)a, 16); __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+static inline void w128(uint64_t a, const KX* x) { __atomic_thread_fence(__ATOMIC_RELEASE); memcpy((void*)(uintptr_t)a, x, 16); }
 
-static inline void kpush64(K64* c, uint64_t v) { RSP -= 8; w64(RSP, v); }
-static inline uint64_t kpop64(K64* c) { uint64_t v = m64(RSP); RSP += 8; return v; }
+static inline void kpush64(K64* c, uint64_t v) { RSP -= 8; memcpy((void*)(uintptr_t)RSP, &v, 8); }
+static inline uint64_t kpop64(K64* c) { uint64_t v; memcpy(&v, (const void*)(uintptr_t)RSP, 8); RSP += 8; return v; }
 
 /* ---------- runtime entry points ---------- */
 void k64_call(K64* c, uint64_t target);     /* indirect call (return address already pushed) */
