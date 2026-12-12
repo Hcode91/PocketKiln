@@ -68,6 +68,13 @@ static const char* dump_dir() {
     return kiln_switch("KILN_D10DUMPDIR");
 }
 static int g_dump_k = 0, g_float_k = 0;
+// Draw timing for the perf report: CPU time on the drawing thread per shader pair (setting up, then the draw call
+// itself), and how often costly things happen (a texture's level range changed, a buffer orphaned, a program switch)
+struct DrawCost { double prep = 0, call = 0; uint32_t n = 0; };
+static std::unordered_map<uint64_t, DrawCost> g_draw_cost;
+static uint32_t g_n_levels = 0, g_n_orphans = 0, g_n_programs = 0;
+static double g_stage[4];   // setup time: program/targets/state, constants, textures, vertex inputs
+static GLuint g_cur_program = 0;   // the program in use (set wherever glUseProgram is called)
 static std::vector<uint64_t> g_shown_shaders;
 
 static constexpr uint32_t S_OK = 0, E_FAIL = 0x80004005u, E_INVALIDARG = 0x80070057u, E_NOINTERFACE = 0x80004002u,
@@ -256,13 +263,20 @@ struct Buffer : Resource {
             // that earlier draws of the frame still use makes a phone's driver wait for them (or copy it all).
             glBindBuffer(GL_ARRAY_BUFFER, gl);
             glBufferData(GL_ARRAY_BUFFER, size, nullptr, GL_DYNAMIC_DRAW);
+            ++g_n_orphans;
             orphan = false;
             valid_lo = valid_hi = 0;
         }
         hi = std::min<size_t>(hi, size);
         if (lo >= hi || (lo >= valid_lo && hi <= valid_hi)) return;
         glBindBuffer(GL_ARRAY_BUFFER, gl);
-        glBufferSubData(GL_ARRAY_BUFFER, lo, hi - lo, data() + lo);
+        // dynamic buffers are only written with discard (fresh storage, above) or no-overwrite (the game promises
+        // not to touch what the GPU may still be drawing from): written without waiting for the GPU. A plain
+        // BufferSubData into a buffer earlier draws use makes the driver stall or copy the whole buffer each time.
+        void* p = usage == 2 ? glMapBufferRange(GL_ARRAY_BUFFER, (GLintptr)lo, (GLsizeiptr)(hi - lo),
+                                                GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT) : nullptr;
+        if (p) { std::memcpy(p, data() + lo, hi - lo); glUnmapBuffer(GL_ARRAY_BUFFER); }
+        else glBufferSubData(GL_ARRAY_BUFFER, lo, hi - lo, data() + lo);
         if (hi >= valid_lo && lo <= valid_hi && valid_hi > valid_lo) { valid_lo = std::min(valid_lo, lo); valid_hi = std::max(valid_hi, hi); }
         else { valid_lo = lo; valid_hi = hi; }
     }
@@ -793,6 +807,7 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
         return pr;
     }
     glUseProgram(pr->gl);
+    g_cur_program = pr->gl;
     for (int s = 0; s < 2; ++s) {
         DxbcShader& d = s == 0 ? v : f;
         const char* pre = s == 0 ? "v" : "p";
@@ -896,13 +911,14 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
     Shader* ps = H<Shader>(g_st.ps);
     InputLayout* il = H<InputLayout>(g_st.layout);
     if (!vs) return false;
+    double ts = now_seconds();   // stage timing for the perf report
     Program* pr = program_for(vs, ps, bgra_mask(vs, il));
     if (!pr->ok) {
         static int n = 0;
         if (n++ < 5) log("draw skipped: shader program not usable");
         return false;
     }
-    glUseProgram(pr->gl);
+    if (pr->gl != g_cur_program) { glUseProgram(pr->gl); g_cur_program = pr->gl; ++g_n_programs; }
     bind_targets();
     apply_state();
     if (const char* nd = kiln_switch("KILN_D10NODEPTH"))   // debugging: that pixel shader's draws without the depth test
@@ -924,6 +940,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
         if (DSV* dv = H<DSV>(g_st.dsv)) if (Texture* dt = dv->tex()) log("    ds %ux%u fmt %u serial %llu; rt serial %llu", dt->w, dt->h, dt->format,
                                                                          (unsigned long long)dt->serial, (unsigned long long)(rt ? rt->serial : 0));
     }
+    { double t = now_seconds(); g_stage[0] += t - ts; ts = t; }
     for (int s = 0; s < 2; ++s)
         for (int k = 0; k < 16; ++k) {
             if (pr->cb_loc[s][k] < 0) continue;
@@ -935,6 +952,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             pr->cb_buf[s][k] = g_st.cb[s][k];
             pr->cb_version[s][k] = b->version;
         }
+    { double t = now_seconds(); g_stage[1] += t - ts; ts = t; }
     int unit = 0;
     RTV* brv = H<RTV>(g_st.rtv[0]);
     DSV* bdv = H<DSV>(g_st.dsv);
@@ -963,6 +981,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
                     if (n++ < 3) log("texture %ux%u is also the render target: not read, as on Direct3D 10", tx->w, tx->h);
                     tx = nullptr;
                 } else if (lo != tx->base_level || hi != tx->max_level) {   // OpenGL reads levels per texture, not per view
+                    ++g_n_levels;
                     realize(tx);
                     if (tx->gl) {
                         glBindTexture(tx->target, tx->gl);
@@ -988,6 +1007,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             else glBindSampler(unit, sm ? sampler_gl(sm) : g_default_sampler);
             ++unit;
         }
+    { double t = now_seconds(); g_stage[2] += t - ts; ts = t; }
     glActiveTexture(GL_TEXTURE0);
     glBindVertexArray(g_vao);
     static uint32_t enabled = 0;
@@ -1018,6 +1038,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
         if (!(now >> r & 1) && (enabled >> r & 1)) glDisableVertexAttribArray(r);
     }
     enabled = now;
+    g_stage[3] += now_seconds() - ts;
     return true;
 }
 // in a traced frame: the render target's centre pixel after a draw, and the shaders' GLSL once
@@ -1118,12 +1139,45 @@ static void trace_after_draw() {
 static GLenum topology() {
     switch (g_st.topology) { case 1: return GL_POINTS; case 2: return GL_LINES; case 3: return GL_LINE_STRIP; case 5: return GL_TRIANGLE_STRIP; default: return GL_TRIANGLES; }
 }
+static void note_draw_cost(double t0, double t1) {
+    Shader* vs = H<Shader>(g_st.vs);
+    Shader* ps = H<Shader>(g_st.ps);
+    DrawCost& d = g_draw_cost[(vs ? vs->id : 0) << 32 | (ps ? ps->id : 0)];
+    d.prep += t1 - t0;
+    d.call += now_seconds() - t1;
+    ++d.n;
+}
+// every 300 frames, with the perf report: the shader pairs whose draws took the most time
+static void log_draw_cost(uint32_t frames) {
+    std::vector<std::pair<double, uint64_t>> v;
+    double total = 0;
+    for (auto& [k, d] : g_draw_cost) { v.push_back({d.prep + d.call, k}); total += d.prep + d.call; }
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::string out;
+    char b[128];
+    snprintf(b, sizeof b, "perf: drawing %.2f ms/frame (setup: state %.2f, constants %.2f, textures %.2f, vertices %.2f); per frame %.1f level changes, "
+             "%.1f orphans, %.1f program switches; top (vs/ps calls setup+draw ms):", total * 1000 / frames, g_stage[0] * 1000 / frames,
+             g_stage[1] * 1000 / frames, g_stage[2] * 1000 / frames, g_stage[3] * 1000 / frames,
+             (double)g_n_levels / frames, (double)g_n_orphans / frames, (double)g_n_programs / frames);
+    out = b;
+    for (double& x : g_stage) x = 0;
+    for (size_t i = 0; i < v.size() && i < 8; ++i) {
+        const DrawCost& d = g_draw_cost[v[i].second];
+        snprintf(b, sizeof b, " %llu/%llu %.1f %.2f+%.2f", (unsigned long long)(v[i].second >> 32), (unsigned long long)(v[i].second & 0xFFFFFFFFu),
+                 (double)d.n / frames, d.prep * 1000 / frames, d.call * 1000 / frames);
+        out += b;
+    }
+    log("%s", out.c_str());
+    g_draw_cost.clear();
+    g_n_levels = g_n_orphans = g_n_programs = 0;
+}
 static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t instances) {
     Buffer* ib = H<Buffer>(g_st.ib);
     if (!ib || !count || !kplat::draw_enabled()) return;
     size_t isz = g_st.ib_format == 42 ? 4 : 2;
     size_t off = g_st.ib_offset + (size_t)start * isz;
     if (off + count * isz > ib->size) return;
+    bool strip = g_st.topology == 3 || g_st.topology == 5;
     // the vertices the indices use (which part of the vertex buffers must be uploaded), scanned once per version
     if (ib->ranges_version != ib->version) { ib->ranges.clear(); ib->ranges_version = ib->version; }
     uint64_t key = (uint64_t)off << 32 | count;
@@ -1131,28 +1185,41 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     uint32_t lo = ~0u, hi = 0;
     if (it != ib->ranges.end()) { lo = it->second.first; hi = it->second.second; }
     else {
+        // in a strip the all-ones index cuts it (Direct3D 10; OpenGL with primitive restart, below): no vertex.
+        // Counted, it made every strip draw upload its whole vertex buffer (DMC4's UI: 2 MB a draw).
         const uint8_t* ix = ib->data() + off;
+        const uint32_t cut = !strip ? 0u : isz == 4 ? 0xFFFFFFFFu : 0xFFFFu;
         for (uint32_t k = 0; k < count; ++k) {
             uint32_t v = isz == 4 ? ((const uint32_t*)ix)[k] : ((const uint16_t*)ix)[k];
+            if (strip && v == cut) continue;
             lo = std::min(lo, v); hi = std::max(hi, v);
         }
+        if (lo > hi) lo = hi = 0;
         if (ib->ranges.size() < 4096) ib->ranges[key] = {lo, hi};
     }
+    double t0 = now_seconds();
     if (!prepare(lo, hi - lo + 1, base, instances)) return;
     ib->ensure(off, off + count * isz);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl);
     GLenum t = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+    static int restart = -1;   // Direct3D 10 cuts strips at the all-ones index; lists use every index as a vertex
+    if (restart != (int)strip) { if (strip) glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX); else glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX); restart = strip; }
+    double t1 = now_seconds();
     if (instances > 1) glDrawElementsInstanced(topology(), (GLsizei)count, t, (const void*)off, (GLsizei)instances);
     else glDrawElements(topology(), (GLsizei)count, t, (const void*)off);
+    note_draw_cost(t0, t1);
     ++g_draws;
     gl_check("DrawIndexed", false);
     trace_after_draw();
 }
 static void draw(uint32_t count, uint32_t start, uint32_t instances) {
     if (!count || !kplat::draw_enabled()) return;
+    double t0 = now_seconds();
     if (!prepare(start, count, 0, instances)) return;
+    double t1 = now_seconds();
     if (instances > 1) glDrawArraysInstanced(topology(), (GLint)start, (GLsizei)count, (GLsizei)instances);
     else glDrawArrays(topology(), (GLint)start, (GLsizei)count);
+    note_draw_cost(t0, t1);
     ++g_draws;
     gl_check("Draw", false);
     trace_after_draw();
@@ -1985,7 +2052,7 @@ static void present(SwapChain* sc) {
         if (g_frame_no == 30 || g_frame_no == 120 || g_frame_no == 300 || g_frame_no == 900)
             log("frame %d: %d draws, back buffer %ux%u, surface %dx%d", g_frame_no, g_draws, bb->w, bb->h, sw, sh);
     }
-    if (g_frame_no && g_frame_no % 300 == 0) perf_log_top(300, 60);   // what the game called most, per frame
+    if (g_frame_no && g_frame_no % 300 == 0) { perf_log_top(300, 60); log_draw_cost(300); }   // what the game called most, per frame
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (const char* cv = kiln_switch("KILN_D10CAPTURE"))   // desktop test of the app's capture: frame,folder
         if (g_frame_no == atoi(cv) && std::strchr(cv, ',')) d3d10_capture(std::strchr(cv, ',') + 1);

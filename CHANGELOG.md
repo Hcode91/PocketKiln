@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Faster Direct3D 10: strips cut with the all-ones index (as Direct3D 10 does) now use OpenGL's primitive restart,
+  and the cut index no longer counts as a vertex. It made each of Devil May Cry 4's UI draws send its whole 2 MB
+  vertex buffer to the GPU again. Dynamic buffers are also written without waiting for the GPU
+- The performance report adds the drawing time per frame, split into its steps, and the shaders whose draws cost most
 - Faster Direct3D 10 drawing on phones: no OpenGL error check after every draw (each one made the phone's graphics
   driver catch up with all the work so far), buffers the game rewrites with "discard" get fresh storage instead of
   waiting for the GPU, and the vertices an index range uses are worked out once instead of on every draw
