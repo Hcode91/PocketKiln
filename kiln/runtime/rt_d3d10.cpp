@@ -133,12 +133,16 @@ struct D10Obj {
 };
 template <typename T> static T* H(uint32_t obj) { return obj ? dynamic_cast<T*>((D10Obj*)com_host(obj)) : nullptr; }
 static void addref(uint32_t o) { if (o) com_addref_obj(o); }
-static uint32_t wrap(D10Obj* o, ComClass& cls) { o->com = com_new(cls, o); return o->com; }
+// A Direct3D 11 game's objects are the same host objects with Direct3D 11 interfaces (end of the file)
+static bool g_d3d11 = false;
+static ComClass& cls_for(ComClass& cls);
+static uint32_t iid10(uint32_t d1);
+static uint32_t wrap(D10Obj* o, ComClass& cls) { o->com = com_new(cls_for(cls), o); return o->com; }
 
 // IUnknown: QueryInterface answers for the interfaces the object is; Release frees the host object at zero
 static void D10_QueryInterface(KCpu* c) {
     D10Obj* o = (D10Obj*)com_host(A(0));
-    uint32_t d1 = A(1) ? rd32(A(1)) : 0;
+    uint32_t d1 = iid10(A(1) ? rd32(A(1)) : 0);
     if (o && o->is(d1)) { addref(A(0)); if (A(2)) wr32(A(2), A(0)); ret(c, 3, S_OK); return; }
     if (A(2)) wr32(A(2), 0);
     ret(c, 3, E_NOINTERFACE);
@@ -1120,7 +1124,13 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             size_t stride = g_st.vb_stride[e.slot];
             size_t base = g_st.vb_offset[e.slot] + (e.instance ? 0 : (int64_t)base_vertex * (int64_t)stride);
             size_t ptr = base + e.offset;
-            if (streaming && !e.instance && b->usage == 2) {
+            bool constant = stride == 0;   // stride 0: every vertex reads the same element (in GL, 0 means packed)
+            if (constant) {
+                size_t at = g_st.vb_offset[e.slot] + e.offset;
+                b->ensure(at, std::min<size_t>(at + 16, b->size));
+                glBindBuffer(GL_ARRAY_BUFFER, b->gl);
+                ptr = at;
+            } else if (streaming && !e.instance && b->usage == 2) {
                 size_t lo = base + first_vertex * stride, hi = std::min<size_t>(base + (first_vertex + vertex_count) * stride, b->size);
                 if (lo >= hi) continue;
                 if (!streamed[e.slot]) streamed[e.slot] = stream_upload(GL_ARRAY_BUFFER, b->data() + lo, hi - lo);
@@ -1137,7 +1147,8 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             bool integer = !norm && type != GL_FLOAT && type != GL_HALF_FLOAT;
             if (integer) glVertexAttribIPointer((GLuint)r, n, type, (GLsizei)stride, (const void*)(uintptr_t)ptr);
             else glVertexAttribPointer((GLuint)r, n, type, norm, (GLsizei)stride, (const void*)(uintptr_t)ptr);
-            glVertexAttribDivisor((GLuint)r, e.instance ? std::max(1u, e.step) : 0);
+            // a constant element is an instanced one that never steps (a divisor beyond any instance count)
+            glVertexAttribDivisor((GLuint)r, constant ? 0x7FFFFFFFu : e.instance ? std::max(1u, e.step) : 0);
             now |= 1u << r;
         }
     for (int r = 0; r < 16; ++r) {
@@ -1309,6 +1320,12 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
         if (lo > hi) lo = hi = 0;
         if (ib->ranges.size() < 4096) ib->ranges[key] = {lo, hi};
     }
+    if (tracing()) {
+        const uint8_t* ix = ib->data() + off;
+        char b[160]; int n = 0;
+        for (uint32_t k = 0; k < count && k < 12; ++k) n += snprintf(b + n, sizeof b - n, " %u", isz == 4 ? ((const uint32_t*)ix)[k] : ((const uint16_t*)ix)[k]);
+        log("  indexed: count %u start %u base %d vertices %u-%u, %u-bit indices:%s", count, start, base, lo, hi, (unsigned)isz * 8, b);
+    }
     double t0 = now_seconds();
     if (!prepare(lo, hi - lo + 1, base, instances, p_draw_bv && p_draw_ibv)) return;
     size_t ioff = off;
@@ -1330,6 +1347,7 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
 }
 static void draw(uint32_t count, uint32_t start, uint32_t instances) {
     if (!count || !kplat::draw_enabled()) return;
+    if (tracing()) log("  draw call: count %u start %u", count, start);
     double t0 = now_seconds();
     if (!prepare(start, count, 0, instances, true)) return;
     double t1 = now_seconds();
@@ -1643,7 +1661,12 @@ static void Dev_CreateTexture2D(KCpu* c) {   // (this, D3D10_TEXTURE2D_DESC*, D3
     uint32_t desc = A(1), init = A(2), out = A(3);
     uint32_t o = new_texture(rd32(desc), rd32(desc + 4), rd32(desc + 8), rd32(desc + 12), rd32(desc + 16), rd32(desc + 28),
                              rd32(desc + 32), rd32(desc + 36), rd32(desc + 40));
-    if (!o) { if (out) wr32(out, 0); ret(c, 4, E_INVALIDARG); return; }
+    if (!o) {
+        log("CreateTexture2D %ux%u format %u bind %X usage %u failed", rd32(desc), rd32(desc + 4), rd32(desc + 16), rd32(desc + 32), rd32(desc + 28));
+        if (out) wr32(out, 0);
+        ret(c, 4, E_INVALIDARG);
+        return;
+    }
     Texture* t = H<Texture>(o);
     t->samples = rd32(desc + 20);
     { static int n = 0; if (kiln_switch("KILN_D10THREADS") && n++ < 400) log("CreateTexture2D %ux%u on thread %u, gl %u, context %p", t->w, t->h, c->thread_id, t->gl, (void*)eglGetCurrentContext()); }
@@ -1934,7 +1957,8 @@ static void Dev_SetExceptionMode(KCpu* c) { ret(c, 2, S_OK); }
 static void Dev_GetExceptionMode(KCpu* c) { ret(c, 1, 0); }
 
 // ================================================================ resources' and views' own methods
-static void Child_GetDevice(KCpu* c) { out_obj(A(1), g_device); ret(c, 2, 0); }
+static uint32_t g_dev11 = 0, g_ctx11 = 0;
+static void Child_GetDevice(KCpu* c) { out_obj(A(1), g_d3d11 ? g_dev11 : g_device); ret(c, 2, 0); }
 static void Res_GetType(KCpu* c) { if (A(1)) wr32(A(1), H<Buffer>(A(0)) ? 1 : 3); ret(c, 2, 0); }
 static void Res_SetEvictionPriority(KCpu* c) { ret(c, 2, 0); }
 static void Res_GetEvictionPriority(KCpu* c) { ret(c, 1, 0); }
@@ -2139,8 +2163,12 @@ static void capture_step(Texture* bb) {
     log("frame capture: frame %d into %s", g_cap_frame, dir.c_str());
     g_cap_log = keep;
 }
+extern std::atomic<int> g_bb_w, g_bb_h;    // rt_d3d9.cpp: the picture's size, which taps and the cursor map onto
+extern std::atomic<uint32_t> g_presents;   // and frames shown (the pointer's clicks are paced by them)
 static void present(SwapChain* sc) {
     drain_dead();
+    g_bb_w = (int)sc->w; g_bb_h = (int)sc->h;
+    g_presents++;
     if (const char* w = kiln_switch("KILN_DTIDUMP")) {   // "<table>,<frame>": MT Framework's registered class names
         static uint32_t tab = 0; static int at = 0;
         if (!tab) sscanf(w, "%x,%d", &tab, &at);
@@ -2239,7 +2267,7 @@ static void Swap_ResizeTarget(KCpu* c) { ret(c, 2, S_OK); }
 static void Swap_GetContainingOutput(KCpu* c) { out_obj(A(1), g_output); ret(c, 2, S_OK); }
 static void Swap_GetFrameStatistics(KCpu* c) { if (A(1)) std::memset(hptr(A(1)), 0, 28); ret(c, 2, 0x887A000Bu); }
 static void Swap_GetLastPresentCount(KCpu* c) { SwapChain* sc = H<SwapChain>(A(0)); if (A(1)) wr32(A(1), sc ? (uint32_t)sc->frame : 0); ret(c, 2, S_OK); }
-static void Swap_GetDevice(KCpu* c) { out_obj(A(2), g_device); ret(c, 3, S_OK); }
+static void Swap_GetDevice(KCpu* c) { out_obj(A(2), g_d3d11 ? g_dev11 : g_device); ret(c, 3, S_OK); }
 
 static uint32_t make_swapchain(uint32_t d) {
     auto* sc = new SwapChain;
@@ -2297,6 +2325,7 @@ static void Dev_QueryInterface(KCpu* c) {
 }
 static void DxDev_QueryInterface(KCpu* c) {
     uint32_t d1 = A(1) ? rd32(A(1)) : 0;
+    if (g_d3d11 && d1 == 0xDB6F6DDB) { out_obj(A(2), g_dev11); ret(c, 3, S_OK); return; }   // ID3D11Device
     uint32_t r = d1 == 0x9B7E4C0F || d1 == 0x9B7E4C8F ? g_device : d1 == 0 || d1 == 0x54EC77FA || d1 == 0x77DB970F || d1 == 0xAEC22FB8 ? g_dxgi_device : 0;
     if (!r) { if (A(2)) wr32(A(2), 0); ret(c, 3, E_NOINTERFACE); return; }
     out_obj(A(2), r);
@@ -2445,6 +2474,377 @@ static void build_classes() {
                               {"GetLastPresentCount", 2, Swap_GetLastPresentCount}});
 }
 
+// ================================================================ Direct3D 11 (32-bit games)
+// ID3D11Device and ID3D11DeviceContext on top of the Direct3D 10 device above: Direct3D 11's immediate context is
+// Direct3D 10's device split in two, with the same drawing model. The calls go to the Direct3D 10 functions, through
+// a converted copy where a structure differs (blend states, viewports, depth views, mapping); compute, tessellation,
+// unordered access views and deferred contexts aren't there. Resources, views and states are the same host objects,
+// made with Direct3D 11's interfaces (their vtables differ: no Map on a Direct3D 11 buffer or texture).
+#define A(n) arg(c, n)
+
+static uint32_t g_feature_level = 0xA000;
+struct Device11 : D10Obj { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0xDB6F6DDB; } };
+struct Context11 : D10Obj {
+    bool deferred = false;
+    bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0xC0BFA96C || d1 == 0x1841E5C8; }
+};
+struct CommandList11 : D10Obj { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0xA24BC4D1 || d1 == 0x1841E5C8; } };
+
+static ComClass c11_device{"ID3D11Device"}, c11_context{"ID3D11DeviceContext"}, c11_buffer{"ID3D11Buffer"},
+    c11_texture{"ID3D11Texture2D"}, c11_srv{"ID3D11ShaderResourceView"}, c11_rtv{"ID3D11RenderTargetView"},
+    c11_dsv{"ID3D11DepthStencilView"}, c11_blend{"ID3D11BlendState"}, c11_depth{"ID3D11DepthStencilState"},
+    c11_raster{"ID3D11RasterizerState"}, c11_sampler{"ID3D11SamplerState"}, c11_layout{"ID3D11InputLayout"},
+    c11_vs{"ID3D11VertexShader"}, c11_ps{"ID3D11PixelShader"}, c11_gs{"ID3D11GeometryShader"}, c11_query{"ID3D11Query"},
+    c11_cmdlist{"ID3D11CommandList"};
+
+static ComClass& cls_for(ComClass& cls) {
+    if (!g_d3d11) return cls;
+    static const std::pair<ComClass*, ComClass*> map[] = {
+        {&c_buffer, &c11_buffer}, {&c_texture, &c11_texture}, {&c_srv, &c11_srv}, {&c_rtv, &c11_rtv}, {&c_dsv, &c11_dsv},
+        {&c_blend, &c11_blend}, {&c_depth, &c11_depth}, {&c_raster, &c11_raster}, {&c_sampler, &c11_sampler},
+        {&c_layout, &c11_layout}, {&c_vs, &c11_vs}, {&c_ps, &c11_ps}, {&c_gs, &c11_gs}, {&c_query, &c11_query}};
+    for (auto& [a, b] : map) if (a == &cls) return *b;
+    return cls;
+}
+// a Direct3D 11 interface's IID (first 32 bits) as its Direct3D 10 counterpart's, for the objects' QueryInterface
+static uint32_t iid10(uint32_t d1) {
+    switch (d1) {
+    case 0x1841E5C8: return 0x9B7E4C00;   // ID3D11DeviceChild
+    case 0xDC8E63F3: return 0x9B7E4C01;   // ID3D11Resource
+    case 0x48570B85: return 0x9B7E4C02;   // ID3D11Buffer
+    case 0xF8FB5C27: return 0x9B7E4C03;   // ID3D11Texture1D
+    case 0x6F15AAF2: return 0x9B7E4C04;   // ID3D11Texture2D
+    case 0x037E866E: return 0x9B7E4C05;   // ID3D11Texture3D
+    case 0xB0E06FE0: return 0x9B7E4C07;   // ID3D11ShaderResourceView
+    case 0xDFDBA067: return 0x9B7E4C08;   // ID3D11RenderTargetView
+    case 0x9FDAC92A: return 0x9B7E4C09;   // ID3D11DepthStencilView
+    default: return d1;
+    }
+}
+
+// calls a Direct3D 10 function with this call's this and then args, then returns from this call of nargs arguments
+static void forward(KCpu* c, HostFn fn, int nargs, std::initializer_list<uint32_t> args) {
+    uint32_t sp = c->esp;
+    uint32_t self = rd32(sp + 4);
+    uint32_t n = (uint32_t)args.size() + 1;   // this, then args
+    c->esp = sp - 4 * (n + 1);
+    wr32(c->esp, rd32(sp));
+    wr32(c->esp + 4, self);
+    uint32_t k = 1;
+    for (uint32_t v : args) wr32(c->esp + 4 + 4 * k++, v);
+    fn(c);   // pops its own frame: esp is back at sp
+    c->esp = sp + 4 + 4 * (uint32_t)nargs;
+}
+// the same with an object of its own as this: a resource's or query's method called for the context (args start with it)
+static void forward_obj(KCpu* c, HostFn fn, int nargs, std::initializer_list<uint32_t> args) {
+    uint32_t sp = c->esp;
+    uint32_t n = (uint32_t)args.size();
+    c->esp = sp - 4 * (n + 1);
+    wr32(c->esp, rd32(sp));
+    uint32_t k = 0;
+    for (uint32_t v : args) wr32(c->esp + 4 + 4 * k++, v);
+    fn(c);
+    c->esp = sp + 4 + 4 * (uint32_t)nargs;
+}
+static uint32_t scratch(uint32_t size) {   // guest memory for a converted structure (reused; calls are serialised)
+    static uint32_t buf = 0;
+    if (!buf) buf = galloc(512, true);
+    std::memset(hptr(buf), 0, size);
+    return buf;
+}
+static void Ret0_1(KCpu* c) { ret(c, 1, 0); }
+static void Ret0_2(KCpu* c) { ret(c, 2, 0); }
+static void Ret0_3(KCpu* c) { ret(c, 3, 0); }
+static void Ret0_4(KCpu* c) { ret(c, 4, 0); }
+static void Ret0_5(KCpu* c) { ret(c, 5, 0); }
+static void Ret0_8(KCpu* c) { ret(c, 8, 0); }
+template <int N> static void NotImpl(KCpu* c) { if (A(N - 1)) wr32(A(N - 1), 0); ret(c, N, E_NOTIMPL); }   // out last
+// a getter of a list nobody sets here: (this, start, count, out[])
+static void GetNone4(KCpu* c) { for (uint32_t k = 0; A(3) && k < A(2); ++k) wr32(A(3) + 4 * k, 0); ret(c, 4, 0); }
+static void GetShaderNone(KCpu* c) { if (A(1)) wr32(A(1), 0); if (A(3)) wr32(A(3), 0); ret(c, 4, 0); }   // (this, shader*, instances*, count*)
+
+// ---------------------------------------------------------------- ID3D11Device
+static void D11_QueryInterface(KCpu* c) {
+    uint32_t d1 = A(1) ? rd32(A(1)) : 0;
+    uint32_t r = d1 == 0 || d1 == 0xDB6F6DDB ? g_dev11 : d1 == 0x54EC77FA || d1 == 0x77DB970F || d1 == 0xAEC22FB8 ? g_dxgi_device : 0;
+    if (!r) { if (A(2)) wr32(A(2), 0); ret(c, 3, E_NOINTERFACE); return; }
+    out_obj(A(2), r);
+    ret(c, 3, S_OK);
+}
+static void D11_CreateDepthStencilView(KCpu* c) {   // D3D11_DEPTH_STENCIL_VIEW_DESC has Flags after the dimension
+    uint32_t d = A(2), t = 0;
+    if (d) {
+        t = scratch(32);
+        wr32(t, rd32(d)); wr32(t + 4, rd32(d + 4));
+        for (int k = 0; k < 4; ++k) wr32(t + 8 + 4 * k, rd32(d + 12 + 4 * k));
+    }
+    uint32_t res = A(1), d0 = d ? rd32(d) : 0, d1 = d ? rd32(d + 4) : 0;
+    forward(c, Dev_CreateDepthStencilView, 4, {A(1), t, A(3)});
+    if (c->eax) log("CreateDepthStencilView failed (%08X): resource %08X (%s), format %u dim %u", c->eax, res, H<Texture>(res) ? "texture" : "not a texture", d0, d1);
+}
+static void D11_CreateVertexShader(KCpu* c) { make_shader(c, true, 5); }   // (this, code, length, class linkage, out)
+static void D11_CreatePixelShader(KCpu* c) { make_shader(c, false, 5); }
+static void D11_CreateGeometryShader(KCpu* c) { geometry_shader(c, 5); }
+static void D11_CreateGeometryShaderSO(KCpu* c) { geometry_shader(c, 10); }
+static void D11_CreateBlendState(KCpu* c) {   // D3D11_BLEND_DESC: per render target blocks -> D3D10_BLEND_DESC
+    uint32_t d = A(1), t = scratch(68);
+    if (d) {
+        wr32(t, rd32(d));
+        bool independent = rd32(d + 4) != 0;
+        for (int k = 0; k < 8; ++k) {
+            uint32_t rt = d + 8 + 32 * (independent ? k : 0);
+            wr32(t + 4 + 4 * k, rd32(rt));
+            hptr(t + 60)[k] = (uint8_t)rd32(rt + 28);
+        }
+        for (int k = 0; k < 6; ++k) wr32(t + 36 + 4 * k, rd32(d + 8 + 4 + 4 * k));   // render target 0's factors and ops
+    }
+    forward(c, Dev_CreateBlendState, 3, {t, A(2)});
+}
+static void D11_GetFeatureLevel(KCpu* c) { ret(c, 1, g_feature_level); }
+static void D11_GetImmediateContext(KCpu* c) { out_obj(A(1), g_ctx11); ret(c, 2, 0); }
+static void D11_CheckFeatureSupport(KCpu* c) {   // (this, feature, data, size): nothing optional
+    if (A(2) && A(3)) std::memset(hptr(A(2)), 0, A(3));
+    ret(c, 4, S_OK);
+}
+static void Blend11_GetDesc(KCpu* c) {   // the Direct3D 10 copy back in Direct3D 11's layout
+    BlendState* s = H<BlendState>(A(0));
+    uint32_t d = A(1);
+    if (s && d) {
+        std::memset(hptr(d), 0, 264);
+        uint32_t w[17];
+        std::memcpy(w, s->d, 68);
+        wr32(d, w[0]); wr32(d + 4, 1);
+        for (int k = 0; k < 8; ++k) {
+            uint32_t rt = d + 8 + 32 * k;
+            wr32(rt, w[1 + k]);
+            for (int j = 0; j < 6; ++j) wr32(rt + 4 + 4 * j, w[9 + j]);
+            wr32(rt + 28, ((const uint8_t*)s->d)[60 + k]);
+        }
+    }
+    ret(c, 2, 0);
+}
+static void View11_GetDesc(KCpu* c) {   // DSVs put Flags after the dimension; other views read as Direct3D 10's
+    View* v = H<View>(A(0));
+    uint32_t d = A(1);
+    if (v && d) {
+        bool dsv = H<DSV>(A(0)) != nullptr;
+        wr32(d, v->format); wr32(d + 4, v->dim ? v->dim : 4);
+        if (dsv) wr32(d + 8, 0);
+        for (int k = 0; k < 4; ++k) wr32(d + (dsv ? 12 : 8) + 4 * k, v->desc_raw[k]);
+    }
+    ret(c, 2, 0);
+}
+
+// ---------------------------------------------------------------- ID3D11DeviceContext
+static void Ctx_GetDevice(KCpu* c) { out_obj(A(1), g_dev11); ret(c, 2, 0); }
+static void Ctx_SetShader(KCpu* c, HostFn fn) { forward(c, fn, 4, {A(1)}); }   // (this, shader, class instances, count)
+static void Ctx_PSSetShader(KCpu* c) { Ctx_SetShader(c, Dev_PSSetShader); }
+static void Ctx_VSSetShader(KCpu* c) { Ctx_SetShader(c, Dev_VSSetShader); }
+static void Ctx_GSSetShader(KCpu* c) { Ctx_SetShader(c, Dev_GSSetShader); }
+static void Ctx_PSGetShader(KCpu* c) { if (A(3)) wr32(A(3), 0); forward(c, Dev_PSGetShader, 4, {A(1)}); }
+static void Ctx_VSGetShader(KCpu* c) { if (A(3)) wr32(A(3), 0); forward(c, Dev_VSGetShader, 4, {A(1)}); }
+static void Ctx_Map(KCpu* c) {   // (this, resource, subresource, map type, flags, D3D11_MAPPED_SUBRESOURCE*)
+    uint32_t res = A(1), sub = A(2), type = A(3), flags = A(4), out = A(5);
+    if (out) std::memset(hptr(out), 0, 12);
+    if (Buffer* b = H<Buffer>(res)) {
+        forward_obj(c, Buf_Map, 6, {res, type, flags, out});
+        if (out) { wr32(out + 4, b->size); wr32(out + 8, b->size); }
+        return;
+    }
+    Texture* t = H<Texture>(res);
+    forward_obj(c, Tex_Map, 6, {res, sub, type, flags, out});
+    if (out && t && c->eax == S_OK) wr32(out + 8, rd32(out + 4) * t->h);
+}
+static void Ctx_Unmap(KCpu* c) {   // (this, resource, subresource)
+    if (H<Buffer>(A(1))) forward_obj(c, Buf_Unmap, 3, {A(1)});
+    else forward_obj(c, Tex_Unmap, 3, {A(1), A(2)});
+}
+static void Ctx_Begin(KCpu* c) { ret(c, 2, 0); }
+static void Ctx_End(KCpu* c) { ret(c, 2, 0); }
+static void Ctx_GetData(KCpu* c) { forward_obj(c, Query_GetData, 5, {A(1), A(2), A(3), A(4)}); }   // (this, async, data, size, flags)
+static void Ctx_RSSetViewports(KCpu* c) {   // D3D11_VIEWPORT is all floats; Direct3D 10's starts with integers
+    uint32_t n = A(1), v = A(2), t = 0;
+    if (n && v) {
+        t = scratch(24);
+        for (int k = 0; k < 4; ++k) {
+            float f;
+            std::memcpy(&f, hptr(v + 4 * k), 4);
+            wr32(t + 4 * k, (uint32_t)(int32_t)std::lround(f));
+        }
+        std::memcpy(hptr(t + 16), hptr(v + 16), 8);
+    }
+    forward(c, Dev_RSSetViewports, 3, {n ? 1u : 0u, t});
+}
+static void Ctx_RSGetViewports(KCpu* c) {
+    uint32_t np = A(1), v = A(2);
+    if (v) {
+        uint32_t t = scratch(24);
+        forward(c, Dev_RSGetViewports, 3, {np, t});
+        for (int k = 0; k < 4; ++k) {
+            float f = (float)(int32_t)rd32(t + 4 * k);
+            std::memcpy(hptr(v + 4 * k), &f, 4);
+        }
+        std::memcpy(hptr(v + 16), hptr(t + 16), 8);
+    } else forward(c, Dev_RSGetViewports, 3, {np, 0});
+}
+static void Ctx_OMSetRTsAndUAVs(KCpu* c) {   // (this, rt count, rts, dsv, uav start, uav count, uavs, initial counts)
+    if (A(1) != 0xFFFFFFFFu) forward(c, Dev_OMSetRenderTargets, 8, {A(1), A(2), A(3)});
+    else ret(c, 8, 0);
+}
+static void Ctx_OMGetRTsAndUAVs(KCpu* c) {   // (this, rt count, rts, dsv*, uav start, uav count, uavs)
+    for (uint32_t k = 0; A(6) && k < A(5); ++k) wr32(A(6) + 4 * k, 0);
+    forward(c, Dev_OMGetRenderTargets, 7, {A(1), A(2), A(3)});
+}
+static void Ctx_SOGetTargets(KCpu* c) { for (uint32_t k = 0; A(2) && k < A(1); ++k) wr32(A(2) + 4 * k, 0); ret(c, 3, 0); }
+static void Ctx_GetResourceMinLOD(KCpu* c) { ret(c, 2, 0); }
+// Deferred contexts draw straight away, on the one device state: the GL calls are serialised anyway, and a list
+// "recorded" on one is then already drawn (FinishCommandList hands back an empty list; executing it does nothing).
+// That is right for a game that fills a deferred context and executes it at once, as Shantae does.
+static void D11_CreateDeferredContext(KCpu* c) {   // (this, flags, out)
+    auto* x = new Context11;
+    x->deferred = true;
+    if (A(2)) wr32(A(2), wrap(x, c11_context));
+    ret(c, 3, S_OK);
+}
+static void Ctx_GetType(KCpu* c) { Context11* x = H<Context11>(A(0)); ret(c, 1, x && x->deferred ? 1 : 0); }
+static void Ctx_FinishCommandList(KCpu* c) {   // (this, restore state, out)
+    if (A(2)) wr32(A(2), wrap(new CommandList11, c11_cmdlist));
+    ret(c, 3, S_OK);
+}
+
+static void build_classes11() {
+    static bool built = false;
+    if (built) return;
+    built = true;
+    auto d = unknown(D11_QueryInterface);
+    add(d, {{"CreateBuffer", 4, Dev_CreateBuffer}, {"CreateTexture1D", 4, Dev_CreateTexture1D}, {"CreateTexture2D", 4, Dev_CreateTexture2D},
+            {"CreateTexture3D", 4, Dev_CreateTexture3D}, {"CreateShaderResourceView", 4, Dev_CreateShaderResourceView},
+            {"CreateUnorderedAccessView", 4, NotImpl<4>}, {"CreateRenderTargetView", 4, Dev_CreateRenderTargetView},
+            {"CreateDepthStencilView", 4, D11_CreateDepthStencilView}, {"CreateInputLayout", 6, Dev_CreateInputLayout},
+            {"CreateVertexShader", 5, D11_CreateVertexShader}, {"CreateGeometryShader", 5, D11_CreateGeometryShader},
+            {"CreateGeometryShaderWithStreamOutput", 10, D11_CreateGeometryShaderSO}, {"CreatePixelShader", 5, D11_CreatePixelShader},
+            {"CreateHullShader", 5, NotImpl<5>}, {"CreateDomainShader", 5, NotImpl<5>}, {"CreateComputeShader", 5, NotImpl<5>},
+            {"CreateClassLinkage", 2, NotImpl<2>}, {"CreateBlendState", 3, D11_CreateBlendState},
+            {"CreateDepthStencilState", 3, Dev_CreateDepthStencilState}, {"CreateRasterizerState", 3, Dev_CreateRasterizerState},
+            {"CreateSamplerState", 3, Dev_CreateSamplerState}, {"CreateQuery", 3, Dev_CreateQuery}, {"CreatePredicate", 3, Dev_CreateQuery},
+            {"CreateCounter", 3, Dev_CreateCounter}, {"CreateDeferredContext", 3, D11_CreateDeferredContext}, {"OpenSharedResource", 4, NotImpl<4>},
+            {"CheckFormatSupport", 3, Dev_CheckFormatSupport}, {"CheckMultisampleQualityLevels", 4, Dev_CheckMultisampleQualityLevels},
+            {"CheckCounterInfo", 2, Dev_CheckCounterInfo}, {"CheckCounter", 10, Dev_CheckCounter},
+            {"CheckFeatureSupport", 4, D11_CheckFeatureSupport}, {"GetPrivateData", 4, D10_GetPrivateData},
+            {"SetPrivateData", 4, D10_SetPrivateData}, {"SetPrivateDataInterface", 3, D10_SetPrivateDataInterface},
+            {"GetFeatureLevel", 1, D11_GetFeatureLevel}, {"GetCreationFlags", 1, Dev_GetCreationFlags},
+            {"GetDeviceRemovedReason", 1, Dev_GetDeviceRemovedReason}, {"GetImmediateContext", 2, D11_GetImmediateContext},
+            {"SetExceptionMode", 2, Dev_SetExceptionMode}, {"GetExceptionMode", 1, Dev_GetExceptionMode}});
+    c11_device.methods = d;
+
+    auto x = device_child();
+    x[3] = {"GetDevice", 2, Ctx_GetDevice};
+    add(x, {{"VSSetConstantBuffers", 4, Dev_VSSetConstantBuffers}, {"PSSetShaderResources", 4, Dev_PSSetShaderResources},
+            {"PSSetShader", 4, Ctx_PSSetShader}, {"PSSetSamplers", 4, Dev_PSSetSamplers}, {"VSSetShader", 4, Ctx_VSSetShader},
+            {"DrawIndexed", 4, Dev_DrawIndexed}, {"Draw", 3, Dev_Draw}, {"Map", 6, Ctx_Map}, {"Unmap", 3, Ctx_Unmap},
+            {"PSSetConstantBuffers", 4, Dev_PSSetConstantBuffers}, {"IASetInputLayout", 2, Dev_IASetInputLayout},
+            {"IASetVertexBuffers", 6, Dev_IASetVertexBuffers}, {"IASetIndexBuffer", 4, Dev_IASetIndexBuffer},
+            {"DrawIndexedInstanced", 6, Dev_DrawIndexedInstanced}, {"DrawInstanced", 5, Dev_DrawInstanced},
+            {"GSSetConstantBuffers", 4, Dev_GSSetList}, {"GSSetShader", 4, Ctx_GSSetShader},
+            {"IASetPrimitiveTopology", 2, Dev_IASetPrimitiveTopology}, {"VSSetShaderResources", 4, Dev_VSSetShaderResources},
+            {"VSSetSamplers", 4, Dev_VSSetSamplers}, {"Begin", 2, Ctx_Begin}, {"End", 2, Ctx_End}, {"GetData", 5, Ctx_GetData},
+            {"SetPredication", 3, Dev_SetPredication}, {"GSSetShaderResources", 4, Dev_GSSetList}, {"GSSetSamplers", 4, Dev_GSSetList},
+            {"OMSetRenderTargets", 4, Dev_OMSetRenderTargets}, {"OMSetRenderTargetsAndUnorderedAccessViews", 8, Ctx_OMSetRTsAndUAVs},
+            {"OMSetBlendState", 4, Dev_OMSetBlendState}, {"OMSetDepthStencilState", 3, Dev_OMSetDepthStencilState},
+            {"SOSetTargets", 4, Ret0_4}, {"DrawAuto", 1, Dev_DrawAuto}, {"DrawIndexedInstancedIndirect", 3, Ret0_3},
+            {"DrawInstancedIndirect", 3, Ret0_3}, {"Dispatch", 4, Ret0_4}, {"DispatchIndirect", 3, Ret0_3},
+            {"RSSetState", 2, Dev_RSSetState}, {"RSSetViewports", 3, Ctx_RSSetViewports}, {"RSSetScissorRects", 3, Dev_RSSetScissorRects},
+            {"CopySubresourceRegion", 9, Dev_CopySubresourceRegion}, {"CopyResource", 3, Dev_CopyResource},
+            {"UpdateSubresource", 7, Dev_UpdateSubresource}, {"CopyStructureCount", 4, Ret0_4},
+            {"ClearRenderTargetView", 3, Dev_ClearRenderTargetView}, {"ClearUnorderedAccessViewUint", 3, Ret0_3},
+            {"ClearUnorderedAccessViewFloat", 3, Ret0_3}, {"ClearDepthStencilView", 5, Dev_ClearDepthStencilView},
+            {"GenerateMips", 2, Dev_GenerateMips}, {"SetResourceMinLOD", 3, Ret0_3}, {"GetResourceMinLOD", 2, Ctx_GetResourceMinLOD},
+            {"ResolveSubresource", 6, Dev_ResolveSubresource}, {"ExecuteCommandList", 3, Ret0_3},
+            {"HSSetShaderResources", 4, Ret0_4}, {"HSSetShader", 4, Ret0_4}, {"HSSetSamplers", 4, Ret0_4}, {"HSSetConstantBuffers", 4, Ret0_4},
+            {"DSSetShaderResources", 4, Ret0_4}, {"DSSetShader", 4, Ret0_4}, {"DSSetSamplers", 4, Ret0_4}, {"DSSetConstantBuffers", 4, Ret0_4},
+            {"CSSetShaderResources", 4, Ret0_4}, {"CSSetUnorderedAccessViews", 5, Ret0_5}, {"CSSetShader", 4, Ret0_4},
+            {"CSSetSamplers", 4, Ret0_4}, {"CSSetConstantBuffers", 4, Ret0_4},
+            {"VSGetConstantBuffers", 4, Dev_VSGetConstantBuffers}, {"PSGetShaderResources", 4, Dev_PSGetShaderResources},
+            {"PSGetShader", 4, Ctx_PSGetShader}, {"PSGetSamplers", 4, Dev_PSGetSamplers}, {"VSGetShader", 4, Ctx_VSGetShader},
+            {"PSGetConstantBuffers", 4, Dev_PSGetConstantBuffers}, {"IAGetInputLayout", 2, Dev_IAGetInputLayout},
+            {"IAGetVertexBuffers", 6, Dev_IAGetVertexBuffers}, {"IAGetIndexBuffer", 4, Dev_IAGetIndexBuffer},
+            {"GSGetConstantBuffers", 4, GetNone4}, {"GSGetShader", 4, GetShaderNone},
+            {"IAGetPrimitiveTopology", 2, Dev_IAGetPrimitiveTopology}, {"VSGetShaderResources", 4, Dev_VSGetShaderResources},
+            {"VSGetSamplers", 4, Dev_VSGetSamplers}, {"GetPredication", 3, Dev_GetPredication},
+            {"GSGetShaderResources", 4, GetNone4}, {"GSGetSamplers", 4, GetNone4},
+            {"OMGetRenderTargets", 4, Dev_OMGetRenderTargets}, {"OMGetRenderTargetsAndUnorderedAccessViews", 7, Ctx_OMGetRTsAndUAVs},
+            {"OMGetBlendState", 4, Dev_OMGetBlendState}, {"OMGetDepthStencilState", 3, Dev_OMGetDepthStencilState},
+            {"SOGetTargets", 3, Ctx_SOGetTargets}, {"RSGetState", 2, Dev_RSGetState}, {"RSGetViewports", 3, Ctx_RSGetViewports},
+            {"RSGetScissorRects", 3, Dev_RSGetScissorRects},
+            {"HSGetShaderResources", 4, GetNone4}, {"HSGetShader", 4, GetShaderNone}, {"HSGetSamplers", 4, GetNone4},
+            {"HSGetConstantBuffers", 4, GetNone4}, {"DSGetShaderResources", 4, GetNone4}, {"DSGetShader", 4, GetShaderNone},
+            {"DSGetSamplers", 4, GetNone4}, {"DSGetConstantBuffers", 4, GetNone4}, {"CSGetShaderResources", 4, GetNone4},
+            {"CSGetUnorderedAccessViews", 4, GetNone4}, {"CSGetShader", 4, GetShaderNone}, {"CSGetSamplers", 4, GetNone4},
+            {"CSGetConstantBuffers", 4, GetNone4}, {"ClearState", 1, Dev_ClearState}, {"Flush", 1, Dev_Flush},
+            {"GetType", 1, Ctx_GetType}, {"GetContextFlags", 1, Ret0_1}, {"FinishCommandList", 3, Ctx_FinishCommandList}});
+    c11_context.methods = x;
+
+    // resources: ID3D11DeviceChild, then ID3D11Resource, then GetDesc (no Map/Unmap)
+    auto res = device_child();
+    add(res, {{"GetType", 2, Res_GetType}, {"SetEvictionPriority", 2, Res_SetEvictionPriority}, {"GetEvictionPriority", 1, Res_GetEvictionPriority}});
+    c11_buffer.methods = res; add(c11_buffer.methods, {{"GetDesc", 2, Buf_GetDesc}});
+    c11_texture.methods = res; add(c11_texture.methods, {{"GetDesc", 2, Tex_GetDesc}});
+    for (ComClass* v : {&c11_srv, &c11_rtv, &c11_dsv}) {
+        v->methods = device_child();
+        add(v->methods, {{"GetResource", 2, View_GetResource}, {"GetDesc", 2, View11_GetDesc}});
+    }
+    c11_blend.methods = device_child(); add(c11_blend.methods, {{"GetDesc", 2, Blend11_GetDesc}});
+    c11_depth.methods = device_child(); add(c11_depth.methods, {{"GetDesc", 2, Depth_GetDesc}});
+    c11_raster.methods = device_child(); add(c11_raster.methods, {{"GetDesc", 2, Raster_GetDesc}});
+    c11_sampler.methods = device_child(); add(c11_sampler.methods, {{"GetDesc", 2, Sampler_GetDesc}});
+    for (ComClass* v : {&c11_layout, &c11_vs, &c11_ps, &c11_gs}) v->methods = device_child();
+    c11_cmdlist.methods = device_child(); add(c11_cmdlist.methods, {{"GetContextFlags", 1, Ret0_1}});
+    c11_query.methods = device_child();
+    add(c11_query.methods, {{"GetDataSize", 1, Query_GetDataSize}, {"GetDesc", 2, Query_GetDesc}});
+}
+
+static bool device11_init(uint32_t w, uint32_t h, uint32_t levels, uint32_t nlevels) {
+    g_d3d11 = true;
+    if (!device_init(w, h)) return false;
+    build_classes11();
+    // the highest level asked for up to 11_0 (the shader translator reads shader model 5); 10_0 when none is given
+    g_feature_level = 0xA000;
+    for (uint32_t k = 0; levels && k < nlevels; ++k) {
+        uint32_t l = rd32(levels + 4 * k);
+        if (l <= 0xB000) { g_feature_level = l; break; }
+    }
+    if (!levels) g_feature_level = 0xB000;
+    if (!g_dev11) { g_dev11 = wrap(new Device11, c11_device); g_ctx11 = wrap(new Context11, c11_context); }
+    return true;
+}
+static void D3D11CreateDevice(KCpu* c) {   // (adapter, driver type, software, flags, levels, count, SDK version, device**, level*, context**)
+    log("D3D11CreateDevice flags %X, %u feature levels", A(3), A(5));
+    if (!device11_init(1280, 720, A(4), A(5))) {
+        if (A(7)) wr32(A(7), 0); if (A(9)) wr32(A(9), 0);
+        ret(c, 10, E_FAIL); return;
+    }
+    out_obj(A(7), g_dev11);
+    out_obj(A(9), g_ctx11);
+    if (A(8)) wr32(A(8), g_feature_level);
+    ret(c, 10, S_OK);
+}
+// (adapter, driver type, software, flags, levels, count, SDK version, swap chain desc, swap chain**, device**, level*, context**)
+static void D3D11CreateDeviceAndSwapChain(KCpu* c) {
+    uint32_t desc = A(7);
+    uint32_t w = desc && rd32(desc) ? rd32(desc) : 1280, h = desc && rd32(desc + 4) ? rd32(desc + 4) : 720;
+    log("D3D11CreateDeviceAndSwapChain %ux%u flags %X", w, h, A(3));
+    if (!device11_init(w, h, A(4), A(5))) {
+        for (int k : {8, 9, 11}) if (A(k)) wr32(A(k), 0);
+        ret(c, 12, E_FAIL); return;
+    }
+    if (A(8)) wr32(A(8), desc ? make_swapchain(desc) : 0);
+    out_obj(A(9), g_dev11);
+    out_obj(A(11), g_ctx11);
+    if (A(10)) wr32(A(10), g_feature_level);
+    ret(c, 12, S_OK);
+}
+#undef A
+
 // the app's "Capture a frame": the next two whole frames are traced into dir (trace.txt, pictures, shaders; done.txt at the end)
 void d3d10_capture(const char* dir) {
     if (g_cap_state != 0) return;
@@ -2459,6 +2859,8 @@ void register_d3d10() {
     reg_import("d3d10.dll", "D3D10DisassembleShader", D3D10_NotImplemented5);
     reg_import("dxgi.dll", "CreateDXGIFactory", CreateDXGIFactory);
     reg_import("dxgi.dll", "CreateDXGIFactory1", CreateDXGIFactory);
+    reg_import("d3d11.dll", "D3D11CreateDevice", D3D11CreateDevice);
+    reg_import("d3d11.dll", "D3D11CreateDeviceAndSwapChain", D3D11CreateDeviceAndSwapChain);
 }
 
 } // namespace krt

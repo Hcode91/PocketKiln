@@ -1,0 +1,182 @@
+package com.hcode91.pocketkiln
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.view.MotionEvent
+import android.view.View
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.min
+
+/**
+ * The "pad" touch layout: an on-screen controller made from a game's own controls, reported as an Xbox controller.
+ * A game's config lists its buttons ("pad_buttons": what each does, which controller button it is, and a symbol),
+ * so the buttons on screen are the game's actions and nothing else:
+ *  - left side: a d-pad that appears where the thumb lands (slide to move, eight directions; also the left stick)
+ *  - face buttons (A, B, X, Y) bottom right in the controller's diamond, shoulder buttons above them, Start and Back
+ *    small at the top; a finger can slide from one button to another
+ *  - a tap anywhere else is a mouse click there, for games whose menus take the pointer (menu items, on-screen
+ *    buttons), and a swipe on the left moves the menu cursor with the d-pad
+ */
+class PadControls(
+    context: Context,
+    private val buttons: List<GameConfig.PadButton>,
+    private val onChange: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) -> Unit,
+) : View(context) {
+    private class Btn(val def: GameConfig.PadButton, val bit: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
+
+    private val btns = buttons.mapNotNull { b ->
+        val bit = BITS[b.button.uppercase()] ?: return@mapNotNull null
+        Btn(b, bit, COLOURS[b.button.uppercase()] ?: 0x808090)
+    }
+
+    private var unit = 0f
+    private var stickR = 0f
+
+    // pointer -> the button it's on (null: off the buttons)
+    private val held = HashMap<Int, Btn?>()
+    private var stickId = -1
+    private var stickOx = 0f; private var stickOy = 0f
+    private var stickX = 0f; private var stickY = 0f
+    // a finger off the controls that may be a tap (a mouse click): where and when it went down
+    private class Tap(val x: Float, val y: Float, val at: Long, var moved: Boolean = false)
+    private val taps = HashMap<Int, Tap>()
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        unit = min(w, h) / 10f
+        stickR = unit * 1.5f
+        val fx = w - unit * 2.6f; val fy = h - unit * 2.4f   // centre of the face buttons
+        val d = unit * 1.3f
+        for (b in btns) {
+            when (b.def.button.uppercase()) {
+                "A" -> { b.cx = fx; b.cy = fy + d; b.r = unit * 0.85f }
+                "B" -> { b.cx = fx + d; b.cy = fy; b.r = unit * 0.8f }
+                "X" -> { b.cx = fx - d; b.cy = fy; b.r = unit * 0.8f }
+                "Y" -> { b.cx = fx; b.cy = fy - d; b.r = unit * 0.8f }
+                "LB" -> { b.cx = fx - unit * 2.9f; b.cy = fy - unit * 1.9f; b.r = unit * 0.72f }
+                "RB" -> { b.cx = fx - unit * 1.2f; b.cy = fy - unit * 2.9f; b.r = unit * 0.72f }
+                "LT" -> { b.cx = fx - unit * 4.4f; b.cy = fy - unit * 1.0f; b.r = unit * 0.65f }
+                "RT" -> { b.cx = fx + unit * 0.6f; b.cy = fy - unit * 4.2f; b.r = unit * 0.65f }
+                "START" -> { b.cx = w / 2f + unit * 0.8f; b.cy = unit * 0.8f; b.r = unit * 0.5f }
+                "BACK" -> { b.cx = w / 2f - unit * 0.8f; b.cy = unit * 0.8f; b.r = unit * 0.5f }
+                "LS" -> { b.cx = unit * 1.0f; b.cy = unit * 0.9f; b.r = unit * 0.55f }
+                "RS" -> { b.cx = w - unit * 1.0f; b.cy = unit * 0.9f; b.r = unit * 0.55f }
+                else -> {}
+            }
+        }
+    }
+
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.argb(170, 255, 255, 255) }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 255, 255); textAlign = Paint.Align.CENTER; isFakeBoldText = true }
+    private fun tint(rgb: Int, a: Int) = Color.argb(a, (rgb shr 16) and 255, (rgb shr 8) and 255, rgb and 255)
+
+    override fun onDraw(canvas: Canvas) {
+        val down = held.values.fold(0) { acc, b -> acc or (b?.bit ?: 0) }
+        for (b in btns) {
+            val on = down and b.bit != 0
+            fill.color = tint(b.rgb, if (on) 230 else 120)
+            canvas.drawCircle(b.cx, b.cy, b.r, fill)
+            rim.strokeWidth = b.r * 0.07f
+            canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
+            if (b.def.icon.isNotEmpty()) ButtonIcons.draw(canvas, b.def.icon, b.cx, b.cy, b.r)
+            else {
+                text.textSize = b.r * if (b.def.label.length > 5) 0.36f else 0.46f
+                canvas.drawText(b.def.label.uppercase(), b.cx, b.cy + text.textSize * 0.35f, text)
+            }
+        }
+        if (stickId >= 0) {
+            fill.color = tint(0x2B6FD6, 70)
+            canvas.drawCircle(stickOx, stickOy, stickR, fill)
+            fill.color = Color.argb(140, 255, 255, 255)
+            canvas.drawCircle(stickOx + stickX * stickR, stickOy + stickY * stickR, stickR * 0.42f, fill)
+        } else {
+            fill.color = tint(0x2B6FD6, 40)
+            canvas.drawCircle(unit * 2.6f, height - unit * 2.6f, stickR, fill)
+        }
+    }
+
+    private fun buttonAt(x: Float, y: Float): Btn? =
+        btns.filter { hypot(x - it.cx, y - it.cy) <= it.r * 1.25f }.minByOrNull { hypot(x - it.cx, y - it.cy) }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val i = e.actionIndex
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> down(e.getPointerId(i), e.getX(i), e.getY(i))
+            MotionEvent.ACTION_MOVE -> for (k in 0 until e.pointerCount) move(e.getPointerId(k), e.getX(k), e.getY(k))
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> up(e.getPointerId(i), e.getX(i), e.getY(i))
+            MotionEvent.ACTION_CANCEL -> { held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f }
+        }
+        report()
+        invalidate()
+        return true
+    }
+
+    private fun down(id: Int, x: Float, y: Float) {
+        val b = buttonAt(x, y)
+        if (b != null) { held[id] = b; return }
+        held[id] = null
+        taps[id] = Tap(x, y, android.os.SystemClock.uptimeMillis())
+        if (x < width * 0.45f && stickId < 0) { stickId = id; stickOx = x; stickOy = y; stickX = 0f; stickY = 0f }
+    }
+
+    private fun move(id: Int, x: Float, y: Float) {
+        taps[id]?.let { t -> if (hypot(x - t.x, y - t.y) > unit * 0.35f) t.moved = true }
+        if (id == stickId) {
+            var dx = (x - stickOx) / stickR; var dy = (y - stickOy) / stickR
+            val m = hypot(dx, dy)
+            if (m > 1f) { dx /= m; dy /= m }
+            stickX = dx; stickY = dy
+            return
+        }
+        if (held.containsKey(id) && held[id] != null) {   // slide from button to button
+            val b = buttonAt(x, y)
+            if (b != null) held[id] = b
+        }
+    }
+
+    private fun up(id: Int, x: Float, y: Float) {
+        held.remove(id)
+        val t = taps.remove(id)
+        if (id == stickId) { stickId = -1; stickX = 0f; stickY = 0f }
+        // a short touch that didn't move: a click there
+        if (t != null && !t.moved && android.os.SystemClock.uptimeMillis() - t.at < 350) {
+            Kiln.mouseTo(t.x, t.y)
+            Kiln.mouseButton(0, true)
+            postDelayed({ Kiln.mouseButton(0, false) }, 70)
+        }
+    }
+
+    private fun report() {
+        var bits = held.values.fold(0) { acc, b -> acc or (b?.bit ?: 0) }
+        var lx = 0; var ly = 0
+        val dead = 0.3f
+        if (stickId >= 0 && hypot(stickX, stickY) > dead) {
+            // eight directions, as a d-pad, and the stick pushed fully that way
+            val ax = abs(stickX); val ay = abs(stickY)
+            if (ax > ay * 0.5f) bits = bits or if (stickX > 0) RIGHT else LEFT
+            if (ay > ax * 0.5f) bits = bits or if (stickY > 0) DOWN else UP
+            lx = if (bits and RIGHT != 0) 32767 else if (bits and LEFT != 0) -32767 else 0
+            ly = if (bits and UP != 0) 32767 else if (bits and DOWN != 0) -32767 else 0
+        }
+        val lt = if (bits and LT_BIT != 0) 255 else 0
+        val rt = if (bits and RT_BIT != 0) 255 else 0
+        onChange(bits and 0xFFFF, lx, ly, 0, 0, lt, rt)
+    }
+
+    companion object {
+        const val UP = 0x0001; const val DOWN = 0x0002; const val LEFT = 0x0004; const val RIGHT = 0x0008
+        const val LT_BIT = 0x10000; const val RT_BIT = 0x20000
+        private val BITS = mapOf(
+            "UP" to UP, "DOWN" to DOWN, "LEFT" to LEFT, "RIGHT" to RIGHT, "START" to 0x0010, "BACK" to 0x0020,
+            "LS" to 0x0040, "RS" to 0x0080, "LB" to 0x0100, "RB" to 0x0200, "A" to 0x1000, "B" to 0x2000, "X" to 0x4000,
+            "Y" to 0x8000, "LT" to LT_BIT, "RT" to RT_BIT)
+        private val COLOURS = mapOf(
+            "A" to 0x2E9E4A, "B" to 0xC8322E, "X" to 0x2B6FD6, "Y" to 0xD8B020, "LB" to 0x9A9AA8, "RB" to 0x9A9AA8,
+            "LT" to 0x8A8A98, "RT" to 0x8A8A98, "START" to 0xD8B020, "BACK" to 0x707080, "LS" to 0x707080, "RS" to 0x707080)
+    }
+}

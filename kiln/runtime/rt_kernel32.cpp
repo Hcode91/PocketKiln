@@ -20,6 +20,7 @@
 #include <ctime>
 #include <map>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -732,10 +733,23 @@ static void GetConsoleCP(KCpu* c) { ret(c, 0, 437); }
 // ------------------------------------------------------------------ sync
 static std::mutex g_cs_mu;
 static std::unordered_map<uint32_t, std::recursive_mutex*> g_cs;
+static std::atomic<uint32_t> g_cs_gen{1};
+// "lock_alias" in a game's config: critical sections taken as one (a game that takes two locks in both orders, which
+// can stop two threads for good, as Shantae's loader and main thread did now and then at start)
+static std::vector<std::pair<uint32_t, uint32_t>> g_cs_alias;
+void cs_alias_add(uint32_t from, uint32_t to) { g_cs_alias.push_back({from, to}); }
+static inline uint32_t cs_key(uint32_t a) {
+    for (auto& [f, t] : g_cs_alias) if (f == a) return t;
+    return a;
+}   // bumped when a critical section is (re)made: the per-thread caches start over
 static std::recursive_mutex* cs_get(uint32_t a) {
+    a = cs_key(a);
     // per-thread direct-mapped cache in front of the shared table (mutexes are never freed)
     static thread_local uint32_t t_addr[64];
     static thread_local std::recursive_mutex* t_mu[64];
+    static thread_local uint32_t t_gen = 0;
+    uint32_t gen = g_cs_gen.load(std::memory_order_acquire);
+    if (t_gen != gen) { memset(t_addr, 0, sizeof t_addr); t_gen = gen; }
     uint32_t slot = (a >> 3) & 63;
     if (t_addr[slot] == a && t_mu[slot]) return t_mu[slot];
     std::lock_guard<std::mutex> lk(g_cs_mu);
@@ -745,8 +759,19 @@ static std::recursive_mutex* cs_get(uint32_t a) {
     t_mu[slot] = m;
     return m;
 }
-static void InitializeCriticalSection(KCpu* c) { memset(KMEM + A(0), 0, 24); cs_get(A(0)); ret(c, 1, 0); }
-static void InitializeCriticalSectionAndSpinCount(KCpu* c) { memset(KMEM + A(0), 0, 24); cs_get(A(0)); ret(c, 2, 1); }
+// A critical section made where an earlier one was (an object freed and another allocated at its address) is a new,
+// free one, as on Windows: the earlier one's mutex may still be held (its owner gone without leaving it), which left
+// the new one locked forever (Shantae's loader thread and main thread now and then both stopped at start)
+static void cs_init(uint32_t a) {
+    a = cs_key(a);
+    {
+        std::lock_guard<std::mutex> lk(g_cs_mu);
+        g_cs[a] = new std::recursive_mutex();   // the old one is left alone (another thread may still hold it)
+    }
+    g_cs_gen.fetch_add(1, std::memory_order_release);
+}
+static void InitializeCriticalSection(KCpu* c) { memset(KMEM + A(0), 0, 24); cs_init(A(0)); ret(c, 1, 0); }
+static void InitializeCriticalSectionAndSpinCount(KCpu* c) { memset(KMEM + A(0), 0, 24); cs_init(A(0)); ret(c, 2, 1); }
 static void EnterCriticalSection(KCpu* c) { cs_get(A(0))->lock(); ret(c, 1, 0); }
 static void LeaveCriticalSection(KCpu* c) { cs_get(A(0))->unlock(); ret(c, 1, 0); }
 static void DeleteCriticalSection(KCpu* c) { ret(c, 1, 0); }
@@ -799,6 +824,7 @@ static void SetThreadExecutionState(KCpu* c) { ret(c, 1, 0x80000000u); }
 
 // TLS: per-thread array at TEB+0x2C (64 slots)
 static std::atomic<uint32_t> g_tls_next{0};
+int tls_reserve_slot() { return (int)g_tls_next.fetch_add(1); }
 static void TlsAlloc(KCpu* c) { uint32_t s = g_tls_next.fetch_add(1); ret(c, 0, s < 64 ? s : 0xFFFFFFFFu); }
 static void TlsFree(KCpu* c) { ret(c, 1, 1); }
 static uint32_t tls_slot(uint32_t i) { return rd32(cpu_current()->fs_base + 0x2C) + 4 * i; }
@@ -1609,9 +1635,63 @@ static void FormatMessageA(KCpu* c) { ret(c, 7, 0); }
 static void FormatMessageW(KCpu* c) { ret(c, 7, 0); }
 static void Beep(KCpu* c) { ret(c, 2, 1); }
 static void DebugBreak(KCpu* c) { log("DebugBreak"); ret(c, 0, 0); }
-static void FindResourceA(KCpu* c) { ret(c, 3, 0); }
-static void LoadResource(KCpu* c) { ret(c, 2, 0); }
-static void LockResource(KCpu* c) { ret(c, 1, 0); }
+// Resources of the game's exe and DLLs, from their mapped images: an HRSRC is the guest address of the resource's
+// IMAGE_RESOURCE_DATA_ENTRY, and LoadResource hands back the data's address
+static uint32_t res_module(uint32_t h) {
+    uint32_t b = h ? h : g_proc.image_base;
+    return b && rd32(b) == 0x00905A4Du ? b : 0;   // "MZ": one of the game's own modules
+}
+// a name or type: an integer id (<= 0xFFFF) or a string, compared as Windows does (case-insensitive)
+static bool res_entry_matches(uint32_t root, uint32_t entry, uint32_t want, bool wide) {
+    uint32_t name = rd32(entry);
+    if (want <= 0xFFFF) return !(name & 0x80000000u) && (name & 0xFFFF) == want;
+    if (!(name & 0x80000000u)) return false;
+    uint32_t sp = root + (name & 0x7FFFFFFFu);
+    uint32_t len = rd32(sp) & 0xFFFF;
+    std::string w = wide ? gwstr_utf8(want) : gstr(want);
+    if (!w.empty() && w[0] == '#') {   // "#123" is the id 123
+        uint32_t id = (uint32_t)strtoul(w.c_str() + 1, nullptr, 10);
+        return !(name & 0x80000000u) && (name & 0xFFFF) == id;
+    }
+    if (w.size() != len) return false;
+    for (uint32_t k = 0; k < len; ++k) {
+        uint32_t ch = rd32(sp + 2 + 2 * k) & 0xFFFF;
+        if (toupper((int)ch) != toupper((unsigned char)w[k])) return false;
+    }
+    return true;
+}
+static uint32_t res_find(uint32_t module, uint32_t name, uint32_t type, bool wide) {
+    uint32_t base = res_module(module);
+    if (!base) return 0;
+    uint32_t pe = base + rd32(base + 0x3C);
+    uint32_t rva = rd32(pe + 24 + 96 + 2 * 8);
+    if (!rva) return 0;
+    uint32_t root = base + rva;
+    // a directory's entries: after its 16-byte header, the named entries then the id entries, 8 bytes each
+    auto find_in = [&](uint32_t dir, uint32_t want, bool any) -> uint32_t {
+        uint32_t n = (rd32(dir + 12) & 0xFFFF) + (rd32(dir + 12) >> 16);
+        for (uint32_t k = 0; k < n; ++k) {
+            uint32_t e = dir + 16 + 8 * k;
+            if (any || res_entry_matches(root, e, want, wide)) return rd32(e + 4);
+        }
+        return 0xFFFFFFFFu;
+    };
+    uint32_t t = find_in(root, type, false);
+    if (t == 0xFFFFFFFFu || !(t & 0x80000000u)) return 0;
+    uint32_t n = find_in(root + (t & 0x7FFFFFFFu), name, false);
+    if (n == 0xFFFFFFFFu || !(n & 0x80000000u)) return 0;
+    uint32_t l = find_in(root + (n & 0x7FFFFFFFu), 0, true);   // the first language
+    if (l == 0xFFFFFFFFu || (l & 0x80000000u)) return 0;
+    return root + l;
+}
+static void FindResourceA(KCpu* c) { uint32_t r = res_find(A(0), A(1), A(2), false); if (!r) set_last_error(1814); ret(c, 3, r); }
+static void FindResourceW(KCpu* c) { uint32_t r = res_find(A(0), A(1), A(2), true); if (!r) set_last_error(1814); ret(c, 3, r); }
+static void LoadResource(KCpu* c) {   // (module, HRSRC) -> the data
+    uint32_t base = res_module(A(0));
+    ret(c, 2, base && A(1) ? base + rd32(A(1)) : 0);
+}
+static void LockResource(KCpu* c) { ret(c, 1, A(0)); }
+static void SizeofResource(KCpu* c) { ret(c, 2, A(1) ? rd32(A(1) + 4) : 0); }
 static std::atomic<uint32_t> g_atoms{0xC000};
 static void GlobalAddAtomW(KCpu* c) { ret(c, 1, g_atoms++); }
 static void GlobalDeleteAtom(KCpu* c) { ret(c, 1, 0); }
@@ -1862,6 +1942,88 @@ static void WritePrivateProfileStringA(KCpu* c) {   // (section, key, value, fil
 
 #undef A
 
+#define A(n) arg(c, n)
+// MsgWaitForMultipleObjectsEx: the handles waited on as above, but a game waiting for window messages too gets
+// "a message may be there" (count) after a short wait, so its message loop runs
+static void MsgWaitForMultipleObjectsEx(KCpu* c) {   // (count, handles, ms, wake mask, flags)
+    uint32_t n = A(0), hs = A(1), ms = A(2), mask = A(3), flags = A(4);
+    uint32_t limit = mask ? std::min(ms, 10u) : ms;
+    auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        for (uint32_t k = 0; k < n; ++k) {
+            KObject* o = handle_get(rd32(hs + 4 * k));
+            if (o && o->wait(0) && !(flags & 1)) { ret(c, 5, k); return; }
+        }
+        if (limit != 0xFFFFFFFFu && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(limit)) {
+            ret(c, 5, mask && limit < ms ? n : 0x102);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+static void MsgWaitForMultipleObjects(KCpu* c) {   // (count, handles, wait all, ms, wake mask)
+    uint32_t n = A(0), hs = A(1), ms = A(3), mask = A(4);
+    uint32_t sp = c->esp;
+    c->esp -= 24;
+    wr32(c->esp, rd32(sp)); wr32(c->esp + 4, n); wr32(c->esp + 8, hs); wr32(c->esp + 12, ms); wr32(c->esp + 16, mask); wr32(c->esp + 20, 0);
+    MsgWaitForMultipleObjectsEx(c);
+    c->esp = sp + 4 + 20;
+}
+// interlocked singly linked lists (SLIST_HEADER: first entry, then depth and sequence), under one lock
+static std::mutex g_slist_mu;
+static void InitializeSListHead(KCpu* c) { wr32(A(0), 0); wr32(A(0) + 4, 0); ret(c, 1, 0); }
+static void InterlockedPushEntrySList(KCpu* c) {   // (head, entry) -> previous first
+    std::lock_guard<std::mutex> lk(g_slist_mu);
+    uint32_t h = A(0), e = A(1), first = rd32(h);
+    wr32(e, first); wr32(h, e); wr32(h + 4, rd32(h + 4) + 0x10001);
+    ret(c, 2, first);
+}
+static void InterlockedPopEntrySList(KCpu* c) {
+    std::lock_guard<std::mutex> lk(g_slist_mu);
+    uint32_t h = A(0), first = rd32(h);
+    if (first) { wr32(h, rd32(first)); wr32(h + 4, rd32(h + 4) - 1 + 0x10000); }
+    ret(c, 1, first);
+}
+static void InterlockedFlushSList(KCpu* c) {
+    std::lock_guard<std::mutex> lk(g_slist_mu);
+    uint32_t h = A(0), first = rd32(h);
+    wr32(h, 0); wr32(h + 4, rd32(h + 4) & 0xFFFF0000u);
+    ret(c, 1, first);
+}
+static void QueryDepthSList(KCpu* c) { std::lock_guard<std::mutex> lk(g_slist_mu); ret(c, 1, rd32(A(0) + 4) & 0xFFFF); }
+static void GetFileSizeEx(KCpu* c) {   // (file, LARGE_INTEGER*)
+    FileObj* f = fobj(A(0));
+    struct stat st{};
+    if (!f) { set_last_error(6); ret(c, 2, 0); return; }
+    if (!f->std_kind) fstat(f->fd, &st);
+    if (A(1)) { wr32(A(1), (uint32_t)st.st_size); wr32(A(1) + 4, (uint32_t)((uint64_t)st.st_size >> 32)); }
+    ret(c, 2, 1);
+}
+static void FindFirstFileExW(KCpu* c) {   // (name, info level, data, search op, filter, flags): as FindFirstFileW
+    FindObj* f = find_first(gwstr_utf8(A(0)));
+    if (!f) { ret(c, 6, 0xFFFFFFFFu); return; }
+    fill_findw(A(2), f);
+    ret(c, 6, handle_new(f));
+}
+static void CreateSemaphoreExW(KCpu* c) {   // (attributes, initial, maximum, name, flags, access)
+    auto* s = new SemObj;
+    s->count = (int32_t)A(1);
+    s->max = (int32_t)A(2);
+    ret(c, 6, handle_new(s));
+}
+static void GetEnvironmentVariableW(KCpu* c) { set_last_error(203); ret(c, 3, 0); }
+static void GetUserDefaultUILanguage(KCpu* c) { ret(c, 0, 0x409); }
+static void GetThreadId(KCpu* c) { KCpu* t = cpu_current(); ret(c, 1, A(0) == 0xFFFFFFFEu && t ? t->thread_id : (A(0) & 0xFFFF) + 1); }
+static void EnumResourceNamesW(KCpu* c) { set_last_error(1813); ret(c, 4, 0); }
+static void SystemFunction036(KCpu* c) {   // RtlGenRandom (buffer, length)
+    static std::mt19937 rng{std::random_device{}()};
+    for (uint32_t k = 0; k < A(1); ++k) hptr(A(0))[k] = (uint8_t)rng();
+    ret(c, 2, 1);
+}
+static void AvSetMmThreadCharacteristicsW(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, 0x5A5A); }
+static void AvRevertMmThreadCharacteristics(KCpu* c) { ret(c, 1, 1); }
+#undef A
+
 void register_kernel32() {
     for (int k = 0; k < 3; ++k) {
         FileObj* f = new FileObj();
@@ -1869,6 +2031,14 @@ void register_kernel32() {
         g_std[k] = handle_new(f);
     }
 #define R(n) reg_import("kernel32.dll", #n, n)
+    R(MsgWaitForMultipleObjects); R(InitializeSListHead); R(InterlockedPushEntrySList); R(InterlockedPopEntrySList);
+    R(InterlockedFlushSList); R(QueryDepthSList); R(GetFileSizeEx); R(FindFirstFileExW); R(CreateSemaphoreExW);
+    R(GetEnvironmentVariableW); R(GetUserDefaultUILanguage); R(GetThreadId); R(FindResourceW); R(SizeofResource); R(EnumResourceNamesW);
+    reg_import("user32.dll", "MsgWaitForMultipleObjectsEx", MsgWaitForMultipleObjectsEx);
+    reg_import("user32.dll", "MsgWaitForMultipleObjects", MsgWaitForMultipleObjects);
+    reg_import("advapi32.dll", "SystemFunction036", SystemFunction036);
+    reg_import("avrt.dll", "AvSetMmThreadCharacteristicsW", AvSetMmThreadCharacteristicsW);
+    reg_import("avrt.dll", "AvRevertMmThreadCharacteristics", AvRevertMmThreadCharacteristics);
     R(HeapCreate); R(HeapDestroy); R(GetProcessHeap); R(HeapSetInformation); R(HeapAlloc); R(HeapFree); R(HeapSize); R(HeapReAlloc);
     R(CreateFileA); R(CreateFileW); R(ReadFile); R(WriteFile); R(SetFilePointer); R(GetFileSize); R(GetFileType);
     R(FlushFileBuffers); R(SetEndOfFile); R(SetFileTime); R(CloseHandle); R(DeleteFileA); R(MoveFileA); R(CreateDirectoryA);

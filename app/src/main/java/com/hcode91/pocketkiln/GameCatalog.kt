@@ -58,11 +58,16 @@ data class GameConfig(
     /** Where a PC game keeps its saves: the folder in its save folder on the phone, and on a PC (shown to the player). */
     val pcSaveFolder: String = "",
     val pcSaveWhere: String = "",
+    /** The "pad" touch layout's buttons: the game's actions, each with its controller button and symbol. */
+    val padButtons: List<PadButton> = emptyList(),
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
     /** Every supported version of the exe: [sha1] (the latest) first. */
     val sha1s get() = listOf(sha1) + otherSha1
+    /** A button of the "pad" layout: what it does ([label]), its controller button (A, B, X, Y, LB, RB, LT, RT, START,
+     *  BACK, LS, RS) and the symbol drawn on it (ButtonIcons; the label when empty). */
+    data class PadButton(val label: String, val button: String, val icon: String)
     val isIphone get() = platform.startsWith("iphone")
     /** A 64-bit Windows game, run on the 64-bit runtime. */
     val isWin64 get() = platform == "win64-x64"
@@ -157,6 +162,9 @@ object GameCatalog {
             engine = j.optString("engine"),
             pcSaveFolder = j.optJSONObject("pc_saves")?.optString("folder") ?: "",
             pcSaveWhere = j.optJSONObject("pc_saves")?.optString("where") ?: "",
+            padButtons = j.optJSONArray("pad_buttons")?.let { a ->
+                (0 until a.length()).map { k -> a.getJSONObject(k).let { GameConfig.PadButton(it.optString("label"), it.optString("button"), it.optString("icon")) } }
+            } ?: emptyList(),
         )
     }
 }

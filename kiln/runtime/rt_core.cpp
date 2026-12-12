@@ -880,6 +880,24 @@ static void crash_context(void* ucv) {
     if (n) log("  game code addresses on its stack:%s", rets.c_str());
 }
 
+// A game's static TLS (__declspec(thread) data, the exe's TLS directory): every thread gets its own copy of the
+// template in a TLS slot kept for it, whose number goes in the game's _tls_index
+static uint32_t g_stls_start = 0, g_stls_len = 0, g_stls_zero = 0;
+static int g_stls_slot = -1;
+void static_tls_configure(uint32_t start, uint32_t end, uint32_t zero_fill, uint32_t index_va) {
+    if (end < start) return;
+    g_stls_start = start; g_stls_len = end - start; g_stls_zero = zero_fill;
+    g_stls_slot = tls_reserve_slot();
+    wr32(index_va, (uint32_t)g_stls_slot);
+    log("static TLS: %u bytes (+%u zeroed) in slot %d", g_stls_len, g_stls_zero, g_stls_slot);
+}
+static void static_tls_attach(uint32_t teb) {
+    if (g_stls_slot < 0) return;
+    uint32_t b = galloc(g_stls_len + g_stls_zero + 16, true);
+    if (g_stls_len) memcpy(KMEM + b, KMEM + g_stls_start, g_stls_len);
+    wr32(rd32(teb + 0x2C) + 4 * (uint32_t)g_stls_slot, b);
+}
+
 KCpu* cpu_new(uint32_t stack_size) {
     KCpu* c = new KCpu();
     memset(c, 0, sizeof *c);
@@ -898,6 +916,7 @@ KCpu* cpu_new(uint32_t stack_size) {
     wr32(teb + 0x24, c->thread_id);
     wr32(teb + 0x2C, galloc(64 * 4, true)); // TLS pointer array
     wr32(teb + 0x30, g_proc.peb);
+    static_tls_attach(teb);
     c->fs_base = teb;
     return c;
 }

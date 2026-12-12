@@ -1,5 +1,7 @@
 // PocketKiln runtime - USER32 replacement (one window, message pump, input).
 // SPDX-License-Identifier: MIT
+#include <set>
+#include <cstring>
 #include "rt_host.h"
 #include "platform.h"
 #include "kiln/debug_switches.h"
@@ -412,6 +414,92 @@ static void wsprintfA(KCpu* c) {
     ret_cdecl(c, (uint32_t)r.size());
 }
 
+// wsprintfW: the same with UTF-16 text (%s is a wide string here, %S a narrow one)
+static void wsprintfW(KCpu* c) {
+    uint32_t out = A(0);
+    std::string f = gwstr_utf8(A(1));
+    uint32_t ap = c->esp + 12;
+    std::string r;
+    for (size_t i = 0; i < f.size(); ++i) {
+        if (f[i] != '%') { r += f[i]; continue; }
+        std::string spec = "%";
+        ++i;
+        while (i < f.size() && strchr("-+ #0123456789.lh", f[i])) spec += f[i++];
+        if (i >= f.size()) break;
+        char conv = f[i];
+        char buf[512];
+        if (conv == '%') { r += '%'; continue; }
+        std::string sp;
+        for (char ch : spec) if (ch != 'l' && ch != 'h') sp += ch;
+        if (conv == 's' || conv == 'S') {
+            bool wide = (conv == 's') != (spec.find('h') != std::string::npos);
+            std::string s = wide ? gwstr_utf8(rd32(ap)) : gstr(rd32(ap));
+            ap += 4;
+            snprintf(buf, sizeof buf, (sp + 's').c_str(), s.c_str());
+        } else if (conv == 'c' || conv == 'C') { snprintf(buf, sizeof buf, "%c", (int)(rd32(ap) & 0x7F)); ap += 4; }
+        else { snprintf(buf, sizeof buf, (sp + conv).c_str(), rd32(ap)); ap += 4; }
+        r += buf;
+    }
+    std::u16string w;
+    for (size_t i = 0; i < r.size();) {   // UTF-8 to UTF-16 (the text here is the game's own)
+        uint32_t cp = (uint8_t)r[i++];
+        if (cp >= 0xC0) {
+            int more = cp >= 0xF0 ? 3 : cp >= 0xE0 ? 2 : 1;
+            cp &= 0x3F >> more;
+            for (int k = 0; k < more && i < r.size(); ++k) cp = (cp << 6) | ((uint8_t)r[i++] & 0x3F);
+        }
+        if (cp >= 0x10000) { cp -= 0x10000; w += (char16_t)(0xD800 + (cp >> 10)); w += (char16_t)(0xDC00 + (cp & 0x3FF)); }
+        else w += (char16_t)cp;
+    }
+    gputws(out, w);
+    ret_cdecl(c, (uint32_t)w.size());
+}
+// raw input, mouse tracking and other window extras: no raw input devices here (controllers come through XInput)
+static void GetRawInputDeviceList(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 3, 0); }
+static void RegisterRawInputDevices(KCpu* c) { ret(c, 3, 1); }
+static void GetRawInputData(KCpu* c) { if (A(3)) wr32(A(3), 0); ret(c, 5, 0); }
+static void GetMessageExtraInfo(KCpu* c) { ret(c, 0, 0); }
+static void TrackMouseEvent(KCpu* c) { ret(c, 1, 1); }
+static void UnregisterClassW(KCpu* c) { ret(c, 2, 1); }
+static void PostThreadMessageW(KCpu* c) { ret(c, 4, 1); }
+static void GetIconInfo(KCpu* c) {   // (icon, ICONINFO*): a cursor with its hot spot at the top left, and stand-in bitmaps
+    if (A(1)) { wr32(A(1), 0); wr32(A(1) + 4, 0); wr32(A(1) + 8, 0); wr32(A(1) + 12, 0x5C000001); wr32(A(1) + 16, 0x5C000002); }
+    ret(c, 2, A(1) ? 1 : 0);
+}
+static void DwmSetWindowAttribute(KCpu* c) { ret(c, 4, 0); }
+// the stand-in cursor bitmaps GetIconInfo hands out: 32x32, a 1-bit mask and 32-bit colour, all see-through (there's
+// no mouse pointer to draw on a phone); a game that copies the system cursor into its own gets a blank one
+static bool cursor_bitmap(uint32_t h) { return h == 0x5C000001 || h == 0x5C000002; }
+static void GetObjectBitmap(KCpu* c) {   // (object, size, BITMAP*)
+    uint32_t h = A(0), n = A(1), out = A(2);
+    if (!cursor_bitmap(h)) { if (out && n) std::memset(hptr(out), 0, n); ret(c, 3, 0); return; }
+    bool mask = h == 0x5C000001;
+    if (out && n >= 24) {
+        wr32(out, 0); wr32(out + 4, 32); wr32(out + 8, 32); wr32(out + 12, mask ? 4 : 128);
+        wr32(out + 16, 1 | ((mask ? 1u : 32u) << 16)); wr32(out + 20, 0);
+    }
+    ret(c, 3, out ? 24 : 24);
+}
+static void GetDIBits(KCpu* c) {   // (dc, bitmap, start, lines, bits, BITMAPINFO*, usage)
+    uint32_t h = A(1), lines = A(3), bits = A(4), bi = A(5);
+    if (!cursor_bitmap(h) || !bi) { ret(c, 7, 0); return; }
+    bool mask = h == 0x5C000001;
+    if (!bits) {   // the format
+        uint16_t want = (uint16_t)(rd32(bi + 12) >> 16);
+        wr32(bi + 4, 32); wr32(bi + 8, 32);
+        uint32_t bpp = want ? want : (mask ? 1 : 32);
+        wr32(bi + 12, 1 | (bpp << 16)); wr32(bi + 16, 0); wr32(bi + 20, 32 * ((32 * bpp + 31) / 32) * 4 / 4 * 1);
+        ret(c, 7, 32);
+        return;
+    }
+    uint32_t bpp = rd32(bi + 12) >> 16;
+    if (!bpp) bpp = mask ? 1 : 32;
+    uint32_t stride = ((32 * bpp + 31) / 32) * 4;
+    uint32_t n = std::min(lines, 32u);
+    std::memset(hptr(bits), mask ? 0xFF : 0x00, stride * n);   // mask bits set: see-through
+    ret(c, 7, n);
+}
+
 static void GetKeyState(KCpu* c) { ret(c, 1, kplat::key_down((int)(A(0) & 255)) ? 0x8000u : 0u); }
 static void GetSystemMetrics(KCpu* c) {
     int32_t i = (int32_t)A(0);
@@ -532,6 +620,7 @@ static void create_window(KCpu* c, bool wide) {
         ret(c, 12, 0);
         return;
     }
+    if (Win* cur = win(h)) proc = cur->proc;   // the window may have subclassed itself during WM_NCCREATE
     if (call_wndproc(proc, h, 0x0001, 0, cs) == 0xFFFFFFFFu) {   // WM_CREATE
         log("  WM_CREATE refused");
         g_wins.erase(h);
@@ -545,11 +634,15 @@ static void create_window(KCpu* c, bool wide) {
 static void CreateWindowExW(KCpu* c) { create_window(c, true); }
 static void DestroyWindow(KCpu* c) {
     uint32_t h = A(0);
+    static std::set<uint32_t> destroying;   // a window's own WM_DESTROY handler destroying it again
+    if (destroying.count(h)) { ret(c, 1, 1); return; }
     if (Win* w = win(h)) {
+        destroying.insert(h);
         uint32_t p = w->proc;
         call_wndproc(p, h, 0x0002, 0, 0);   // WM_DESTROY
         call_wndproc(p, h, 0x0082, 0, 0);   // WM_NCDESTROY
         g_wins.erase(h);
+        destroying.erase(h);
         if (g_hwnd == h) for (auto& [k, v] : g_wins) if (!v.parent && !(v.style & 0x40000000)) { make_main(k); break; }
     }
     ret(c, 1, 1);
@@ -726,6 +819,19 @@ static void keybd_event(KCpu* c) { ret(c, 4, 0); }
 static void DefMDIChildProc(KCpu* c) { ret(c, 4, A(1) == 0x0081 ? 1 : 0); }
 
 void register_user32_more() {
+    reg_import("user32.dll", "wsprintfW", wsprintfW);
+    reg_import("user32.dll", "GetRawInputDeviceList", GetRawInputDeviceList);
+    reg_import("user32.dll", "RegisterRawInputDevices", RegisterRawInputDevices);
+    reg_import("user32.dll", "GetRawInputData", GetRawInputData);
+    reg_import("user32.dll", "GetMessageExtraInfo", GetMessageExtraInfo);
+    reg_import("user32.dll", "TrackMouseEvent", TrackMouseEvent);
+    reg_import("user32.dll", "UnregisterClassW", UnregisterClassW);
+    reg_import("user32.dll", "PostThreadMessageW", PostThreadMessageW);
+    reg_import("user32.dll", "GetIconInfo", GetIconInfo);
+    reg_import("dwmapi.dll", "DwmSetWindowAttribute", DwmSetWindowAttribute);
+    reg_import("gdi32.dll", "GetObjectW", GetObjectBitmap);
+    reg_import("gdi32.dll", "GetObjectA", GetObjectBitmap);
+    reg_import("gdi32.dll", "GetDIBits", GetDIBits);
 #define R(n) reg_import("user32.dll", #n, n)
     R(RegisterClassExA); R(RegisterClassExW); R(GetClassInfoExA); R(GetClassInfoExW); R(CreateWindowExW); R(DestroyWindow);
     R(DefWindowProcW); R(IsWindowVisible); R(IsWindow); R(GetWindowLongA); R(GetWindowLongW);

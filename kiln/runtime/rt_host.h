@@ -38,6 +38,10 @@ bool steam_stat_get(const std::string& name, std::string& value);
 void steam_stat_set(const std::string& name, const std::string& value);
 void steam_stats_store();
 std::vector<std::string> achievement_names();
+// static TLS (rt_core.cpp) and the TLS slot kept for it (rt_kernel32.cpp)
+void static_tls_configure(uint32_t start, uint32_t end, uint32_t zero_fill, uint32_t index_va);
+int tls_reserve_slot();
+void cs_alias_add(uint32_t from, uint32_t to);   // critical sections taken as one (rt_kernel32.cpp)
 // time this thread spent in runtime calls since the last call: [0] other [1] rendering [2] audio [3] waiting
 void perf_take(double secs[4], uint32_t calls[4]);
 void perf_log_top(uint32_t frames, int n);     // writes the enabled cheat values (called once per presented frame)

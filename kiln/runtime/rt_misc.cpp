@@ -872,6 +872,11 @@ void register_misc() {
     reg_import("xinput1_3.dll", "XInputGetState", XInputGetState);
     reg_import("xinput1_3.dll", "XInputSetState", XInputSetState);
     reg_import("xinput1_3.dll", "XInputGetCapabilities", XInputGetCapabilities);
+    for (const char* dll : {"xinput9_1_0.dll", "xinput1_4.dll"}) {
+        reg_import(dll, "XInputGetState", XInputGetState);
+        reg_import(dll, "XInputSetState", XInputSetState);
+        reg_import(dll, "XInputGetCapabilities", XInputGetCapabilities);
+    }
     reg_import("dinput8.dll", "DirectInput8Create", DirectInput8Create);
     reg_import("winmm.dll", "waveOutOpen", waveOutOpen);
     reg_import("winmm.dll", "waveOutPrepareHeader", waveOutPrepareHeader);

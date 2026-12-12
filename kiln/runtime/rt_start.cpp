@@ -443,6 +443,19 @@ int kiln_start(const KilnStartInfo& si) {
             wr32(im.iat_va, t);
         }
 
+    // the exe's static TLS, before the first thread is made
+    {
+        const uint8_t* h = pe.mapped();
+        uint32_t lfanew, rva = 0;
+        memcpy(&lfanew, h + 0x3C, 4);
+        if (lfanew + 24 + 96 + 10 * 8 <= pe.size_of_image()) memcpy(&rva, h + lfanew + 24 + 96 + 9 * 8, 4);   // data directory 9
+        if (rva) {
+            uint32_t d = pe.image_base() + rva;
+            if (rd32(d + 12) && rd32(rd32(d + 12))) log("the exe has TLS callbacks, which aren't run");
+            static_tls_configure(rd32(d), rd32(d + 4), rd32(d + 16), rd32(d + 8));
+        }
+    }
+
     // PEB + command line
     g_proc.peb = galloc(0x1000, true);
     wr32(g_proc.peb + 0x08, pe.image_base());
@@ -471,6 +484,7 @@ int kiln_start(const KilnStartInfo& si) {
             log("achievements: %u, table at %08X", gc.ach_count, gc.ach_array);
         }
         achievements_from_names(g_proc.save_dir);   // a Steam game's list from the app, when its config has none
+        for (auto& [f, t] : gc.lock_alias) { cs_alias_add(f, t); log("lock %08X taken as %08X", f, t); }
         if (gc.tasks.count("current_task_ptr")) {
             tasks_configure(gc.tasks["current_task_ptr"], gc.tasks.count("sp_offset") ? gc.tasks["sp_offset"] : 0x10,
                             gc.tasks["scheduler"], gc.tasks["exit_handler"], c);

@@ -171,6 +171,9 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
         if (const J* h = t->get("highlight_colors")) for (auto& x : h->a) out.highlight_cols.push_back(num(x));
         if (const J* p = t->get("pause_addr")) out.pause_addr = num(*p);
     }
+    // "lock_alias": [["0x...", "0x..."], ...]: the first critical section is taken as the second
+    if (const J* la = root.get("lock_alias"))
+        for (auto& p : la->a) if (p.a.size() == 2) out.lock_alias.push_back({num(p.a[0]), num(p.a[1])});
     // "achievements": { "table": "0x...", "stride": 652, "list": [ { "name": "...", "desc": "..." }, ... ] }
     if (const J* a = root.get("achievements")) {
         if (const J* t = a->get("table")) out.ach_array = num(*t);

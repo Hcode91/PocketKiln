@@ -4,6 +4,23 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New game: Shantae and the Pirate's Curse (GOG version 1.04g, DRM-free). Work in progress: on the desktop runner it
+  runs from the logos through the title, file select and options into gameplay, drawn correctly. Not yet tried on a
+  phone
+- New "pad" touch layout, built from a game's own controls (listed in its config): a d-pad where the left thumb
+  lands, the game's actions on the controller's face and shoulder buttons with symbols for what they do, Start and
+  Back at the top, and a tap anywhere else is a mouse click (for menus that take the pointer). Shantae uses it: jump,
+  attack (hair whip), shoot / interact, lamp, scimitar, hat, pause and submenu, as on its Options screen
+- Direct3D 11 for 32-bit games, on the Direct3D 10 layer (device, immediate and deferred contexts, blend and depth
+  views, mapping buffers and textures)
+- Fixed: Direct3D 10/11 games ignored taps and the mouse (the touch position was never scaled to their screen)
+- Fixed: vertex data shared by every vertex (a stride of 0) drew broken triangles in Direct3D 10/11 games
+- 32-bit runtime: static thread-local data (__declspec(thread)), real resource lookup in the exe
+  (FindResource/LoadResource), a window that subclasses itself while being created now gets its WM_CREATE,
+  re-initialised critical sections, cursor bitmaps, raw input, and more Windows calls
+- Game configs can merge two of a game's locks into one ("lock_alias"), for a game whose own locking can deadlock
+  (Shantae, about one start in five)
+
 - New: Back Up Saves and Import Saves on a PC game's page, for playing without signing in to Steam (or keeping a
   copy). A backup is a .zip of the game's saves, settings, achievements and stats; importing one keeps what was on
   the phone first (as a backup in PocketKiln's own files). Games whose config says where the PC keeps their saves

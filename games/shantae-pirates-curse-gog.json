@@ -1,0 +1,61 @@
+{
+  "id": "shantae-pirates-curse-gog",
+  "title": "Shantae and the Pirate's Curse (GOG)",
+  "variant_name": "Shantae and the Pirate's Curse",
+  "platform": "win32-x86",
+  "exe": "Shantae and the Pirate's Curse.exe",
+  "sha1": "799cfc29b3e9b5587cf37e06f7272fb27538ad72",
+  "version": "the GOG version (1.04g)",
+  "notes": "Work in progress: on the desktop runner it reaches gameplay (Scuttle Town), drawn correctly, with the menus working by touch (a tap is a mouse click) and the controller. WayForward's engine, 32-bit, Direct3D 11 (on the Direct3D 10 layer, drawn with OpenGL ES), XInput controller. DRM-free.",
+  "touch_layout": "pad",
+  "pad_buttons": [
+    {
+      "label": "Jump",
+      "button": "A",
+      "icon": "jump"
+    },
+    {
+      "label": "Attack",
+      "button": "X",
+      "icon": "whip"
+    },
+    {
+      "label": "Shoot / Interact",
+      "button": "B",
+      "icon": "pistol"
+    },
+    {
+      "label": "Lamp",
+      "button": "Y",
+      "icon": "lamp"
+    },
+    {
+      "label": "Scimitar",
+      "button": "LB",
+      "icon": "sword"
+    },
+    {
+      "label": "Hat",
+      "button": "RB",
+      "icon": "hat"
+    },
+    {
+      "label": "Pause",
+      "button": "START",
+      "icon": "pause"
+    },
+    {
+      "label": "Submenu",
+      "button": "BACK",
+      "icon": "menu"
+    }
+  ],
+  "pad_note": "The game's own controls (its Options screen): A jump, X attack (hair whip), B shoot / interact, Y lamp, LB scimitar, RB hat, Start pause, Back submenu, d-pad / stick move.",
+  "lock_alias": [
+    [
+      "0x6F8CB0",
+      "0x6F898C"
+    ]
+  ],
+  "lock_alias_note": "Its file loader takes two locks in both orders (one way on the loader thread, the other on the main thread), which now and then stopped both threads at start; they're taken as one lock."
+}
