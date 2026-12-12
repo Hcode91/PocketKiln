@@ -2,6 +2,9 @@ package com.hcode91.pocketkiln
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
@@ -348,13 +351,23 @@ object GameBuilder {
     }
 
     /**
-     * Limits how many compiles run at once by the phone's temperature: all of them while it's cool, fewer as it heats
-     * up. Android's thermal headroom (a forecast of how close the phone is to being throttled, 1.0 = throttling) gives
-     * a gradual limit; phones without it fall back to the thermal status. The limit drops at once and comes back up
+     * Limits how many compiles run at once by the battery's temperature: all of them while it's cool, fewer as it
+     * heats up. The battery is what a long build harms (it wears faster the longer it's kept warm), so it decides;
+     * Android's thermal status still caps it when the phone itself is severely hot. Phones that don't report a
+     * battery temperature fall back to Android's thermal headroom forecast. The limit drops at once and comes back up
      * one compile at a time, so it doesn't swing back and forth.
      */
-    private class Thermal(ctx: Context, private val maxJobs: Int) {
+    private class Thermal(private val ctx: Context, private val maxJobs: Int) {
         private val pm = ctx.getSystemService(PowerManager::class.java)
+        var batteryC = Float.NaN   // last battery temperature read (°C), for the progress line
+            private set
+
+        /** The battery's temperature in °C (Android reports tenths of a degree), or NaN if not reported. */
+        private fun batteryTemp(): Float {
+            val i: Intent? = runCatching { ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
+            val t = i?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+            return if (t == Int.MIN_VALUE || t <= 0) Float.NaN else t / 10f
+        }
         private val lock = ReentrantLock()
         private val changed = lock.newCondition()
         private var active = 0
@@ -370,6 +383,18 @@ object GameBuilder {
                 PowerManager.THERMAL_STATUS_MODERATE -> maxOf(2, maxJobs / 2)
                 PowerManager.THERMAL_STATUS_SEVERE -> minOf(2, maxJobs)
                 else -> 1
+            }
+            batteryC = batteryTemp()
+            if (!batteryC.isNaN()) {
+                // kept under about 40 °C: batteries age noticeably faster above that
+                val byBattery = when {
+                    batteryC < 37f -> maxJobs
+                    batteryC < 39f -> maxOf(2, maxJobs * 3 / 4)
+                    batteryC < 41f -> maxOf(2, maxJobs / 2)
+                    batteryC < 43f -> maxOf(1, maxJobs / 4)
+                    else -> 1
+                }
+                return if (status >= PowerManager.THERMAL_STATUS_SEVERE) minOf(byBattery, byStatus) else byBattery
             }
             val headroom = if (Build.VERSION.SDK_INT >= 30) runCatching { pm?.getThermalHeadroom(10) }.getOrNull() ?: Float.NaN else Float.NaN
             if (headroom.isNaN()) return byStatus
@@ -396,7 +421,10 @@ object GameBuilder {
 
         /** For the progress line: said only while the temperature is actually holding compiles back. */
         fun note(): String = lock.withLock {
-            if (limit < maxJobs && waiting > 0) " · phone is warm: $limit of $maxJobs at once" else ""
+            if (limit < maxJobs && waiting > 0) {
+                val t = if (batteryC.isNaN()) "phone is warm" else "battery %.0f °C".format(batteryC)
+                " · $t: $limit of $maxJobs at once"
+            } else ""
         }
 
         /** Waits for a free slot; [waitingFor] runs about once a second meanwhile (and may throw to give up). */

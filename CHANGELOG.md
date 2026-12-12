@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Changed: building a game now slows down by the battery's temperature (kept under about 40 °C, since batteries
+  wear faster when warm for long), instead of by the phone's general heat forecast; the progress line shows it
 - Fix: 32-bit games' windows now get the "you're the active window" messages when first shown, as on Windows
   (Devil May Cry 4 ignored the controller without them)
 - Fix: shaders (Direct3D 10 and 11) that pick between two values with a negate or abs on them got wrong results
