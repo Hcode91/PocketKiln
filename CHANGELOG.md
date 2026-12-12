@@ -4,6 +4,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Fix: Direct3D 10 render targets start cleared (a phone's GPU memory isn't zeroed like a PC driver's: Devil May
+  Cry 4 showed it as yellow and flickering), and textures a game loads in the background are sent to the GPU at
+  the next frame instead of waiting in memory until first drawn (less RAM)
 - Fix: shaders using screen-space y slopes (ddy) didn't compile, so those draws were skipped (Direct3D 10 and 11)
 - Fix: Devil May Cry 4's picture was split down the middle, flickered and could turn yellow: a texture that is
   also being drawn to is now not read, as on Direct3D 10

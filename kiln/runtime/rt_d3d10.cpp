@@ -73,11 +73,12 @@ static void D10_QueryInterface(KCpu* c) {
     if (A(2)) wr32(A(2), 0);
     ret(c, 3, E_NOINTERFACE);
 }
+static void free_host(D10Obj* o);   // below: deletes now on the GL thread, at the next Present otherwise
 static void D10_Release(KCpu* c) {
     uint32_t obj = A(0);
     com_release(c);   // pops the argument and leaves the count in eax
     if (c->eax == 0) {
-        if (D10Obj* o = (D10Obj*)com_host(obj)) { com_set_host(obj, nullptr); delete o; }
+        if (D10Obj* o = (D10Obj*)com_host(obj)) { com_set_host(obj, nullptr); free_host(o); }
     }
 }
 static void D10_GetPrivateData(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 4, DXGI_ERROR_NOT_FOUND); }
@@ -170,7 +171,19 @@ static bool on_gl_thread() { return g_gl_ctx != EGL_NO_CONTEXT && eglGetCurrentC
 static std::mutex g_defer_mu;   // guards the lists below and textures' pending uploads
 static std::vector<GLuint> g_dead_textures, g_dead_buffers;
 static std::vector<uint64_t> g_dead_serials;   // textures whose framebuffers go
+struct Texture;
+struct D10Obj;
+// textures with uploads made off the GL thread: applied at the next Present even if nothing draws them yet, so the
+// copies don't pile up in memory (a game loads far more textures than one frame draws)
+static std::vector<Texture*> g_pending_tex;
+// objects released to zero off the GL thread: deleted at the next Present (a texture may be on g_pending_tex)
+static std::vector<D10Obj*> g_dead_objs;
 static void drain_dead();
+static void free_host(D10Obj* o) {
+    if (on_gl_thread()) { delete o; return; }
+    std::lock_guard<std::mutex> l(g_defer_mu);
+    g_dead_objs.push_back(o);
+}
 
 // ================================================================ resources
 struct Resource : D10Obj {};
@@ -398,6 +411,7 @@ static void upload(Texture* t, uint32_t mip, uint32_t layer, int x, int y, int w
         Texture::Pending p{mip, layer, x, y, w, h, row, std::vector<uint8_t>((size_t)row * rows)};
         for (uint32_t r = 0; r < rows; ++r) std::memcpy(&p.data[(size_t)r * row], src + (size_t)r * pitch, row);
         std::lock_guard<std::mutex> l(g_defer_mu);
+        if (t->pending.empty()) g_pending_tex.push_back(t);
         t->pending.push_back(std::move(p));
         return;
     }
@@ -460,6 +474,7 @@ static void upload(Texture* t, uint32_t mip, uint32_t layer, int x, int y, int w
     sub(t->f.format, t->f.type, src);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
+static GLuint fbo_for(Texture* color, Texture* depth);
 // makes a texture's GL texture and applies uploads made before it existed; on the GL thread only (else nothing)
 static void realize(Texture* t) {
     if (!t || !t->needs_gl || !on_gl_thread()) return;
@@ -470,12 +485,42 @@ static void realize(Texture* t) {
         else if (t->target == GL_TEXTURE_2D_ARRAY) glTexStorage3D(t->target, (GLsizei)t->mips, t->f.internal, (GLsizei)t->w, (GLsizei)t->h, (GLsizei)t->array);
         else glTexStorage2D(t->target, (GLsizei)t->mips, t->f.internal, (GLsizei)t->w, (GLsizei)t->h);
         tex_params(t);
+        // a new render target starts cleared: a PC driver hands out zeroed memory, a phone's can have anything in
+        // it (games read targets they haven't fully drawn yet, and showed it as yellow and flickering)
+        if ((t->bind & 0x60) && t->target == GL_TEXTURE_2D && !t->f.gpu_bc) {
+            GLint fb = 0, mask[4];
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+            glGetIntegerv(GL_COLOR_WRITEMASK, mask);
+            GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
+            GLint dm = 0, sm = 0;
+            glGetIntegerv(GL_DEPTH_WRITEMASK, &dm);
+            glGetIntegerv(GL_STENCIL_WRITEMASK, &sm);
+            glDisable(GL_SCISSOR_TEST);
+            if (t->f.depth) {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(nullptr, t));
+                glDepthMask(GL_TRUE);
+                glStencilMask(0xFF);
+                if (t->f.stencil) glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+                else { float one = 1.0f; glClearBufferfv(GL_DEPTH, 0, &one); }
+            } else {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(t, nullptr));
+                glColorMask(1, 1, 1, 1);
+                const float zero[4] = {0, 0, 0, 0};
+                glClearBufferfv(GL_COLOR, 0, zero);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fb);
+            glColorMask(mask[0], mask[1], mask[2], mask[3]);
+            glDepthMask((GLboolean)dm);
+            glStencilMask((GLuint)sm);
+            if (sc) glEnable(GL_SCISSOR_TEST);
+        }
     }
     std::vector<Texture::Pending> q;
     {
         std::lock_guard<std::mutex> l(g_defer_mu);
         if (t->pending.empty()) return;
         q.swap(t->pending);
+        g_pending_tex.erase(std::remove(g_pending_tex.begin(), g_pending_tex.end(), t), g_pending_tex.end());
     }
     for (auto& p : q) upload(t, p.mip, p.layer, p.x, p.y, p.w, p.h, p.data.data(), p.pitch);
 }
@@ -518,6 +563,10 @@ static void forget_fbos(uint64_t serial) {   // on the GL thread
     }
 }
 Texture::~Texture() {
+    {
+        std::lock_guard<std::mutex> l(g_defer_mu);
+        g_pending_tex.erase(std::remove(g_pending_tex.begin(), g_pending_tex.end(), this), g_pending_tex.end());
+    }
     if (on_gl_thread()) {
         forget_fbos(serial);
         if (gl) glDeleteTextures(1, &gl);
@@ -529,6 +578,15 @@ Texture::~Texture() {
     if (staging) gfree(staging);
 }
 static void drain_dead() {   // on the GL thread, at Present
+    std::vector<Texture*> up;
+    std::vector<D10Obj*> objs;
+    {
+        std::lock_guard<std::mutex> l(g_defer_mu);
+        up = g_pending_tex;    // realize takes them off (and textures only go away on this thread now)
+        objs.swap(g_dead_objs);
+    }
+    for (Texture* x : up) realize(x);
+    for (D10Obj* o : objs) delete o;
     std::vector<GLuint> t, b;
     std::vector<uint64_t> sr;
     {
