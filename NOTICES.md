@@ -1,7 +1,10 @@
 # Third-party software in PocketKiln
 
 PocketKiln's own code is MIT licensed ([LICENSE](LICENSE)). The APK also includes these
-components, each under its own licence:
+components, each under its own licence. Because it includes mkxp-z (GPL), **the PocketKiln APK as a whole is
+distributed under the GNU GPL v3** ([licenses/GPL-3.0.txt](licenses/GPL-3.0.txt)); PocketKiln's own source files stay
+MIT. Anyone who gets the APK can get its full source: this repository at the commit the release was built from, plus
+the sources linked below.
 
 | Component | Licence | Source |
 | --- | --- | --- |
@@ -25,6 +28,12 @@ components, each under its own licence:
 | XZ for Java 1.12, unpacks Steam downloads packed with LZMA | 0BSD | https://github.com/tukaani-project/xz-java |
 | OkHttp and Okio, Ktor, kotlinx.coroutines and kotlinx.serialization, Apache Commons Lang (used by JavaSteam) | Apache-2.0 | https://square.github.io/okhttp, https://ktor.io, https://github.com/Kotlin, https://commons.apache.org/lang |
 | ZXing core, to draw the Steam sign-in QR code | Apache-2.0 | https://github.com/zxing/zxing |
+| mkxp-z (mkxp-z Reworked for Android v1.0.0, unmodified prebuilt arm64 libraries in `third_party/rgss-player`), to run RPG Maker XP / VX / VX Ace games | GPL-2.0-or-later (built with OpenSSL, so GPL-3.0 in practice) | https://github.com/BookerRues9/mkxp-z-android-reworked (tag v1.0.0), https://github.com/mkxp-z/mkxp-z |
+| Ruby 3.1 (libruby.so, part of the RPG Maker player) | BSD-2-Clause or the Ruby licence | https://www.ruby-lang.org |
+| SDL2_image, SDL2_ttf (with FreeType), SDL2_sound (part of the RPG Maker player) | Zlib (FreeType: FreeType Licence) | https://github.com/libsdl-org, https://freetype.org |
+| OHRRPGCE (the player), to run OHRRPGCE games such as Axe Cop; built from source by `tools/android/build_ohrrpgce.sh` | MIT (dual GPL-2.0-or-later / MIT, used under MIT) | https://github.com/ohrrpgce/ohrrpgce |
+| FreeBASIC runtime library (inside the OHRRPGCE player) | LGPL-2.1-or-later with a static-linking exception | https://github.com/freebasic/fbc |
+| SDL 2.30 and SDL_mixer 2.8 (with libxmp-lite), for the OHRRPGCE and RPG Maker players | Zlib (libxmp-lite: MIT) | https://github.com/libsdl-org |
 
 The full licence texts are in [licenses/](licenses/), and the app includes them all (About PocketKiln →
 Licences), together with the exact Termux package versions each build contains.

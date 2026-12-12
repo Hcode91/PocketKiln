@@ -64,6 +64,8 @@ data class GameConfig(
     val padKeys: Map<String, String> = emptyMap(),
     /** "Limit to 60 fps" starts on: a game that runs one step per frame shown and would run fast on a 120 Hz screen. */
     val limit60: Boolean = false,
+    /** RPG Maker games: 1 XP, 2 VX, 3 VX Ace (0: the player works it out). */
+    val rgssVersion: Int = 0,
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -79,6 +81,8 @@ data class GameConfig(
     val isGodot get() = platform == "godot"
     /** An OHRRPGCE game: its .rpg file (the "exe") runs on the OHRRPGCE player built into the app (nothing is compiled). */
     val isOhr get() = platform == "ohrrpgce"
+    /** An RPG Maker XP / VX / VX Ace game: runs from its own folder on mkxp-z, the RPG Maker player in the app. */
+    val isRgss get() = platform == "rgss"
     /** The library section it's listed in: "pc", "pc64" or "iphone". */
     val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; else -> "pc" }
 }
@@ -169,6 +173,7 @@ object GameCatalog {
             pcSaveFolder = j.optJSONObject("pc_saves")?.optString("folder") ?: "",
             pcSaveWhere = j.optJSONObject("pc_saves")?.optString("where") ?: "",
             limit60 = j.optBoolean("limit_60fps"),
+            rgssVersion = j.optInt("rgss_version"),
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
             padButtons = j.optJSONArray("pad_buttons")?.let { a ->
                 (0 until a.length()).map { k -> a.getJSONObject(k).let { GameConfig.PadButton(it.optString("label"), it.optString("button"), it.optString("icon")) } }

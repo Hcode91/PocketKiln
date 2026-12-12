@@ -101,6 +101,9 @@ jobs:
       - name: OHRRPGCE player for Android
         run: tools/android/build_ohrrpgce.sh "$ANDROID_HOME/ndk/27.2.12479018" build-ohrrpgce app/toolchain-libs/arm64-v8a
 
+      - name: Check the prebuilt RPG Maker player libraries (third_party/rgss-player)
+        run: (cd third_party/rgss-player/arm64-v8a && sha256sum -c ../SHA256SUMS)
+
       - name: iPhone recompiler self-test
         run: |
           cmake -S kiln -B build-host -DCMAKE_BUILD_TYPE=Release

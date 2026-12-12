@@ -79,6 +79,17 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density"
             android:hardwareAccelerated="true"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+        <!-- RPG Maker XP / VX / VX Ace games, on mkxp-z (on SDL2), in a process of their own (the player runs once per
+             process) -->
+        <activity
+            android:name=".RgssGameActivity"
+            android:exported="false"
+            android:process=":rgss"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:hardwareAccelerated="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
         <service
             android:name=".BuildService"
             android:exported="false"

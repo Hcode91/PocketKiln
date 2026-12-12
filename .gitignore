@@ -34,3 +34,6 @@ tools/android/__pycache__/
 .kotlin/
 app/godot-libs/
 build-godot/
+
+# the prebuilt RPG Maker player (pinned by SHA-256, see third_party/rgss-player/README.md)
+!third_party/rgss-player/arm64-v8a/*.so

@@ -4,6 +4,14 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New: RPG Maker XP / VX / VX Ace games (such as Pokemon Essentials fan games) run on mkxp-z, the open-source RPG
+  Maker player, now in the app. Add the game's folder (with Game.ini) and choose Try It: it plays from its folder in
+  place and saves there, as on a PC. Before the game's scripts, a compatibility script answers the Windows calls
+  these games make (window, keyboard, Game.ini, cursor) and fixes old Ruby syntax the player's newer Ruby refuses.
+  On-screen controls: d-pad, OK (Enter), Cancel/Menu (Esc), Run (Shift, hold), F5, Q and W; a tap is a click
+- Licence: because the APK now includes mkxp-z (GPL), the PocketKiln APK as a whole is distributed under the GNU GPL
+  v3. PocketKiln's own source files stay MIT (NOTICES.md, third_party/rgss-player/README.md)
+
 - New option on a PC game's page: Limit to 60 fps, for games made for 60 Hz monitors that run too fast on a 120 Hz
   screen (they move on one step per frame shown). It also asks the screen for 60 Hz so the frames stay even. On by
   default for Shantae and the Pirate's Curse, which ran at double speed

@@ -58,6 +58,36 @@ object GameDetect {
     /** Looks at the game folder [dir] (its own files only, not its subfolders' games). Null if there's no game exe. */
     fun detect(dir: File): Found? {
         val files = dir.listFiles() ?: return null
+        // RPG Maker XP / VX / VX Ace: Game.ini with the game's packed archive or its Data folder
+        files.firstOrNull { it.isFile && it.name.equals("Game.ini", true) }?.let { ini ->
+            val packed = files.firstOrNull { it.isFile && it.name.substringAfterLast('.').lowercase() in setOf("rgssad", "rgss2a", "rgss3a") }
+            val data = child(dir, "Data")
+            val rgss = when {
+                packed != null -> mapOf("rgssad" to 1, "rgss2a" to 2, "rgss3a" to 3)[packed.name.substringAfterLast('.').lowercase()] ?: 0
+                data != null && child(data, "Scripts.rxdata") != null -> 1
+                data != null && child(data, "Scripts.rvdata") != null -> 2
+                data != null && child(data, "Scripts.rvdata2") != null -> 3
+                else -> -1
+            }
+            if (rgss >= 0) {
+                val kind = listOf("RPG Maker", "RPG Maker XP", "RPG Maker VX", "RPG Maker VX Ace")[rgss]
+                return Found(kind, config(kind, ini, "rgss", "pad", name = dir.name).apply {
+                    put("rgss_version", rgss)
+                    // RPG Maker's own keys (and Pokemon Essentials'): C/Enter confirm, X/Esc cancel and menu, Shift
+                    // (Input::A: run, sort), F5 (Essentials' registered item), Q/W page
+                    put("pad_buttons", JSONArray()
+                        .put(JSONObject().put("label", "OK").put("button", "A").put("icon", "ok"))
+                        .put(JSONObject().put("label", "Cancel / Menu").put("button", "B").put("icon", "back"))
+                        .put(JSONObject().put("label", "Run (hold)").put("button", "X").put("icon", "bolt"))
+                        .put(JSONObject().put("label", "F5").put("button", "Y").put("icon", ""))
+                        .put(JSONObject().put("label", "Q").put("button", "LB").put("icon", ""))
+                        .put(JSONObject().put("label", "W").put("button", "RB").put("icon", "")))
+                    put("pad_keys", JSONObject().put("A", "ENTER").put("B", "ESCAPE").put("X", "SHIFT_LEFT").put("Y", "F5")
+                        .put("LB", "Q").put("RB", "W"))
+                    put("notes", "Not set up for PocketKiln: being tried on mkxp-z, the RPG Maker player in the app. It reads the game's folder in place, and the game saves there as on a PC.")
+                })
+            }
+        }
         // OHRRPGCE: a game's .rpg file, on the player in the app (whatever the folder's exe; Mac and Linux copies have none)
         files.filter { it.isFile && it.name.endsWith(".rpg", ignoreCase = true) }.maxByOrNull { it.length() }?.let { rpg ->
             return Found("OHRRPGCE", config("OHRRPGCE", rpg, "ohrrpgce", "pad", name = rpg.name.dropLast(4)).apply {

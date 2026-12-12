@@ -176,7 +176,7 @@ trademarks of SEGA Corporation, Steam is a trademark of Valve Corporation, and G
 a trademark of its owner. All
 names are used only to identify compatible software.
 
-Code in this repository is MIT licensed. Zydis is MIT licensed.
+Code in this repository is MIT licensed. The APK includes mkxp-z (GPL), so the APK as a whole is distributed under the GNU GPL v3; see [NOTICES.md](NOTICES.md). Zydis is MIT licensed.
 
 ## AI use
 
