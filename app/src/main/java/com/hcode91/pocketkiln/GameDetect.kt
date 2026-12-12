@@ -58,6 +58,17 @@ object GameDetect {
     /** Looks at the game folder [dir] (its own files only, not its subfolders' games). Null if there's no game exe. */
     fun detect(dir: File): Found? {
         val files = dir.listFiles() ?: return null
+        // OHRRPGCE: a game's .rpg file, on the player in the app (whatever the folder's exe; Mac and Linux copies have none)
+        files.filter { it.isFile && it.name.endsWith(".rpg", ignoreCase = true) }.maxByOrNull { it.length() }?.let { rpg ->
+            return Found("OHRRPGCE", config("OHRRPGCE", rpg, "ohrrpgce", "pad", name = rpg.name.dropLast(4)).apply {
+                // the engine's own controls: arrow keys, Enter to confirm, Esc to cancel and open the menu
+                put("pad_buttons", JSONArray()
+                    .put(JSONObject().put("label", "OK").put("button", "A").put("icon", "ok"))
+                    .put(JSONObject().put("label", "Cancel / Menu").put("button", "B").put("icon", "back")))
+                put("pad_keys", JSONObject().put("A", "ENTER").put("B", "ESCAPE"))
+                put("notes", "Not set up for PocketKiln: being tried on the OHRRPGCE player in the app.")
+            })
+        }
         val exes = files.filter { it.isFile && it.name.endsWith(".exe", ignoreCase = true) && !helper.matches(it.name) }
         if (exes.isEmpty()) return null
 
@@ -174,9 +185,8 @@ object GameDetect {
     private const val GODOT = "4.7"
 
     private fun config(engine: String, exe: File, platform: String, touch: String, modules: List<String> = emptyList(), requires: List<String> = emptyList(),
-                       godot: String = ""): JSONObject {
+                       godot: String = "", name: String = exe.name.dropLast(4)): JSONObject {
         val sha = sha1(exe)
-        val name = exe.name.dropLast(4)
         return JSONObject()
             .put("id", "try-" + sha.take(12))
             .put("title", "$name (trying)")

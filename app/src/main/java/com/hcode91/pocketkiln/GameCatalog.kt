@@ -60,6 +60,8 @@ data class GameConfig(
     val pcSaveWhere: String = "",
     /** The "pad" touch layout's buttons: the game's actions, each with its controller button and symbol. */
     val padButtons: List<PadButton> = emptyList(),
+    /** OHRRPGCE games: the key each controller button presses in the game ("A" to "ENTER": Android KEYCODE_ names). */
+    val padKeys: Map<String, String> = emptyMap(),
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -73,6 +75,8 @@ data class GameConfig(
     val isWin64 get() = platform == "win64-x64"
     /** A Godot game: its data pack, inside its exe, runs on Godot's own Android engine (nothing is compiled). */
     val isGodot get() = platform == "godot"
+    /** An OHRRPGCE game: its .rpg file (the "exe") runs on the OHRRPGCE player built into the app (nothing is compiled). */
+    val isOhr get() = platform == "ohrrpgce"
     /** The library section it's listed in: "pc", "pc64" or "iphone". */
     val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; else -> "pc" }
 }
@@ -162,6 +166,7 @@ object GameCatalog {
             engine = j.optString("engine"),
             pcSaveFolder = j.optJSONObject("pc_saves")?.optString("folder") ?: "",
             pcSaveWhere = j.optJSONObject("pc_saves")?.optString("where") ?: "",
+            padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
             padButtons = j.optJSONArray("pad_buttons")?.let { a ->
                 (0 until a.length()).map { k -> a.getJSONObject(k).let { GameConfig.PadButton(it.optString("label"), it.optString("button"), it.optString("icon")) } }
             } ?: emptyList(),

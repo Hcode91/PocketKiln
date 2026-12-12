@@ -1,0 +1,26 @@
+{
+  "id": "axe-cop-gog",
+  "title": "Axe Cop (GOG)",
+  "platform": "ohrrpgce",
+  "exe": "axecop.rpg",
+  "sha1": "74ce69bf28930a62e61216731aecf649b7d50c3f",
+  "version": "the GOG version (1.95); other versions of axecop.rpg are accepted too",
+  "notes": "Made with the OHRRPGCE engine: its game file (axecop.rpg) runs on the OHRRPGCE player built into PocketKiln, from the engine's source for 64-bit Android. Nothing is compiled. DRM-free. Saves stay in PocketKiln (Back Up Saves works as for other games).",
+  "touch_layout": "pad",
+  "pad_buttons": [
+    {"label": "OK", "button": "A", "icon": "ok"},
+    {"label": "Cancel", "button": "B", "icon": "back"},
+    {"label": "Swap (hold)", "button": "X", "icon": "swap"},
+    {"label": "Menu", "button": "Y", "icon": "menu"}
+  ],
+  "pad_keys": {"A": "ENTER", "B": "ESCAPE", "X": "S", "Y": "M"},
+  "pad_note": "The game's own controls (its Controls screen): d-pad move (hold to run), A / Enter OK, B / Esc cancel, X / S hold to swap the party leader, Y / M main menu.",
+  "controls": [
+    {"do": "D-pad (left thumb)", "does": "Move (hold to run), and move through menus"},
+    {"do": "A", "does": "OK: choose, talk, interact"},
+    {"do": "B", "does": "Cancel"},
+    {"do": "X (hold)", "does": "Swap the party leader (each hero has a field ability)"},
+    {"do": "Y", "does": "Main menu"},
+    {"do": "Tap", "does": "Click (the engine's menus take taps too)"}
+  ]
+}

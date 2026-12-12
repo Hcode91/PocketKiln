@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New game: Axe Cop (GOG; other versions of its axecop.rpg too). It's made with the OHRRPGCE engine, so its game
+  file runs on an OHRRPGCE player now built into PocketKiln: the engine's own source, built for 64-bit Android on
+  SDL2 (the engine's official Android player is 32-bit only, which the newest phones can't run). Nothing is
+  compiled on the phone. On-screen controls match the game's Controls screen: d-pad to move (hold to run), A OK,
+  B cancel, X (hold) to swap the party leader, Y the main menu, and a tap is a click. Saves stay in PocketKiln and
+  can be backed up like other games'. Not yet tried on a phone
+- Any other OHRRPGCE game can be tried too: adding its folder finds the .rpg file and offers to run it, with OK and
+  Cancel buttons and the d-pad
+
 - New game: Shantae and the Pirate's Curse (GOG version 1.04g, DRM-free). Work in progress: on the desktop runner it
   runs from the logos through the title, file select and options into gameplay, drawn correctly. Not yet tried on a
   phone

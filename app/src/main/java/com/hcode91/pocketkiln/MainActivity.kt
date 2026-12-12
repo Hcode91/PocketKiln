@@ -221,6 +221,8 @@ class MainActivity : Activity() {
             !prefs.contains("tree_${cfg.id}") -> State.NOT_ADDED
             // a Godot game runs as it is once its exe is copied in: nothing to build
             cfg.isGodot -> if (godotExe(cfg).exists()) State.READY else State.NOT_ADDED
+            // an OHRRPGCE game runs on the player in the app once its .rpg is copied in: nothing to build
+            cfg.isOhr -> if (godotExe(cfg).exists()) State.READY else State.NOT_ADDED
             BuildManager.isBuilding(cfg.id) -> State.BUILDING
             GameBuilder.unfinished(this, cfg.id, gameDir(cfg.id)) != null -> State.PAUSED
             gameLibrary(cfg) != null -> State.READY
@@ -472,7 +474,7 @@ class MainActivity : Activity() {
             }
         }
         // start again without anything kept from earlier builds, in case a kept file is ever to blame for a problem
-        if (!cfg.isGodot && s != State.NOT_ADDED && s != State.BUILDING && (GameBuilder.hasKeptFiles(this, cfg.id) || s == State.READY)) {
+        if (!cfg.isGodot && !cfg.isOhr && s != State.NOT_ADDED && s != State.BUILDING && (GameBuilder.hasKeptFiles(this, cfg.id) || s == State.READY)) {
             p.addView(Ui.button(this, "Clean Rebuild", R.drawable.ic_build, false) {
                 AlertDialog.Builder(this).setTitle("Clean rebuild?")
                     .setMessage("This throws away the compiled parts kept from earlier builds and builds the whole game again from scratch. " +
@@ -524,7 +526,7 @@ class MainActivity : Activity() {
 
         // mods: each switched on and off here; off puts the game's original files back
         val folder = gameFolder(cfg)
-        if (!cfg.isIphone && !cfg.isGodot && s != State.NOT_ADDED && folder != null) {
+        if (!cfg.isIphone && !cfg.isGodot && !cfg.isOhr && s != State.NOT_ADDED && folder != null) {
             p.addView(Ui.text(this, "MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             val mods = Mods.list(filesDir, cfg, folder)
             if (mods.isEmpty()) p.addView(Ui.text(this, "No mods yet. Add one from its .zip, .7z or folder.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(4f), dp(4f), dp(4f)) })
@@ -565,7 +567,7 @@ class MainActivity : Activity() {
             })
         }
 
-        if (s == State.READY && !cfg.isIphone && !cfg.isWin64 && !cfg.isGodot) {
+        if (s == State.READY && !cfg.isIphone && !cfg.isWin64 && !cfg.isGodot && !cfg.isOhr) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
@@ -822,11 +824,19 @@ class MainActivity : Activity() {
     private fun saveDir(cfg: GameConfig) = File(gameDir(cfg.id), "save")
 
     private fun gameRunningAlert(cfg: GameConfig): Boolean {
-        if (runningPcGame()?.first != cfg.id) return false
+        if (runningPcGame()?.first != cfg.id && !(cfg.isOhr && ohrRunning(cfg))) return false
         AlertDialog.Builder(this).setTitle("${name(cfg)} is running")
             .setMessage("Quit the game first (the back gesture in the game), so it isn't writing its saves while they're changed.")
             .setPositiveButton("OK", null).show()
         return true
+    }
+
+    /** Whether this OHRRPGCE game is running in the ":ohr" process. */
+    private fun ohrRunning(cfg: GameConfig): Boolean {
+        val lines = runCatching { File(filesDir, OhrGameActivity.RUNNING_FILE).readLines() }.getOrNull() ?: return false
+        val pid = lines.getOrNull(1)?.toIntOrNull() ?: return false
+        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        return lines.getOrNull(0) == cfg.id && am.runningAppProcesses?.any { it.pid == pid && it.processName.endsWith(":ohr") } == true
     }
 
     private fun pickSaveBackup(cfg: GameConfig) {
@@ -1010,7 +1020,8 @@ class MainActivity : Activity() {
                     val dest = File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }
                     val hash = copyAndHash(exe.uri, dest)
                     // a Godot game: any version of the exe whose data pack is from the Godot version it runs on
-                    if (hash in cfg.sha1s || (cfg.isGodot && GodotPack.madeWith(dest, cfg.godotVersion))) {
+                    // an OHRRPGCE game: any version of its .rpg (the player upgrades older games as it loads them)
+                    if (hash in cfg.sha1s || (cfg.isGodot && GodotPack.madeWith(dest, cfg.godotVersion)) || cfg.isOhr) {
                         // other files the game needs from its folder (a GameMaker game's data.win)
                         val missing = cfg.requires.filter { dir.findFile(it) == null }
                         if (missing.isNotEmpty()) {
@@ -1055,7 +1066,7 @@ class MainActivity : Activity() {
                 offerTry(dirs, "No supported game found in that folder.")
             } else if (m == null) {
                 ui.post { setIdle(); showWrongVersion(wrong) }
-            } else if (m.isWin64 || m.hasModules || m.isGodot) {
+            } else if (m.isWin64 || m.hasModules || m.isGodot || m.isOhr) {
                 // these recompilers read the game when it's built; nothing to analyse first
                 ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
             } else {
@@ -1105,7 +1116,7 @@ class MainActivity : Activity() {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("tree_${cfg.id}", uri)
                 .putString("path_${cfg.id}", dir.path).apply()
-            if (cfg.isWin64 || cfg.hasModules || cfg.isGodot) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
+            if (cfg.isWin64 || cfg.hasModules || cfg.isGodot || cfg.isOhr) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
             else { ui.post { section = cfg.section }; runAnalysis(cfg) }
         }
     }
@@ -1588,6 +1599,7 @@ class MainActivity : Activity() {
 
     private fun play(cfg: GameConfig) {
         if (cfg.isGodot) { playGodot(cfg); return }
+        if (cfg.isOhr) { playOhr(cfg); return }
         val lib = gameLibrary(cfg) ?: return
         if (cfg.isIphone) {
             val app = iosApp(cfg) ?: return
@@ -1693,7 +1705,7 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    /** A Godot game's exe, copied in when its folder was added: Godot reads the data pack at its end. */
+    /** A Godot game's exe (Godot reads the data pack at its end), or an OHRRPGCE game's .rpg, copied in when its folder was added. */
     private fun godotExe(cfg: GameConfig) = File(gameDir(cfg.id), cfg.exe)
 
     /** Starts a Godot game on the Godot engine, in the ":godot" process (another Godot game running there closes first). */
@@ -1726,6 +1738,38 @@ class MainActivity : Activity() {
         startActivity(Intent(this, GodotGameActivity::class.java)
             .putExtra(GodotGameActivity.EXTRA_GAME_ID, cfg.id)
             .putExtra(org.godotengine.godot.GodotActivity.EXTRA_COMMAND_LINE_PARAMS, args))
+    }
+
+    /** Starts an OHRRPGCE game on the player in the app, in the ":ohr" process (another one running there closes first). */
+    private fun playOhr(cfg: GameConfig) {
+        val lines = runCatching { File(filesDir, OhrGameActivity.RUNNING_FILE).readLines() }.getOrNull()
+        val otherId = lines?.getOrNull(0)
+        val pid = lines?.getOrNull(1)?.toIntOrNull()
+        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        val alive = pid != null && am.runningAppProcesses?.any { it.pid == pid && it.processName.endsWith(":ohr") } == true
+        if (alive && otherId != cfg.id) {
+            // the engine runs one game per process: the other one has to close first
+            val other = GameCatalog.load(this).firstOrNull { it.id == otherId }?.title ?: "Another game"
+            AlertDialog.Builder(this).setTitle("$other is still running")
+                .setMessage("Close it and start ${cfg.title}? Anything not saved in $other will be lost.")
+                .setPositiveButton("Close and start") { _, _ ->
+                    val p = pid ?: return@setPositiveButton
+                    android.os.Process.killProcess(p)
+                    File(filesDir, OhrGameActivity.RUNNING_FILE).delete()
+                    whenGone(p) { launchOhr(cfg) }
+                }
+                .setNegativeButton("Cancel", null).show()
+            return
+        }
+        if (!alive) LogReport.prepareRun(this, cfg.id)
+        launchOhr(cfg)
+    }
+
+    private fun launchOhr(cfg: GameConfig) {
+        startActivity(Intent(this, OhrGameActivity::class.java)
+            .putExtra(OhrGameActivity.EXTRA_GAME_ID, cfg.id)
+            .putExtra(OhrGameActivity.EXTRA_RPG, godotExe(cfg).path)
+            .putExtra(OhrGameActivity.EXTRA_SAVE_DIR, saveDir(cfg).path))
     }
 
     /** The PC game running in the game process, if that process is alive: its id and the process's pid. */

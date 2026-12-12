@@ -131,6 +131,15 @@ object ButtonIcons {
                 pen.strokeWidth = s * 0.07f
                 line(-0.4f, 0.12f, 0.4f, 0.12f)
             }
+            "swap" -> {   // two arrows passing each other: swap the party leader
+                pen.strokeWidth = s * 0.11f
+                c.drawLine(x - 0.3f * s, y - 0.14f * s, x + 0.18f * s, y - 0.14f * s, pen)
+                c.drawLine(x + 0.3f * s, y + 0.14f * s, x - 0.18f * s, y + 0.14f * s, pen)
+                path.reset()
+                path.moveTo(x + 0.4f * s, y - 0.14f * s); path.lineTo(x + 0.14f * s, y - 0.34f * s); path.lineTo(x + 0.14f * s, y + 0.06f * s); path.close()
+                path.moveTo(x - 0.4f * s, y + 0.14f * s); path.lineTo(x - 0.14f * s, y - 0.06f * s); path.lineTo(x - 0.14f * s, y + 0.34f * s); path.close()
+                c.drawPath(path, ink)
+            }
             "menu" -> {   // a grid of four squares: the item and map screens
                 rect(-0.3f, -0.3f, -0.04f, -0.04f); rect(0.04f, -0.3f, 0.3f, -0.04f)
                 rect(-0.3f, 0.04f, -0.04f, 0.3f); rect(0.04f, 0.04f, 0.3f, 0.3f)

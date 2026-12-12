@@ -74,7 +74,7 @@ class GameActivity : Activity() {
         else if (cfg?.touchLayout == "action") ActionControls(this) { b, x, y, rx, ry, lt, rt ->
             touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
         }
-        else if (cfg?.touchLayout == "pad") PadControls(this, cfg?.padButtons ?: emptyList()) { b, x, y, rx, ry, lt, rt ->
+        else if (cfg?.touchLayout == "pad") PadControls(this, cfg?.padButtons ?: emptyList(), null) { b, x, y, rx, ry, lt, rt ->
             touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
         }
         else if (cfg?.touchLayout == "racing") RacingControls(this) { b, x, y, ry -> touchButtons = b; touchLx = x; touchLy = y; touchRy = ry; push() }

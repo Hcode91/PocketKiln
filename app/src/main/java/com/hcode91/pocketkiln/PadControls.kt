@@ -24,6 +24,8 @@ import kotlin.math.min
 class PadControls(
     context: Context,
     private val buttons: List<GameConfig.PadButton>,
+    /** A tap off the buttons, where it landed (screen pixels); null: a mouse click in the game (Kiln). */
+    private val onTap: ((x: Float, y: Float) -> Unit)? = null,
     private val onChange: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) -> Unit,
 ) : View(context) {
     private class Btn(val def: GameConfig.PadButton, val bit: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
@@ -145,6 +147,7 @@ class PadControls(
         if (id == stickId) { stickId = -1; stickX = 0f; stickY = 0f }
         // a short touch that didn't move: a click there
         if (t != null && !t.moved && android.os.SystemClock.uptimeMillis() - t.at < 350) {
+            onTap?.let { it(t.x, t.y); return }
             Kiln.mouseTo(t.x, t.y)
             Kiln.mouseButton(0, true)
             postDelayed({ Kiln.mouseButton(0, false) }, 70)

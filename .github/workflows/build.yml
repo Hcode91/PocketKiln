@@ -90,6 +90,17 @@ jobs:
           path: build-godot
           key: godot-4.7.2-android-arm64-pathoverrides-1
 
+      # the OHRRPGCE player for OHRRPGCE games (Axe Cop): the engine, FreeBASIC's runtime, SDL2 and SDL2_mixer, all from
+      # source (the cache key changes with the script, which pins every commit, and the engine's build files)
+      - name: OHRRPGCE player build (cached)
+        uses: actions/cache@v4
+        with:
+          path: build-ohrrpgce
+          key: ohrrpgce-${{ hashFiles('tools/android/build_ohrrpgce.sh', 'tools/android/ohrrpgce/*') }}
+
+      - name: OHRRPGCE player for Android
+        run: tools/android/build_ohrrpgce.sh "$ANDROID_HOME/ndk/27.2.12479018" build-ohrrpgce app/toolchain-libs/arm64-v8a
+
       - name: iPhone recompiler self-test
         run: |
           cmake -S kiln -B build-host -DCMAKE_BUILD_TYPE=Release
