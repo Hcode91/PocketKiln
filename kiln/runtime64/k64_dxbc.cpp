@@ -216,7 +216,13 @@ struct Translator {
             size_t next = p + len;
             ++p;
             bool ext = tok >> 31;
-            while (ext && p < n) ext = t[p++] >> 31;
+            aoff[0] = aoff[1] = aoff[2] = 0;
+            while (ext && p < n) {
+                uint32_t e = t[p++];
+                if ((e & 0x3F) == 1)   // sample controls: the immediate texel offset (aoffimmi), 4-bit signed per axis
+                    for (int k = 0; k < 3; ++k) aoff[k] = (int)((e >> (9 + 4 * k)) & 0xF) << 28 >> 28;
+                ext = e >> 31;
+            }
             bool sat = tok & (1 << 13);
             bool nz = tok & (1 << 18);
             instr(op, tok, sat, nz);
@@ -264,6 +270,7 @@ struct Translator {
         Operand c = operand();
         return "(" + src_n(c, 1, I) + (nz ? " != 0)" : " == 0)");
     }
+    int aoff[3] = {0, 0, 0};   // the current instruction's immediate texel offset
     void sample(uint32_t op, bool sat) {
         Operand d = operand(), coord = operand(), res = operand(), smp = operand();
         int ti = (int)res.idx[0], si = (int)smp.idx[0];
@@ -272,13 +279,20 @@ struct Translator {
         int dim = res_dim.count(ti) ? res_dim[ti] : 3;
         int cn = dim == 3 ? 2 : dim == 4 || dim == 5 || dim == 7 ? 3 : 2;   // 2D, 3D, cube
         std::string uv = src_n(coord, cn, F);
+        // an immediate offset (D3D's aoffimmi; DMC4 fetches the rows of its skinning matrices this way): the Offset
+        // forms. Cube maps take no offset, in D3D as in GLSL.
+        std::string off;
+        if ((aoff[0] || aoff[1] || aoff[2]) && dim != 7)
+            off = dim == 5 ? ", ivec3(" + std::to_string(aoff[0]) + ", " + std::to_string(aoff[1]) + ", " + std::to_string(aoff[2]) + ")"
+                          : ", ivec2(" + std::to_string(aoff[0]) + ", " + std::to_string(aoff[1]) + ")";
+        std::string fn_suffix = off.empty() ? "" : "Offset";
         std::string e;
-        if (op == 69) e = "texture(" + tex + ", " + uv + ")";
-        else if (op == 72) { Operand l = operand(); e = "textureLod(" + tex + ", " + uv + ", " + src_n(l, 1, F) + ")"; }
-        else if (op == 74) { Operand b = operand(); e = "texture(" + tex + ", " + uv + ", " + src_n(b, 1, F) + ")"; }
+        if (op == 69) e = "texture" + fn_suffix + "(" + tex + ", " + uv + off + ")";
+        else if (op == 72) { Operand l = operand(); e = "textureLod" + fn_suffix + "(" + tex + ", " + uv + ", " + src_n(l, 1, F) + off + ")"; }
+        else if (op == 74) { Operand b = operand(); e = "texture" + fn_suffix + "(" + tex + ", " + uv + off + ", " + src_n(b, 1, F) + ")"; }
         else if (op == 73) {
             Operand dx = operand(), dy = operand();
-            e = "textureGrad(" + tex + ", " + uv + ", " + src_n(dx, cn, F) + ", " + src_n(dy, cn, F) + ")";
+            e = "textureGrad" + fn_suffix + "(" + tex + ", " + uv + ", " + src_n(dx, cn, F) + ", " + src_n(dy, cn, F) + off + ")";
         }
         // the resource's swizzle picks the components of the fetched value
         std::string sw = ".";

@@ -89,7 +89,7 @@ static void D10_SetPrivateDataInterface(KCpu* c) { ret(c, 3, S_OK); }
 // norm16: 16-bit unsigned normalised channels (n of them), which OpenGL ES 3 only has with EXT_texture_norm16;
 // without it they're half floats, converted when uploaded
 struct Fmt { GLenum internal, format, type; int bpp; bool bgra, depth, stencil, alpha_only; int bc; bool gpu_bc; int norm16; };
-static bool g_has_s3tc = false, g_has_rgtc = false, g_has_norm16 = false;
+static bool g_has_s3tc = false, g_has_rgtc = false, g_has_norm16 = false, g_float_linear = false;
 static void check_bc_support() {
     GLint n = 0;
     glGetIntegerv(GL_NUM_EXTENSIONS, &n);
@@ -99,9 +99,11 @@ static void check_bc_support() {
         if (!std::strcmp(e, "GL_EXT_texture_compression_s3tc")) g_has_s3tc = true;
         if (!std::strcmp(e, "GL_EXT_texture_compression_rgtc")) g_has_rgtc = true;
         if (!std::strcmp(e, "GL_EXT_texture_norm16")) g_has_norm16 = true;
+        if (!std::strcmp(e, "GL_OES_texture_float_linear")) g_float_linear = !kiln_switch("KILN_D10NOFLOATLINEAR");
     }
-    log("block-compressed textures: BC1-3 %s, BC4-5 %s; 16-bit normalised textures %s", g_has_s3tc ? "on the GPU" : "decoded on the CPU",
-        g_has_rgtc ? "on the GPU" : "decoded on the CPU", g_has_norm16 ? "as they are" : "as half floats");
+    log("block-compressed textures: BC1-3 %s, BC4-5 %s; 16-bit normalised textures %s; 32-bit float textures %s",
+        g_has_s3tc ? "on the GPU" : "decoded on the CPU", g_has_rgtc ? "on the GPU" : "decoded on the CPU",
+        g_has_norm16 ? "as they are" : "as half floats", g_float_linear ? "filtered" : "unfiltered");
 }
 static GLenum gpu_bc_format(uint32_t f) {
     if (g_has_s3tc) {
@@ -224,6 +226,7 @@ struct Texture : Resource {
     Fmt f{};
     GLuint gl = 0;
     bool needs_gl = false;           // a GPU texture (everything but staging ones); gl is made on the GL thread
+    uint32_t base_level = 0, max_level = 0xFFFFFFFFu;   // the levels GL reads now (set from the views bound)
     struct Pending { uint32_t mip, layer; int x, y, w, h; uint32_t pitch; std::vector<uint8_t> data; };
     std::vector<Pending> pending;    // uploads made off the GL thread, waiting for it (under g_defer_mu)
     GLenum target = GL_TEXTURE_2D;   // GL_TEXTURE_2D_ARRAY for arrays, GL_TEXTURE_CUBE_MAP for cubes, GL_TEXTURE_3D
@@ -247,13 +250,22 @@ struct View : D10Obj {
     Texture* tex() const { return H<Texture>(res); }
 };
 struct SRV : View { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x9B7E4C07; } };
+// the level (mip) and layer a render target view draws to (D3D10_RTV_DIMENSION: 4 2D, 5 2D array, 8 3D)
+static uint32_t rtv_mip(const View* v) { return v && (v->dim == 4 || v->dim == 5 || v->dim == 8) ? v->desc_raw[0] : 0; }
+static uint32_t rtv_layer(const View* v) { return v && (v->dim == 5 || v->dim == 8) ? v->desc_raw[1] : 0; }
+// a depth view's level (D3D10_DSV_DIMENSION: 3 2D, 4 2D array)
+static uint32_t dsv_mip(const View* v) { return v && (v->dim == 3 || v->dim == 4) ? v->desc_raw[0] : 0; }
 struct RTV : View { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x9B7E4C08; } };
 struct DSV : View { bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0x9B7E4C09; } };
 
 struct BlendState : D10Obj { uint8_t d[68]; };
 struct DepthState : D10Obj { uint8_t d[52]; };
 struct RasterState : D10Obj { uint8_t d[40]; };
-struct SamplerState : D10Obj { uint8_t d[52]; GLuint gl = 0; ~SamplerState() override { if (gl && on_gl_thread()) glDeleteSamplers(1, &gl); } };
+struct SamplerState : D10Obj {
+    uint8_t d[52];
+    GLuint gl = 0, nearest = 0;   // nearest: the same without filtering, for 32-bit float textures (see prepare)
+    ~SamplerState() override { if (on_gl_thread()) { if (gl) glDeleteSamplers(1, &gl); if (nearest) glDeleteSamplers(1, &nearest); } }
+};
 struct Query : D10Obj { uint32_t type = 0, misc = 0; };
 
 struct LayoutElem { std::string name; uint32_t index, format, slot, offset, instance, step; };
@@ -402,6 +414,8 @@ static void tex_params(Texture* t) {
         glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_A, GL_RED);
     }
     glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)t->mips - 1);
+    t->base_level = 0;
+    t->max_level = t->mips - 1;
 }
 // one mip (layer [layer] of an array or face of a cube) from rows [pitch] apart
 static void upload(Texture* t, uint32_t mip, uint32_t layer, int x, int y, int w, int h, const uint8_t* src, uint32_t pitch) {
@@ -474,7 +488,7 @@ static void upload(Texture* t, uint32_t mip, uint32_t layer, int x, int y, int w
     sub(t->f.format, t->f.type, src);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
-static GLuint fbo_for(Texture* color, Texture* depth);
+static GLuint fbo_for(Texture* color, Texture* depth, uint32_t cmip = 0, uint32_t clayer = 0, uint32_t dmip = 0);
 // makes a texture's GL texture and applies uploads made before it existed; on the GL thread only (else nothing)
 static void realize(Texture* t) {
     if (!t || !t->needs_gl || !on_gl_thread()) return;
@@ -507,6 +521,19 @@ static void realize(Texture* t) {
                 glColorMask(1, 1, 1, 1);
                 const float zero[4] = {0, 0, 0, 0};
                 glClearBufferfv(GL_COLOR, 0, zero);
+                // KILN_D10GARBAGE (desktop): fills every level of new render targets with yellow instead, to show
+                // which draws read what was never drawn (as a phone's GPU memory can hold anything)
+                if (kiln_switch("KILN_D10GARBAGE")) {
+                    const float yellow[4] = {1, 1, 0, 1};
+                    GLuint tmp;
+                    glGenFramebuffers(1, &tmp);
+                    glBindFramebuffer(GL_FRAMEBUFFER, tmp);
+                    for (uint32_t m = 0; m < t->mips; ++m) {
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->gl, (GLint)m);
+                        glClearBufferfv(GL_COLOR, 0, yellow);
+                    }
+                    glDeleteFramebuffers(1, &tmp);
+                }
             }
             glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fb);
             glColorMask(mask[0], mask[1], mask[2], mask[3]);
@@ -538,19 +565,24 @@ static bool make_texture(Texture* t) {
 }
 
 // ================================================================ framebuffers
-static GLuint fbo_for(Texture* color, Texture* depth) {
+// A framebuffer for a colour and a depth target: a level (mip) and layer of each, as their views choose. The cache key
+// holds the texture's serial above bit 16, the level and layer below.
+static GLuint fbo_for(Texture* color, Texture* depth, uint32_t cmip, uint32_t clayer, uint32_t dmip) {
     realize(color);
     realize(depth);
-    auto key = std::make_pair(color ? color->serial : 0, depth ? depth->serial : 0);
+    auto key = std::make_pair(color ? color->serial << 16 | (cmip & 0xFF) << 8 | (clayer & 0xFF) : 0,
+                              depth ? depth->serial << 16 | (dmip & 0xFF) << 8 : 0);
     auto it = g_fbos.find(key);
     if (it != g_fbos.end()) return it->second;
     GLuint f;
     glGenFramebuffers(1, &f);
     glBindFramebuffer(GL_FRAMEBUFFER, f);
-    if (color && color->target == GL_TEXTURE_2D) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color->gl, 0);
-    else if (color) glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, color->gl, 0, 0);
+    if (color && color->target == GL_TEXTURE_2D) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color->gl, (GLint)cmip);
+    else if (color && color->target == GL_TEXTURE_CUBE_MAP)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + clayer, color->gl, (GLint)cmip);
+    else if (color) glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, color->gl, (GLint)cmip, (GLint)clayer);
     else { GLenum none = GL_NONE; glDrawBuffers(1, &none); }
-    if (depth) glFramebufferTexture2D(GL_FRAMEBUFFER, depth->f.stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth->gl, 0);
+    if (depth) glFramebufferTexture2D(GL_FRAMEBUFFER, depth->f.stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth->gl, (GLint)dmip);
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (st != GL_FRAMEBUFFER_COMPLETE) log("framebuffer incomplete (%#x)", st);
     g_fbos[key] = f;
@@ -558,7 +590,7 @@ static GLuint fbo_for(Texture* color, Texture* depth) {
 }
 static void forget_fbos(uint64_t serial) {   // on the GL thread
     for (auto it = g_fbos.begin(); it != g_fbos.end();) {
-        if (it->first.first == serial || it->first.second == serial) { glDeleteFramebuffers(1, &it->second); it = g_fbos.erase(it); }
+        if (it->first.first >> 16 == serial || it->first.second >> 16 == serial) { glDeleteFramebuffers(1, &it->second); it = g_fbos.erase(it); }
         else ++it;
     }
 }
@@ -600,7 +632,7 @@ static void drain_dead() {   // on the GL thread, at Present
 static void bind_targets() {
     RTV* r = H<RTV>(g_st.rtv[0]);
     DSV* d = H<DSV>(g_st.dsv);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(r ? r->tex() : nullptr, d ? d->tex() : nullptr));
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(r ? r->tex() : nullptr, d ? d->tex() : nullptr, rtv_mip(r), rtv_layer(r), dsv_mip(d)));
 }
 
 // ================================================================ shaders and programs
@@ -810,6 +842,7 @@ static void apply_state() {
 
 // ================================================================ drawing
 static GLuint sampler_gl(SamplerState* s);
+static GLuint sampler_nearest(SamplerState* s);
 static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_vertex, uint32_t instances) {
     Shader* vs = H<Shader>(g_st.vs);
     Shader* ps = H<Shader>(g_st.ps);
@@ -824,6 +857,8 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
     glUseProgram(pr->gl);
     bind_targets();
     apply_state();
+    if (const char* nd = kiln_switch("KILN_D10NODEPTH"))   // debugging: that pixel shader's draws without the depth test
+        if (ps && ps->id == (uint64_t)atoll(nd)) glDisable(GL_DEPTH_TEST);
     if (tracing()) {
         RTV* r = H<RTV>(g_st.rtv[0]);
         Texture* rt = r ? r->tex() : nullptr;
@@ -832,6 +867,14 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
         log("  draw: vs %llu ps %llu rt %ux%u fmt %u (%s) ds %s vp %d,%d %dx%d topo %u%s", (unsigned long long)vs->id, (unsigned long long)(ps ? ps->id : 0),
             rt ? rt->w : 0, rt ? rt->h : 0, rt ? rt->format : 0, rt && rt->backbuffer ? "back buffer" : "texture", g_st.dsv ? "yes" : "no",
             g_st.vp[0], g_st.vp[1], g_st.vp[2], g_st.vp[3], g_st.topology, tx.c_str());
+        BlendState* bs = H<BlendState>(g_st.blend);
+        DepthState* dss = H<DepthState>(g_st.depth);
+        if (bs) log("    blend %u: %u %u op %u / %u %u op %u mask %x; factor %g %g %g %g", u32at(bs->d, 4), u32at(bs->d, 36), u32at(bs->d, 40), u32at(bs->d, 44),
+                    u32at(bs->d, 48), u32at(bs->d, 52), u32at(bs->d, 56), bs->d[60], g_st.blend_factor[0], g_st.blend_factor[1], g_st.blend_factor[2], g_st.blend_factor[3]);
+        if (dss) log("    depth %u write %u func %u stencil %u", u32at(dss->d, 0), u32at(dss->d, 4), u32at(dss->d, 8), u32at(dss->d, 12));
+        for (int k = 1; k < 8; ++k) if (g_st.rtv[k]) log("    also rt%d", k);
+        if (DSV* dv = H<DSV>(g_st.dsv)) if (Texture* dt = dv->tex()) log("    ds %ux%u fmt %u serial %llu; rt serial %llu", dt->w, dt->h, dt->format,
+                                                                         (unsigned long long)dt->serial, (unsigned long long)(rt ? rt->serial : 0));
     }
     for (int s = 0; s < 2; ++s)
         for (int k = 0; k < 16; ++k) {
@@ -857,17 +900,44 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             Texture* tx = v ? v->tex() : nullptr;
             // a texture that is also being drawn to isn't readable: Direct3D 10 unbinds it (the shader reads zeros),
             // while OpenGL would read it as it's being written (garbage, flickering in tiles on a phone's GPU)
-            if (tx && (tx == bound_rt || tx == bound_ds)) {
-                static int n = 0;
-                if (n++ < 3) log("texture %ux%u is also the render target: not read, as on Direct3D 10", tx->w, tx->h);
-                tx = nullptr;
+            // the levels the view reads (D3D10_SRV_DIMENSION_TEXTURE2D 4 / 2D array 5: most detailed mip, mip count)
+            if (tx) {
+                uint32_t lo = 0, cnt = 0xFFFFFFFFu;
+                if (v->dim == 4 || v->dim == 5) { lo = v->desc_raw[0]; cnt = v->desc_raw[1]; }
+                uint32_t top = tx->mips - 1;
+                uint32_t hi = cnt == 0xFFFFFFFFu || cnt == 0 ? top : std::min(top, lo + cnt - 1);
+                lo = std::min(lo, top);
+                // a level that is also being drawn to isn't readable: Direct3D 10 unbinds the view (the shader reads
+                // zeros), while OpenGL would read it as it's being written (garbage, flickering in tiles on a phone)
+                bool drawn = (tx == bound_rt && rtv_mip(brv) >= lo && rtv_mip(brv) <= hi) || tx == bound_ds;
+                if (drawn) {
+                    static int n = 0;
+                    if (n++ < 3) log("texture %ux%u is also the render target: not read, as on Direct3D 10", tx->w, tx->h);
+                    tx = nullptr;
+                } else if (lo != tx->base_level || hi != tx->max_level) {   // OpenGL reads levels per texture, not per view
+                    realize(tx);
+                    if (tx->gl) {
+                        glBindTexture(tx->target, tx->gl);
+                        glTexParameteri(tx->target, GL_TEXTURE_BASE_LEVEL, (GLint)lo);
+                        glTexParameteri(tx->target, GL_TEXTURE_MAX_LEVEL, (GLint)hi);
+                        tx->base_level = lo;
+                        tx->max_level = hi;
+                    }
+                }
             }
             realize(tx);
             int dim = pr->dims[s][i];
             GLenum want = dim == 5 ? GL_TEXTURE_3D : dim == 7 ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
             glBindTexture(want, tx && tx->target == want ? tx->gl : 0);
             SamplerState* sm = H<SamplerState>(g_st.sampler[s][smp]);
-            glBindSampler(unit, sm ? sampler_gl(sm) : g_default_sampler);
+            // 32-bit float textures can't be filtered on GPUs without OES_texture_float_linear (phones): sampled
+            // with a filtering sampler they read as zeros (DMC4's skinning matrices, so its characters vanished)
+            bool f32 = tx && (tx->f.internal == GL_RGBA32F || tx->f.internal == GL_RG32F || tx->f.internal == GL_R32F);
+            // so can't depth textures read as plain values (no comparison) in GLES 3 (DMC4's soft particles read
+            // its depth copy and drew solid yellow)
+            bool plain_depth = tx && tx->f.depth && !(sm && (u32at(sm->d, 0) & 0x80));
+            if ((f32 && !g_float_linear) || plain_depth) glBindSampler(unit, sampler_nearest(sm));
+            else glBindSampler(unit, sm ? sampler_gl(sm) : g_default_sampler);
             ++unit;
         }
     glActiveTexture(GL_TEXTURE0);
@@ -904,10 +974,42 @@ static void trace_after_draw() {
     if (!tracing()) return;
     RTV* r = H<RTV>(g_st.rtv[0]);
     Texture* t = r ? r->tex() : nullptr;
+    static Texture* last_float = nullptr;   // a float target is dumped once the frame moves on from it (red, 0..1)
+    const char* ddir = kiln_switch("KILN_D10DUMPDIR");
+    if (ddir && last_float && last_float != t) {
+        Texture* x = last_float;
+        std::vector<float> img((size_t)x->w * x->h * 4);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(x, nullptr));
+        glReadPixels(0, 0, (GLint)x->w, (GLint)x->h, GL_RGBA, GL_FLOAT, img.data());
+        bind_targets();
+        static int k = 0;
+        char name[512];
+        snprintf(name, sizeof name, "%s/float%02d_%ux%u.pgm", ddir, k++, x->w, x->h);
+        if (FILE* f = fopen(name, "wb")) {
+            fprintf(f, "P5 %u %u 255\n", x->w, x->h);
+            for (size_t i = 0; i < (size_t)x->w * x->h; ++i) { float v = img[i * 4]; fputc((int)(std::min(1.f, std::max(0.f, v)) * 255.f), f); }
+            fclose(f);
+        }
+    }
+    last_float = t && t->f.type == GL_FLOAT ? t : nullptr;
     if (!t || t->f.type != GL_UNSIGNED_BYTE) return;
-    uint8_t px[4] = {};
+    uint8_t px[4] = {}, lp[4] = {}, rp[4] = {};
     glReadPixels((GLint)t->w / 2, (GLint)t->h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    log("    -> centre %u %u %u %u", px[0], px[1], px[2], px[3]);
+    glReadPixels((GLint)t->w / 4, (GLint)t->h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, lp);
+    glReadPixels((GLint)t->w * 3 / 4, (GLint)t->h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rp);
+    log("    -> centre %u %u %u %u | left %u %u %u %u | right %u %u %u %u", px[0], px[1], px[2], px[3], lp[0], lp[1], lp[2], lp[3], rp[0], rp[1], rp[2], rp[3]);
+    if (const char* dir = kiln_switch("KILN_D10DUMPDIR")) {   // every draw's render target, as a PPM picture
+        static int k = 0;
+        std::vector<uint8_t> img((size_t)t->w * t->h * 4);
+        glReadPixels(0, 0, (GLint)t->w, (GLint)t->h, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
+        char name[512];
+        snprintf(name, sizeof name, "%s/d%04d_%ux%u_s%llu_p%llu.ppm", dir, k++, t->w, t->h, (unsigned long long)t->serial, (unsigned long long)(H<Shader>(g_st.ps) ? H<Shader>(g_st.ps)->id : 0));
+        if (FILE* f = fopen(name, "wb")) {
+            fprintf(f, "P6 %u %u 255\n", t->w, t->h);
+            for (size_t i = 0; i < (size_t)t->w * t->h; ++i) fwrite(&img[i * 4], 1, 3, f);
+            fclose(f);
+        }
+    }
     SRV* sv = H<SRV>(g_st.srv[ST_PS][0]);
     Texture* src = sv ? sv->tex() : nullptr;
     if (src && src->target == GL_TEXTURE_2D && !src->f.gpu_bc && src->f.type == GL_UNSIGNED_BYTE) {
@@ -915,6 +1017,19 @@ static void trace_after_draw() {
         glReadPixels((GLint)src->w / 2, (GLint)src->h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
         log("    texture 0 centre %u %u %u %u", px[0], px[1], px[2], px[3]);
         bind_targets();
+    }
+    for (int t = 0; t < 4; ++t) {   // vertex-shader textures (DMC4's skinning matrices): size, format, first texels
+        SRV* v = H<SRV>(g_st.srv[ST_VS][t]);
+        Texture* x = v ? v->tex() : nullptr;
+        if (!x) continue;
+        float m[8] = {};
+        if (x->target == GL_TEXTURE_2D && x->gl && x->f.type == GL_FLOAT && x->f.bpp == 16) {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(x, nullptr));
+            glReadPixels(0, 0, 2, 1, GL_RGBA, GL_FLOAT, m);
+            bind_targets();
+        }
+        log("    vs t%d %ux%u fmt %u dim %u gl %u pending %d: %g %g %g %g %g %g %g %g", t, x->w, x->h, x->format, v->dim, x->gl, (int)x->pending.size(),
+            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
     }
     for (int sl = 0; sl < 2; ++sl) {
         Buffer* b = H<Buffer>(g_st.vb[sl]);
@@ -936,6 +1051,11 @@ static void trace_after_draw() {
         shown.push_back(sh->id);
         const std::string& g = sh->vertex ? sh->vs.begin()->second.glsl : sh->ps.glsl;
         log("    shader %llu:\n%s", (unsigned long long)sh->id, g.c_str());
+        if (const char* dir = kiln_switch("KILN_D10DUMPDIR")) {   // the log cuts long lines: the whole GLSL to a file
+            char name[512];
+            snprintf(name, sizeof name, "%s/shader_%llu.glsl", dir, (unsigned long long)sh->id);
+            if (FILE* f = fopen(name, "w")) { fputs(g.c_str(), f); fclose(f); }
+        }
     }
 }
 static GLenum topology() {
@@ -1101,7 +1221,7 @@ static void Dev_ClearRenderTargetView(KCpu* c) {   // (this, view, float colour[
         float col[4];
         std::memcpy(col, hptr(A(2)), 16);
         if (tracing()) log("  clear %ux%u fmt %u%s to %.2f %.2f %.2f %.2f", v->tex()->w, v->tex()->h, v->tex()->format, v->tex()->backbuffer ? " (back buffer)" : "", col[0], col[1], col[2], col[3]);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(v->tex(), nullptr));
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(v->tex(), nullptr, rtv_mip(v), rtv_layer(v)));
         glDisable(GL_SCISSOR_TEST);
         glColorMask(1, 1, 1, 1);
         glClearBufferfv(GL_COLOR, 0, col);
@@ -1115,7 +1235,9 @@ static void Dev_ClearDepthStencilView(KCpu* c) {   // (this, view, flags, float 
         uint32_t flags = A(2);
         float depth = argf(c, 3);
         uint8_t stencil = (uint8_t)A(4);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(nullptr, v->tex()));
+        if (tracing()) log("  clear depth %ux%u fmt %u serial %llu flags %u to %g / %u", v->tex()->w, v->tex()->h, v->tex()->format,
+                           (unsigned long long)v->tex()->serial, flags, depth, stencil);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(nullptr, v->tex(), 0, 0, dsv_mip(v)));
         glDisable(GL_SCISSOR_TEST);
         glDepthMask(GL_TRUE);
         glStencilMask(0xFF);
@@ -1196,6 +1318,12 @@ static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, 
     } else if (!d->needs_gl && s->needs_gl && d->f.bpp == 4 && d->staging) {
         read_back(s, sx, sy, w, h, hptr(d->staging) + ((size_t)dy * d->w + dx) * 4, (size_t)d->w * 4, d->f.bgra);
     } else if (d->needs_gl && !s->needs_gl && s->staging) {
+        if (tracing()) {
+            const float* f = (const float*)(hptr(s->staging) + ((size_t)sy * s->w + sx) * s->f.bpp);
+            size_t n = (size_t)h * s->w * s->f.bpp / 4, nz = 0;
+            for (size_t i = 0; i < n; ++i) nz += f[i] != 0;
+            log("    staging %#x: %zu of %zu words set; first %g %g %g %g; box from %d,%d", s->staging, nz, n, f[0], f[1], f[2], f[3], sx, sy);
+        }
         upload(d, 0, 0, dx, dy, w, h, hptr(s->staging) + ((size_t)sy * s->w + sx) * s->f.bpp, s->w * s->f.bpp);
     } else if (!d->needs_gl && !s->needs_gl && d->staging && s->staging && !d->f.bc) {
         for (int r = 0; r < h; ++r)
@@ -1507,6 +1635,25 @@ static GLuint sampler_gl(SamplerState* s) {
     }
     return s->gl;
 }
+// the sampler without filtering (nearest texel, nearest level); the default one for no sampler at all
+static GLuint sampler_nearest(SamplerState* s) {
+    static GLuint plain = 0;
+    GLuint* slot = s ? &s->nearest : &plain;
+    if (*slot) return *slot;
+    glGenSamplers(1, slot);
+    glSamplerParameteri(*slot, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glSamplerParameteri(*slot, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    if (s) {
+        glSamplerParameteri(*slot, GL_TEXTURE_WRAP_S, wrap_mode(u32at(s->d, 4)));
+        glSamplerParameteri(*slot, GL_TEXTURE_WRAP_T, wrap_mode(u32at(s->d, 8)));
+        glSamplerParameteri(*slot, GL_TEXTURE_WRAP_R, wrap_mode(u32at(s->d, 12)));
+        if (u32at(s->d, 0) & 0x80) {
+            glSamplerParameteri(*slot, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+            glSamplerParameteri(*slot, GL_TEXTURE_COMPARE_FUNC, compare(u32at(s->d, 24)));
+        }
+    }
+    return *slot;
+}
 static void Dev_CreateSamplerState(KCpu* c) {
     auto* s = new SamplerState;
     std::memcpy(s->d, hptr(A(1)), 52);
@@ -1561,6 +1708,7 @@ static void Tex_Map(KCpu* c) {   // (this, subresource, map type, flags, D3D10_M
     uint32_t out = A(4);
     if (!t || !t->staging || A(1)) { if (out) wr32(out, 0); ret(c, 5, E_INVALIDARG); return; }
     if (out) { wr32(out, t->staging); wr32(out + 4, t->pitch()); }
+    if (tracing()) log("  map %ux%u fmt %u type %u from %#x", t->w, t->h, t->format, A(2), rd32(c->esp));
     ret(c, 5, S_OK);
 }
 static void Tex_Unmap(KCpu* c) {

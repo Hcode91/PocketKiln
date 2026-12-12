@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Fix: Devil May Cry 4's characters were invisible: shaders that read a texture at a fixed texel offset (how it
+  fetches the rows of its animation matrices) ignored the offset (Direct3D 10 and 11)
+- Fix: Devil May Cry 4's picture went yellow over parts of the screen: depth textures read as plain values (its
+  soft particles and fog) need unfiltered sampling on phones and the desktop runner, or they read as zero.
+  32-bit float textures are read unfiltered too on GPUs that can't filter them
+- Fix: Direct3D 10 drawing to a smaller mip level of a texture (bloom and blur steps) drew to the full-size level,
+  and a texture view limited to some mip levels read all of them
 - Fix: Direct3D 10 render targets start cleared (a phone's GPU memory isn't zeroed like a PC driver's: Devil May
   Cry 4 showed it as yellow and flickering), and textures a game loads in the background are sent to the GPU at
   the next frame instead of waiting in memory until first drawn (less RAM)
