@@ -28,6 +28,16 @@ bool achievements_enabled();
 int achievement_index(uint32_t name_ptr);   // -1 if not one of the game's achievements
 bool achievement_unlocked(int i);
 void achievement_unlock(int i);
+// Steam API names (rt_achieve.cpp): the app's list order, and stats/achievements kept in steam_stats.txt
+void set_achievement_names(const std::vector<std::string>& names);
+void achievements_from_names(const std::string& save_dir);
+bool steam_ach_get(const std::string& api);
+void steam_ach_set(const std::string& api);
+void steam_ach_clear(const std::string& api);
+bool steam_stat_get(const std::string& name, std::string& value);
+void steam_stat_set(const std::string& name, const std::string& value);
+void steam_stats_store();
+std::vector<std::string> achievement_names();
 // time this thread spent in runtime calls since the last call: [0] other [1] rendering [2] audio [3] waiting
 void perf_take(double secs[4], uint32_t calls[4]);
 void perf_log_top(uint32_t frames, int n);     // writes the enabled cheat values (called once per presented frame)

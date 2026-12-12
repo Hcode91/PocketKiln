@@ -7,6 +7,7 @@
 #include <pthread.h>
 
 #include <string>
+#include <vector>
 
 #include "kiln_start.h"
 
@@ -27,7 +28,7 @@ extern "C" void pocketkiln_thread_altstack();
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "PocketKiln", __VA_ARGS__)
 
-namespace krt { void log(const char* fmt, ...); void d3d10_capture(const char* dir); }
+namespace krt { void log(const char* fmt, ...); void d3d10_capture(const char* dir); void set_achievement_names(const std::vector<std::string>& names); }
 #define krt_log_c(...) krt::log(__VA_ARGS__)
 
 namespace {
@@ -122,6 +123,18 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_hcode91_pocketkiln_Kiln_pollAchievement(JNIEnv*, jclass) {
     int i = kiln_poll_achievement();   // only one of the two runtimes runs a game
     return i >= 0 ? i : kiln_poll_achievement64();
+}
+// A 32-bit game's Steam achievement API names, in list order (rt_achieve.cpp); before startGame
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_setAchievements(JNIEnv* env, jclass, jobjectArray names) {
+    std::vector<std::string> v;
+    jsize n = names ? env->GetArrayLength(names) : 0;
+    for (jsize i = 0; i < n; i++) {
+        auto s = (jstring)env->GetObjectArrayElement(names, i);
+        v.push_back(jstr(env, s));
+        env->DeleteLocalRef(s);
+    }
+    krt::set_achievement_names(v);
 }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_hcode91_pocketkiln_Kiln_menuTap(JNIEnv*, jclass, jfloat x, jfloat y) { return kiln_menu_tap(x, y) != 0; }

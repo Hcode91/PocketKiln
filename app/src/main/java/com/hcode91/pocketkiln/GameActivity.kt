@@ -116,8 +116,9 @@ class GameActivity : Activity() {
             // which game this process runs, for the library (another process)
             runCatching { File(filesDir, RUNNING_FILE).writeText("${i.getStringExtra("gameId") ?: ""}\n${android.os.Process.myPid()}\n") }
             val win64 = i.getBooleanExtra("win64", false)
-            cfg?.achievements?.takeIf { win64 && it.isNotEmpty() && it.all { a -> a.api.isNotEmpty() } }?.let { list ->
-                Kiln.setAchievements64(list.map { it.api }.toTypedArray())
+            cfg?.achievements?.takeIf { it.isNotEmpty() && it.all { a -> a.api.isNotEmpty() } }?.let { list ->
+                val names = list.map { it.api }.toTypedArray()
+                if (win64) Kiln.setAchievements64(names) else Kiln.setAchievements(names)
             }
             cfg?.takeIf { win64 && it.touchLayout == "native" && (it.touchPrompts.isNotEmpty() || it.controlsScreen.isNotEmpty()) }?.let { c ->
                 Kiln.setTouchUi64(c.touchPrompts.toTypedArray(), c.controlsScreen, c.controls.map { "${it.first}\t${it.second}" }.toTypedArray())

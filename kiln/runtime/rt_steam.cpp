@@ -11,6 +11,8 @@
 // SPDX-License-Identifier: MIT
 #include "rt_host.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
@@ -93,8 +95,10 @@ std::vector<std::pair<int, HostFn>> utils() {
             {26, R<0, 0>}, {27, R<0, 0>}};
 }
 
-// ---------------------------------------------------------------- ISteamUserStats011: stats arrive at once (all 0,
-// no achievements unlocked), and setting and storing them works (nothing is kept yet)
+// ---------------------------------------------------------------- ISteamUserStats011: stats arrive at once, and what
+// the game sets is kept in steam_stats.txt (rt_achieve.cpp), which the app sends to the player's Steam account.
+// MSVC lays overloaded virtual methods out in reverse order, so GetStat(float) comes before GetStat(int32) and
+// SetStat(float) before SetStat(int32).
 void post_stats(int id) {   // UserStatsReceived_t (1101) / UserStatsStored_t (1102): game id, result OK, user
     uint8_t d[24] = {};
     std::memcpy(d, &g_app, 4);
@@ -103,17 +107,53 @@ void post_stats(int id) {   // UserStatsReceived_t (1101) / UserStatsStored_t (1
     if (id == 1101) std::memcpy(d + 16, &k_steam_id, 8);
     steam_post(id, d, id == 1101 ? 24 : 16);
 }
+std::string name_arg(KCpu* c, int n) { return A(n) ? gstr(A(n)) : std::string(); }
 void Stats_Request(KCpu* c) { post_stats(1101); ret(c, 0, 1); }
-void Stats_Store(KCpu* c) { post_stats(1102); ret(c, 0, 1); }
-void Stats_Get(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, 1); }                                   // (name, value*)
-void Stats_GetAchievementAndTime(KCpu* c) { if (A(1)) wr8(A(1), 0); if (A(2)) wr32(A(2), 0); ret(c, 3, 1); }
+void Stats_Store(KCpu* c) { steam_stats_store(); post_stats(1102); ret(c, 0, 1); }
+void Stats_GetFloat(KCpu* c) {   // (name, float*)
+    std::string v;
+    float f = steam_stat_get(name_arg(c, 0), v) ? std::strtof(v.c_str(), nullptr) : 0.0f;
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    if (A(1)) wr32(A(1), bits);
+    ret(c, 2, 1);
+}
+void Stats_GetInt(KCpu* c) {     // (name, int32*)
+    std::string v;
+    if (A(1)) wr32(A(1), steam_stat_get(name_arg(c, 0), v) ? (uint32_t)std::strtol(v.c_str(), nullptr, 10) : 0);
+    ret(c, 2, 1);
+}
+void Stats_SetFloat(KCpu* c) {   // (name, float)
+    uint32_t bits = A(1);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.9g", (double)f);
+    steam_stat_set(name_arg(c, 0), buf);
+    ret(c, 2, 1);
+}
+void Stats_SetInt(KCpu* c) { steam_stat_set(name_arg(c, 0), std::to_string((int32_t)A(1))); ret(c, 2, 1); }   // (name, int32)
+void Stats_GetAchievement(KCpu* c) { if (A(1)) wr8(A(1), steam_ach_get(name_arg(c, 0)) ? 1 : 0); ret(c, 2, 1); }   // (name, bool*)
+void Stats_SetAchievement(KCpu* c) { steam_ach_set(name_arg(c, 0)); ret(c, 1, 1); }                               // (name)
+void Stats_ClearAchievement(KCpu* c) { steam_ach_clear(name_arg(c, 0)); ret(c, 1, 1); }
+void Stats_GetAchievementAndTime(KCpu* c) {   // (name, bool*, uint32* unlock time)
+    bool have = steam_ach_get(name_arg(c, 0));
+    if (A(1)) wr8(A(1), have ? 1 : 0);
+    if (A(2)) wr32(A(2), have ? (uint32_t)time(nullptr) : 0);
+    ret(c, 3, 1);
+}
+void Stats_NumAchievements(KCpu* c) { ret(c, 0, (uint32_t)achievement_names().size()); }
+void Stats_AchievementName(KCpu* c) {   // (index) -> const char*
+    auto n = achievement_names();
+    ret(c, 1, A(0) < n.size() ? gstring(n[A(0)].c_str()) : 0);
+}
 std::vector<std::pair<int, HostFn>> user_stats() {
-    // RequestCurrentStats, GetStat (two: float and int32), SetStat (two), UpdateAvgRateStat, GetAchievement,
+    // RequestCurrentStats, GetStat (float, then int32), SetStat (float, then int32), UpdateAvgRateStat, GetAchievement,
     // SetAchievement, ClearAchievement, GetAchievementAndUnlockTime, StoreStats, GetAchievementIcon,
     // GetAchievementDisplayAttribute, IndicateAchievementProgress, GetNumAchievements, GetAchievementName
-    return {{0, Stats_Request}, {1, Stats_Get}, {2, Stats_Get}, {3, R<2, 1>}, {4, R<2, 1>}, {5, R<4, 1>},
-            {6, Stats_Get}, {7, R<1, 1>}, {8, R<1, 1>}, {9, Stats_GetAchievementAndTime}, {10, Stats_Store}, {11, R<1, 0>},
-            {12, R<2, 0>}, {13, R<3, 1>}, {14, R<0, 0>}, {15, R<1, 0>}};
+    return {{0, Stats_Request}, {1, Stats_GetFloat}, {2, Stats_GetInt}, {3, Stats_SetFloat}, {4, Stats_SetInt}, {5, R<4, 1>},
+            {6, Stats_GetAchievement}, {7, Stats_SetAchievement}, {8, Stats_ClearAchievement}, {9, Stats_GetAchievementAndTime},
+            {10, Stats_Store}, {11, R<1, 0>}, {12, R<2, 0>}, {13, R<3, 1>}, {14, Stats_NumAchievements}, {15, Stats_AchievementName}};
 }
 
 // ---------------------------------------------------------------- ISteamFriends015 (the start of it)

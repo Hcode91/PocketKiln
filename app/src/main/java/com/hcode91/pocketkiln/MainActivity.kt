@@ -1512,13 +1512,13 @@ class MainActivity : Activity() {
         else launchPc(cfg, lib, path, prefs, fresh = false)
     }
 
-    // A Steam game, with the player signed in to Steam: anything unlocked on the phone and not sent yet goes to Steam,
-    // then Steam's achievements and stats come into the save folder, before the game starts. Steam gets a few seconds;
+    // A Steam game, with the player signed in to Steam: cloud saves and anything unlocked on the phone and not sent yet
+    // go to Steam, then Steam's cloud saves, achievements and stats come into the save folder, before the game starts. Steam gets a few seconds;
     // offline (or slow) the game starts anyway with what's on the phone.
     private fun withSteamStats(cfg: GameConfig, go: () -> Unit) {
-        if (cfg.steamApp == 0 || !cfg.isWin64 || SteamAccount.accountName(this) == null) { go(); return }
+        if (!SteamCloud.applies(cfg) || SteamAccount.accountName(this) == null) { go(); return }
         val save = File(gameDir(cfg.id), "save")
-        val dlg = AlertDialog.Builder(this).setMessage("Getting your Steam achievements…").setCancelable(false).show()
+        val dlg = AlertDialog.Builder(this).setMessage("Getting your Steam achievements and cloud saves…").setCancelable(false).show()
         // 0 waiting for Steam, 1 writing what Steam sent (the game starts right after), 2 started without it
         val state = java.util.concurrent.atomic.AtomicInteger(0)
         var started = false
@@ -1530,6 +1530,11 @@ class MainActivity : Activity() {
             }
         }
         Thread {
+            // cloud saves first: they must be in place before the game reads them
+            runCatching {
+                if (SteamCloud.pending(this, cfg, save)) SteamCloud.push(this, cfg, save)
+                SteamCloud.pull(this, cfg, save) { state.get() == 0 }
+            }.onFailure { SteamStats.note(this, "${cfg.title}, cloud saves before playing: ${it.message ?: it.javaClass.simpleName}") }
             val r = runCatching {
                 if (SteamStats.pending(this, cfg, save)) SteamStats.push(this, cfg, save)
                 SteamStats.pull(this, cfg, save) { state.compareAndSet(0, 1) }
@@ -1539,19 +1544,26 @@ class MainActivity : Activity() {
             if (state.get() == 2) SteamStats.note(this, "${cfg.title}: started without waiting longer for Steam")
             runOnUiThread { start() }
         }.start()
-        window.decorView.postDelayed({ if (state.compareAndSet(0, 2)) start() }, 10000)
+        window.decorView.postDelayed({ if (state.compareAndSet(0, 2)) start() }, 20000)
     }
 
-    // After playing: achievements and stats the game unlocked or raised are sent to Steam (in the background)
+    // After playing: cloud saves the game changed, and achievements and stats it unlocked or raised, go to Steam (in the background)
     @Volatile private var steamPushing = false
     private fun pushSteamStats() {
         if (steamPushing || SteamAccount.accountName(this) == null) return
-        val games = GameCatalog.load(this).filter { it.steamApp != 0 && it.isWin64 && SteamStats.pending(this, it, File(gameDir(it.id), "save")) }
+        val games = GameCatalog.load(this).filter { g ->
+            val save = File(gameDir(g.id), "save")
+            SteamCloud.applies(g) && (SteamStats.pending(this, g, save) || SteamCloud.pending(this, g, save))
+        }
         if (games.isEmpty()) return
         steamPushing = true
         Thread {
             for (g in games) {
                 val save = File(gameDir(g.id), "save")
+                if (SteamCloud.pending(this, g, save)) runCatching { SteamCloud.push(this, g, save) }
+                    .onSuccess { n -> if (n > 0) runOnUiThread { Toast.makeText(this, "${g.title}: saves sent to Steam Cloud", Toast.LENGTH_SHORT).show() } }
+                    .onFailure { SteamStats.note(this, "${g.title}, cloud saves after playing: ${it.message ?: it.javaClass.simpleName}") }
+                if (!SteamStats.pending(this, g, save)) continue
                 val r = runCatching { SteamStats.push(this, g, save) }
                 r.onSuccess { n ->
                     SteamStats.markSynced(this, g, save)

@@ -470,6 +470,7 @@ int kiln_start(const KilnStartInfo& si) {
             achievements_configure(gc.ach_array, gc.ach_stride, gc.ach_count, g_proc.save_dir);
             log("achievements: %u, table at %08X", gc.ach_count, gc.ach_array);
         }
+        achievements_from_names(g_proc.save_dir);   // a Steam game's list from the app, when its config has none
         if (gc.tasks.count("current_task_ptr")) {
             tasks_configure(gc.tasks["current_task_ptr"], gc.tasks.count("sp_offset") ? gc.tasks["sp_offset"] : 0x10,
                             gc.tasks["scheduler"], gc.tasks["exit_handler"], c);

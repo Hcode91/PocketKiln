@@ -2,11 +2,20 @@
 
 What changed in each version of PocketKiln. New changes go under **Unreleased** until a release is published.
 
-## DMC4: PC Settings crash fix, menu swipes
-- PC Settings no longer crashes: the D3D10 "monitor" now always offers the usual modes up to 1920x1080 (before, it offered only the phone's own screen size, which DMC4 skips as wider than 2:1, leaving it no modes to name).
-- Touch menus: a swipe now moves the highlight with the d-pad instead of a quick stick push.
-
 ## Unreleased
+
+- Steam achievements and stats for 32-bit games too: what a game sets through Steam is kept in steam_stats.txt, and
+  with your Steam account signed in it's merged with Steam before playing and sent to Steam afterwards (as 64-bit
+  games already did). A Steam game whose config has no achievement list uses the list from Steam
+- New: Steam Cloud saves for Steam games (32- and 64-bit Windows). Before playing, saves that changed on Steam come
+  down into the game's save folder; after playing, saves changed on the phone go up. Which files belong to the
+  cloud comes from Steam (the files it has, and the game's cloud rules). A save changed on both sides goes to the
+  newer one, and the other is kept next to it (".steam-cloud-copy" / ".before-steam-cloud"). What happens is in the
+  Steam log (Share Log)
+- Fixed: Devil May Cry 4's PC Settings crashed: the Direct3D 10 "monitor" offered only the phone's own screen size,
+  which the game skips as wider than 2:1, leaving it no modes to name. It now offers the usual sizes up to 1920x1080
+- "action" touch layout: a swipe in menus moves the highlight with the d-pad (Devil May Cry 4's menus ignore a quick
+  stick push)
 
 - New: "action" touch layout for character action games (Devil May Cry 4): a floating stick; tap the right side for
   melee and flick for launcher / lunge / air attack; Jump, Gun (double-tap holds it to charge), Bringer, Lock-On
@@ -117,6 +126,16 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   menu, and download a game you own on Steam from its page (GTR 2, Sonic Adventure DX, Pronoun Palace, NO-SKIN). It
   goes into PocketKiln/Steam on your storage and is added like a game folder. Other games you own on Steam can be
   downloaded by their app ID or store link (Steam account in the menu), to look at before PocketKiln supports them
+
+## 0.16.0
+
+- New: Devil May Cry 4 Special Edition (Steam), a work in progress: menus, cutscenes and gameplay run at 1280x720
+  in 16:9, with "action" touch controls made for it (floating stick, tap and flick attacks, buttons for jump, gun,
+  Devil Bringer, lock-on and Exceed, gestures for camera, Devil Trigger and styles). Its tutorial move clips and
+  title trailer (WMV) don't play yet
+- New: Steam Cloud saves for Steam games, kept in step with your Steam account before and after playing
+- Steam achievements and stats now work for 32-bit games too
+- Faster Direct3D 10, and Direct3D 10 games keep compiled shaders between runs
 
 ## 0.15.0
 
