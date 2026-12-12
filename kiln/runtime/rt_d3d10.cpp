@@ -1285,12 +1285,98 @@ static void Dev_CreateInputLayout(KCpu* c) {   // (this, D3D10_INPUT_ELEMENT_DES
     if (out) wr32(out, wrap(il, c_layout));
     ret(c, 6, S_OK);
 }
+// ---------------------------------------------------------------- D3D10ReflectShader: what a shader binds (its
+// constant buffers, textures and samplers), read from the bytecode's RDEF chunk. Kept in guest memory, so the names
+// it hands out stay readable while the reflection object lives.
+struct Reflection : D10Obj {
+    uint32_t code = 0, size = 0;   // a guest copy of the bytecode
+    uint32_t rdef = 0;             // guest address of the RDEF chunk's data (0: none)
+    uint32_t ncb = 0, nbind = 0, bind_off = 0;
+    bool is(uint32_t d1) const override { return d1 == 0 || d1 == 0xD40E20B6; }
+    ~Reflection() override { if (code) gfree(code); }
+};
+static ComClass c_reflect{"ID3D10ShaderReflection"};
+static void Refl_GetDesc(KCpu* c) {   // (this, D3D10_SHADER_DESC*)
+    Reflection* r = H<Reflection>(A(0));
+    uint32_t d = A(1);
+    if (!r || !d) { ret(c, 2, E_INVALIDARG); return; }
+    std::memset(hptr(d), 0, 112);
+    wr32(d, rd32(r->code + 0) ? 0x40 : 0);   // version: shader model 4 (the exact type isn't needed here)
+    wr32(d + 12, r->ncb);
+    wr32(d + 16, r->nbind);
+    ret(c, 2, S_OK);
+}
+static void Refl_GetResourceBindingDesc(KCpu* c) {   // (this, index, D3D10_SHADER_INPUT_BIND_DESC*)
+    Reflection* r = H<Reflection>(A(0));
+    uint32_t i = A(1), d = A(2);
+    if (!r || !d || i >= r->nbind) { ret(c, 3, E_INVALIDARG); return; }
+    uint32_t b = r->rdef + r->bind_off + 32 * i;   // name, type, return type, dimension, samples, bind point, count, flags
+    wr32(d, r->rdef + rd32(b));
+    wr32(d + 4, rd32(b + 4));
+    wr32(d + 8, rd32(b + 20));
+    wr32(d + 12, rd32(b + 24));
+    wr32(d + 16, rd32(b + 28));
+    wr32(d + 20, rd32(b + 8));
+    wr32(d + 24, rd32(b + 12));
+    wr32(d + 28, rd32(b + 16));
+    ret(c, 3, S_OK);
+}
+static void Refl_Fail2(KCpu* c) { ret(c, 2, 0); }    // constant buffer by index / name: not given out
+static void Refl_Param(KCpu* c) { ret(c, 3, E_INVALIDARG); }
+static void D3D10ReflectShader(KCpu* c) {   // (bytecode, length, ID3D10ShaderReflection** out)
+    uint32_t src = A(0), len = A(1), out = A(2);
+    if (out) wr32(out, 0);
+    if (!src || len < 32) { ret(c, 3, E_INVALIDARG); return; }
+    auto* r = new Reflection;
+    r->size = len;
+    r->code = galloc(len, false);
+    std::memcpy(hptr(r->code), hptr(src), len);
+    uint32_t nchunks = rd32(r->code + 28);
+    for (uint32_t k = 0; k < nchunks && 32 + 4 * k < len; ++k) {
+        uint32_t off = rd32(r->code + 32 + 4 * k);
+        if (off + 8 > len) continue;
+        if (rd32(r->code + off) == 0x46454452u) {   // "RDEF"
+            r->rdef = r->code + off + 8;
+            r->ncb = rd32(r->rdef);
+            r->nbind = rd32(r->rdef + 8);
+            r->bind_off = rd32(r->rdef + 12);
+        }
+    }
+    static bool built = false;
+    if (!built) {
+        built = true;
+        c_reflect.methods = {{"QueryInterface", 3, D10_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, D10_Release},
+                             {"GetDesc", 2, Refl_GetDesc}, {"GetConstantBufferByIndex", 2, Refl_Fail2},
+                             {"GetConstantBufferByName", 2, Refl_Fail2}, {"GetResourceBindingDesc", 3, Refl_GetResourceBindingDesc},
+                             {"GetInputParameterDesc", 3, Refl_Param}, {"GetOutputParameterDesc", 3, Refl_Param}};
+    }
+    uint32_t o = wrap(r, c_reflect);
+    if (out) wr32(out, o);
+    ret(c, 3, S_OK);
+}
 static void make_shader(KCpu* c, bool vertex, int nargs) {   // (this, bytecode, length, [...], out last)
     uint32_t code = A(1), len = A(2), out = A(nargs - 1);
     auto* s = new Shader;
     s->vertex = vertex;
     s->id = g_next_shader_id++;
     s->code.assign(hptr(code), hptr(code) + len);
+    if (kiln_switch("KILN_D10REFLTEST")) {   // checks D3D10ReflectShader's reading of this shader's bindings
+        static int n = 0;
+        if (n++ < 6) {
+            uint32_t args = galloc(16, true);
+            KCpu* cc = c;
+            uint32_t saved = cc->esp;
+            // (bytecode, length, out) as a guest stdcall would pass them, then GetResourceBindingDesc for each binding
+            cc->esp -= 16; wr32(cc->esp, 0); wr32(cc->esp + 4, code); wr32(cc->esp + 8, len); wr32(cc->esp + 12, args);
+            D3D10ReflectShader(cc);
+            cc->esp = saved;
+            Reflection* r = H<Reflection>(rd32(args));
+            for (uint32_t k = 0; r && k < r->nbind; ++k) {
+                uint32_t b = r->rdef + r->bind_off + 32 * k;
+                log("reflect test: shader %u binding %u: %s type %u slot %u", n, k, gstr(r->rdef + rd32(b)).c_str(), rd32(b + 4), rd32(b + 20));
+            }
+        }
+    }
     if (vertex) {
         DxbcShader d;
         dxbc_translate(s->code.data(), s->code.size(), d, 0);
@@ -1689,7 +1775,6 @@ static void CreateDXGIFactory(KCpu* c) {   // (riid, out)
     out_obj(A(1), g_factory);
     ret(c, 2, S_OK);
 }
-static void D3D10_NotImplemented3(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, E_NOTIMPL); }
 static void D3D10_NotImplemented5(KCpu* c) { if (A(4)) wr32(A(4), 0); ret(c, 5, E_NOTIMPL); }
 
 #undef A
@@ -1814,7 +1899,7 @@ static void build_classes() {
 void register_d3d10() {
     reg_import("d3d10.dll", "D3D10CreateDeviceAndSwapChain", D3D10CreateDeviceAndSwapChain);
     reg_import("d3d10.dll", "D3D10CreateDevice", D3D10CreateDevice);
-    reg_import("d3d10.dll", "D3D10ReflectShader", D3D10_NotImplemented3);
+    reg_import("d3d10.dll", "D3D10ReflectShader", D3D10ReflectShader);
     reg_import("d3d10.dll", "D3D10DisassembleShader", D3D10_NotImplemented5);
     reg_import("dxgi.dll", "CreateDXGIFactory", CreateDXGIFactory);
     reg_import("dxgi.dll", "CreateDXGIFactory1", CreateDXGIFactory);

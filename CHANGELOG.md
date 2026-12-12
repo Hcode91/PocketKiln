@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Fix: Devil May Cry 4 crashed when a mission started (it asks Direct3D 10 which textures and buffers a shader uses,
+  which wasn't answered yet)
+- Crash reports of 32-bit games now name the game function that crashed, the thread's registers, the Windows
+  function it last called and the game code on its stack
 - Changed: building a game now slows down by the battery's temperature (kept under about 40 °C, since batteries
   wear faster when warm for long), instead of by the phone's general heat forecast; the progress line shows it
 - Fix: 32-bit games' windows now get the "you're the active window" messages when first shown, as on Windows

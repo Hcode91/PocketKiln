@@ -163,13 +163,15 @@ static uint32_t size_class(uint32_t n) {
     return c;
 }
 
-static void on_segv(int sig, siginfo_t* si, void*) {
+static void crash_context(void* uc);
+static void on_segv(int sig, siginfo_t* si, void* uc) {
     uintptr_t a = (uintptr_t)si->si_addr;
     uintptr_t base = (uintptr_t)KMEM;
     if (a >= base && a < base + 0x100000000ull)
         log("SIGNAL %d: guest memory access at guest address 0x%08X", sig, (uint32_t)(a - base));
     else
         log("SIGNAL %d: host fault at %p", sig, si->si_addr);
+    crash_context(uc);
     dump_ring();
     std::fflush(stderr);
     // KILN_CORE: let the fault happen again with the default action, so a core dump shows the host stack
@@ -780,6 +782,43 @@ void set_last_error(uint32_t e) {
 uint32_t get_last_error() { return t_cpu && t_cpu->fs_base ? rd32(t_cpu->fs_base + 0x34) : t_last_error; }
 
 KCpu* cpu_current() { return t_cpu; }
+
+// For a crash report (in the fault handler): the game function that was running (from the host program counter),
+// the thread's registers, the Windows function it last called, and guest return addresses found on its stack.
+static void crash_context(void* ucv) {
+    uintptr_t pc = 0;
+#if defined(__aarch64__)
+    if (ucv) pc = (uintptr_t)((ucontext_t*)ucv)->uc_mcontext.pc;
+#elif defined(__x86_64__)
+    if (ucv) pc = (uintptr_t)((ucontext_t*)ucv)->uc_mcontext.gregs[REG_RIP];
+#endif
+    uint32_t best_va = 0;
+    uintptr_t best_fn = 0;
+    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+    for (auto& t : g_tables)
+        for (unsigned k = 0; k < t.count; ++k) {
+            uintptr_t f = (uintptr_t)t.funcs[k].fn;
+            if (f <= pc && f > best_fn) { best_fn = f; best_va = t.funcs[k].va; }
+            lo = std::min(lo, t.funcs[k].va);
+            hi = std::max(hi, t.funcs[k].va);
+        }
+    if (best_fn) log("  in game function %08X (+%zu bytes of its compiled code)", best_va, (size_t)(pc - best_fn));
+    KCpu* c = t_cpu;
+    if (!c) return;
+    log("  thread %u: eax=%08X ecx=%08X edx=%08X ebx=%08X esi=%08X edi=%08X ebp=%08X esp=%08X", c->thread_id, c->eax, c->ecx,
+        c->edx, c->ebx, c->esi, c->edi, c->ebp, c->esp);
+    if (t_current_thunk >= KTHUNK_BASE) {
+        uint32_t idx = (t_current_thunk - KTHUNK_BASE) / 4;
+        if (idx < g_thunks.size()) log("  last Windows function it called: %s", g_thunks[idx].name.c_str());
+    }
+    std::string rets;
+    int n = 0;
+    for (uint32_t a = c->esp; a < c->esp + 4096 && n < 16; a += 4) {
+        uint32_t v = rd32(a);
+        if (v > lo && v < hi + 0x10000) { char b[12]; snprintf(b, sizeof b, " %08X", v); rets += b; ++n; }
+    }
+    if (n) log("  game code addresses on its stack:%s", rets.c_str());
+}
 
 KCpu* cpu_new(uint32_t stack_size) {
     KCpu* c = new KCpu();
