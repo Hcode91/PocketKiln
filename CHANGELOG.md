@@ -4,6 +4,16 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New: "action" touch layout for character action games (Devil May Cry 4): a floating stick; tap the right side for
+  melee and flick for launcher / lunge / air attack; Jump, Gun (double-tap holds it to charge), Bringer, Lock-On
+  (tap to stay locked, double-tap changes target) and Exceed; two fingers move the camera, tap to reset it, spread
+  for Devil Trigger; three fingers down to taunt; swipe in from the edges for styles and weapons; Pause on top also
+  skips cutscenes. In menus a tap confirms and a swipe moves the highlight
+- Devil May Cry 4 runs at 1280x720 in 16:9 and fills the phone's height (the widest its menus and scenes allow)
+- Direct3D 10 games keep compiled shaders between runs (no hitch the first time an effect appears)
+- Menu detection can read a 4-byte value ("mode_size"); "fill_screen" settings can create the file; Direct3D 10
+  lists several display modes when a game fills the screen; the virtual screen size is reported
+- The performance line in logs shows memory in use
 - Direct3D 10 speed: the part of a dynamic buffer each draw uses is streamed into a small buffer of its own (with
   base-vertex draws) instead of written into the game's big buffer while earlier draws still use it, which made the
   phone's driver wait (DMC4: ~18 ms a frame for 5 KB of data)

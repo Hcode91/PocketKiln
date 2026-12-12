@@ -118,7 +118,30 @@
       "key": "RenderingThread",
       "value": "OFF",
       "create": true
+    },
+    {
+      "file": "UserData/CAPCOM/DEVILMAYCRY4SPECIALEDITION/config.ini",
+      "section": "DISPLAY",
+      "key": "Resolution",
+      "value": "1280x720",
+      "create": true
+    },
+    {
+      "file": "UserData/CAPCOM/DEVILMAYCRY4SPECIALEDITION/config.ini",
+      "section": "DISPLAY",
+      "key": "Aspect",
+      "value": "16:9",
+      "create": true
     }
   ],
-  "ini_set_note": "Rendering stays on the game's main thread (OpenGL is used from one thread); with more than one processor reported the game would otherwise turn on its rendering thread"
+  "ini_set_note": "Rendering stays on the game's main thread (OpenGL is used from one thread); with more than one processor reported the game would otherwise turn on its rendering thread. Display: 1280x720 at 16:9, the widest picture the game lays out right (wider resolutions crop its menus and scenes); shown filling the phone's height",
+  "touch_layout": "action",
+  "touch": {
+    "mode_addr": "0x12D89B8",
+    "mode_size": 4,
+    "play_modes": [
+      0
+    ]
+  },
+  "touch_note": "Touch: the action layout. The game sets the pointer at 0x12D89B8 while a menu or popup (title, main menu, pause, tutorial messages) is open; 0 in play and cutscenes. Its menus don't take the mouse, so in menus a tap confirms and a swipe moves the highlight"
 }

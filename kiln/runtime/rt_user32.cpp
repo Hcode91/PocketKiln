@@ -415,7 +415,9 @@ static void wsprintfA(KCpu* c) {
 static void GetKeyState(KCpu* c) { ret(c, 1, kplat::key_down((int)(A(0) & 255)) ? 0x8000u : 0u); }
 static void GetSystemMetrics(KCpu* c) {
     int32_t i = (int32_t)A(0);
-    uint32_t v = i == 0 ? 1920 : i == 1 ? 1080 : i == 16 ? 1920 : i == 17 ? 1040 : 0;
+    // 78 / 79: the virtual screen (all monitors), which some games check a window size against (DMC4 falls back to
+    // 640x480 when its setting is bigger than that)
+    uint32_t v = i == 0 || i == 78 ? 1920 : i == 1 || i == 79 ? 1080 : i == 16 ? 1920 : i == 17 ? 1040 : 0;
     ret(c, 1, v);
 }
 

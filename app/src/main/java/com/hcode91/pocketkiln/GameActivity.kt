@@ -26,6 +26,9 @@ class GameActivity : Activity() {
     private var touchLx = 0
     private var touchLy = 0
     private var touchRy = 0
+    private var touchRx = 0
+    private var touchLt = 0
+    private var touchRt = 0
     private var padButtons = 0
     private var padLx = 0
     private var padLy = 0
@@ -68,6 +71,9 @@ class GameActivity : Activity() {
         cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
         controls = if (cfg?.touchLayout == "fps") FpsControls(this, cfg?.fpsButtons ?: emptyList(), cfg?.fpsMore ?: emptyList(), cfg?.fpsGestures ?: emptyMap())
         else if (cfg?.touchLayout == "mouse") MouseControls(this)
+        else if (cfg?.touchLayout == "action") ActionControls(this) { b, x, y, rx, ry, lt, rt ->
+            touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
+        }
         else if (cfg?.touchLayout == "racing") RacingControls(this) { b, x, y, ry -> touchButtons = b; touchLx = x; touchLy = y; touchRy = ry; push() }
         else TouchControls(this, { b, x, y -> touchButtons = b; touchLx = x; touchLy = y; push() },
             { vk, down -> Kiln.setKey(vk, down) }, cfg?.touchLayout ?: "sadx")
@@ -239,8 +245,9 @@ class GameActivity : Activity() {
     private fun push() {
         val lx = if (padLx != 0 || padLy != 0) padLx else touchLx
         val ly = if (padLx != 0 || padLy != 0) padLy else touchLy
+        val rx = if (padRx != 0 || padRy != 0) padRx else touchRx
         val ry = if (padRx != 0 || padRy != 0) padRy else touchRy
-        Kiln.setPad(touchButtons or padButtons, lx, ly, padRx, ry, padLt, padRt)
+        Kiln.setPad(touchButtons or padButtons, lx, ly, rx, ry, maxOf(padLt, touchLt), maxOf(padRt, touchRt))
     }
 
     // a controller hides the touch controls; touching the screen brings them back

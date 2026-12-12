@@ -402,11 +402,12 @@ uint32_t resolve_import(const std::string& dll, const std::string& name) {
 // ------------------------------------------------------------------ menu detection for touch controls
 static uint32_t g_mode_addr = 0;
 static std::vector<uint32_t> g_play_modes;
-void touch_modes_configure(uint32_t addr, const std::vector<uint32_t>& play) { g_mode_addr = addr; g_play_modes = play; }
+static uint32_t g_mode_size = 2;
+void touch_modes_configure(uint32_t addr, const std::vector<uint32_t>& play, uint32_t size) { g_mode_addr = addr; g_play_modes = play; g_mode_size = size; }
 // 1: title screen / menu / movie, 0: gameplay, -1: this game doesn't say
 extern "C" int kiln_in_menu() {
     if (!g_mode_addr) return -1;
-    uint32_t m = rd16(g_mode_addr);
+    uint32_t m = g_mode_size == 4 ? rd32(g_mode_addr) : rd16(g_mode_addr);
     for (uint32_t p : g_play_modes) if (p == m) return 0;
     return 1;
 }
@@ -526,7 +527,13 @@ static void log_thread_cpu(uint32_t frames) {
     std::sort(busy.begin(), busy.end(), [](auto& a, auto& b) { return a.first > b.first; });
     std::string out;
     char b[96];
-    snprintf(b, sizeof b, "perf: %.1f fps over %.1f s; busy threads (%% of a core):", frames / span, span);
+    long rss_kb = 0;   // memory in use (resident), from /proc
+    if (FILE* f = fopen("/proc/self/status", "r")) {
+        char line[128];
+        while (fgets(line, sizeof line, f)) if (!strncmp(line, "VmRSS:", 6)) { rss_kb = atol(line + 6); break; }
+        fclose(f);
+    }
+    snprintf(b, sizeof b, "perf: %.1f fps over %.1f s, %ld MB in use; busy threads (%% of a core):", frames / span, span, rss_kb / 1024);
     out = b;
     for (size_t k = 0; k < busy.size() && k < 8; ++k) { snprintf(b, sizeof b, " %s %.0f", busy[k].second.c_str(), busy[k].first); out += b; }
     log("%s", out.c_str());

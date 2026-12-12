@@ -22,6 +22,7 @@ struct GameConfig {
     // Touch controls: the game's mode variable (16-bit) and the mode values that are gameplay. Other values
     // (title screens, menus, movies) get tap / swipe controls instead of the stick and camera.
     uint32_t mode_addr = 0;
+    uint32_t mode_size = 2;   // bytes read at mode_addr (2, or 4 for a pointer that's set while a menu is open)
     std::vector<uint32_t> play_modes;
     std::vector<uint32_t> highlight_cols;  // vertex colours (ARGB) of the menu highlights, for tapping menu items
     uint32_t pause_addr = 0;               // 32-bit value that is non-zero while the game's pause menu is open

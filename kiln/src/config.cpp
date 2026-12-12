@@ -157,6 +157,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
                 GameConfig::IniSet e;
                 auto g = [&](const char* k) { const J* v = x.get(k); return v && v->t == J::STR ? v->s : std::string(); };
                 e.file = g("file"); e.section = g("section"); e.key = g("key"); e.value = g("value"); e.from = g("from");
+                if (const J* c = x.get("create")) e.create = c->t == J::BOOL && c->b;
                 if (!e.file.empty() && !e.section.empty() && !e.key.empty()) out.fill_ini.push_back(e);
             }
     }
@@ -165,6 +166,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     // "touch": { "mode_addr": "0x...", "play_modes": [4, 5] }
     if (const J* t = root.get("touch")) {
         if (const J* a = t->get("mode_addr")) out.mode_addr = num(*a);
+        if (const J* z = t->get("mode_size")) out.mode_size = num(*z);
         if (const J* m = t->get("play_modes")) for (auto& x : m->a) out.play_modes.push_back(num(x));
         if (const J* h = t->get("highlight_colors")) for (auto& x : h->a) out.highlight_cols.push_back(num(x));
         if (const J* p = t->get("pause_addr")) out.pause_addr = num(*p);

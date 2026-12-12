@@ -783,6 +783,62 @@ static uint32_t bgra_mask(Shader* vs, InputLayout* il) {
     }
     return m;
 }
+// Linked programs are kept on disk (save folder/shadercache) as the driver's own binaries, keyed by the driver and both
+// GLSL sources, so each is compiled once per phone rather than the first time it's met in every session (a hitch
+// when a new effect or area appears). A binary the driver refuses (after a driver update) is simply rebuilt.
+static int g_cache_hits = 0, g_cache_built = 0;
+static std::string program_cache_path(const std::string& vs, const std::string& fs) {
+    static std::string dir;
+    if (dir.empty()) {
+        if (g_proc.save_dir.empty()) return "";
+        dir = g_proc.save_dir + "/shadercache";
+        mkdir(dir.c_str(), 0755);
+    }
+    static std::string driver = std::string((const char*)glGetString(GL_RENDERER)) + "|" + (const char*)glGetString(GL_VERSION);
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](const std::string& t) { for (unsigned char ch : t) { h ^= ch; h *= 1099511628211ull; } };
+    mix("d3d10|"); mix(driver); mix(vs); mix("\x01"); mix(fs);
+    char name[40];
+    snprintf(name, sizeof name, "/%016llx.bin", (unsigned long long)h);
+    return dir + name;
+}
+static GLuint load_program_cache(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return 0;
+    std::vector<uint8_t> data;
+    uint8_t buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) data.insert(data.end(), buf, buf + n);
+    fclose(f);
+    if (data.size() <= 4) return 0;
+    GLenum fmt;
+    std::memcpy(&fmt, data.data(), 4);
+    GLuint p = glCreateProgram();
+    glProgramBinary(p, fmt, data.data() + 4, (GLsizei)(data.size() - 4));
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) { glDeleteProgram(p); return 0; }
+    if (++g_cache_hits % 100 == 1) log("shader cache: %d loaded, %d built", g_cache_hits, g_cache_built);
+    return p;
+}
+static void save_program_cache(const std::string& path, GLuint p) {
+    ++g_cache_built;
+    GLint len = 0;
+    glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &len);
+    if (len <= 0) return;
+    std::vector<uint8_t> data(4 + (size_t)len);
+    GLenum fmt = 0;
+    GLsizei got = 0;
+    glGetProgramBinary(p, len, &got, &fmt, data.data() + 4);
+    if (got <= 0) return;
+    std::memcpy(data.data(), &fmt, 4);
+    std::string tmp = path + ".tmp";
+    if (FILE* o = fopen(tmp.c_str(), "wb")) {
+        bool good = fwrite(data.data(), 1, 4 + (size_t)got, o) == 4 + (size_t)got;
+        fclose(o);
+        if (good) rename(tmp.c_str(), path.c_str()); else remove(tmp.c_str());
+    }
+}
 static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
     auto key = std::make_tuple(vs->id, ps ? ps->id : 0, bgra);
     auto it = g_programs.find(key);
@@ -816,21 +872,27 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
             if (at != std::string::npos) vsrc.insert(at, "out " + ty + " " + name + ";\n");
         }
     }
-    GLuint a = compile(GL_VERTEX_SHADER, vsrc), b = compile(GL_FRAGMENT_SHADER, f.glsl);
-    if (!a || !b) return pr;
-    pr->gl = glCreateProgram();
-    glAttachShader(pr->gl, a);
-    glAttachShader(pr->gl, b);
-    glLinkProgram(pr->gl);
-    glDeleteShader(a);
-    glDeleteShader(b);
-    GLint ok;
-    glGetProgramiv(pr->gl, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char buf[2048];
-        glGetProgramInfoLog(pr->gl, sizeof buf, nullptr, buf);
-        log("program didn't link: %s", buf);
-        return pr;
+    std::string cache = program_cache_path(vsrc, f.glsl);
+    pr->gl = cache.empty() ? 0 : load_program_cache(cache);
+    if (!pr->gl) {
+        GLuint a = compile(GL_VERTEX_SHADER, vsrc), b = compile(GL_FRAGMENT_SHADER, f.glsl);
+        if (!a || !b) return pr;
+        pr->gl = glCreateProgram();
+        glProgramParameteri(pr->gl, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+        glAttachShader(pr->gl, a);
+        glAttachShader(pr->gl, b);
+        glLinkProgram(pr->gl);
+        glDeleteShader(a);
+        glDeleteShader(b);
+        GLint ok;
+        glGetProgramiv(pr->gl, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char buf[2048];
+            glGetProgramInfoLog(pr->gl, sizeof buf, nullptr, buf);
+            log("program didn't link: %s", buf);
+            return pr;
+        }
+        if (!cache.empty()) save_program_cache(cache, pr->gl);
     }
     glUseProgram(pr->gl);
     g_cur_program = pr->gl;
@@ -1985,18 +2047,33 @@ static void Out_GetDesc(KCpu* c) {   // DXGI_OUTPUT_DESC (32-bit)
     wr32(d + 80, 1); wr32(d + 84, 1); wr32(d + 88, 0x50001);
     ret(c, 2, S_OK);
 }
-static void mode_desc(uint32_t d, uint32_t fmt) {
-    wr32(d, (uint32_t)screen_w()); wr32(d + 4, (uint32_t)screen_h());
+static void mode_desc(uint32_t d, uint32_t fmt, uint32_t w = 0, uint32_t h = 0) {
+    wr32(d, w ? w : (uint32_t)screen_w()); wr32(d + 4, h ? h : (uint32_t)screen_h());
     wr32(d + 8, 60); wr32(d + 12, 1); wr32(d + 16, fmt); wr32(d + 20, 0); wr32(d + 24, 0);
+}
+// The modes the "monitor" offers: the usual ones, and with "fill_screen" the phone-shaped one the game is set to
+static std::vector<std::pair<uint32_t, uint32_t>> display_modes() {
+    std::vector<std::pair<uint32_t, uint32_t>> m = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 960}};
+    if (g_fill_w && std::find(m.begin(), m.end(), std::make_pair(g_fill_w, g_fill_h)) == m.end()) m.push_back({g_fill_w, g_fill_h});
+    if (!g_fill_w) m = {{(uint32_t)screen_w(), (uint32_t)screen_h()}};   // as before for games that don't fill
+    return m;
 }
 static void Out_GetDisplayModeList(KCpu* c) {   // (this, format, flags, count*, DXGI_MODE_DESC*)
     uint32_t num = A(3), desc = A(4);
-    if (!desc) { if (num) wr32(num, 1); ret(c, 5, S_OK); return; }
-    if (num && rd32(num) >= 1) mode_desc(desc, A(1));
-    if (num) wr32(num, 1);
-    ret(c, 5, S_OK);
+    auto modes = display_modes();
+    if (!desc) { if (num) wr32(num, (uint32_t)modes.size()); ret(c, 5, S_OK); return; }
+    uint32_t n = num ? std::min<uint32_t>(rd32(num), (uint32_t)modes.size()) : 0;
+    for (uint32_t i = 0; i < n; ++i) mode_desc(desc + i * 28, A(1), modes[i].first, modes[i].second);
+    if (num) wr32(num, n);
+    ret(c, 5, n < modes.size() ? 0x887A0003u /* DXGI_ERROR_MORE_DATA */ : S_OK);
 }
-static void Out_FindClosestMatchingMode(KCpu* c) { mode_desc(A(2), A(1) && rd32(A(1) + 16) ? rd32(A(1) + 16) : 28); ret(c, 4, S_OK); }
+static void Out_FindClosestMatchingMode(KCpu* c) {   // (this, wanted, closest, device): the wanted size if offered
+    uint32_t want = A(1), fmt = want && rd32(want + 16) ? rd32(want + 16) : 28, w = 0, h = 0;
+    if (want)
+        for (auto& m : display_modes()) if (m.first == rd32(want) && m.second == rd32(want + 4)) { w = m.first; h = m.second; }
+    mode_desc(A(2), fmt, w, h);
+    ret(c, 4, S_OK);
+}
 static void Out_WaitForVBlank(KCpu* c) { ret(c, 1, S_OK); }
 static void Fac_EnumAdapters(KCpu* c) {
     if (A(1) != 0) { if (A(2)) wr32(A(2), 0); ret(c, 3, DXGI_ERROR_NOT_FOUND); return; }

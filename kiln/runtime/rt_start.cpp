@@ -254,7 +254,7 @@ static void fill_screen(const kiln::GameConfig& gc) {
             }
             out += v[i++];
         }
-        std::string dst = saved_settings(gc, e.file, e.from);
+        std::string dst = saved_settings(gc, e.file, e.from, e.create);
         if (dst.empty()) continue;
         ini_set(dst, e.section, e.key, out);
     }
@@ -461,7 +461,7 @@ int kiln_start(const KilnStartInfo& si) {
                 }
         }
         if (gc.mode_addr) {
-            touch_modes_configure(gc.mode_addr, gc.play_modes);
+            touch_modes_configure(gc.mode_addr, gc.play_modes, gc.mode_size);
             menu_touch_configure(gc.highlight_cols);
             pause_configure(gc.pause_addr);
             log("touch: mode at %08X, %d gameplay modes", gc.mode_addr, (int)gc.play_modes.size());
