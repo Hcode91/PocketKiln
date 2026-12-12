@@ -73,6 +73,8 @@ static int g_dump_k = 0, g_float_k = 0;
 struct DrawCost { double prep = 0, call = 0; uint32_t n = 0; };
 static std::unordered_map<uint64_t, DrawCost> g_draw_cost;
 static uint32_t g_n_levels = 0, g_n_orphans = 0, g_n_programs = 0;
+static double g_t_orphan = 0, g_t_upload = 0;   // time making fresh buffer storage, and uploading buffer data
+static uint64_t g_upload_bytes = 0;
 static double g_stage[4];   // setup time: program/targets/state, constants, textures, vertex inputs
 static GLuint g_cur_program = 0;   // the program in use (set wherever glUseProgram is called)
 static std::vector<uint64_t> g_shown_shaders;
@@ -259,24 +261,23 @@ struct Buffer : Resource {
             return;
         }
         if (orphan) {
-            // Direct3D's discard: new storage, so the GPU can keep drawing from the old one. Writing into storage
-            // that earlier draws of the frame still use makes a phone's driver wait for them (or copy it all).
+            // Direct3D's discard: new storage, so the GPU can keep drawing from the old one
+            double t0 = now_seconds();
             glBindBuffer(GL_ARRAY_BUFFER, gl);
             glBufferData(GL_ARRAY_BUFFER, size, nullptr, GL_DYNAMIC_DRAW);
+            g_t_orphan += now_seconds() - t0;
             ++g_n_orphans;
             orphan = false;
             valid_lo = valid_hi = 0;
         }
         hi = std::min<size_t>(hi, size);
         if (lo >= hi || (lo >= valid_lo && hi <= valid_hi)) return;
+        // (an unsynchronized glMapBufferRange per upload was tried: on the phone it made drawing slower)
+        double t0 = now_seconds();
         glBindBuffer(GL_ARRAY_BUFFER, gl);
-        // dynamic buffers are only written with discard (fresh storage, above) or no-overwrite (the game promises
-        // not to touch what the GPU may still be drawing from): written without waiting for the GPU. A plain
-        // BufferSubData into a buffer earlier draws use makes the driver stall or copy the whole buffer each time.
-        void* p = usage == 2 ? glMapBufferRange(GL_ARRAY_BUFFER, (GLintptr)lo, (GLsizeiptr)(hi - lo),
-                                                GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT) : nullptr;
-        if (p) { std::memcpy(p, data() + lo, hi - lo); glUnmapBuffer(GL_ARRAY_BUFFER); }
-        else glBufferSubData(GL_ARRAY_BUFFER, lo, hi - lo, data() + lo);
+        glBufferSubData(GL_ARRAY_BUFFER, lo, hi - lo, data() + lo);
+        g_t_upload += now_seconds() - t0;
+        g_upload_bytes += hi - lo;
         if (hi >= valid_lo && lo <= valid_hi && valid_hi > valid_lo) { valid_lo = std::min(valid_lo, lo); valid_hi = std::max(valid_hi, hi); }
         else { valid_lo = lo; valid_hi = hi; }
     }
@@ -1155,12 +1156,15 @@ static void log_draw_cost(uint32_t frames) {
     std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
     std::string out;
     char b[128];
-    snprintf(b, sizeof b, "perf: drawing %.2f ms/frame (setup: state %.2f, constants %.2f, textures %.2f, vertices %.2f); per frame %.1f level changes, "
-             "%.1f orphans, %.1f program switches; top (vs/ps calls setup+draw ms):", total * 1000 / frames, g_stage[0] * 1000 / frames,
-             g_stage[1] * 1000 / frames, g_stage[2] * 1000 / frames, g_stage[3] * 1000 / frames,
-             (double)g_n_levels / frames, (double)g_n_orphans / frames, (double)g_n_programs / frames);
-    out = b;
+    log("perf: drawing %.2f ms/frame; setup: state %.2f, constants %.2f, textures %.2f, vertices %.2f", total * 1000 / frames,
+        g_stage[0] * 1000 / frames, g_stage[1] * 1000 / frames, g_stage[2] * 1000 / frames, g_stage[3] * 1000 / frames);
+    log("perf: buffers: %.1f orphans %.2f ms, %.0f KB uploaded %.2f ms; %.1f level changes, %.1f program switches (per frame)",
+        (double)g_n_orphans / frames, g_t_orphan * 1000 / frames, g_upload_bytes / 1024.0 / frames, g_t_upload * 1000 / frames,
+        (double)g_n_levels / frames, (double)g_n_programs / frames);
+    out = "perf: costliest draws (vs/ps calls setup+draw ms):";
     for (double& x : g_stage) x = 0;
+    g_t_orphan = g_t_upload = 0;
+    g_upload_bytes = 0;
     for (size_t i = 0; i < v.size() && i < 8; ++i) {
         const DrawCost& d = g_draw_cost[v[i].second];
         snprintf(b, sizeof b, " %llu/%llu %.1f %.2f+%.2f", (unsigned long long)(v[i].second >> 32), (unsigned long long)(v[i].second & 0xFFFFFFFFu),
@@ -1824,7 +1828,9 @@ static void Res_GetEvictionPriority(KCpu* c) { ret(c, 1, 0); }
 static void Buf_Map(KCpu* c) {   // (this, map type, flags, void** data)
     Buffer* b = H<Buffer>(A(0));
     if (!b) { ret(c, 4, E_INVALIDARG); return; }
-    if (A(1) == 4) { b->changed(); b->orphan = b->gl != 0; }   // WRITE_DISCARD
+    // WRITE_DISCARD. Small buffers get fresh GL storage (no waiting for draws still using the old); for big ones
+    // (DMC4 discards a 10 MB one) that costs more than it saves: 0.7 ms each, for a few KB of new data
+    if (A(1) == 4) { b->changed(); b->orphan = b->gl != 0 && b->size <= 256 * 1024; }
     if (A(3)) wr32(A(3), b->mem);
     ret(c, 4, S_OK);
 }

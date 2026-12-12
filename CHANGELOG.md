@@ -4,6 +4,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Direct3D 10 speed: buffer data goes up with plain uploads again (the unsynchronized mapping made phones slower),
+  and only small buffers get fresh storage on "discard" (Devil May Cry 4 discards a 10 MB one, which cost far more
+  than the few KB it changes). The performance report now splits buffer upload costs out
 - Faster Direct3D 10: strips cut with the all-ones index (as Direct3D 10 does) now use OpenGL's primitive restart,
   and the cut index no longer counts as a vertex. It made each of Devil May Cry 4's UI draws send its whole 2 MB
   vertex buffer to the GPU again. Dynamic buffers are also written without waiting for the GPU
