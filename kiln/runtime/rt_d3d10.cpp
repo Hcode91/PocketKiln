@@ -787,12 +787,23 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             pr->cb_version[s][k] = b->version;
         }
     int unit = 0;
+    RTV* brv = H<RTV>(g_st.rtv[0]);
+    DSV* bdv = H<DSV>(g_st.dsv);
+    Texture* bound_rt = brv ? brv->tex() : nullptr;
+    Texture* bound_ds = bdv ? bdv->tex() : nullptr;
     for (int s = 0; s < 2; ++s)
         for (size_t i = 0; i < pr->tex[s].size(); ++i) {
             auto [t, smp] = pr->tex[s][i];
             glActiveTexture(GL_TEXTURE0 + unit);
             SRV* v = H<SRV>(g_st.srv[s][t]);
             Texture* tx = v ? v->tex() : nullptr;
+            // a texture that is also being drawn to isn't readable: Direct3D 10 unbinds it (the shader reads zeros),
+            // while OpenGL would read it as it's being written (garbage, flickering in tiles on a phone's GPU)
+            if (tx && (tx == bound_rt || tx == bound_ds)) {
+                static int n = 0;
+                if (n++ < 3) log("texture %ux%u is also the render target: not read, as on Direct3D 10", tx->w, tx->h);
+                tx = nullptr;
+            }
             realize(tx);
             int dim = pr->dims[s][i];
             GLenum want = dim == 5 ? GL_TEXTURE_3D : dim == 7 ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;

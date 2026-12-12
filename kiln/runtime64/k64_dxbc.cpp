@@ -329,7 +329,7 @@ struct Translator {
         case 66: un(F, "ceil", sat); break;
         case 67: un(F, "trunc", sat); break;
         case 11: un(F, "dFdx", sat); break;
-        case 12: un(F, "(-dFdy)", sat); break;   // screen y runs the other way in GL
+        case 12: un(F, "-dFdy", sat); break;   // screen y runs the other way in GL ("(-dFdy)(x)" isn't GLSL)
         case 77: {
             Operand ds = operand(), dc = operand(), a = operand();
             if (ds.type != 13) write(ds, F, "sin(" + src(a, ds.mask, F) + ")", sat);

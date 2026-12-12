@@ -4,6 +4,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Fix: shaders using screen-space y slopes (ddy) didn't compile, so those draws were skipped (Direct3D 10 and 11)
+- Fix: Devil May Cry 4's picture was split down the middle, flickered and could turn yellow: a texture that is
+  also being drawn to is now not read, as on Direct3D 10
 - Fix: Devil May Cry 4 crashed when a mission started: it asks Direct3D 10 which textures and buffers a shader uses
   (answered now), and on one processor it took a single-core loading path that crashes on the first mission's
   character models. It's now told it has 4 processors ("cpu_count" in a game's config), with its rendering kept on
