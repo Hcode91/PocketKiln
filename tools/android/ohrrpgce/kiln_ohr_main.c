@@ -11,6 +11,16 @@
 #include <android/log.h>
 
 int main(int argc, char **argv);
+void fb_hRtInit(void);
+
+/* FreeBASIC's runtime must be set up before the engine's own module constructors run (they use it as soon as the
+ * library loads). On Android its start-up is a plain constructor, so its place among the library's constructors
+ * depends on link order, and here it came last: the engine's constructors then ran on an uninitialised runtime and
+ * the game hung while loading. This one runs first (priority 101); the runtime's own call later finds it already
+ * set up and does nothing. */
+__attribute__((constructor(101))) static void kiln_fb_runtime_first(void) {
+    fb_hRtInit();
+}
 
 int SDL_main(int argc, char **argv) {
     if (argc < 3) {

@@ -14,6 +14,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   compiled on the phone. On-screen controls match the game's Controls screen: d-pad to move (hold to run), A OK,
   B cancel, X (hold) to swap the party leader, Y the main menu, and a tap is a click. Saves stay in PocketKiln and
   can be backed up like other games'. Not yet tried on a phone
+- Fixed: Axe Cop hung while starting (it looked like a crash): the engine's own start-up code ran before FreeBASIC's
+  runtime was set up. The runtime now starts first
 - Any other OHRRPGCE game can be tried too: adding its folder finds the .rpg file and offers to run it, with OK and
   Cancel buttons and the d-pad
 
