@@ -99,6 +99,10 @@ object Kiln {
     @JvmStatic
     external fun setPaused(paused: Boolean)
 
+    /** At most this many frames shown a second (0: as many as the screen shows); the "Limit to 60 fps" option. */
+    @JvmStatic
+    external fun setFrameLimit(fps: Int)
+
     /** The game shows its mouse cursor (a menu), rather than hiding it for gameplay. */
     @JvmStatic external fun cursorShown(): Boolean
     /** Whether the game has drawn its own menu pointer yet (not during the logos and intro movies before its first menu). */

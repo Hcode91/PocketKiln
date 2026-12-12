@@ -573,6 +573,10 @@ class MainActivity : Activity() {
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
                 prefs.edit().putBoolean("perf_${cfg.id}", it).apply()
             })
+            // for games that run too fast on a 120 Hz screen (they were made for 60 Hz monitors)
+            p.addView(toggle("Limit to 60 fps", prefs.getBoolean("fps60_${cfg.id}", cfg.limit60)) {
+                prefs.edit().putBoolean("fps60_${cfg.id}", it).apply()
+            })
             if (cfg.onlineNote.isNotEmpty()) {
                 p.addView(toggle("Online play", prefs.getBoolean(onlineKey(cfg), false)) {
                     prefs.edit().putBoolean(onlineKey(cfg), it).apply()
@@ -1818,7 +1822,8 @@ class MainActivity : Activity() {
             // A game already running keeps writing to its log, so only clear the log for a fresh start
             .putExtra("logDir", (if (!fresh) File(filesDir, "logs") else LogReport.prepareRun(this, cfg.id)).path)
             .putExtra("cheats", cfg.cheats.keys.filter { prefs.getBoolean("cheat_${cfg.id}_$it", false) }.joinToString(","))
-            .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true)))
+            .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true))
+            .putExtra("limit60", !cfg.isWin64 && prefs.getBoolean("fps60_${cfg.id}", cfg.limit60)))
     }
 
     private fun hashOf(src: Uri): String {

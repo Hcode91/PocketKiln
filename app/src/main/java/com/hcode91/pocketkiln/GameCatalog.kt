@@ -62,6 +62,8 @@ data class GameConfig(
     val padButtons: List<PadButton> = emptyList(),
     /** OHRRPGCE games: the key each controller button presses in the game ("A" to "ENTER": Android KEYCODE_ names). */
     val padKeys: Map<String, String> = emptyMap(),
+    /** "Limit to 60 fps" starts on: a game that runs one step per frame shown and would run fast on a 120 Hz screen. */
+    val limit60: Boolean = false,
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -166,6 +168,7 @@ object GameCatalog {
             engine = j.optString("engine"),
             pcSaveFolder = j.optJSONObject("pc_saves")?.optString("folder") ?: "",
             pcSaveWhere = j.optJSONObject("pc_saves")?.optString("where") ?: "",
+            limit60 = j.optBoolean("limit_60fps"),
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
             padButtons = j.optJSONArray("pad_buttons")?.let { a ->
                 (0 until a.length()).map { k -> a.getJSONObject(k).let { GameConfig.PadButton(it.optString("label"), it.optString("button"), it.optString("icon")) } }

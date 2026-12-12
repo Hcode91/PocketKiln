@@ -63,9 +63,16 @@ class GameActivity : Activity() {
         super.onCreate(savedInstanceState)
         val root = FrameLayout(this)
         val surface = SurfaceView(this)
+        val limit60 = intent.getBooleanExtra("limit60", false)
+        Kiln.setFrameLimit(if (limit60) 60 else 0)
+        // with "Limit to 60 fps" the screen is asked to run at 60 Hz too, so the frames are evenly spaced
+        fun rate(h: SurfaceHolder) {
+            if (limit60 && android.os.Build.VERSION.SDK_INT >= 30)
+                runCatching { h.surface.setFrameRate(60f, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE) }
+        }
         surface.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(h: SurfaceHolder) = Kiln.setSurface(h.surface)
-            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) = Kiln.setSurface(h.surface)
+            override fun surfaceCreated(h: SurfaceHolder) { rate(h); Kiln.setSurface(h.surface) }
+            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) { rate(h); Kiln.setSurface(h.surface) }
             override fun surfaceDestroyed(h: SurfaceHolder) = Kiln.setSurface(null)
         })
         cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }

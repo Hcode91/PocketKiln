@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New option on a PC game's page: Limit to 60 fps, for games made for 60 Hz monitors that run too fast on a 120 Hz
+  screen (they move on one step per frame shown). It also asks the screen for 60 Hz so the frames stay even. On by
+  default for Shantae and the Pirate's Curse, which ran at double speed
+
 - New game: Axe Cop (GOG; other versions of its axecop.rpg too). It's made with the OHRRPGCE engine, so its game
   file runs on an OHRRPGCE player now built into PocketKiln: the engine's own source, built for 64-bit Android on
   SDL2 (the engine's official Android player is 32-bit only, which the newest phones can't run). Nothing is

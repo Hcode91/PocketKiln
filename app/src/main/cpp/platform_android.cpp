@@ -31,6 +31,7 @@ static std::atomic<int32_t> g_mdx{0}, g_mdy{0}, g_mwheel{0};
 static std::atomic<uint32_t> g_mbuttons{0};
 static std::atomic<bool> g_quit{false};
 static std::atomic<bool> g_paused{false};
+static std::atomic<int64_t> g_frame_ns{0};   // the shortest time between frames shown (0: as fast as the screen)
 
 void android_set_window(ANativeWindow* w) {
     std::lock_guard<std::mutex> lk(g_win_mu);
@@ -54,6 +55,7 @@ void android_mouse_button(int i, bool down) {
 void android_mouse_wheel(int clicks) { g_mwheel += clicks; }
 void android_quit() { g_quit = true; }
 void android_pause(bool p) { g_paused = p; }
+void android_frame_limit(int fps) { g_frame_ns = fps > 0 ? 1000000000LL / fps : 0; }
 
 // --- EGL ---
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
@@ -96,6 +98,16 @@ bool gl_init(int, int) {
 }
 
 void gl_swap() {
+    // the "Limit to 60 fps" option: a game that runs one step per frame shown runs at the speed it was made for on a
+    // 120 Hz screen (the app also asks the screen for 60 Hz, which keeps the frames evenly spaced)
+    if (int64_t step = g_frame_ns.load()) {
+        using clk = std::chrono::steady_clock;
+        static clk::time_point next{};
+        clk::time_point now = clk::now();
+        if (next.time_since_epoch().count() == 0 || now - next > std::chrono::milliseconds(100)) next = now;   // start, or fell behind
+        if (next > now) std::this_thread::sleep_until(next);
+        next += std::chrono::nanoseconds(step);
+    }
     eglSwapBuffers(g_dpy, g_surf);
     while (g_paused && !g_quit) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     bool changed;

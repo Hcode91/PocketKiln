@@ -8,6 +8,8 @@
   "version": "the GOG version (1.04g)",
   "notes": "Work in progress: on the desktop runner it reaches gameplay (Scuttle Town), drawn correctly, with the menus working by touch (a tap is a mouse click) and the controller. WayForward's engine, 32-bit, Direct3D 11 (on the Direct3D 10 layer, drawn with OpenGL ES), XInput controller. DRM-free.",
   "touch_layout": "pad",
+  "limit_60fps": true,
+  "limit_60fps_note": "The game moves on one step per frame shown (made for 60 Hz monitors), so on a 120 Hz screen it ran twice as fast. Can be switched off on the game page.",
   "pad_buttons": [
     {
       "label": "Jump",
