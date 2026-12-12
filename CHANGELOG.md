@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Direct3D 10 speed: the part of a dynamic buffer each draw uses is streamed into a small buffer of its own (with
+  base-vertex draws) instead of written into the game's big buffer while earlier draws still use it, which made the
+  phone's driver wait (DMC4: ~18 ms a frame for 5 KB of data)
+- A thread polling for window messages in a tight loop with none coming now naps for 1 ms now and then (DMC4's
+  window thread kept a whole core busy doing this)
 - Direct3D 10 speed: buffer data goes up with plain uploads again (the unsynchronized mapping made phones slower),
   and only small buffers get fresh storage on "discard" (Devil May Cry 4 discards a 10 MB one, which cost far more
   than the few KB it changes). The performance report now splits buffer upload costs out

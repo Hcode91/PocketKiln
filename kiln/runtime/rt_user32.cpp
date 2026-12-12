@@ -148,6 +148,21 @@ static void pump_input() {
     }
 }
 
+// A thread that polls PeekMessage in a tight loop with nothing coming (DMC4's window thread: ~25,000 times a
+// frame, a whole core) gets a 1 ms nap after 64 empty polls in quick succession: same messages, a phone that
+// stays cooler. One empty poll a frame (the usual message loop) never gets near it.
+static void idle_poll() {
+    thread_local std::chrono::steady_clock::time_point last;
+    thread_local int streak = 0;
+    auto now = std::chrono::steady_clock::now();
+    streak = now - last < std::chrono::microseconds(200) ? streak + 1 : 0;
+    last = now;
+    if (streak >= 64) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        streak = 0;
+        last = std::chrono::steady_clock::now();
+    }
+}
 static void PeekMessageA(KCpu* c) {
     uint32_t pmsg = A(0), remove = A(4);
     pump_input();
@@ -162,7 +177,7 @@ static void PeekMessageA(KCpu* c) {
             if (remove & 1) g_msgs.erase(it);
         }
     }
-    if (!have) { ret(c, 5, 0); return; }
+    if (!have) { idle_poll(); ret(c, 5, 0); return; }
     wr32(pmsg + 0, m.hwnd); wr32(pmsg + 4, m.msg); wr32(pmsg + 8, m.wp); wr32(pmsg + 12, m.lp);
     wr32(pmsg + 16, 0); wr32(pmsg + 20, 0); wr32(pmsg + 24, 0);
     ret(c, 5, 1);

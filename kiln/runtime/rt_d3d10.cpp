@@ -75,6 +75,31 @@ static std::unordered_map<uint64_t, DrawCost> g_draw_cost;
 static uint32_t g_n_levels = 0, g_n_orphans = 0, g_n_programs = 0;
 static double g_t_orphan = 0, g_t_upload = 0;   // time making fresh buffer storage, and uploading buffer data
 static uint64_t g_upload_bytes = 0;
+// Streaming: the part of a dynamic buffer a draw uses goes into a small GL buffer of its own, filled with
+// glBufferData (fresh storage) from a ring of names. Writing into the game's buffer itself, which earlier draws of
+// the frame still use, made the phone's driver wait for the GPU: ~3 ms a frame for 1 KB of data.
+static GLuint g_stream[2048];
+static uint32_t g_stream_next = 0, g_n_streams = 0;
+static double g_t_stream = 0;
+static uint64_t g_stream_bytes = 0;
+static GLuint stream_upload(GLenum target, const void* p, size_t n) {
+    double t0 = now_seconds();
+    if (!g_stream[0]) glGenBuffers(2048, g_stream);
+    GLuint b = g_stream[g_stream_next++ & 2047];
+    glBindBuffer(target, b);
+    glBufferData(target, (GLsizeiptr)n, p, GL_STREAM_DRAW);
+    g_t_stream += now_seconds() - t0;
+    g_stream_bytes += n;
+    ++g_n_streams;
+    return b;
+}
+// glDrawElementsBaseVertex (OpenGL ES 3.2), looked up so the app still starts on 3.1 drivers; without it indexed
+// draws don't stream
+typedef void (*PFN_DrawElementsBaseVertex)(GLenum, GLsizei, GLenum, const void*, GLint);
+typedef void (*PFN_DrawElementsInstancedBaseVertex)(GLenum, GLsizei, GLenum, const void*, GLsizei, GLint);
+static PFN_DrawElementsBaseVertex p_draw_bv = nullptr;
+static PFN_DrawElementsInstancedBaseVertex p_draw_ibv = nullptr;
+static size_t g_vshift = 0;   // set by prepare: vertices the streamed draw's numbering starts at
 static double g_stage[4];   // setup time: program/targets/state, constants, textures, vertex inputs
 static GLuint g_cur_program = 0;   // the program in use (set wherever glUseProgram is called)
 static std::vector<uint64_t> g_shown_shaders;
@@ -907,7 +932,7 @@ static void apply_state() {
 // ================================================================ drawing
 static GLuint sampler_gl(SamplerState* s);
 static GLuint sampler_nearest(SamplerState* s);
-static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_vertex, uint32_t instances) {
+static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_vertex, uint32_t instances, bool can_stream) {
     Shader* vs = H<Shader>(g_st.vs);
     Shader* ps = H<Shader>(g_st.ps);
     InputLayout* il = H<InputLayout>(g_st.layout);
@@ -1013,6 +1038,15 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
     glBindVertexArray(g_vao);
     static uint32_t enabled = 0;
     uint32_t now = 0;
+    // stream when a per-vertex input comes from a dynamic buffer; the draw then numbers vertices from first_vertex
+    bool streaming = false;
+    if (il && can_stream && vertex_count != ~(size_t)0)
+        for (auto& e : il->elems) {
+            Buffer* b = e.slot < 16 ? H<Buffer>(g_st.vb[e.slot]) : nullptr;
+            if (b && b->usage == 2 && !e.instance && input_reg(vs, e) >= 0) streaming = true;
+        }
+    g_vshift = streaming ? first_vertex : 0;
+    GLuint streamed[16] = {};   // a slot's streamed buffer, shared by its inputs
     if (il)
         for (auto& e : il->elems) {
             int r = input_reg(vs, e);
@@ -1023,14 +1057,24 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             if (!vertex_format(e.format, n, type, norm, bgra)) { log("vertex format %u isn't supported", e.format); continue; }
             size_t stride = g_st.vb_stride[e.slot];
             size_t base = g_st.vb_offset[e.slot] + (e.instance ? 0 : (int64_t)base_vertex * (int64_t)stride);
-            if (e.instance) b->ensure(g_st.vb_offset[e.slot], g_st.vb_offset[e.slot] + stride * instances);
-            else if (vertex_count == ~(size_t)0) b->ensure(0, b->size);
-            else b->ensure(base + first_vertex * stride, base + (first_vertex + vertex_count) * stride);
-            glBindBuffer(GL_ARRAY_BUFFER, b->gl);
+            size_t ptr = base + e.offset;
+            if (streaming && !e.instance && b->usage == 2) {
+                size_t lo = base + first_vertex * stride, hi = std::min<size_t>(base + (first_vertex + vertex_count) * stride, b->size);
+                if (lo >= hi) continue;
+                if (!streamed[e.slot]) streamed[e.slot] = stream_upload(GL_ARRAY_BUFFER, b->data() + lo, hi - lo);
+                glBindBuffer(GL_ARRAY_BUFFER, streamed[e.slot]);
+                ptr = e.offset;   // vertex first_vertex is at the start
+            } else {
+                if (e.instance) b->ensure(g_st.vb_offset[e.slot], g_st.vb_offset[e.slot] + stride * instances);
+                else if (vertex_count == ~(size_t)0) b->ensure(0, b->size);
+                else b->ensure(base + first_vertex * stride, base + (first_vertex + vertex_count) * stride);
+                glBindBuffer(GL_ARRAY_BUFFER, b->gl);
+                if (streaming && !e.instance) ptr += first_vertex * stride;   // numbered from first_vertex too
+            }
             // integer formats (UINT/SINT) reach the shader as integers, as in Direct3D; the rest as floats
             bool integer = !norm && type != GL_FLOAT && type != GL_HALF_FLOAT;
-            if (integer) glVertexAttribIPointer((GLuint)r, n, type, (GLsizei)stride, (const void*)(uintptr_t)(base + e.offset));
-            else glVertexAttribPointer((GLuint)r, n, type, norm, (GLsizei)stride, (const void*)(uintptr_t)(base + e.offset));
+            if (integer) glVertexAttribIPointer((GLuint)r, n, type, (GLsizei)stride, (const void*)(uintptr_t)ptr);
+            else glVertexAttribPointer((GLuint)r, n, type, norm, (GLsizei)stride, (const void*)(uintptr_t)ptr);
             glVertexAttribDivisor((GLuint)r, e.instance ? std::max(1u, e.step) : 0);
             now |= 1u << r;
         }
@@ -1158,9 +1202,11 @@ static void log_draw_cost(uint32_t frames) {
     char b[128];
     log("perf: drawing %.2f ms/frame; setup: state %.2f, constants %.2f, textures %.2f, vertices %.2f", total * 1000 / frames,
         g_stage[0] * 1000 / frames, g_stage[1] * 1000 / frames, g_stage[2] * 1000 / frames, g_stage[3] * 1000 / frames);
-    log("perf: buffers: %.1f orphans %.2f ms, %.0f KB uploaded %.2f ms; %.1f level changes, %.1f program switches (per frame)",
+    log("perf: buffers: %.1f orphans %.2f ms, %.0f KB uploaded %.2f ms, %.1f streamed (%.0f KB) %.2f ms; %.1f level changes, %.1f program switches (per frame)",
         (double)g_n_orphans / frames, g_t_orphan * 1000 / frames, g_upload_bytes / 1024.0 / frames, g_t_upload * 1000 / frames,
+        (double)g_n_streams / frames, g_stream_bytes / 1024.0 / frames, g_t_stream * 1000 / frames,
         (double)g_n_levels / frames, (double)g_n_programs / frames);
+    g_n_streams = 0; g_stream_bytes = 0; g_t_stream = 0;
     out = "perf: costliest draws (vs/ps calls setup+draw ms):";
     for (double& x : g_stage) x = 0;
     g_t_orphan = g_t_upload = 0;
@@ -1202,15 +1248,19 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
         if (ib->ranges.size() < 4096) ib->ranges[key] = {lo, hi};
     }
     double t0 = now_seconds();
-    if (!prepare(lo, hi - lo + 1, base, instances)) return;
-    ib->ensure(off, off + count * isz);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl);
+    if (!prepare(lo, hi - lo + 1, base, instances, p_draw_bv && p_draw_ibv)) return;
+    size_t ioff = off;
+    if (ib->usage == 2) { stream_upload(GL_ELEMENT_ARRAY_BUFFER, ib->data() + off, count * isz); ioff = 0; }   // bound by the upload
+    else { ib->ensure(off, off + count * isz); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl); }
     GLenum t = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
     static int restart = -1;   // Direct3D 10 cuts strips at the all-ones index; lists use every index as a vertex
     if (restart != (int)strip) { if (strip) glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX); else glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX); restart = strip; }
     double t1 = now_seconds();
-    if (instances > 1) glDrawElementsInstanced(topology(), (GLsizei)count, t, (const void*)off, (GLsizei)instances);
-    else glDrawElements(topology(), (GLsizei)count, t, (const void*)off);
+    if (g_vshift) {   // streamed vertices start at vertex lo
+        if (instances > 1) p_draw_ibv(topology(), (GLsizei)count, t, (const void*)ioff, (GLsizei)instances, -(GLint)g_vshift);
+        else p_draw_bv(topology(), (GLsizei)count, t, (const void*)ioff, -(GLint)g_vshift);
+    } else if (instances > 1) glDrawElementsInstanced(topology(), (GLsizei)count, t, (const void*)ioff, (GLsizei)instances);
+    else glDrawElements(topology(), (GLsizei)count, t, (const void*)ioff);
     note_draw_cost(t0, t1);
     ++g_draws;
     gl_check("DrawIndexed", false);
@@ -1219,10 +1269,11 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
 static void draw(uint32_t count, uint32_t start, uint32_t instances) {
     if (!count || !kplat::draw_enabled()) return;
     double t0 = now_seconds();
-    if (!prepare(start, count, 0, instances)) return;
+    if (!prepare(start, count, 0, instances, true)) return;
     double t1 = now_seconds();
-    if (instances > 1) glDrawArraysInstanced(topology(), (GLint)start, (GLsizei)count, (GLsizei)instances);
-    else glDrawArrays(topology(), (GLint)start, (GLsizei)count);
+    GLint first = (GLint)(start - g_vshift);   // streamed vertices start at the first one drawn
+    if (instances > 1) glDrawArraysInstanced(topology(), first, (GLsizei)count, (GLsizei)instances);
+    else glDrawArrays(topology(), first, (GLsizei)count);
     note_draw_cost(t0, t1);
     ++g_draws;
     gl_check("Draw", false);
@@ -2135,6 +2186,11 @@ static bool device_init(uint32_t w, uint32_t h) {
         log("Direct3D 10 on OpenGL ES: %s / %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
         check_bc_support();
         glGenVertexArrays(1, &g_vao);
+        p_draw_bv = (PFN_DrawElementsBaseVertex)eglGetProcAddress("glDrawElementsBaseVertex");
+        p_draw_ibv = (PFN_DrawElementsInstancedBaseVertex)eglGetProcAddress("glDrawElementsInstancedBaseVertex");
+        if (!p_draw_bv) p_draw_bv = (PFN_DrawElementsBaseVertex)eglGetProcAddress("glDrawElementsBaseVertexEXT");
+        if (!p_draw_ibv) p_draw_ibv = (PFN_DrawElementsInstancedBaseVertex)eglGetProcAddress("glDrawElementsInstancedBaseVertexEXT");
+        log("base-vertex draws: %s", p_draw_bv && p_draw_ibv ? "yes (dynamic buffers streamed)" : "no");
         glGenSamplers(1, &g_default_sampler);
         glSamplerParameteri(g_default_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glSamplerParameteri(g_default_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
