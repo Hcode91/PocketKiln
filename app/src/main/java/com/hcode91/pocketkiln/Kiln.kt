@@ -112,6 +112,10 @@ object Kiln {
     @JvmStatic
     external fun menuTap(x: Float, y: Float): Boolean
 
+    /** Traces the next frame of a Direct3D 10 game into [dir] (draw-by-draw log, pictures, shaders); done.txt marks the end. */
+    @JvmStatic
+    external fun captureFrame(dir: String)
+
     /** Asks the running game to quit the way closing its window does, so it can save first. */
     @JvmStatic
     external fun quit()

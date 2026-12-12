@@ -4,6 +4,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New: "Capture a frame" in the back-button dialog of Direct3D 10 games. It records the next two frames draw by draw
+  (a log, a small picture of every step, the shaders as the phone compiled them) and offers the zip to share, for
+  tracking down graphics problems that only show on a phone's GPU
 - Fix: Devil May Cry 4's characters were invisible: shaders that read a texture at a fixed texel offset (how it
   fetches the rows of its animation matrices) ignored the offset (Direct3D 10 and 11)
 - Fix: Devil May Cry 4's picture went yellow over parts of the screen: depth textures read as plain values (its

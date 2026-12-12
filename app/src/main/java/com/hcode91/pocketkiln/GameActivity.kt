@@ -156,8 +156,62 @@ class GameActivity : Activity() {
             .setTitle("Quit the game?")
             .setPositiveButton("Quit") { _, _ -> quitGame() }
             .setNegativeButton("Back to the game", null)
+            .setNeutralButton("Capture a frame") { _, _ -> captureFrame() }
             .setOnDismissListener { hideSystemUi() }
             .show()
+    }
+
+    // For finding graphics problems: the game's next frame is recorded draw by draw (a log, a small picture of each
+    // step and the shaders as this phone compiled them), then zipped and offered to share. Direct3D 10 games only.
+    private var capturing = false
+    private fun captureFrame() {
+        if (capturing) return
+        capturing = true
+        val dir = File(File(filesDir, "logs"), "capture")
+        dir.deleteRecursively()
+        Kiln.captureFrame(dir.path)
+        android.widget.Toast.makeText(this, "Capturing a frame…", android.widget.Toast.LENGTH_SHORT).show()
+        Thread {
+            val done = File(dir, "done.txt")
+            val until = android.os.SystemClock.uptimeMillis() + 60_000
+            while (!done.exists() && android.os.SystemClock.uptimeMillis() < until) Thread.sleep(250)
+            if (!done.exists()) {
+                runOnUiThread {
+                    capturing = false
+                    android.widget.Toast.makeText(this, "Couldn't capture a frame (only Direct3D 10 games can be)", android.widget.Toast.LENGTH_LONG).show()
+                }
+                return@Thread
+            }
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.UK).format(java.util.Date())
+            val outDir = File(cacheDir, "share").apply { mkdirs() }
+            outDir.listFiles()?.filter { it.name.startsWith("PocketKiln-capture-") }?.forEach { it.delete() }
+            val zip = File(outDir, "PocketKiln-capture-$stamp.zip")
+            val ok = runCatching {
+                java.util.zip.ZipOutputStream(zip.outputStream().buffered()).use { z ->
+                    dir.listFiles()?.sortedBy { it.name }?.forEach { f ->
+                        z.putNextEntry(java.util.zip.ZipEntry(f.name))
+                        f.inputStream().use { it.copyTo(z) }
+                        z.closeEntry()
+                    }
+                }
+            }.isSuccess
+            runOnUiThread {
+                capturing = false
+                if (!ok) {
+                    android.widget.Toast.makeText(this, "Couldn't zip the capture", android.widget.Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.logs", zip)
+                val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "application/zip"
+                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, zip.name)
+                    clipData = android.content.ClipData.newRawUri(zip.name, uri)
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(android.content.Intent.createChooser(send, "Share the frame capture"))
+            }
+        }.start()
     }
 
     // The game is asked to quit, as closing its window does on a PC, so it can save. Many games never finish

@@ -27,7 +27,7 @@ extern "C" void pocketkiln_thread_altstack();
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "PocketKiln", __VA_ARGS__)
 
-namespace krt { void log(const char* fmt, ...); }
+namespace krt { void log(const char* fmt, ...); void d3d10_capture(const char* dir); }
 #define krt_log_c(...) krt::log(__VA_ARGS__)
 
 namespace {
@@ -130,6 +130,10 @@ Java_com_hcode91_pocketkiln_Kiln_inMenu(JNIEnv*, jclass) { return kiln_in_menu()
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setPaused(JNIEnv*, jclass, jboolean p) { kplat::android_pause(p); }
+// Traces the next frame of a Direct3D 10 game into dir (see rt_d3d10.cpp); done.txt appears there when it's finished
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_captureFrame(JNIEnv* env, jclass, jstring dir) { krt::d3d10_capture(jstr(env, dir).c_str()); }
+
 // Asks the running game to quit (its window gets WM_CLOSE), so it can save first
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_quit(JNIEnv*, jclass) { kplat::android_pause(false); kplat::android_quit(); }

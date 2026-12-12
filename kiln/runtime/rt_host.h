@@ -162,7 +162,8 @@ void steam_running(uint32_t app);   // rt_misc.cpp: GameConfig::steam_running (b
 uint32_t steam_client_interface(uint32_t app);
 void steam_post(int id, const void* data, size_t size);   // rt_misc.cpp: a callback for SteamAPI_RunCallbacks   // rt_steam.cpp: the stand-in ISteamClient
 void register_d3d9();
-void register_d3d10();   // rt_d3d10.cpp: Direct3D 10 and DXGI
+void register_d3d10();
+void d3d10_capture(const char* dir);   // the app's "Capture a frame" (rt_d3d10.cpp)   // rt_d3d10.cpp: Direct3D 10 and DXGI
 void register_audio_input();
 void register_winsock();
 void register_gmotor_net();   // rt_netstub.cpp

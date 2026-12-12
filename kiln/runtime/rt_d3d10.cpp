@@ -14,6 +14,9 @@
 #include "k64_dxbc.h"
 
 #include <EGL/egl.h>
+#include <sys/stat.h>
+#include <atomic>
+#include <cstdarg>
 #include <GLES3/gl3.h>
 #include <algorithm>
 #include <cmath>
@@ -37,6 +40,36 @@ void com_addref_obj(uint32_t obj);   // rt_core.cpp
 
 #define A(n) arg(c, n)
 
+// Frame capture (the app's "Capture a frame", or KILN_D10LOG + KILN_D10DUMPDIR on the desktop): one frame traced
+// draw by draw. On a capture, everything the trace logs goes to <dir>/trace.txt instead of the game log, with each
+// draw's render target as a small picture and every shader's GLSL, so a GPU's own way of going wrong can be seen.
+static std::atomic<int> g_cap_state{0};   // 1 asked for, 2 capturing g_cap_frame
+static std::string g_cap_dir;
+static std::mutex g_cap_mutex;
+static int g_cap_frame = -1;
+static FILE* g_cap_log = nullptr;
+static void d10_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void d10_log(const char* fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(nullptr, 0, fmt, ap);
+    va_end(ap);
+    std::string buf(n > 0 ? (size_t)n : 0, '\0');
+    if (n > 0) vsnprintf(&buf[0], (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    if (g_cap_log) { fputs(buf.c_str(), g_cap_log); fputc('\n', g_cap_log); return; }
+    log("%s", buf.c_str());
+}
+#define log d10_log
+// where a traced frame's pictures and shaders go: the capture's folder, or KILN_D10DUMPDIR on the desktop
+static const char* dump_dir() {
+    if (g_cap_log) return g_cap_dir.c_str();
+    return kiln_switch("KILN_D10DUMPDIR");
+}
+static int g_dump_k = 0, g_float_k = 0;
+static std::vector<uint64_t> g_shown_shaders;
+
 static constexpr uint32_t S_OK = 0, E_FAIL = 0x80004005u, E_INVALIDARG = 0x80070057u, E_NOINTERFACE = 0x80004002u,
                           E_NOTIMPL = 0x80004001u, DXGI_ERROR_NOT_FOUND = 0x887A0002u;
 
@@ -45,7 +78,7 @@ static int g_gl_errors = 0, g_draws = 0, g_frame_no = 0;
 static bool tracing() {
     static const char* v = kiln_switch("KILN_D10LOG");
     static const int at = v ? atoi(v) : -1;
-    return g_frame_no == at;
+    return g_frame_no == at || (g_cap_log && g_frame_no >= g_cap_frame && g_frame_no <= g_cap_frame + 1);
 }
 static void gl_check(const char* what) {
     GLenum e;
@@ -975,19 +1008,23 @@ static void trace_after_draw() {
     RTV* r = H<RTV>(g_st.rtv[0]);
     Texture* t = r ? r->tex() : nullptr;
     static Texture* last_float = nullptr;   // a float target is dumped once the frame moves on from it (red, 0..1)
-    const char* ddir = kiln_switch("KILN_D10DUMPDIR");
+    const char* ddir = dump_dir();
     if (ddir && last_float && last_float != t) {
         Texture* x = last_float;
         std::vector<float> img((size_t)x->w * x->h * 4);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(x, nullptr));
         glReadPixels(0, 0, (GLint)x->w, (GLint)x->h, GL_RGBA, GL_FLOAT, img.data());
         bind_targets();
-        static int k = 0;
         char name[512];
-        snprintf(name, sizeof name, "%s/float%02d_%ux%u.pgm", ddir, k++, x->w, x->h);
+        snprintf(name, sizeof name, "%s/float%02d_%ux%u.pgm", ddir, g_float_k++, x->w, x->h);
+        uint32_t st = g_cap_log ? std::max(1u, (x->w + 511) / 512) : 1;   // captures keep pictures small
         if (FILE* f = fopen(name, "wb")) {
-            fprintf(f, "P5 %u %u 255\n", x->w, x->h);
-            for (size_t i = 0; i < (size_t)x->w * x->h; ++i) { float v = img[i * 4]; fputc((int)(std::min(1.f, std::max(0.f, v)) * 255.f), f); }
+            fprintf(f, "P5 %u %u 255\n", x->w / st, x->h / st);
+            for (uint32_t yy = 0; yy + st <= x->h; yy += st)
+                for (uint32_t xx = 0; xx + st <= x->w; xx += st) {
+                    float v = img[((size_t)yy * x->w + xx) * 4];
+                    fputc((int)(std::min(1.f, std::max(0.f, v)) * 255.f), f);
+                }
             fclose(f);
         }
     }
@@ -998,15 +1035,17 @@ static void trace_after_draw() {
     glReadPixels((GLint)t->w / 4, (GLint)t->h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, lp);
     glReadPixels((GLint)t->w * 3 / 4, (GLint)t->h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rp);
     log("    -> centre %u %u %u %u | left %u %u %u %u | right %u %u %u %u", px[0], px[1], px[2], px[3], lp[0], lp[1], lp[2], lp[3], rp[0], rp[1], rp[2], rp[3]);
-    if (const char* dir = kiln_switch("KILN_D10DUMPDIR")) {   // every draw's render target, as a PPM picture
-        static int k = 0;
+    if (const char* dir = dump_dir()) {   // every draw's render target, as a PPM picture
         std::vector<uint8_t> img((size_t)t->w * t->h * 4);
         glReadPixels(0, 0, (GLint)t->w, (GLint)t->h, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
         char name[512];
-        snprintf(name, sizeof name, "%s/d%04d_%ux%u_s%llu_p%llu.ppm", dir, k++, t->w, t->h, (unsigned long long)t->serial, (unsigned long long)(H<Shader>(g_st.ps) ? H<Shader>(g_st.ps)->id : 0));
+        snprintf(name, sizeof name, "%s/d%04d_%ux%u_s%llu_p%llu.ppm", dir, g_dump_k++, t->w, t->h, (unsigned long long)t->serial,
+                 (unsigned long long)(H<Shader>(g_st.ps) ? H<Shader>(g_st.ps)->id : 0));
+        uint32_t st = g_cap_log ? std::max(1u, (t->w + 239) / 240) : 1;   // captures: about 240 wide
         if (FILE* f = fopen(name, "wb")) {
-            fprintf(f, "P6 %u %u 255\n", t->w, t->h);
-            for (size_t i = 0; i < (size_t)t->w * t->h; ++i) fwrite(&img[i * 4], 1, 3, f);
+            fprintf(f, "P6 %u %u 255\n", t->w / st, t->h / st);
+            for (uint32_t yy = 0; yy + st <= t->h; yy += st)
+                for (uint32_t xx = 0; xx + st <= t->w; xx += st) fwrite(&img[((size_t)yy * t->w + xx) * 4], 1, 3, f);
             fclose(f);
         }
     }
@@ -1045,13 +1084,13 @@ static void trace_after_draw() {
         const float* f = (const float*)b->data();
         log("    ps cb%d: %g %g %g %g | %g %g %g %g", k, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
     }
-    static std::vector<uint64_t> shown;
+    std::vector<uint64_t>& shown = g_shown_shaders;
     for (Shader* sh : {H<Shader>(g_st.vs), H<Shader>(g_st.ps)}) {
         if (!sh || std::find(shown.begin(), shown.end(), sh->id) != shown.end()) continue;
         shown.push_back(sh->id);
         const std::string& g = sh->vertex ? sh->vs.begin()->second.glsl : sh->ps.glsl;
         log("    shader %llu:\n%s", (unsigned long long)sh->id, g.c_str());
-        if (const char* dir = kiln_switch("KILN_D10DUMPDIR")) {   // the log cuts long lines: the whole GLSL to a file
+        if (const char* dir = dump_dir()) {   // the log cuts long lines: the whole GLSL to a file
             char name[512];
             snprintf(name, sizeof name, "%s/shader_%llu.glsl", dir, (unsigned long long)sh->id);
             if (FILE* f = fopen(name, "w")) { fputs(g.c_str(), f); fclose(f); }
@@ -1822,6 +1861,55 @@ static void Fac_CreateSoftwareAdapter(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c,
 
 // ================================================================ swap chain and Present
 static GLuint g_blit_prog = 0, g_blit_vbo = 0;
+// At a frame's end (before the swap): start a capture asked for, or finish the one just traced
+static void capture_step(Texture* bb) {
+    if (g_cap_log && g_frame_no >= g_cap_frame) {   // a traced frame is done: its final picture; after two, the "done" mark
+        if (bb && bb->gl) {
+            std::vector<uint8_t> img((size_t)bb->w * bb->h * 4);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(bb, nullptr));
+            glReadPixels(0, 0, (GLint)bb->w, (GLint)bb->h, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
+            if (FILE* f = fopen((g_cap_dir + "/final_" + std::to_string(g_frame_no) + ".ppm").c_str(), "wb")) {
+                fprintf(f, "P6 %u %u 255\n", bb->w, bb->h);
+                for (size_t i = 0; i < (size_t)bb->w * bb->h; ++i) fwrite(&img[i * 4], 1, 3, f);
+                fclose(f);
+            }
+        }
+        fprintf(g_cap_log, "end of frame %d: %d draws, %d GL errors so far\n\n", g_frame_no, g_draws, g_gl_errors);
+        if (g_frame_no < g_cap_frame + 1) return;   // two frames, in case one is a light one
+        fclose(g_cap_log);
+        g_cap_log = nullptr;
+        if (FILE* f = fopen((g_cap_dir + "/done.txt").c_str(), "w")) { fputs("done\n", f); fclose(f); }
+        g_cap_state = 0;
+        log("frame capture done: frame %d into %s", g_cap_frame, g_cap_dir.c_str());
+        return;
+    }
+    if (g_cap_state != 1 || g_cap_log) return;
+    std::string dir;
+    { std::lock_guard<std::mutex> lk(g_cap_mutex); dir = g_cap_dir; }
+    mkdir(dir.c_str(), 0755);
+    g_cap_log = fopen((dir + "/trace.txt").c_str(), "w");
+    if (!g_cap_log) { log("frame capture: can't write to %s", dir.c_str()); g_cap_state = 0; return; }
+    g_cap_state = 2;
+    g_cap_frame = g_frame_no + 1;
+    g_dump_k = g_float_k = 0;
+    g_shown_shaders.clear();
+    fprintf(g_cap_log, "PocketKiln frame capture, frame %d\nGPU: %s / %s / %s\nGLSL: %s\nextensions:\n", g_cap_frame,
+            (const char*)glGetString(GL_VENDOR), (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION),
+            (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION));
+    GLint ne = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &ne);
+    for (GLint i = 0; i < ne; ++i) fprintf(g_cap_log, "  %s\n", (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i));
+    GLint lim[4] = {};
+    glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &lim[0]);
+    glGetIntegerv(GL_MIN_PROGRAM_TEXEL_OFFSET, &lim[1]);
+    glGetIntegerv(GL_MAX_PROGRAM_TEXEL_OFFSET, &lim[2]);
+    glGetIntegerv(GL_MAX_VERTEX_UNIFORM_VECTORS, &lim[3]);
+    fprintf(g_cap_log, "vertex textures %d, texel offsets %d..%d, vertex uniform vectors %d\n\n", lim[0], lim[1], lim[2], lim[3]);
+    FILE* keep = g_cap_log;   // this note to the game log
+    g_cap_log = nullptr;
+    log("frame capture: frame %d into %s", g_cap_frame, dir.c_str());
+    g_cap_log = keep;
+}
 static void present(SwapChain* sc) {
     drain_dead();
     if (const char* w = kiln_switch("KILN_DTIDUMP")) {   // "<table>,<frame>": MT Framework's registered class names
@@ -1873,6 +1961,9 @@ static void present(SwapChain* sc) {
     }
     if (g_frame_no && g_frame_no % 300 == 0) perf_log_top(300, 60);   // what the game called most, per frame
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (const char* cv = kiln_switch("KILN_D10CAPTURE"))   // desktop test of the app's capture: frame,folder
+        if (g_frame_no == atoi(cv) && std::strchr(cv, ',')) d3d10_capture(std::strchr(cv, ',') + 1);
+    capture_step(bb);
     kplat::gl_swap();
     kplat::on_frame(sc->frame++);
     ++g_frame_no;
@@ -2118,6 +2209,13 @@ static void build_classes() {
                               {"GetDesc", 2, Swap_GetDesc}, {"ResizeBuffers", 6, Swap_ResizeBuffers}, {"ResizeTarget", 2, Swap_ResizeTarget},
                               {"GetContainingOutput", 2, Swap_GetContainingOutput}, {"GetFrameStatistics", 2, Swap_GetFrameStatistics},
                               {"GetLastPresentCount", 2, Swap_GetLastPresentCount}});
+}
+
+// the app's "Capture a frame": the next two whole frames are traced into dir (trace.txt, pictures, shaders; done.txt at the end)
+void d3d10_capture(const char* dir) {
+    if (g_cap_state != 0) return;
+    { std::lock_guard<std::mutex> lk(g_cap_mutex); g_cap_dir = dir; }
+    g_cap_state = 1;
 }
 
 void register_d3d10() {
