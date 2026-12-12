@@ -55,6 +55,9 @@ data class GameConfig(
     val tried: Boolean = false,
     /** What it was found to be made with, in words ("Unity (IL2CPP, 64-bit)"). */
     val engine: String = "",
+    /** Where a PC game keeps its saves: the folder in its save folder on the phone, and on a PC (shown to the player). */
+    val pcSaveFolder: String = "",
+    val pcSaveWhere: String = "",
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -152,6 +155,8 @@ object GameCatalog {
             steamApp = j.optInt("steam_app", 0).takeIf { it != 0 } ?: j.optJSONObject("achievements")?.optInt("steam_app", 0) ?: 0,
             tried = j.optBoolean("tried"),
             engine = j.optString("engine"),
+            pcSaveFolder = j.optJSONObject("pc_saves")?.optString("folder") ?: "",
+            pcSaveWhere = j.optJSONObject("pc_saves")?.optString("where") ?: "",
         )
     }
 }

@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -119,8 +121,89 @@ class ActionControls(
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.argb(170, 255, 255, 255) }
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 255, 255); textAlign = Paint.Align.CENTER; isFakeBoldText = true }
     private fun tint(rgb: Int, a: Int) = Color.argb(a, (rgb shr 16) and 255, (rgb shr 8) and 255, rgb and 255)
+
+    // ---------------------------------------------------------------- button symbols, drawn in white at each button's size
+    private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 255, 255) }
+    private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(235, 255, 255, 255); style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    private val path = Path()
+    private val box = RectF()
+
+    private fun icon(c: Canvas, b: Btn) {
+        val s = b.r   // drawn in a square of about ±0.5 r around the centre
+        val x = b.cx; val y = b.cy
+        pen.strokeWidth = s * 0.11f
+        fun line(x0: Float, y0: Float, x1: Float, y1: Float) = c.drawLine(x + x0 * s, y + y0 * s, x + x1 * s, y + y1 * s, pen)
+        fun rect(l: Float, t: Float, r: Float, bt: Float, round: Float = 0.06f) {
+            box.set(x + l * s, y + t * s, x + r * s, y + bt * s)
+            c.drawRoundRect(box, round * s, round * s, ink)
+        }
+        path.reset()
+        when {
+            menuMode && b === jump -> {   // OK: a tick
+                path.moveTo(x - 0.36f * s, y + 0.02f * s); path.lineTo(x - 0.1f * s, y + 0.28f * s); path.lineTo(x + 0.38f * s, y - 0.26f * s)
+                pen.strokeWidth = s * 0.14f; c.drawPath(path, pen)
+            }
+            menuMode && b === bringer -> {   // Back: an arrow turning back
+                path.moveTo(x + 0.34f * s, y + 0.3f * s); path.lineTo(x + 0.34f * s, y + 0.02f * s)
+                path.quadTo(x + 0.34f * s, y - 0.16f * s, x + 0.14f * s, y - 0.16f * s); path.lineTo(x - 0.3f * s, y - 0.16f * s)
+                pen.strokeWidth = s * 0.13f; c.drawPath(path, pen)
+                path.reset()
+                path.moveTo(x - 0.42f * s, y - 0.16f * s); path.lineTo(x - 0.16f * s, y - 0.38f * s); path.lineTo(x - 0.16f * s, y + 0.06f * s); path.close()
+                c.drawPath(path, ink)
+            }
+            b === jump -> {   // two chevrons rising from the ground
+                pen.strokeWidth = s * 0.13f
+                for (dy in floatArrayOf(-0.3f, -0.04f)) {
+                    path.reset()
+                    path.moveTo(x - 0.28f * s, y + (dy + 0.2f) * s); path.lineTo(x, y + (dy - 0.08f) * s); path.lineTo(x + 0.28f * s, y + (dy + 0.2f) * s)
+                    c.drawPath(path, pen)
+                }
+                pen.strokeWidth = s * 0.11f
+                line(-0.34f, 0.38f, 0.34f, 0.38f)
+            }
+            b === gun -> {   // a pistol, pointing right
+                rect(-0.44f, -0.22f, 0.44f, -0.04f, 0.04f)                          // barrel and slide
+                path.moveTo(x - 0.4f * s, y - 0.06f * s); path.lineTo(x - 0.12f * s, y - 0.06f * s)   // grip, raked back
+                path.lineTo(x - 0.2f * s, y + 0.42f * s); path.lineTo(x - 0.46f * s, y + 0.42f * s); path.close()
+                c.drawPath(path, ink)
+                pen.strokeWidth = s * 0.07f
+                path.reset()   // trigger guard
+                path.moveTo(x - 0.12f * s, y - 0.04f * s); path.quadTo(x - 0.1f * s, y + 0.2f * s, x + 0.08f * s, y - 0.04f * s)
+                c.drawPath(path, pen)
+            }
+            b === bringer -> {   // a grabbing hand: palm, and fingers hooked like claws
+                rect(-0.3f, 0f, 0.18f, 0.4f, 0.12f)
+                pen.strokeWidth = s * 0.09f
+                for ((fx, top) in listOf(-0.25f to -0.3f, -0.1f to -0.4f, 0.04f to -0.38f, 0.16f to -0.26f)) {
+                    path.reset()
+                    path.moveTo(x + fx * s, y + 0.04f * s); path.lineTo(x + fx * s, y + (top + 0.12f) * s)
+                    path.quadTo(x + fx * s, y + top * s, x + (fx + 0.1f) * s, y + (top + 0.04f) * s)   // claw tip
+                    c.drawPath(path, pen)
+                }
+                path.reset()   // thumb
+                path.moveTo(x + 0.16f * s, y + 0.24f * s); path.quadTo(x + 0.42f * s, y + 0.16f * s, x + 0.42f * s, y - 0.04f * s)
+                c.drawPath(path, pen)
+            }
+            b === lock -> {   // a target: ring, sight marks, and a centre dot that fills in while locked on
+                pen.strokeWidth = s * 0.08f
+                c.drawCircle(x, y, 0.3f * s, pen)
+                line(0f, -0.46f, 0f, -0.18f); line(0f, 0.18f, 0f, 0.46f); line(-0.46f, 0f, -0.18f, 0f); line(0.18f, 0f, 0.46f, 0f)
+                if (lockOn) c.drawCircle(x, y, 0.1f * s, ink) else { pen.strokeWidth = s * 0.05f; c.drawCircle(x, y, 0.07f * s, pen) }
+            }
+            b === exceed -> {   // a lightning bolt: revving the sword's power
+                path.moveTo(x + 0.08f * s, y - 0.46f * s); path.lineTo(x - 0.26f * s, y + 0.06f * s); path.lineTo(x - 0.02f * s, y + 0.06f * s)
+                path.lineTo(x - 0.1f * s, y + 0.46f * s); path.lineTo(x + 0.26f * s, y - 0.08f * s); path.lineTo(x + 0.02f * s, y - 0.08f * s)
+                path.close()
+                c.drawPath(path, ink)
+            }
+            b === pause -> {   // two bars
+                rect(-0.3f, -0.34f, -0.08f, 0.34f); rect(0.08f, -0.34f, 0.3f, 0.34f)
+            }
+        }
+    }
 
     override fun onDraw(canvas: Canvas) {
         val down = currentBits()
@@ -131,9 +214,7 @@ class ActionControls(
             canvas.drawCircle(b.cx, b.cy, b.r, fill)
             rim.strokeWidth = b.r * if ((b === lock && lockOn) || (b === gun && gunHeld)) 0.16f else 0.07f
             canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
-            val label = if (menuMode && b === jump) "OK" else if (menuMode && b === bringer) "BACK" else b.label
-            text.textSize = b.r * if (label.length > 5) 0.36f else 0.46f
-            canvas.drawText(label, b.cx, b.cy + text.textSize * 0.35f, text)
+            icon(canvas, b)
         }
         if (menuMode) return
         if (stickId >= 0) {

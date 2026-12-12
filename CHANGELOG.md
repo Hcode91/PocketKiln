@@ -4,6 +4,14 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New: Back Up Saves and Import Saves on a PC game's page, for playing without signing in to Steam (or keeping a
+  copy). A backup is a .zip of the game's saves, settings, achievements and stats; importing one keeps what was on
+  the phone first (as a backup in PocketKiln's own files). Games whose config says where the PC keeps their saves
+  ("pc_saves"; Devil May Cry 4 for now) can also import save files copied from a PC; a save with the same name is
+  kept as "<name>.before-import". Not while the game is running
+- "action" touch layout: the buttons show symbols for what they do (rising chevrons to jump, a pistol, a grabbing
+  hand, a target that fills in while locked on, a lightning bolt for Exceed; a tick and a back arrow in menus)
+
 - Steam achievements and stats for 32-bit games too: what a game sets through Steam is kept in steam_stats.txt, and
   with your Steam account signed in it's merged with Steam before playing and sent to Steam afterwards (as 64-bit
   games already did). A Steam game whose config has no achievement list uses the list from Steam
@@ -130,12 +138,34 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 ## 0.16.0
 
 - New: Devil May Cry 4 Special Edition (Steam), a work in progress: menus, cutscenes and gameplay run at 1280x720
-  in 16:9, with "action" touch controls made for it (floating stick, tap and flick attacks, buttons for jump, gun,
-  Devil Bringer, lock-on and Exceed, gestures for camera, Devil Trigger and styles). Its tutorial move clips and
+  in 16:9 (60–80 fps in gameplay on a Galaxy S23), with the new "action" touch layout. Its tutorial move clips and
   title trailer (WMV) don't play yet
-- New: Steam Cloud saves for Steam games, kept in step with your Steam account before and after playing
-- Steam achievements and stats now work for 32-bit games too
-- Faster Direct3D 10, and Direct3D 10 games keep compiled shaders between runs
+- New, a first test: Unity games, starting with Cats (Steam, free), recompiled from the game's own IL2CPP DLLs.
+  The first build takes a long time
+- Steam: sign in to your Steam account from the menu (password and Steam Guard, or a QR code), and download games
+  you own from their page, or any game you own by its app ID or store link
+- Steam achievements and stats for 32- and 64-bit games: Steam's progress comes in before playing and what you
+  unlock on the phone goes to Steam afterwards; achievements Steam unlocks from a stat unlock on the phone too
+- New: Steam Cloud saves, kept in step with your Steam account before and after playing (a save changed on both
+  sides goes to the newer one, the other is kept beside it). Without Steam signed in, games play as before
+- New: try a game PocketKiln hasn't been set up for (64-bit Unity IL2CPP, GameMaker, Godot 4.7 and other 32/64-bit
+  Windows games, and 32-bit unencrypted iPhone .ipa files), with Share Log and Stop Trying It on its page
+- New: quit a game with the back gesture; the game closes as on a PC, so it can save
+- New "action" touch layout for character action games: floating stick, tap and flick attacks, buttons for jump,
+  gun, grab, lock-on and Exceed, two-finger camera, gestures for Devil Trigger, taunt and styles; Pause also skips
+  cutscenes; in menus a tap confirms and a swipe moves
+- Direct3D 10 on the 32-bit runtime; Direct3D 10 games keep compiled shaders between runs; much faster Direct3D 10
+  on phones (DMC4 gameplay from about 13 to 60–80 fps)
+- Faster scene changes in Unity games, and a likely fix for Unity games freezing after a few screens (Unity games
+  need one rebuild)
+- Many Direct3D 10/11 fixes (DMC4's invisible characters, yellow sheets and split screen; integer vertex data;
+  depth textures; mip level render targets; uncleared render targets; ddy in shaders)
+- Building slows down to keep the battery under about 40 °C
+- For tracking down problems: "Capture a frame" for Direct3D 10 games, a Steam section in Share Log, logs of what a
+  stalled game's threads are doing, fuller 32-bit crash reports, and frame rate, memory and busy threads in the
+  performance line
+- Fixed: Devil May Cry 4's PC Settings crashed; 32-bit games' windows didn't get "active window" messages when first
+  shown
 
 ## 0.15.0
 

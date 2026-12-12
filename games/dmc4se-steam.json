@@ -7,6 +7,7 @@
   "version": "the Steam version",
   "steam_app": 329050,
   "steam_running": true,
+  "pc_saves": {"folder": "UserData/CAPCOM/DEVILMAYCRY4SPECIALEDITION", "where": "Documents\\CAPCOM\\DEVILMAYCRY4SPECIALEDITION"},
   "cpu_count": 4,
   "notes": "Work in progress: menus, cutscenes and gameplay run at 1280x720 (16:9). MT Framework (Capcom), 32-bit, Direct3D 10 (drawn with OpenGL ES; shaders translated from DXBC). Steam is reported running with stand-in interfaces (the game quits without it); achievements and cloud saves go through your Steam account. The tutorial move clips and title trailer (WMV) don't play yet. extra_entries: an exit handler, the CRT memcpy jump-table targets and code addresses stored as pointers, which the recompiler misses.",
   "extra_entries": [

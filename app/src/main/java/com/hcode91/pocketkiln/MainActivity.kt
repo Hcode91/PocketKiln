@@ -500,6 +500,14 @@ class MainActivity : Activity() {
             if (report.exists()) row.addView(Ui.button(this, "Report", R.drawable.ic_report, false) { showReport(cfg, report.readText()) },
                 LinearLayout.LayoutParams(0, -2, 1f))
             if (row.childCount > 0) p.addView(row, gap())
+            if (savesMovable(cfg)) {
+                val saves = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                saves.addView(Ui.button(this, "Back Up Saves", R.drawable.ic_share, false) { pickSaveBackup(cfg) },
+                    LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12f) })
+                saves.addView(Ui.button(this, "Import Saves", R.drawable.ic_download, false) { d.dismiss(); pickSaveImport(cfg) },
+                    LinearLayout.LayoutParams(0, -2, 1f))
+                p.addView(saves, gap())
+            }
         }
         // a game being tried: its log (the last build's and the last run's), and taking it out again
         if (cfg.tried) {
@@ -783,6 +791,11 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SAVE_PC && resultCode == RESULT_OK && data != null) {
+            val uris = data.clipData?.let { cd -> (0 until cd.itemCount).map { cd.getItemAt(it).uri } } ?: listOfNotNull(data.data)
+            importPcSaves(uris)
+            return
+        }
         val uri = data?.data ?: return
         if (resultCode != RESULT_OK) return
         when (requestCode) {
@@ -794,6 +807,112 @@ class MainActivity : Activity() {
             REQ_GOG -> installFromGog(uri)
             REQ_MOD_FILE -> documentPath(uri)?.let { addMod(File(it)) } ?: modPickFailed()
             REQ_MOD_DIR -> DocumentFile.fromTreeUri(this, uri)?.let { treePath(uri, it) }?.takeIf { it.isNotEmpty() }?.let { addMod(File(it)) } ?: modPickFailed()
+            REQ_SAVE_BACKUP -> backupSaves(uri)
+            REQ_SAVE_IMPORT -> importSaves(uri)
+        }
+    }
+
+    // ---------------------------------------------------------------- saves: back up to a .zip, import one, or bring in a PC's save files
+
+    private var saveTarget: GameConfig? = null
+
+    /** Whether saves can be backed up and imported: a PC game whose saves are in its save folder. */
+    private fun savesMovable(cfg: GameConfig) = !cfg.isGodot && !cfg.isIphone
+
+    private fun saveDir(cfg: GameConfig) = File(gameDir(cfg.id), "save")
+
+    private fun gameRunningAlert(cfg: GameConfig): Boolean {
+        if (runningPcGame()?.first != cfg.id) return false
+        AlertDialog.Builder(this).setTitle("${name(cfg)} is running")
+            .setMessage("Quit the game first (the back gesture in the game), so it isn't writing its saves while they're changed.")
+            .setPositiveButton("OK", null).show()
+        return true
+    }
+
+    private fun pickSaveBackup(cfg: GameConfig) {
+        if (!SaveBackup.hasSaves(saveDir(cfg))) {
+            AlertDialog.Builder(this).setTitle("No saves yet").setMessage("${name(cfg)} hasn't saved anything on this phone yet.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        saveTarget = cfg
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
+            .putExtra(Intent.EXTRA_TITLE, SaveBackup.fileName(cfg)), REQ_SAVE_BACKUP)
+    }
+
+    private fun pickSaveImport(cfg: GameConfig) {
+        if (gameRunningAlert(cfg)) return
+        saveTarget = cfg
+        val fromBackup = { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_SAVE_IMPORT) }
+        if (cfg.pcSaveFolder.isEmpty()) { fromBackup(); return }
+        AlertDialog.Builder(this).setTitle("Import saves")
+            .setItems(arrayOf("A PocketKiln save backup (.zip)", "Save files copied from a PC")) { _, which ->
+                if (which == 0) fromBackup()
+                else AlertDialog.Builder(this).setTitle("Save files from a PC")
+                    .setMessage("On the PC they're in ${cfg.pcSaveWhere.ifEmpty { "the game's save folder" }}. Copy them to the phone, then pick them " +
+                        "(you can pick several). Saves with the same name on the phone are kept as \"<name>.before-import\".")
+                    .setPositiveButton("Pick Files") { _, _ ->
+                        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), REQ_SAVE_PC)
+                    }
+                    .setNegativeButton("Cancel", null).show()
+            }.show()
+    }
+
+    private fun backupSaves(uri: android.net.Uri) {
+        val cfg = saveTarget ?: return
+        setBusy("Backing up the saves…")
+        io.execute {
+            val r = runCatching { SaveBackup.backup(this, cfg, saveDir(cfg), uri) }
+            ui.post {
+                setIdle()
+                r.onSuccess { n -> Toast.makeText(this, "${name(cfg)}: $n save files backed up", Toast.LENGTH_SHORT).show() }
+                    .onFailure { AlertDialog.Builder(this).setTitle("Couldn't back up").setMessage(it.message ?: it.javaClass.simpleName).setPositiveButton("OK", null).show() }
+            }
+        }
+    }
+
+    private fun importSaves(uri: android.net.Uri) {
+        val cfg = saveTarget ?: return
+        if (gameRunningAlert(cfg)) return
+        val game = runCatching { SaveBackup.backupGame(this, uri) }.getOrNull()
+        if (game != cfg.id) {
+            val other = game?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id }?.let { name(it) } ?: id }
+            AlertDialog.Builder(this).setTitle("Not a save backup of ${name(cfg)}")
+                .setMessage(if (other != null) "That's a save backup of $other. Import it from that game's page." else "Pick a .zip made with Back Up Saves.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        AlertDialog.Builder(this).setTitle("Replace the saves?")
+            .setMessage("The saves on this phone are replaced by the backup's. What's there now is kept first, as a backup in PocketKiln's own files.")
+            .setPositiveButton("Replace") { _, _ ->
+                setBusy("Importing the saves…")
+                io.execute {
+                    val r = runCatching { SaveBackup.import(this, cfg, saveDir(cfg), uri) }
+                    ui.post {
+                        setIdle()
+                        r.onSuccess { n -> Toast.makeText(this, "${name(cfg)}: $n save files imported", Toast.LENGTH_SHORT).show(); refreshLibrary() }
+                            .onFailure { AlertDialog.Builder(this).setTitle("Couldn't import").setMessage(it.message ?: it.javaClass.simpleName).setPositiveButton("OK", null).show() }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun importPcSaves(uris: List<android.net.Uri>) {
+        val cfg = saveTarget ?: return
+        if (uris.isEmpty() || gameRunningAlert(cfg)) return
+        setBusy("Importing the saves…")
+        io.execute {
+            val r = runCatching { SaveBackup.importPcFiles(this, cfg, saveDir(cfg), uris) }
+            ui.post {
+                setIdle()
+                r.onSuccess { names ->
+                    AlertDialog.Builder(this).setTitle(if (names.isEmpty()) "Nothing imported" else "Saves imported")
+                        .setMessage(if (names.isEmpty()) "None of those could be read." else names.joinToString("\n"))
+                        .setPositiveButton("OK", null).show()
+                }.onFailure { AlertDialog.Builder(this).setTitle("Couldn't import").setMessage(it.message ?: it.javaClass.simpleName).setPositiveButton("OK", null).show() }
+            }
         }
     }
 
@@ -1741,6 +1860,9 @@ class MainActivity : Activity() {
         private const val REQ_NOTIFY = 4
         private const val REQ_MOD_FILE = 5
         private const val REQ_MOD_DIR = 6
+        private const val REQ_SAVE_BACKUP = 7
+        private const val REQ_SAVE_IMPORT = 8
+        private const val REQ_SAVE_PC = 9
         const val PREFS = "library"
     }
 }
