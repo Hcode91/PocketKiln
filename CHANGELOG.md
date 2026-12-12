@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Faster Direct3D 10 drawing on phones: no OpenGL error check after every draw (each one made the phone's graphics
+  driver catch up with all the work so far), buffers the game rewrites with "discard" get fresh storage instead of
+  waiting for the GPU, and the vertices an index range uses are worked out once instead of on every draw
+- The performance line in logs now also gives the frame rate and which threads keep a processor busy
 - Fix: vertex data in whole-number formats (UINT/SINT) reached shaders as garbage, so Devil May Cry 4's particles
   were thrown across the screen as big yellow sheets (Direct3D 10 and 11)
 - New: "Capture a frame" in the back-button dialog of Direct3D 10 games. It records the next two frames draw by draw

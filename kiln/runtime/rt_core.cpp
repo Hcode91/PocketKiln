@@ -5,6 +5,7 @@
 #include "platform.h"
 
 #include <sys/mman.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <signal.h>
 #include <pthread.h>
@@ -480,6 +481,57 @@ void perf_take(double secs[4], uint32_t calls[4]) {
     for (int k = 0; k < 4; ++k) { secs[k] = t_perf[k]; calls[k] = t_perf_calls[k]; t_perf[k] = 0; t_perf_calls[k] = 0; }
 }
 
+// Which threads keep a processor busy (from /proc: CPU time since the last report, as % of one core), and the
+// frame rate over that time: tells a game that's slow on its own code from one waiting on drawing. Game threads are
+// named after their start address (g + hex), the drawing thread is the main one.
+static void log_thread_cpu(uint32_t frames) {
+    static std::map<int, uint64_t> last;
+    static double last_t = 0;
+    double now = now_seconds();
+    double span = last_t ? now - last_t : 0;
+    last_t = now;
+    static const long hz = sysconf(_SC_CLK_TCK);
+    std::vector<std::pair<double, std::string>> busy;
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (dirent* e = readdir(d)) {
+            int tid = atoi(e->d_name);
+            if (tid <= 0) continue;
+            char path[64], buf[512];
+            snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+            FILE* f = fopen(path, "r");
+            if (!f) continue;
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[n] = 0;
+            char* lp = strchr(buf, '(');
+            char* rp = strrchr(buf, ')');
+            if (!lp || !rp) continue;
+            std::string name(lp + 1, rp);
+            // after ") ": state, then fields 4..; utime and stime are fields 14 and 15
+            unsigned long long ut = 0, st = 0;
+            char* q = rp + 2;
+            for (int field = 3; field < 14 && q; ++field) { q = strchr(q, ' '); if (q) ++q; }
+            if (!q || sscanf(q, "%llu %llu", &ut, &st) != 2) continue;
+            uint64_t ticks = ut + st;
+            auto it = last.find(tid);
+            if (it != last.end() && span > 0) {
+                double pct = (double)(ticks - it->second) / hz / span * 100.0;
+                if (pct >= 5) busy.push_back({pct, name + "/" + std::to_string(tid)});
+            }
+            last[tid] = ticks;
+        }
+        closedir(d);
+    }
+    if (span <= 0) return;
+    std::sort(busy.begin(), busy.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::string out;
+    char b[96];
+    snprintf(b, sizeof b, "perf: %.1f fps over %.1f s; busy threads (%% of a core):", frames / span, span);
+    out = b;
+    for (size_t k = 0; k < busy.size() && k < 8; ++k) { snprintf(b, sizeof b, " %s %.0f", busy[k].second.c_str(), busy[k].first); out += b; }
+    log("%s", out.c_str());
+}
+
 // Logs the runtime calls that took the most time since the last report, per frame, then resets.
 void perf_log_top(uint32_t frames, int n) {
     if (!frames) frames = 1;
@@ -496,6 +548,7 @@ void perf_log_top(uint32_t frames, int n) {
     }
     for (auto& t : g_thunks) { t.secs = 0; t.calls = 0; }
     log("%s", out.c_str());
+    log_thread_cpu(frames);
 }
 
 // indirect calls and jumps (virtual calls, function pointers): a per-thread cache of recent targets in front
@@ -920,6 +973,11 @@ uint32_t create_thread(uint32_t start, uint32_t param, bool suspended, uint32_t*
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 8u << 20);
     pthread_create(&t->th, &at, thread_main, t);
+    {   // named after its start address, for the perf report's busy threads
+        char nm[16];
+        snprintf(nm, sizeof nm, "g%06X", start & 0xFFFFFFu);
+        pthread_setname_np(t->th, nm);
+    }
     pthread_detach(t->th);
     log("CreateThread start=%08X param=%08X handle=%X%s", start, param, h, suspended ? " (suspended)" : "");
     return h;

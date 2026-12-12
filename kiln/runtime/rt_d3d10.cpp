@@ -80,7 +80,10 @@ static bool tracing() {
     static const int at = v ? atoi(v) : -1;
     return g_frame_no == at || (g_cap_log && g_frame_no >= g_cap_frame && g_frame_no <= g_cap_frame + 1);
 }
-static void gl_check(const char* what) {
+// glGetError makes a phone's driver (which works on its own thread) catch up with every call made so far, so after
+// draws and clears it's only asked in a traced frame; Present asks once a frame
+static void gl_check(const char* what, bool always = true) {
+    if (!always && !tracing()) return;
     GLenum e;
     while ((e = glGetError()) != GL_NO_ERROR)
         if (g_gl_errors++ < 25) log("GL error %#x after %s (frame %d)", e, what, g_frame_no);
@@ -229,6 +232,10 @@ struct Buffer : Resource {
     bool wants_gl = false;       // vertex and index data: kept in a GL buffer too (made on the GL thread)
     uint64_t version = 1;
     size_t valid_lo = 0, valid_hi = 0;
+    bool orphan = false;         // mapped with WRITE_DISCARD: the GL copy gets fresh storage before the next upload
+    // the index range each (offset, count) of an index buffer spans, for this version of its data
+    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> ranges;
+    uint64_t ranges_version = 0;
     ~Buffer() override {
         if (gl) { if (on_gl_thread()) glDeleteBuffers(1, &gl); else { std::lock_guard<std::mutex> l(g_defer_mu); g_dead_buffers.push_back(gl); } }
         if (mem) gfree(mem);
@@ -243,6 +250,14 @@ struct Buffer : Resource {
             glBufferData(GL_ARRAY_BUFFER, size, data(), usage == 2 ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
             valid_lo = 0; valid_hi = size;
             return;
+        }
+        if (orphan) {
+            // Direct3D's discard: new storage, so the GPU can keep drawing from the old one. Writing into storage
+            // that earlier draws of the frame still use makes a phone's driver wait for them (or copy it all).
+            glBindBuffer(GL_ARRAY_BUFFER, gl);
+            glBufferData(GL_ARRAY_BUFFER, size, nullptr, GL_DYNAMIC_DRAW);
+            orphan = false;
+            valid_lo = valid_hi = 0;
         }
         hi = std::min<size_t>(hi, size);
         if (lo >= hi || (lo >= valid_lo && hi <= valid_hi)) return;
@@ -1109,11 +1124,19 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     size_t isz = g_st.ib_format == 42 ? 4 : 2;
     size_t off = g_st.ib_offset + (size_t)start * isz;
     if (off + count * isz > ib->size) return;
+    // the vertices the indices use (which part of the vertex buffers must be uploaded), scanned once per version
+    if (ib->ranges_version != ib->version) { ib->ranges.clear(); ib->ranges_version = ib->version; }
+    uint64_t key = (uint64_t)off << 32 | count;
+    auto it = ib->ranges.find(key);
     uint32_t lo = ~0u, hi = 0;
-    const uint8_t* ix = ib->data() + off;
-    for (uint32_t k = 0; k < count; ++k) {
-        uint32_t v = isz == 4 ? ((const uint32_t*)ix)[k] : ((const uint16_t*)ix)[k];
-        lo = std::min(lo, v); hi = std::max(hi, v);
+    if (it != ib->ranges.end()) { lo = it->second.first; hi = it->second.second; }
+    else {
+        const uint8_t* ix = ib->data() + off;
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t v = isz == 4 ? ((const uint32_t*)ix)[k] : ((const uint16_t*)ix)[k];
+            lo = std::min(lo, v); hi = std::max(hi, v);
+        }
+        if (ib->ranges.size() < 4096) ib->ranges[key] = {lo, hi};
     }
     if (!prepare(lo, hi - lo + 1, base, instances)) return;
     ib->ensure(off, off + count * isz);
@@ -1122,7 +1145,7 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     if (instances > 1) glDrawElementsInstanced(topology(), (GLsizei)count, t, (const void*)off, (GLsizei)instances);
     else glDrawElements(topology(), (GLsizei)count, t, (const void*)off);
     ++g_draws;
-    gl_check("DrawIndexed");
+    gl_check("DrawIndexed", false);
     trace_after_draw();
 }
 static void draw(uint32_t count, uint32_t start, uint32_t instances) {
@@ -1131,7 +1154,7 @@ static void draw(uint32_t count, uint32_t start, uint32_t instances) {
     if (instances > 1) glDrawArraysInstanced(topology(), (GLint)start, (GLsizei)count, (GLsizei)instances);
     else glDrawArrays(topology(), (GLint)start, (GLsizei)count);
     ++g_draws;
-    gl_check("Draw");
+    gl_check("Draw", false);
     trace_after_draw();
 }
 
@@ -1267,7 +1290,7 @@ static void Dev_ClearRenderTargetView(KCpu* c) {   // (this, view, float colour[
         glDisable(GL_SCISSOR_TEST);
         glColorMask(1, 1, 1, 1);
         glClearBufferfv(GL_COLOR, 0, col);
-        gl_check("ClearRenderTargetView");
+        gl_check("ClearRenderTargetView", false);
     }
     ret(c, 3, 0);
 }
@@ -1288,7 +1311,7 @@ static void Dev_ClearDepthStencilView(KCpu* c) {   // (this, view, flags, float 
             if (flags & 1) glClearBufferfv(GL_DEPTH, 0, &depth);
             if ((flags & 2) && v->tex()->f.stencil) { GLint s = stencil; glClearBufferiv(GL_STENCIL, 0, &s); }
         }
-        gl_check("ClearDepthStencilView");
+        gl_check("ClearDepthStencilView", false);
     }
     ret(c, 5, 0);
 }
@@ -1734,7 +1757,7 @@ static void Res_GetEvictionPriority(KCpu* c) { ret(c, 1, 0); }
 static void Buf_Map(KCpu* c) {   // (this, map type, flags, void** data)
     Buffer* b = H<Buffer>(A(0));
     if (!b) { ret(c, 4, E_INVALIDARG); return; }
-    if (A(1) == 4) b->changed();   // WRITE_DISCARD
+    if (A(1) == 4) { b->changed(); b->orphan = b->gl != 0; }   // WRITE_DISCARD
     if (A(3)) wr32(A(3), b->mem);
     ret(c, 4, S_OK);
 }
