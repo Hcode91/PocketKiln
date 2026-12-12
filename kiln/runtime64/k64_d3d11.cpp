@@ -785,10 +785,10 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             else if (vertex_count == ~(size_t)0) b->ensure(0, b->size);
             else b->ensure(base + first_vertex * stride, base + (first_vertex + vertex_count) * stride);
             glBindBuffer(GL_ARRAY_BUFFER, b->gl);
+            // integer formats (UINT/SINT) reach the shader as integers, as in Direct3D; the rest as floats
             bool integer = !norm && type != GL_FLOAT && type != GL_HALF_FLOAT;
-            // integer attributes are read as floats by the translated shader (it declares vec4 inputs)
-            (void)integer;
-            glVertexAttribPointer((GLuint)r, n, type, norm, (GLsizei)stride, (const void*)(uintptr_t)(base + e.offset));
+            if (integer) glVertexAttribIPointer((GLuint)r, n, type, (GLsizei)stride, (const void*)(uintptr_t)(base + e.offset));
+            else glVertexAttribPointer((GLuint)r, n, type, norm, (GLsizei)stride, (const void*)(uintptr_t)(base + e.offset));
             glVertexAttribDivisor((GLuint)r, e.instance ? std::max(1u, e.step) : 0);
             now |= 1u << r;
         }

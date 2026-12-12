@@ -484,6 +484,7 @@ void signature(const Chunk& c, std::vector<DxbcSigElem>& out) {
         for (size_t k = name_off; k < c.size && c.data[k]; ++k) s.name += (char)std::toupper(c.data[k]);
         s.index = w[0];
         s.sysval = w[1];
+        s.ctype = w[2];
         s.reg = w[3];
         s.mask = e[20];
         out.push_back(s);
@@ -543,8 +544,21 @@ bool dxbc_translate(const uint8_t* blob, size_t size, DxbcShader& out, uint32_t 
     for (auto& e : out.outputs) if (e.reg != 0xFFFFFFFFu) max_out = std::max<int>(max_out, (int)e.reg);
     if (out.vertex) {
         for (int r : tr.in_regs) {
-            s += "layout(location = " + std::to_string(r) + ") in vec4 k_in" + std::to_string(r) + ";\n";
-            pre += "    vec4 v" + std::to_string(r) + " = k_in" + std::to_string(r) + (bgra_inputs >> r & 1 ? ".zyxw" : "") + ";\n";
+            // integer inputs (uint/sint in the signature) arrive as integers (the runtime feeds those formats with
+            // glVertexAttribIPointer) and keep their bits, as the translated code reads registers as raw bits
+            uint32_t ct = 3;
+            for (auto& e : out.inputs) if ((int)e.reg == r && e.sysval == 0) ct = e.ctype;
+            std::string R = std::to_string(r);
+            if (ct == 1) {
+                s += "layout(location = " + R + ") in uvec4 k_in" + R + ";\n";
+                pre += "    vec4 v" + R + " = uintBitsToFloat(k_in" + R + ");\n";
+            } else if (ct == 2) {
+                s += "layout(location = " + R + ") in ivec4 k_in" + R + ";\n";
+                pre += "    vec4 v" + R + " = intBitsToFloat(k_in" + R + ");\n";
+            } else {
+                s += "layout(location = " + R + ") in vec4 k_in" + R + ";\n";
+                pre += "    vec4 v" + R + " = k_in" + R + (bgra_inputs >> r & 1 ? ".zyxw" : "") + ";\n";
+            }
         }
         for (int r = 0; r <= max_out; ++r) s += "vec4 o" + std::to_string(r) + " = vec4(0.0);\n";
         for (auto& e : out.outputs) {

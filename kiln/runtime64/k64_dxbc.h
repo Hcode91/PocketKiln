@@ -13,6 +13,7 @@ struct DxbcSigElem {
     uint32_t sysval = 0;   // D3D_NAME (0 none, 1 position, ...)
     uint32_t reg = 0;
     uint8_t mask = 0;
+    uint32_t ctype = 3;    // D3D_REGISTER_COMPONENT_TYPE: 1 uint, 2 sint, 3 float
 };
 
 struct DxbcShader {

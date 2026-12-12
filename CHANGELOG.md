@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Fix: vertex data in whole-number formats (UINT/SINT) reached shaders as garbage, so Devil May Cry 4's particles
+  were thrown across the screen as big yellow sheets (Direct3D 10 and 11)
 - New: "Capture a frame" in the back-button dialog of Direct3D 10 games. It records the next two frames draw by draw
   (a log, a small picture of every step, the shaders as the phone compiled them) and offers the zip to share, for
   tracking down graphics problems that only show on a phone's GPU
