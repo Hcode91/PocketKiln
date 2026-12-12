@@ -156,7 +156,7 @@ static std::string settings_rel(const kiln::GameConfig& gc, const std::string& f
     }
     return rel;
 }
-static std::string saved_settings(const kiln::GameConfig& gc, const std::string& file, const std::string& from) {
+static std::string saved_settings(const kiln::GameConfig& gc, const std::string& file, const std::string& from, bool create = false) {
     std::string rel = settings_rel(gc, file);
     std::string dst = g_proc.save_dir + "/" + rel;
     struct stat st;
@@ -168,9 +168,13 @@ static std::string saved_settings(const kiln::GameConfig& gc, const std::string&
     };
     std::string src = game_file(rel);
     if (src.empty() && !from.empty()) src = game_file(from);
-    if (src.empty()) { log("settings: %s not found", rel.c_str()); return ""; }
+    if (src.empty() && !create) { log("settings: %s not found", rel.c_str()); return ""; }
     for (size_t k = g_proc.save_dir.size() + 1; (k = dst.find('/', k)) != std::string::npos; ++k)
         mkdir(dst.substr(0, k).c_str(), 0755);
+    if (src.empty()) {   // started empty: the game fills in the rest of its settings itself
+        if (FILE* o = fopen(dst.c_str(), "wb")) fclose(o);
+        return dst;
+    }
     FILE* in = fopen(src.c_str(), "rb");
     FILE* o = fopen(dst.c_str(), "wb");
     char buf[65536];
@@ -370,7 +374,7 @@ int kiln_start(const KilnStartInfo& si) {
         if (gc.fill_height && !gc.fill_ini.empty()) fill_screen(gc);
         if (!gc.ini_replace.empty()) ini_replace(gc);
         for (const auto& e : gc.ini_set) {   // GameConfig::ini_set
-            std::string dst = saved_settings(gc, e.file, e.from);
+            std::string dst = saved_settings(gc, e.file, e.from, e.create);
             if (dst.empty()) continue;
             ini_set(dst, e.section, e.key, e.value);
             log("settings: %s: [%s] %s=%s", e.file.c_str(), e.section.c_str(), e.key.c_str(), e.value.c_str());
@@ -378,6 +382,7 @@ int kiln_start(const KilnStartInfo& si) {
         if (!gc.host_aliases.empty()) winsock_host_aliases(gc.host_aliases);
         winsock_ws2_sockets(gc.ws2_sockets);
         if (gc.steam_running) steam_running(gc.steam_app);
+        if (gc.cpu_count) set_cpu_count(gc.cpu_count);
         {
             std::vector<FirstOpenSet> rules;
             for (const auto& r : gc.first_open_set) rules.push_back({r.ext, r.when, r.set, r.repeat});

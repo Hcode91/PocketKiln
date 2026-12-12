@@ -7,6 +7,7 @@
   "version": "the Steam version",
   "steam_app": 329050,
   "steam_running": true,
+  "cpu_count": 4,
   "notes": "Work in progress: on the desktop runner it reaches the title screen (3D city background) and its menus, and starts a new game; nothing past that is tested yet. MT Framework (Capcom), 32-bit, Direct3D 10 (drawn with OpenGL ES; shaders translated from DXBC). Steam is reported running with stand-in interfaces (the game quits without it). Cutscene movies (WMV) don't play yet. extra_entries: an exit handler, the CRT memcpy jump-table targets and code addresses stored as pointers, which the recompiler misses.",
   "extra_entries": [
     "0x00E94A1E",
@@ -108,5 +109,16 @@
     "0x00EA9039",
     "0x00EA903E",
     "0x00F00040"
-  ]
+  ],
+  "cpu_count_note": "Reported processors: with 1, DMC4 takes its single-core loading path, which crashes on the first mission's character models (it lists types the PC version doesn't have)",
+  "ini_set": [
+    {
+      "file": "UserData/CAPCOM/DEVILMAYCRY4SPECIALEDITION/config.ini",
+      "section": "CPU",
+      "key": "RenderingThread",
+      "value": "OFF",
+      "create": true
+    }
+  ],
+  "ini_set_note": "Rendering stays on the game's main thread (OpenGL is used from one thread); with more than one processor reported the game would otherwise turn on its rendering thread"
 }

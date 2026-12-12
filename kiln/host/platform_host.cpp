@@ -174,7 +174,9 @@ int audio_queued_frames() { return (int)(g_audio_written - (long long)((now() - 
 bool draw_enabled() {
     static bool skip = getenv("KILN_SKIP_DRAW") && atoi(getenv("KILN_SKIP_DRAW"));
     static int every = getenv("KILN_SHOT_EVERY") ? atoi(getenv("KILN_SHOT_EVERY")) : 60;
-    return !skip || (every > 0 && g_frame % every == 0);
+    // KILN_DRAW_FROM=<frame>: with KILN_SKIP_DRAW, draw every frame from then on (effects that build up over frames)
+    static int from = getenv("KILN_DRAW_FROM") ? atoi(getenv("KILN_DRAW_FROM")) : -1;
+    return !skip || (every > 0 && g_frame % every == 0) || (from >= 0 && g_frame >= from);
 }
 
 void on_frame(int idx) {

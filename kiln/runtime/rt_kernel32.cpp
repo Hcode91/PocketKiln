@@ -785,7 +785,11 @@ static void GetThreadPriority(KCpu* c) { ret(c, 1, 0); }
 static void SetThreadPriority(KCpu* c) { ret(c, 2, 1); }
 static void SetThreadAffinityMask(KCpu* c) { ret(c, 2, 1); }
 static void SetThreadIdealProcessor(KCpu* c) { ret(c, 2, 0); }
-static void GetProcessAffinityMask(KCpu* c) { if (A(1)) wr32(A(1), 1); if (A(2)) wr32(A(2), 1); ret(c, 3, 1); }
+// the processors the game is told about: 1 unless its config says otherwise ("cpu_count")
+static uint32_t g_cpu_count = 1;
+void set_cpu_count(uint32_t n) { g_cpu_count = n ? n : 1; log("reporting %u processors", g_cpu_count); }
+static uint32_t cpu_mask() { return g_cpu_count >= 32 ? 0xFFFFFFFFu : (1u << g_cpu_count) - 1; }
+static void GetProcessAffinityMask(KCpu* c) { if (A(1)) wr32(A(1), cpu_mask()); if (A(2)) wr32(A(2), cpu_mask()); ret(c, 3, 1); }
 static void Sleep(KCpu* c) {
     uint32_t ms = A(0);
     if (ms == 0) sched_yield(); else std::this_thread::sleep_for(std::chrono::milliseconds(ms));
@@ -886,8 +890,8 @@ static void GetSystemInfo(KCpu* c) {
     wr32(p + 4, 4096);                 // page size
     wr32(p + 8, 0x10000);              // min app address
     wr32(p + 12, 0x7FFEFFFF);          // max app address
-    wr32(p + 16, 1);                   // active processor mask
-    wr32(p + 20, 1);                   // number of processors
+    wr32(p + 16, cpu_mask());          // active processor mask
+    wr32(p + 20, g_cpu_count);         // number of processors
     wr32(p + 24, 586);                 // processor type
     wr32(p + 28, 0x10000);             // allocation granularity
     wr16(p + 32, 6);

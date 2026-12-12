@@ -157,6 +157,7 @@ void register_kernel32();
 void register_user32();
 void register_misc();
 bool run_apcs(KCpu* c);   // rt_kernel32.cpp: runs the thread's queued I/O completion routines
+void set_cpu_count(uint32_t n);   // rt_kernel32.cpp: GameConfig::cpu_count (before the game starts)
 void steam_running(uint32_t app);   // rt_misc.cpp: GameConfig::steam_running (before the game starts)
 uint32_t steam_client_interface(uint32_t app);
 void steam_post(int id, const void* data, size_t size);   // rt_misc.cpp: a callback for SteamAPI_RunCallbacks   // rt_steam.cpp: the stand-in ISteamClient

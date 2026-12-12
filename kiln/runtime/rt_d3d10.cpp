@@ -1607,6 +1607,13 @@ static void Fac_CreateSoftwareAdapter(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c,
 static GLuint g_blit_prog = 0, g_blit_vbo = 0;
 static void present(SwapChain* sc) {
     drain_dead();
+    if (const char* w = kiln_switch("KILN_DTIDUMP")) {   // "<table>,<frame>": MT Framework's registered class names
+        static uint32_t tab = 0; static int at = 0;
+        if (!tab) sscanf(w, "%x,%d", &tab, &at);
+        if (g_frame_no == at)
+            for (int b = 0; b < 256; ++b)
+                for (uint32_t e = rd32(tab + 4 * b); e; e = rd32(e + 0x14)) log("dti %08X %s", rd32(e + 0x1c), gstr(rd32(e + 4)).c_str());
+    }
     if (const char* w = kiln_switch("KILN_D10DIFF")) {   // "<pointer>,<length>,<frame a>,<frame b>": dwords that differ
         static uint32_t pa = 0, len = 0; static int fa = 0, fb = 0; static std::vector<uint32_t> snap;
         if (!pa) sscanf(w, "%x,%x,%d,%d", &pa, &len, &fa, &fb);

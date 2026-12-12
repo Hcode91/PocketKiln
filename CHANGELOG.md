@@ -4,8 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
-- Fix: Devil May Cry 4 crashed when a mission started (it asks Direct3D 10 which textures and buffers a shader uses,
-  which wasn't answered yet)
+- Fix: Devil May Cry 4 crashed when a mission started: it asks Direct3D 10 which textures and buffers a shader uses
+  (answered now), and on one processor it took a single-core loading path that crashes on the first mission's
+  character models. It's now told it has 4 processors ("cpu_count" in a game's config), with its rendering kept on
+  the main thread; the first mission's opening scene now plays
 - Crash reports of 32-bit games now name the game function that crashed, the thread's registers, the Windows
   function it last called and the game code on its stack
 - Changed: building a game now slows down by the battery's temperature (kept under about 40 °C, since batteries

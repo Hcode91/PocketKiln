@@ -33,7 +33,9 @@ struct GameConfig {
     // Filling the screen: the height the game renders at, and the settings (in the game's ini files, written to the
     // save folder's copies at each start) that give it the screen's shape. Values may use {w}, {h} (the resolution)
     // and {fov:N} (a 4:3 horizontal field of view N widened to the screen's shape).
-    struct IniSet { std::string file, section, key, value, from; };  // from: the file the game makes it from, if it isn't there yet
+    // from: the file the game makes it from, if it isn't there yet; create: if neither is there, start it empty
+    // (a settings file the game writes itself on its first start)
+    struct IniSet { std::string file, section, key, value, from; bool create = false; };
     // where the game starts, if not in its exe's folder (a mod's System folder: "SEF/System"); set by the app
     std::string work_dir;
     uint32_t fill_max_width = 0;   // if wider, narrower and shorter instead (same shape)
@@ -70,6 +72,9 @@ struct GameConfig {
     // "steam_app": its Steam app id, which the game may ask for
     bool steam_running = false;
     uint32_t steam_app = 0;
+    // "cpu_count": the number of processors GetSystemInfo reports (default 1). Devil May Cry 4 takes a buggy
+    // single-core loading path with 1 (it crashes on the first mission's character models)
+    uint32_t cpu_count = 0;
 };
 
 bool load_game_config(const std::string& path, GameConfig& out, std::string& err);
