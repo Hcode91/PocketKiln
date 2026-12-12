@@ -23,7 +23,7 @@ import kotlin.math.min
  *  - three fingers swiped down = taunt (Back); swipe in from the left edge = next style (d-pad), from the right edge:
  *    up / down = switch weapons (RT / LT)
  *  - Pause (Start) top centre: the pause menu, and skips cutscenes
- *  - in menus (the game says when): tap = confirm (A), swipe = move the highlight, two-finger tap = back (B)
+ *  - in menus (the game says when): tap = confirm (A), swipe = move the highlight (d-pad), two-finger tap = back (B)
  */
 class ActionControls(
     context: Context,
@@ -295,10 +295,9 @@ class ActionControls(
         } else flick(dx, dy)
     }
 
-    /** In menus a swipe moves the highlight one step. */
+    /** In menus a swipe moves the highlight one step (with the d-pad: DMC4's menus ignore a quick stick push). */
     private fun menuFlick(dx: Float, dy: Float) {
-        if (abs(dx) > abs(dy)) play(Step(0, if (dx > 0) 1f else -1f, 0f, PRESS_MS), Step(0, 0f, 0f, 1))
-        else play(Step(0, 0f, if (dy > 0) 1f else -1f, PRESS_MS), Step(0, 0f, 0f, 1))
+        tap(if (abs(dx) > abs(dy)) (if (dx > 0) RIGHT else LEFT) else (if (dy > 0) DOWN else UP))
         gestOx += dx; gestOy += dy
         gestDone = false   // keep swiping for more steps
     }

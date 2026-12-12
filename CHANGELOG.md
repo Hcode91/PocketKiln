@@ -2,6 +2,10 @@
 
 What changed in each version of PocketKiln. New changes go under **Unreleased** until a release is published.
 
+## DMC4: PC Settings crash fix, menu swipes
+- PC Settings no longer crashes: the D3D10 "monitor" now always offers the usual modes up to 1920x1080 (before, it offered only the phone's own screen size, which DMC4 skips as wider than 2:1, leaving it no modes to name).
+- Touch menus: a swipe now moves the highlight with the d-pad instead of a quick stick push.
+
 ## Unreleased
 
 - New: "action" touch layout for character action games (Devil May Cry 4): a floating stick; tap the right side for

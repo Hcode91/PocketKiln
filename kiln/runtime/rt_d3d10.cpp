@@ -2051,11 +2051,13 @@ static void mode_desc(uint32_t d, uint32_t fmt, uint32_t w = 0, uint32_t h = 0) 
     wr32(d, w ? w : (uint32_t)screen_w()); wr32(d + 4, h ? h : (uint32_t)screen_h());
     wr32(d + 8, 60); wr32(d + 12, 1); wr32(d + 16, fmt); wr32(d + 20, 0); wr32(d + 24, 0);
 }
-// The modes the "monitor" offers: the usual ones, and with "fill_screen" the phone-shaped one the game is set to
+// The modes the "monitor" offers: the usual ones up to 1920x1080
 static std::vector<std::pair<uint32_t, uint32_t>> display_modes() {
     std::vector<std::pair<uint32_t, uint32_t>> m = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 960}};
+    m.push_back({1920, 1080});
+    // with "fill_screen", also the phone-shaped one the game is set to. (Offering only the phone's own size made DMC4's
+    // PC Settings crash: it skips modes wider than 2:1, and with none left it reads a missing name.)
     if (g_fill_w && std::find(m.begin(), m.end(), std::make_pair(g_fill_w, g_fill_h)) == m.end()) m.push_back({g_fill_w, g_fill_h});
-    if (!g_fill_w) m = {{(uint32_t)screen_w(), (uint32_t)screen_h()}};   // as before for games that don't fill
     return m;
 }
 static void Out_GetDisplayModeList(KCpu* c) {   // (this, format, flags, count*, DXGI_MODE_DESC*)
