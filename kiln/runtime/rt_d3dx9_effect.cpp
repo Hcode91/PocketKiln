@@ -640,38 +640,45 @@ bool parse_resource(Effect& e, Reader& rd, size_t& at) {
     uint32_t tech = rd.u32(at), index = rd.u32(at), element = rd.u32(at), state_i = rd.u32(at), usage = rd.u32(at);
     State* s = nullptr;
     if (tech == 0xFFFFFFFFu) {
-        if (index >= e.params.size()) return false;
+        if (index >= e.params.size()) { log("D3DX effect: resource param %u out of range (%zu)", index, e.params.size()); return false; }
         Param* p = &e.params[index];
-        if (element != 0xFFFFFFFFu && p->elements) { if (element >= p->elements) return false; p = &p->members[element]; }
-        if (!p->sampler || state_i >= p->sampler->states.size()) return false;
+        if (element != 0xFFFFFFFFu && p->elements) {
+            if (element >= p->elements) { log("D3DX effect: resource element %u out of range (%u)", element, p->elements); return false; }
+            p = &p->members[element];
+        }
+        if (!p->sampler || state_i >= p->sampler->states.size()) { log("D3DX effect: resource sampler state %u missing", state_i); return false; }
         s = &p->sampler->states[state_i];
     } else {
-        if (tech >= e.techniques.size() || index >= e.techniques[tech].passes.size()) return false;
+        if (tech >= e.techniques.size() || index >= e.techniques[tech].passes.size()) {
+            log("D3DX effect: resource tech %u pass %u out of range", tech, index);
+            return false;
+        }
         Pass& ps = e.techniques[tech].passes[index];
-        if (state_i >= ps.states.size()) return false;
+        if (state_i >= ps.states.size()) { log("D3DX effect: resource state %u out of range (%zu)", state_i, ps.states.size()); return false; }
         s = &ps.states[state_i];
     }
     Param& p = s->param;
-    if (p.object_id >= e.objects.size()) return false;
-    Object& o = e.objects[p.object_id];
     uint32_t n = rd.u32(at);
-    if (at + n > rd.size) return false;
-    o.data.assign(rd.data + at, rd.data + at + n);
+    if (!rd.ok || at + n > rd.size) { log("D3DX effect: resource size %u out of bounds", n); return false; }
+    const uint8_t* rdata = rd.data + at;
     at += (n + 3) & ~3u;
     switch (usage) {
     case 0:
         if (is_shader(p.type)) {
+            if (p.object_id >= e.objects.size()) { log("D3DX effect: shader state has no object (%u)", p.object_id); return false; }
+            Object& o = e.objects[p.object_id];
+            o.data.assign(rdata, rdata + n);
             s->type = ST_CONSTANT;
             o.param = &p;
             if (!o.data.empty()) { create_object(e, o); make_eval(e, p, o.data.data(), o.data.size(), p.type); }
         } else if (p.type == PT_BOOL || p.type == PT_INT || p.type == PT_FLOAT || p.type == PT_STRING) {
             s->type = ST_FXLC;
-            make_eval(e, p, o.data.data(), o.data.size(), p.type);
+            make_eval(e, p, rdata, n, p.type);
         } else log("D3DX effect: state value of type %u not handled", p.type);
         break;
     case 1: {
         s->type = ST_PARAMETER;
-        std::string nm((const char*)o.data.data(), strnlen((const char*)o.data.data(), o.data.size()));
+        std::string nm((const char*)rdata, strnlen((const char*)rdata, n));
         auto it = e.by_name.find(nm);
         if (it == e.by_name.end()) { log("D3DX effect: state names a parameter %s that isn't there", nm.c_str()); return false; }
         s->ref = it->second;
@@ -683,14 +690,15 @@ bool parse_resource(Effect& e, Reader& rd, size_t& at) {
     }
     case 2: {
         s->type = ST_ARRAY_SELECTOR;
-        if (o.data.size() < 4) return false;
-        uint32_t len; memcpy(&len, o.data.data(), 4);
-        if (4 + len > o.data.size()) return false;
-        std::string nm((const char*)o.data.data() + 4, strnlen((const char*)o.data.data() + 4, len));
+        if (n < 4) return false;
+        uint32_t len; memcpy(&len, rdata, 4);
+        size_t off = 4 + ((len + 3) & ~3u);
+        if (4 + len > n || off > n) return false;
+        std::string nm((const char*)rdata + 4, strnlen((const char*)rdata + 4, len));
         auto it = e.by_name.find(nm);
         if (it == e.by_name.end()) { log("D3DX effect: array selector names %s, which isn't there", nm.c_str()); return false; }
         s->ref = it->second;
-        make_eval(e, p, o.data.data() + 4 + len, o.data.size() - 4 - len, PT_INT);
+        make_eval(e, p, rdata + off, n - off, PT_INT);
         if (is_shader(s->ref->type))
             for (Param& m : s->ref->members)
                 if (!m.eval && m.object_id < e.objects.size() && !e.objects[m.object_id].data.empty())
