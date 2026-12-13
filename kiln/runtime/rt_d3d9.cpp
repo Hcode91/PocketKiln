@@ -293,7 +293,8 @@ struct Shader {
     GLuint gl = 0;
 };
 
-struct StateBlockH { uint32_t obj = 0; };
+struct StateSnap;
+struct StateBlockH { uint32_t obj = 0; uint32_t type = 1; StateSnap* snap = nullptr; };
 
 struct Program {
     GLuint prog = 0;
@@ -2059,8 +2060,116 @@ static void Dev_LightEnable(KCpu* c) { DEV; if (A(1) < 8) d->light_on[A(1)] = A(
 static void Dev_GetLightEnable(KCpu* c) { DEV; wr32(A(2), A(1) < 8 && d->light_on[A(1)]); ret(c, 3, 0); }
 static void Dev_SetRenderState(KCpu* c) { DEV; uint32_t s = A(1); if (s < 256) d->rs[s] = A(2); ret(c, 3, 0); }
 static void Dev_GetRenderState(KCpu* c) { DEV; uint32_t s = A(1); wr32(A(2), s < 256 ? d->rs[s] : 0); ret(c, 3, 0); }
-static void Dev_CreateStateBlock(KCpu* c) { wr32(A(2), com_new(c_sb, new StateBlockH())); ret(c, 3, 0); }
-static void Dev_EndStateBlock(KCpu* c) { wr32(A(1), com_new(c_sb, new StateBlockH())); ret(c, 2, 0); }
+struct StateSnap {
+    uint32_t rs[256] = {};
+    uint32_t tss[8][33] = {};
+    uint32_t ss[20][14] = {};
+    Tex* tex[20] = {};
+    float transforms[512][16] = {};
+    uint32_t viewport[6] = {};
+    int32_t scissor[4] = {};
+    float vsc[256][4] = {}, psc[224][4] = {};
+    int32_t vsi[16][4] = {}, psi[16][4] = {};
+    uint32_t vsb[16] = {}, psb[16] = {};
+    Shader* vs = nullptr;
+    Shader* ps = nullptr;
+    VDecl* decl = nullptr;
+    uint32_t fvf = 0;
+    Stream streams[16];
+    Buf* ib = nullptr;
+    float material[17] = {};
+    float lights[8][26] = {};
+    bool light_on[8] = {};
+};
+static void sb_capture(Device* d, StateBlockH* sb) {
+    if (!d || !sb) return;
+    if (!sb->snap) sb->snap = new StateSnap();
+    StateSnap& s = *sb->snap;
+    memcpy(s.rs, d->rs, sizeof s.rs);
+    memcpy(s.tss, d->tss, sizeof s.tss);
+    memcpy(s.ss, d->ss, sizeof s.ss);
+    memcpy(s.tex, d->tex, sizeof s.tex);
+    memcpy(s.transforms, d->transforms, sizeof s.transforms);
+    memcpy(s.viewport, d->viewport, sizeof s.viewport);
+    memcpy(s.scissor, d->scissor, sizeof s.scissor);
+    memcpy(s.vsc, d->vsc, sizeof s.vsc);
+    memcpy(s.psc, d->psc, sizeof s.psc);
+    memcpy(s.vsi, d->vsi, sizeof s.vsi);
+    memcpy(s.psi, d->psi, sizeof s.psi);
+    memcpy(s.vsb, d->vsb, sizeof s.vsb);
+    memcpy(s.psb, d->psb, sizeof s.psb);
+    s.vs = d->vs; s.ps = d->ps; s.decl = d->decl; s.fvf = d->fvf;
+    memcpy(s.streams, d->streams, sizeof s.streams);
+    s.ib = d->ib;
+    memcpy(s.material, d->material, sizeof s.material);
+    memcpy(s.lights, d->lights, sizeof s.lights);
+    memcpy(s.light_on, d->light_on, sizeof s.light_on);
+}
+static void sb_apply(Device* d, StateBlockH* sb) {
+    if (!d || !sb || !sb->snap) return;
+    const StateSnap& s = *sb->snap;
+    bool all = sb->type == 1, px = all || sb->type == 2, vx = all || sb->type == 3;
+    if (all) {
+        memcpy(d->rs, s.rs, sizeof s.rs);
+        memcpy(d->tex, s.tex, sizeof s.tex);
+        memcpy(d->transforms, s.transforms, sizeof s.transforms);
+        memcpy(d->viewport, s.viewport, sizeof s.viewport);
+        memcpy(d->scissor, s.scissor, sizeof s.scissor);
+        memcpy(d->streams, s.streams, sizeof s.streams);
+        d->ib = s.ib;
+    } else if (px || vx) {
+        memcpy(d->rs, s.rs, sizeof s.rs);
+    }
+    if (px) {
+        memcpy(d->tss, s.tss, sizeof s.tss);
+        memcpy(d->ss, s.ss, sizeof(s.ss[0]) * 16);
+        d->ps = s.ps;
+        memcpy(d->psc, s.psc, sizeof s.psc);
+        memcpy(d->psi, s.psi, sizeof s.psi);
+        memcpy(d->psb, s.psb, sizeof s.psb);
+        uint32_t ser = ++d->cser;
+        for (int i = 0; i < 224; ++i) d->psc_ser[i] = ser;
+        d->ps_last = ser;
+    }
+    if (vx) {
+        memcpy(d->ss + 16, s.ss + 16, sizeof(s.ss[0]) * 4);
+        d->vs = s.vs; d->decl = s.decl; d->fvf = s.fvf;
+        memcpy(d->vsc, s.vsc, sizeof s.vsc);
+        memcpy(d->vsi, s.vsi, sizeof s.vsi);
+        memcpy(d->vsb, s.vsb, sizeof s.vsb);
+        memcpy(d->material, s.material, sizeof s.material);
+        memcpy(d->lights, s.lights, sizeof s.lights);
+        memcpy(d->light_on, s.light_on, sizeof s.light_on);
+        uint32_t ser = ++d->cser;
+        for (int i = 0; i < 256; ++i) d->vsc_ser[i] = ser;
+        d->vs_last = ser;
+    }
+}
+static void Dev_CreateStateBlock(KCpu* c) {
+    DEV;
+    StateBlockH* sb = new StateBlockH();
+    sb->type = A(1) ? A(1) : 1;
+    sb_capture(d, sb);
+    sb->obj = com_new(c_sb, sb);
+    wr32(A(2), sb->obj);
+    ret(c, 3, 0);
+}
+static void Dev_EndStateBlock(KCpu* c) {
+    DEV;
+    StateBlockH* sb = new StateBlockH();
+    sb->type = 1;
+    sb_capture(d, sb);
+    sb->obj = com_new(c_sb, sb);
+    wr32(A(1), sb->obj);
+    ret(c, 2, 0);
+}
+static void SB_Capture(KCpu* c) { sb_capture(g_dev, H<StateBlockH>(A(0))); ret(c, 1, 0); }
+static void SB_Apply(KCpu* c) { sb_apply(g_dev, H<StateBlockH>(A(0))); ret(c, 1, 0); }
+static void SB_Release(KCpu* c) {
+    StateBlockH* sb = H<StateBlockH>(A(0));
+    com_release(c);
+    if (c->eax == 0 && sb) { delete sb->snap; sb->snap = nullptr; }
+}
 static int samp_index(uint32_t s) { return s >= 257 ? 16 + (int)(s - 257) : (int)s; }
 static void Dev_GetTexture(KCpu* c) {
     DEV;
@@ -2103,20 +2212,21 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
 static bool draw_log(Device* d, const char* kind, uint32_t type, uint32_t count) {
     static const char* spec = kiln_switch("KILN_DRAWLOG");
     static const char* stop = kiln_switch("KILN_DRAWSTOP");
-    if (!spec && !stop) return false;
     static int n = 0, frame = -1;
-    if (g_dbg_frame != frame) { frame = g_dbg_frame; n = 0; }
+    if (d->frame != frame) { frame = d->frame; n = 0; }
     ++n;
+    bool auto_log = (d->frame == 60 && n <= 5);
+    if (!spec && !stop && !auto_log) return false;
     if (stop && n > atoi(stop)) return true;   // every frame, so the screenshots show it
-    if (!spec || g_dbg_frame + 1 != atoi(spec)) return false;
+    if (!auto_log && (!spec || g_dbg_frame + 1 != atoi(spec))) return false;
     std::string tx;
     for (int k = 0; k < 4; ++k)
         if (Tex* t = d->tex[k]) { char b[48]; snprintf(b, sizeof b, " t%d=%ux%u/f%u", k, t->w, t->h, t->fmt); tx += b; }
     Surf* rt = d->rt[0];
-    log("draw %d %s prim %u n %u rt %ux%u%s vp %u,%u %ux%u vs %p ps %p fvf %X z %u/%u ab %u %u>%u at %u ref %u fog %u cull %u "
+    log("draw %d %s prim %u n %u rt %ux%u%s vp %u,%u %ux%u vs %p ps %p fvf %X cw %X z %u/%u ab %u %u>%u at %u ref %u fog %u cull %u "
         "op0 %u(%X,%X) aop0 %u op1 %u%s",
         n, kind, type, count, rt ? rt->w : 0, rt ? rt->h : 0, rt && rt->is_backbuffer ? " bb" : "", d->viewport[0], d->viewport[1],
-        d->viewport[2], d->viewport[3], (void*)d->vs, (void*)d->ps, d->decl ? 0xDEC1u : d->fvf, d->rs[7], d->rs[14], d->rs[27], d->rs[19],
+        d->viewport[2], d->viewport[3], (void*)d->vs, (void*)d->ps, d->decl ? 0xDEC1u : d->fvf, d->rs[168], d->rs[7], d->rs[14], d->rs[27], d->rs[19],
         d->rs[20], d->rs[15], d->rs[24], d->rs[28], d->rs[22], d->tss[0][1], d->tss[0][2], d->tss[0][3], d->tss[0][4], d->tss[1][1],
         tx.c_str());
     return false;
@@ -2808,8 +2918,8 @@ void register_d3d9() {
     c_vs.methods = iunknown();
     c_vs.methods.insert(c_vs.methods.end(), {{"GetDevice", 2, Res_GetDevice}, {"GetFunction", 3, Shader_GetFunction}});
     c_ps.methods = c_vs.methods;
-    c_sb.methods = iunknown();
-    c_sb.methods.insert(c_sb.methods.end(), {{"GetDevice", 2, Res_GetDevice}, {"Capture", 1, nullptr}, {"Apply", 1, nullptr}});
+    c_sb.methods = {{"QueryInterface", 3, unknown_qi}, {"AddRef", 1, com_addref}, {"Release", 1, SB_Release},
+                    {"GetDevice", 2, Res_GetDevice}, {"Capture", 1, SB_Capture}, {"Apply", 1, SB_Apply}};
     c_query.methods = iunknown();
     c_query.methods.insert(c_query.methods.end(), {{"GetDevice", 2, Res_GetDevice}, {"GetType", 1, nullptr, 8},
                                                    {"GetDataSize", 1, nullptr, 4}, {"Issue", 2, nullptr}, {"GetData", 4, Query_GetData}});
