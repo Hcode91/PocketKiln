@@ -294,7 +294,8 @@ struct Shader {
 };
 
 struct StateSnap;
-struct StateBlockH { uint32_t obj = 0; uint32_t type = 1; StateSnap* snap = nullptr; };
+struct SnapMask;
+struct StateBlockH { uint32_t obj = 0; uint32_t type = 1; StateSnap* snap = nullptr; SnapMask* mask = nullptr; };
 
 struct Program {
     GLuint prog = 0;
@@ -2060,6 +2061,9 @@ static void Dev_LightEnable(KCpu* c) { DEV; if (A(1) < 8) d->light_on[A(1)] = A(
 static void Dev_GetLightEnable(KCpu* c) { DEV; wr32(A(2), A(1) < 8 && d->light_on[A(1)]); ret(c, 3, 0); }
 static void Dev_SetRenderState(KCpu* c) { DEV; uint32_t s = A(1); if (s < 256) d->rs[s] = A(2); ret(c, 3, 0); }
 static void Dev_GetRenderState(KCpu* c) { DEV; uint32_t s = A(1); wr32(A(2), s < 256 ? d->rs[s] : 0); ret(c, 3, 0); }
+// A state block: a copy of device state, and which parts of it the block holds. CreateStateBlock's blocks hold
+// everything of their kind (all, pixel or vertex state); a recorded one (BeginStateBlock .. EndStateBlock) holds
+// only what was set while recording, and recording leaves the device as it was, as in Direct3D 9.
 struct StateSnap {
     uint32_t rs[256] = {};
     uint32_t tss[8][33] = {};
@@ -2081,84 +2085,152 @@ struct StateSnap {
     float lights[8][26] = {};
     bool light_on[8] = {};
 };
-static void sb_capture(Device* d, StateBlockH* sb) {
-    if (!d || !sb) return;
-    if (!sb->snap) sb->snap = new StateSnap();
-    StateSnap& s = *sb->snap;
-    memcpy(s.rs, d->rs, sizeof s.rs);
-    memcpy(s.tss, d->tss, sizeof s.tss);
-    memcpy(s.ss, d->ss, sizeof s.ss);
-    memcpy(s.tex, d->tex, sizeof s.tex);
-    memcpy(s.transforms, d->transforms, sizeof s.transforms);
-    memcpy(s.viewport, d->viewport, sizeof s.viewport);
-    memcpy(s.scissor, d->scissor, sizeof s.scissor);
-    memcpy(s.vsc, d->vsc, sizeof s.vsc);
-    memcpy(s.psc, d->psc, sizeof s.psc);
-    memcpy(s.vsi, d->vsi, sizeof s.vsi);
-    memcpy(s.psi, d->psi, sizeof s.psi);
-    memcpy(s.vsb, d->vsb, sizeof s.vsb);
-    memcpy(s.psb, d->psb, sizeof s.psb);
+struct SnapMask {   // which parts a block holds
+    bool rs[256], tss[8][33], ss[20][14], tex[20], tr[512], vp, sc, vsc[256], psc[224], vsi[16], psi[16], vsb[16], psb[16];
+    bool vs, ps, decl, fvf, streams[16], ib, material, lights[8], light_on[8];
+};
+static void snap_get(const Device* d, StateSnap& s) {
+    memcpy(s.rs, d->rs, sizeof s.rs); memcpy(s.tss, d->tss, sizeof s.tss); memcpy(s.ss, d->ss, sizeof s.ss);
+    memcpy(s.tex, d->tex, sizeof s.tex); memcpy(s.transforms, d->transforms, sizeof s.transforms);
+    memcpy(s.viewport, d->viewport, sizeof s.viewport); memcpy(s.scissor, d->scissor, sizeof s.scissor);
+    memcpy(s.vsc, d->vsc, sizeof s.vsc); memcpy(s.psc, d->psc, sizeof s.psc); memcpy(s.vsi, d->vsi, sizeof s.vsi);
+    memcpy(s.psi, d->psi, sizeof s.psi); memcpy(s.vsb, d->vsb, sizeof s.vsb); memcpy(s.psb, d->psb, sizeof s.psb);
     s.vs = d->vs; s.ps = d->ps; s.decl = d->decl; s.fvf = d->fvf;
-    memcpy(s.streams, d->streams, sizeof s.streams);
+    for (int i = 0; i < 16; ++i) s.streams[i] = d->streams[i];
     s.ib = d->ib;
-    memcpy(s.material, d->material, sizeof s.material);
-    memcpy(s.lights, d->lights, sizeof s.lights);
+    memcpy(s.material, d->material, sizeof s.material); memcpy(s.lights, d->lights, sizeof s.lights);
     memcpy(s.light_on, d->light_on, sizeof s.light_on);
 }
-static void sb_apply(Device* d, StateBlockH* sb) {
-    if (!d || !sb || !sb->snap) return;
-    const StateSnap& s = *sb->snap;
-    bool all = sb->type == 1, px = all || sb->type == 2, vx = all || sb->type == 3;
+// copies the masked parts from one copy to another (to = a block's copy when capturing, from = it when applying)
+#define SNAP_COPY(F) for (size_t i_ = 0; i_ < sizeof m.F / sizeof m.F[0]; ++i_) if (m.F[i_]) memcpy(&to.F[i_], &from.F[i_], sizeof to.F[i_])
+template <class To, class From>
+static void snap_copy(To& to, const From& from, const SnapMask& m, bool& vsc_changed, bool& psc_changed) {
+    for (int i = 0; i < 256; ++i) if (m.rs[i]) to.rs[i] = from.rs[i];
+    for (int k = 0; k < 8; ++k) for (int i = 0; i < 33; ++i) if (m.tss[k][i]) to.tss[k][i] = from.tss[k][i];
+    for (int k = 0; k < 20; ++k) for (int i = 0; i < 14; ++i) if (m.ss[k][i]) to.ss[k][i] = from.ss[k][i];
+    for (int i = 0; i < 20; ++i) if (m.tex[i]) to.tex[i] = from.tex[i];
+    for (int i = 0; i < 512; ++i) if (m.tr[i]) memcpy(to.transforms[i], from.transforms[i], 64);
+    if (m.vp) memcpy(to.viewport, from.viewport, sizeof to.viewport);
+    if (m.sc) memcpy(to.scissor, from.scissor, sizeof to.scissor);
+    for (int i = 0; i < 256; ++i) if (m.vsc[i]) { memcpy(to.vsc[i], from.vsc[i], 16); vsc_changed = true; }
+    for (int i = 0; i < 224; ++i) if (m.psc[i]) { memcpy(to.psc[i], from.psc[i], 16); psc_changed = true; }
+    SNAP_COPY(vsi); SNAP_COPY(psi); SNAP_COPY(vsb); SNAP_COPY(psb);
+    if (m.vs) to.vs = from.vs;
+    if (m.ps) to.ps = from.ps;
+    if (m.decl) to.decl = from.decl;
+    if (m.fvf) to.fvf = from.fvf;
+    for (int i = 0; i < 16; ++i) if (m.streams[i]) to.streams[i] = from.streams[i];
+    if (m.ib) to.ib = from.ib;
+    if (m.material) memcpy(to.material, from.material, sizeof to.material);
+    for (int i = 0; i < 8; ++i) if (m.lights[i]) memcpy(to.lights[i], from.lights[i], sizeof to.lights[i]);
+    SNAP_COPY(light_on);
+}
+#undef SNAP_COPY
+static void mask_type(SnapMask& m, uint32_t type) {   // D3DSBT_ALL 1, PIXELSTATE 2, VERTEXSTATE 3
+    memset(&m, 0, sizeof m);
+    bool all = type == 1, px = all || type == 2, vx = all || type == 3;
+    memset(m.rs, 1, sizeof m.rs);
     if (all) {
-        memcpy(d->rs, s.rs, sizeof s.rs);
-        memcpy(d->tex, s.tex, sizeof s.tex);
-        memcpy(d->transforms, s.transforms, sizeof s.transforms);
-        memcpy(d->viewport, s.viewport, sizeof s.viewport);
-        memcpy(d->scissor, s.scissor, sizeof s.scissor);
-        memcpy(d->streams, s.streams, sizeof s.streams);
-        d->ib = s.ib;
-    } else if (px || vx) {
-        memcpy(d->rs, s.rs, sizeof s.rs);
+        memset(m.tex, 1, sizeof m.tex); memset(m.tr, 1, sizeof m.tr); m.vp = m.sc = true;
+        memset(m.streams, 1, sizeof m.streams); m.ib = true;
     }
     if (px) {
-        memcpy(d->tss, s.tss, sizeof s.tss);
-        memcpy(d->ss, s.ss, sizeof(s.ss[0]) * 16);
-        d->ps = s.ps;
-        memcpy(d->psc, s.psc, sizeof s.psc);
-        memcpy(d->psi, s.psi, sizeof s.psi);
-        memcpy(d->psb, s.psb, sizeof s.psb);
-        uint32_t ser = ++d->cser;
-        for (int i = 0; i < 224; ++i) d->psc_ser[i] = ser;
-        d->ps_last = ser;
+        memset(m.tss, 1, sizeof m.tss);
+        for (int k = 0; k < 16; ++k) memset(m.ss[k], 1, sizeof m.ss[k]);
+        m.ps = true; memset(m.psc, 1, sizeof m.psc); memset(m.psi, 1, sizeof m.psi); memset(m.psb, 1, sizeof m.psb);
     }
     if (vx) {
-        memcpy(d->ss + 16, s.ss + 16, sizeof(s.ss[0]) * 4);
-        d->vs = s.vs; d->decl = s.decl; d->fvf = s.fvf;
-        memcpy(d->vsc, s.vsc, sizeof s.vsc);
-        memcpy(d->vsi, s.vsi, sizeof s.vsi);
-        memcpy(d->vsb, s.vsb, sizeof s.vsb);
-        memcpy(d->material, s.material, sizeof s.material);
-        memcpy(d->lights, s.lights, sizeof s.lights);
-        memcpy(d->light_on, s.light_on, sizeof s.light_on);
-        uint32_t ser = ++d->cser;
-        for (int i = 0; i < 256; ++i) d->vsc_ser[i] = ser;
-        d->vs_last = ser;
+        for (int k = 16; k < 20; ++k) memset(m.ss[k], 1, sizeof m.ss[k]);
+        m.vs = m.decl = m.fvf = true; memset(m.vsc, 1, sizeof m.vsc); memset(m.vsi, 1, sizeof m.vsi);
+        memset(m.vsb, 1, sizeof m.vsb); m.material = true; memset(m.lights, 1, sizeof m.lights);
+        memset(m.light_on, 1, sizeof m.light_on);
     }
 }
+// what changed between two copies (what was set while recording; a value set to what it already was is missed,
+// which changes nothing unless the block is applied later over a different value)
+#define DIFF(F) for (size_t i_ = 0; i_ < sizeof m.F / sizeof m.F[0]; ++i_) m.F[i_] = memcmp(&a.F[i_], &b.F[i_], sizeof a.F[i_]) != 0
+static void mask_diff(SnapMask& m, const StateSnap& a, const StateSnap& b) {
+    memset(&m, 0, sizeof m);
+    DIFF(rs); DIFF(tex); DIFF(vsc); DIFF(psc); DIFF(vsi); DIFF(psi); DIFF(vsb); DIFF(psb); DIFF(lights); DIFF(light_on);
+    for (int k = 0; k < 8; ++k) for (int i = 0; i < 33; ++i) m.tss[k][i] = a.tss[k][i] != b.tss[k][i];
+    for (int k = 0; k < 20; ++k) for (int i = 0; i < 14; ++i) m.ss[k][i] = a.ss[k][i] != b.ss[k][i];
+    for (int i = 0; i < 512; ++i) m.tr[i] = memcmp(a.transforms[i], b.transforms[i], 64) != 0;
+    m.vp = memcmp(a.viewport, b.viewport, sizeof a.viewport) != 0;
+    m.sc = memcmp(a.scissor, b.scissor, sizeof a.scissor) != 0;
+    m.vs = a.vs != b.vs; m.ps = a.ps != b.ps; m.decl = a.decl != b.decl; m.fvf = a.fvf != b.fvf;
+    for (int i = 0; i < 16; ++i)
+        m.streams[i] = a.streams[i].buf != b.streams[i].buf || a.streams[i].offset != b.streams[i].offset ||
+                       a.streams[i].stride != b.streams[i].stride;
+    m.ib = a.ib != b.ib;
+    m.material = memcmp(a.material, b.material, sizeof a.material) != 0;
+}
+#undef DIFF
+struct SnapRef {   // the device's state seen as a copy, so snap_copy can read or write it directly
+    uint32_t (&rs)[256]; uint32_t (&tss)[8][33]; uint32_t (&ss)[20][14]; Tex* (&tex)[20]; float (&transforms)[512][16];
+    uint32_t (&viewport)[6]; int32_t (&scissor)[4]; float (&vsc)[256][4]; float (&psc)[224][4];
+    int32_t (&vsi)[16][4]; int32_t (&psi)[16][4]; uint32_t (&vsb)[16]; uint32_t (&psb)[16];
+    Shader*& vs; Shader*& ps; VDecl*& decl; uint32_t& fvf; Stream (&streams)[16]; Buf*& ib;
+    float (&material)[17]; float (&lights)[8][26]; bool (&light_on)[8];
+};
+static SnapRef dev_ref(Device* d) {
+    return {d->rs, d->tss, d->ss, d->tex, d->transforms, d->viewport, d->scissor, d->vsc, d->psc, d->vsi, d->psi, d->vsb,
+            d->psb, d->vs, d->ps, d->decl, d->fvf, d->streams, d->ib, d->material, d->lights, d->light_on};
+}
+static void constants_changed(Device* d, bool vsc, bool psc) {   // the shader constants must be uploaded again
+    if (vsc) { uint32_t ser = ++d->cser; for (int i = 0; i < 256; ++i) d->vsc_ser[i] = ser; d->vs_last = ser; }
+    if (psc) { uint32_t ser = ++d->cser; for (int i = 0; i < 224; ++i) d->psc_ser[i] = ser; d->ps_last = ser; }
+}
+static void sb_capture(Device* d, StateBlockH* sb) {   // the block's parts take the device's current values
+    if (!d || !sb || !sb->snap) return;
+    bool v = false, p = false;
+    SnapRef r = dev_ref(d);
+    snap_copy(*sb->snap, r, *sb->mask, v, p);
+}
+static void sb_apply(Device* d, StateBlockH* sb) {     // the device takes the block's parts
+    if (!d || !sb || !sb->snap) return;
+    bool v = false, p = false;
+    SnapRef r = dev_ref(d);
+    snap_copy(r, *sb->snap, *sb->mask, v, p);
+    constants_changed(d, v, p);
+}
+static StateBlockH* sb_new(Device* d) {
+    StateBlockH* sb = new StateBlockH();
+    sb->snap = new StateSnap();
+    sb->mask = new SnapMask();
+    if (d) snap_get(d, *sb->snap);
+    return sb;
+}
+static StateSnap* g_recording = nullptr;   // the device's state when BeginStateBlock was called
 static void Dev_CreateStateBlock(KCpu* c) {
     DEV;
-    StateBlockH* sb = new StateBlockH();
+    StateBlockH* sb = sb_new(d);
     sb->type = A(1) ? A(1) : 1;
-    sb_capture(d, sb);
+    mask_type(*sb->mask, sb->type);
     sb->obj = com_new(c_sb, sb);
     wr32(A(2), sb->obj);
     ret(c, 3, 0);
 }
+static void Dev_BeginStateBlock(KCpu* c) {
+    DEV;
+    if (g_recording) { ret(c, 1, 0x8876086Cu); return; }   // D3DERR_INVALIDCALL: already recording
+    g_recording = new StateSnap();
+    snap_get(d, *g_recording);
+    ret(c, 1, 0);
+}
 static void Dev_EndStateBlock(KCpu* c) {
     DEV;
-    StateBlockH* sb = new StateBlockH();
-    sb->type = 1;
-    sb_capture(d, sb);
+    StateBlockH* sb = sb_new(d);   // holds the state as set while recording
+    sb->type = 0;
+    if (g_recording) {
+        mask_diff(*sb->mask, *sb->snap, *g_recording);
+        bool v = false, p = false;   // and the device goes back to how it was
+        SnapRef r = dev_ref(d);
+        SnapMask all; memset(&all, 1, sizeof all);
+        snap_copy(r, *g_recording, all, v, p);
+        constants_changed(d, true, true);
+        delete g_recording;
+        g_recording = nullptr;
+    } else mask_type(*sb->mask, 1);
     sb->obj = com_new(c_sb, sb);
     wr32(A(1), sb->obj);
     ret(c, 2, 0);
@@ -2168,7 +2240,7 @@ static void SB_Apply(KCpu* c) { sb_apply(g_dev, H<StateBlockH>(A(0))); ret(c, 1,
 static void SB_Release(KCpu* c) {
     StateBlockH* sb = H<StateBlockH>(A(0));
     com_release(c);
-    if (c->eax == 0 && sb) { delete sb->snap; sb->snap = nullptr; }
+    if (c->eax == 0 && sb) { delete sb->snap; sb->snap = nullptr; delete sb->mask; sb->mask = nullptr; }
 }
 static int samp_index(uint32_t s) { return s >= 257 ? 16 + (int)(s - 257) : (int)s; }
 static void Dev_GetTexture(KCpu* c) {
@@ -2212,13 +2284,12 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
 static bool draw_log(Device* d, const char* kind, uint32_t type, uint32_t count) {
     static const char* spec = kiln_switch("KILN_DRAWLOG");
     static const char* stop = kiln_switch("KILN_DRAWSTOP");
+    if (!spec && !stop) return false;
     static int n = 0, frame = -1;
     if (d->frame != frame) { frame = d->frame; n = 0; }
     ++n;
-    bool auto_log = (d->frame == 60 && n <= 5);
-    if (!spec && !stop && !auto_log) return false;
     if (stop && n > atoi(stop)) return true;   // every frame, so the screenshots show it
-    if (!auto_log && (!spec || g_dbg_frame + 1 != atoi(spec))) return false;
+    if (!spec || g_dbg_frame + 1 != atoi(spec)) return false;
     std::string tx;
     for (int k = 0; k < 4; ++k)
         if (Tex* t = d->tex[k]) { char b[48]; snprintf(b, sizeof b, " t%d=%ux%u/f%u", k, t->w, t->h, t->fmt); tx += b; }
@@ -2866,7 +2937,7 @@ void register_d3d9() {
         {"SetMaterial", 2, Dev_SetMaterial}, {"GetMaterial", 2, Dev_GetMaterial}, {"SetLight", 3, Dev_SetLight},
         {"GetLight", 3, Dev_GetLight}, {"LightEnable", 3, Dev_LightEnable}, {"GetLightEnable", 3, Dev_GetLightEnable},
         {"SetClipPlane", 3, nullptr}, {"GetClipPlane", 3, nullptr}, {"SetRenderState", 3, Dev_SetRenderState},
-        {"GetRenderState", 3, Dev_GetRenderState}, {"CreateStateBlock", 3, Dev_CreateStateBlock}, {"BeginStateBlock", 1, nullptr},
+        {"GetRenderState", 3, Dev_GetRenderState}, {"CreateStateBlock", 3, Dev_CreateStateBlock}, {"BeginStateBlock", 1, Dev_BeginStateBlock},
         {"EndStateBlock", 2, Dev_EndStateBlock}, {"SetClipStatus", 2, nullptr}, {"GetClipStatus", 2, nullptr},
         {"GetTexture", 3, Dev_GetTexture}, {"SetTexture", 3, Dev_SetTexture}, {"GetTextureStageState", 4, Dev_GetTextureStageState},
         {"SetTextureStageState", 4, Dev_SetTextureStageState}, {"GetSamplerState", 4, Dev_GetSamplerState},

@@ -22,6 +22,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - Full paths keep a trailing backslash when one was given, as on Windows (The Witcher builds its archive paths
   from them), and HeapSize reports the size that was asked for rather than the size set aside
 - A game that quits with an error code shows where it came from in the log
+- Direct3D 9 state blocks work: a block made with CreateStateBlock keeps all, pixel or vertex state, and a recorded
+  one (BeginStateBlock .. EndStateBlock) keeps only what was set while recording and leaves the device as it was,
+  as on Windows. Before, they did nothing
 - Touch controls for games played by clicking on things: a tap can click where it lands, and a press and hold
   can right-click there
 - More Windows functions: wide-string and path helpers, memory status, file times, user folders, display modes,
