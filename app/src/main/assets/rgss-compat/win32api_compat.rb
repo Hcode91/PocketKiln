@@ -623,4 +623,65 @@ end
 Fixnum = Integer unless defined?(Fixnum)
 Bignum = Integer unless defined?(Bignum)
 
+# Typing a name: games read the keyboard while their text entry window is open (Essentials' Window_TextEntry_Keyboard
+# and Window_MultilineTextEntry read letters key by key). On a phone the keyboard has to be on screen for that, so
+# while one of those windows is open the player's text input is on, which brings up the phone's keyboard; its keys
+# reach the game as key presses. The windows are defined by the game's scripts, after this one, so they're hooked
+# as their class definitions finish.
+module KilnTyping
+  WINDOWS = %w[Window_TextEntry_Keyboard Window_MultilineTextEntry Window_TextEntry].freeze
+  @open = []
+  @hooked = {}
+
+  module_function
+
+  def available? = Input.respond_to?(:text_input=)
+
+  def opened(w)
+    return unless available?
+    @open << w unless @open.include?(w)
+    Input.text_input = true
+  rescue StandardError => e
+    KilnWin32.log("keyboard: #{e.message}")
+  end
+
+  def closed(w)
+    return unless available?
+    @open.delete(w)
+    Input.text_input = false if @open.empty?
+  rescue StandardError => e
+    KilnWin32.log("keyboard: #{e.message}")
+  end
+
+  module Hook
+    def initialize(*args, &blk)
+      super
+      KilnTyping.opened(self)
+    end
+
+    def dispose
+      KilnTyping.closed(self)
+      super
+    end
+  end
+
+  def hook(klass)
+    return if @hooked[klass]
+    @hooked[klass] = true
+    klass.prepend(Hook)
+  end
+
+  def watch
+    return unless available?
+    tp = TracePoint.new(:end) do |t|
+      k = t.self
+      next unless k.is_a?(Class) && WINDOWS.include?(k.name)
+      hook(k)
+      tp.disable if @hooked.size == WINDOWS.size
+    end
+    tp.enable
+  end
+end
+KilnTyping.watch
+
 KilnScripts.fix_all($RGSS_SCRIPTS)
