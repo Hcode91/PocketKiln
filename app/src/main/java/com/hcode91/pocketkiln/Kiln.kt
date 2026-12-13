@@ -102,6 +102,9 @@ object Kiln {
     /** At most this many frames shown a second (0: as many as the screen shows); the "Limit to 60 fps" option. */
     @JvmStatic
     external fun setFrameLimit(fps: Int)
+    /** The game's "Performance (testing)" switches, a bitmask (kiln/runtime/perf_flags.h); set before the game starts. */
+    @JvmStatic
+    external fun setPerfFlags(flags: Int)
 
     /** The game shows its mouse cursor (a menu), rather than hiding it for gameplay. */
     @JvmStatic external fun cursorShown(): Boolean

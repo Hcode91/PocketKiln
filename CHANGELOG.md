@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Performance switches (testing), per game on its card, all off unless you turn them on, so games run exactly as
+  before by default: Skip Flush calls, Skip repeated GL state calls, Streamed vertex data in one buffer (Direct3D
+  10), DXT textures to the GPU compressed and Half-size big textures (Direct3D 9), Medium precision pixel shaders,
+  Skip reading pixels back, and Mali / tile-based GPU help (discards depth and colour the GPU needn't keep, and
+  clears in the same pass as the drawing). Each says what it does; try them one at a time
+- NOTICES now names Apache Commons Compress (Apache-2.0), which unpacks .zip and .7z mods; the build no longer
+  declares XZ for Java twice (1.12 is the one used)
 - New platform: Wii U HTML5 games. First game: 3Souls (your own dump of the Wii U eShop game, ideally with its update
   beside it, which adds episodes 2 and 3). Wii U web games were written for the Nintendo Web Framework, a browser
   with Nintendo's extras, so PocketKiln runs the game's own files in a web view with a stand-in for those extras,

@@ -99,6 +99,10 @@ tap **Play**.
 - **Sound**, the intro movie, and black side bars around the 4:3 picture.
 - **Performance overlay** and **cheats** per game, from the game's card in the library.
 - **Shader cache**: compiled shaders are kept, so they're built once per phone.
+- **Performance switches (testing)** per game, all off until you turn them on: skip Flush calls, skip repeated GL
+  state calls, streamed vertex data in one buffer, DXT textures to the GPU compressed, medium precision pixel
+  shaders, half-size big textures, skip reading pixels back, and help for Mali and other tile-based GPUs. Try them
+  one at a time from the game's card and keep the ones that help.
 
 ## How it works
 
@@ -172,6 +176,9 @@ cmake --build build-host --target kiln-recomp
 KILN_CONFIG=games/sadx-steam.json KILN_MAX_FRAMES=600 ./build-host/kiln-run game.exe <game dir> <save dir>
 ```
 
+`KILN_PERF_FLAGS=<number>` turns on the performance switches in a desktop run (the bits are in
+[kiln/runtime/perf_flags.h](kiln/runtime/perf_flags.h)).
+
 ## Signing
 
 Official builds are signed with a private release key; local and fork builds use a public
@@ -185,7 +192,7 @@ trademarks of SEGA Corporation, Steam is a trademark of Valve Corporation, Wii U
 a trademark of its owner. All
 names are used only to identify compatible software.
 
-Code in this repository is MIT licensed. The APK includes mkxp-z (GPL), so the APK as a whole is distributed under the GNU GPL v3; see [NOTICES.md](NOTICES.md). Zydis is MIT licensed.
+Code in this repository is MIT licensed. The APK includes mkxp-z (GPL), so the APK as a whole is distributed under the GNU GPL v3; see [NOTICES.md](NOTICES.md), which lists every third-party library with its licence (for example Zydis, MIT, and Apache Commons Compress, Apache-2.0).
 
 ## AI use
 

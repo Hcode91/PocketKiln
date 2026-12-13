@@ -9,6 +9,7 @@
 #include "rt_d3d9.h"
 #include "rt_d3d9_shader.h"
 #include "platform.h"
+#include "perf_flags.h"
 
 #include <dirent.h>
 #include <GLES3/gl3.h>
@@ -269,6 +270,8 @@ struct Tex {
     std::vector<uint32_t> surfs;   // guest surface objects per (face * levels + level)
     bool is_rt = false;
     bool allocated = false;
+    uint32_t skip = 0;      // "Half-size big textures": the GPU copy leaves out this many of the largest levels
+    GLenum cfmt = 0;        // "DXT textures to the GPU compressed": the GL format they're kept in (0: decoded to RGBA)
     uint32_t lw(int l) const { return std::max(1u, w >> l); }
     uint32_t lh(int l) const { return std::max(1u, h >> l); }
 };
@@ -521,7 +524,8 @@ static void preload_shader_cache() {
     }
     if (n) log("shader cache: %d programs read ahead in %.0f ms", n, (now_seconds() - t0) * 1000.0);
 }
-static GLuint build_program(const std::string& vs, const std::string& fs, std::string& err) {
+static GLuint build_program(const std::string& vs, const std::string& fs_in, std::string& err) {
+    const std::string fs = kplat::perf_fs(fs_in);   // the "medium precision pixel shaders" switch
     static std::string driver = std::string((const char*)glGetString(GL_RENDERER)) + "|" + (const char*)glGetString(GL_VERSION);
     uint64_t h = fnv64(fnv64(fnv64(1469598103934665603ull, driver), vs), "\x01" + fs);
     char name[32];
@@ -597,22 +601,50 @@ static GLuint build_program(const std::string& vs, const std::string& fs, std::s
     return p;
 }
 
+static bool has_s3tc() {
+    static int v = -1;
+    if (v < 0) {
+        v = 0;
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; ++i)
+            if (const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i))
+                if (!strcmp(e, "GL_EXT_texture_compression_s3tc")) v = 1;
+        log("DXT textures to the GPU compressed: %s", v ? "on" : "this GPU can't (no GL_EXT_texture_compression_s3tc), decoded as before");
+    }
+    return v != 0;
+}
+
 static void tex_alloc(Tex* t) {
     if (t->allocated) return;
     gl_touched();
     glGenTextures(1, &t->gl);
     glBindTexture(t->target, t->gl);
-    for (uint32_t l = 0; l < t->levels; ++l) {
+    // the per-game performance switches, for plain 2D textures the game fills itself
+    if (t->kind == 0 && !t->is_rt) {
+        if (kplat::perf(kplat::PERF_HALF_TEX) && t->levels > 1 && !(t->usage & 0x400) && std::max(t->w, t->h) >= 1024)
+            t->skip = 1;   // (not with D3DUSAGE_AUTOGENMIPMAP: only the largest level comes from the game there)
+        uint32_t bw = t->lw(t->skip), bh = t->lh(t->skip);
+        if (kplat::perf(kplat::PERF_DXT_GPU) && is_dxt(t->fmt) && bw % 4 == 0 && bh % 4 == 0 && has_s3tc())
+            t->cfmt = t->fmt == F_DXT1 ? 0x83F1 : (t->fmt == F_DXT2 || t->fmt == F_DXT3) ? 0x83F2 : 0x83F3;   // DXT1 (RGBA), DXT3, DXT5
+        if (t->cfmt) {
+            glTexStorage2D(GL_TEXTURE_2D, (GLsizei)(t->levels - t->skip), t->cfmt, (GLsizei)bw, (GLsizei)bh);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)(t->levels - t->skip) - 1);
+            t->allocated = true;
+            return;
+        }
+    }
+    for (uint32_t l = 0; l + t->skip < t->levels; ++l) {
         if (t->kind == 1) {
             for (int f = 0; f < 6; ++f)
                 glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, l, GL_RGBA8, t->lw(l), t->lw(l), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         } else if (t->kind == 2) {
             glTexImage3D(GL_TEXTURE_3D, l, GL_RGBA8, t->lw(l), t->lh(l), std::max(1u, t->d >> l), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         } else {
-            glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, t->lw(l), t->lh(l), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, t->lw(l + t->skip), t->lh(l + t->skip), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         }
     }
-    glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)t->levels - 1);
+    glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)(t->levels - t->skip) - 1);
     t->allocated = true;
 }
 
@@ -634,10 +666,16 @@ static void tex_upload(Tex* t, int face, int level) {
         glTexSubImage3D(GL_TEXTURE_3D, level, 0, 0, 0, w, h, dd, GL_RGBA, GL_UNSIGNED_BYTE, all.data());
         return;
     }
-    to_rgba(t->fmt, KMEM + t->mem[idx], w, h, pitch_of(t->fmt, w), rgba);
+    if (level < (int)t->skip) return;   // a level the GPU copy leaves out (half-size switch)
+    int gl_level = level - (int)t->skip;
     glBindTexture(t->target, t->gl);
+    if (t->cfmt) {   // the blocks as they are
+        glCompressedTexSubImage2D(GL_TEXTURE_2D, gl_level, 0, 0, (GLsizei)w, (GLsizei)h, t->cfmt, (GLsizei)level_bytes(t->fmt, w, h), KMEM + t->mem[idx]);
+        return;
+    }
+    to_rgba(t->fmt, KMEM + t->mem[idx], w, h, pitch_of(t->fmt, w), rgba);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(t->kind == 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D, level, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    glTexSubImage2D(t->kind == 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D, gl_level, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
 }
 
 static uint32_t surf_new(Device* d, Surf* s);
@@ -1975,6 +2013,14 @@ static void Dev_Clear(KCpu* c) {
         }
     } else {
         glScissor((GLint)d->viewport[0], (GLint)d->viewport[1], (GLsizei)d->viewport[2], (GLsizei)d->viewport[3]);
+        // "Tile-based GPU (Mali) help": a clear of the whole target says its old contents aren't needed
+        if (kplat::perf(kplat::PERF_TILE_DISCARD) && d->rt[0] && !d->viewport[0] && !d->viewport[1] &&
+            d->viewport[2] == d->rt[0]->w && d->viewport[3] == d->rt[0]->h) {
+            GLenum att[2]; GLsizei n = 0;
+            if (mask & GL_COLOR_BUFFER_BIT) att[n++] = GL_COLOR_ATTACHMENT0;
+            if ((mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) == (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) att[n++] = GL_DEPTH_STENCIL_ATTACHMENT;
+            if (n) glInvalidateFramebuffer(GL_FRAMEBUFFER, n, att);
+        }
         glClear(mask);
     }
     glDisable(GL_SCISSOR_TEST);
@@ -2502,7 +2548,7 @@ static void Tex_GenerateMipSubLevels(KCpu* c) {
     tex_alloc(t);
     gl_touched();
     glBindTexture(t->target, t->gl);
-    glGenerateMipmap(t->target);
+    if (!t->cfmt) glGenerateMipmap(t->target);   // (compressed textures can't make their own levels)
     ret(c, 1, 0);
 }
 static void Cube_GetCubeMapSurface(KCpu* c) {

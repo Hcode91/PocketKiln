@@ -121,9 +121,8 @@ tasks.named("preBuild") { dependsOn(copyNotices) }
 dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.core:core:1.13.1")
-    // mods come as .zip or .7z archives (.7z needs xz for its LZMA streams)
+    // mods come as .zip or .7z archives (.7z needs xz for its LZMA streams: XZ for Java, declared once below)
     implementation("org.apache.commons:commons-compress:1.27.1")
-    implementation("org.tukaani:xz:1.10")
     // Godot games run on Godot's own Android engine (MIT), at the version they were made with
     implementation("org.godotengine:godot:4.7.2.stable")
     implementation("androidx.fragment:fragment:1.8.6")   // GodotActivity is a FragmentActivity

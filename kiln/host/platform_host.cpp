@@ -9,6 +9,7 @@
 //   KILN_QUIT_FRAME   ask the game to quit at that frame, as the Quit button does on the phone
 //   KILN_INPUT        "frame:BUTTON:1,frame:BUTTON:0,..."  BUTTON = A B X Y START BACK UP DOWN LEFT RIGHT LB RB, LX LY RX RY (-100..100), LT RT (0..100) or vk<num>
 #include "../runtime/platform.h"
+#include "../runtime/perf_flags.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -171,6 +172,16 @@ void audio_write(const int16_t* s, int frames) {
 }
 int audio_queued_frames() { return (int)(g_audio_written - (long long)((now() - g_audio_t0) * 44100.0)); }
 
+// the per-game performance switches (perf_flags.h): KILN_PERF_FLAGS=<number>, 0 when unset
+uint32_t perf_flags() {
+    static uint32_t f = [] {
+        const char* e = getenv("KILN_PERF_FLAGS");
+        uint32_t v = e ? (uint32_t)strtoul(e, nullptr, 0) : 0;
+        if (v) fprintf(stderr, "[host] performance switches on: %#x\n", v);
+        return v;
+    }();
+    return f;
+}
 bool draw_enabled() {
     static bool skip = getenv("KILN_SKIP_DRAW") && atoi(getenv("KILN_SKIP_DRAW"));
     static int every = getenv("KILN_SHOT_EVERY") ? atoi(getenv("KILN_SHOT_EVERY")) : 60;

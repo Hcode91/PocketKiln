@@ -22,6 +22,7 @@ void android_mouse_wheel(int clicks);
 void android_quit();
 void android_pause(bool p);
 void android_frame_limit(int fps);
+void android_perf_flags(uint32_t f);
 }
 
 extern "C" void pocketkiln_install_crash_handler(const char* path);
@@ -146,6 +147,8 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setPaused(JNIEnv*, jclass, jboolean p) { kplat::android_pause(p); }
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setFrameLimit(JNIEnv*, jclass, jint fps) { kplat::android_frame_limit(fps); }
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_setPerfFlags(JNIEnv*, jclass, jint f) { kplat::android_perf_flags((uint32_t)f); }
 // Traces the next frame of a Direct3D 10 game into dir (see rt_d3d10.cpp); done.txt appears there when it's finished
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_captureFrame(JNIEnv* env, jclass, jstring dir) { krt::d3d10_capture(jstr(env, dir).c_str()); }

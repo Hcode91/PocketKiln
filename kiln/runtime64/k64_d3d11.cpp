@@ -21,6 +21,8 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include "perf_flags.h"
+#include "gl_state_cache.h"   // last: its macros apply to every GL state call below
 
 namespace k64 {
 
@@ -525,7 +527,7 @@ static void bind_targets() {
     DSV* d = host<DSV>(g_st.dsv);
     Texture* ct = r ? r->tex() : nullptr;
     Texture* dt = d ? d->tex() : nullptr;
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(ct, dt));
+    sc_bind_framebuffer(fbo_for(ct, dt));
 }
 
 // ================================================================ shaders and programs
@@ -615,7 +617,7 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
             vsrc.insert(vsrc.find("void k_out()"), "out " + ty + " " + name + ";\n");
         }
     }
-    GLuint a = compile(GL_VERTEX_SHADER, vsrc), b = compile(GL_FRAGMENT_SHADER, f.glsl);
+    GLuint a = compile(GL_VERTEX_SHADER, vsrc), b = compile(GL_FRAGMENT_SHADER, kplat::perf_fs(f.glsl));   // (medium precision switch)
     if (!a || !b) return pr;
     pr->gl = glCreateProgram();
     glAttachShader(pr->gl, a);
@@ -683,47 +685,47 @@ static void apply_state() {
     BlendState* b = host<BlendState>(g_st.blend);
     if (b && u32at(b->d, 8)) {
         const uint8_t* r = b->d + 8;
-        glEnable(GL_BLEND);
-        glBlendFuncSeparate(blend_factor(u32at(r, 4)), blend_factor(u32at(r, 8)), blend_factor(u32at(r, 16)), blend_factor(u32at(r, 20)));
-        glBlendEquationSeparate(blend_op(u32at(r, 12)), blend_op(u32at(r, 24)));
-    } else glDisable(GL_BLEND);
+        sc_enable(GL_BLEND);
+        sc_blend_func(blend_factor(u32at(r, 4)), blend_factor(u32at(r, 8)), blend_factor(u32at(r, 16)), blend_factor(u32at(r, 20)));
+        sc_blend_eq(blend_op(u32at(r, 12)), blend_op(u32at(r, 24)));
+    } else sc_disable(GL_BLEND);
     uint8_t wm = b ? b->d[8 + 28] : 0xF;
-    glColorMask(wm & 1, (wm >> 1) & 1, (wm >> 2) & 1, (wm >> 3) & 1);
-    glBlendColor(g_st.blend_factor[0], g_st.blend_factor[1], g_st.blend_factor[2], g_st.blend_factor[3]);
+    sc_color_mask(wm & 1, (wm >> 1) & 1, (wm >> 2) & 1, (wm >> 3) & 1);
+    sc_blend_color(g_st.blend_factor[0], g_st.blend_factor[1], g_st.blend_factor[2], g_st.blend_factor[3]);
     // depth and stencil (default state: depth test on, less, writes on)
     DepthState* d = host<DepthState>(g_st.depth);
     bool dsv = g_st.dsv != 0;
     if (dsv && (!d || u32at(d->d, 0))) {
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(d ? compare(u32at(d->d, 8)) : GL_LESS);
-        glDepthMask(d ? u32at(d->d, 4) != 0 : GL_TRUE);
-    } else { glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); }
+        sc_enable(GL_DEPTH_TEST);
+        sc_depth_func(d ? compare(u32at(d->d, 8)) : GL_LESS);
+        sc_depth_mask(d ? u32at(d->d, 4) != 0 : GL_TRUE);
+    } else { sc_disable(GL_DEPTH_TEST); sc_depth_mask(GL_FALSE); }
     if (dsv && d && u32at(d->d, 12)) {
-        glEnable(GL_STENCIL_TEST);
+        sc_enable(GL_STENCIL_TEST);
         uint8_t rm = d->d[16], wmk = d->d[17];
-        glStencilFuncSeparate(GL_FRONT, compare(u32at(d->d, 32)), (GLint)g_st.stencil_ref, rm);
-        glStencilFuncSeparate(GL_BACK, compare(u32at(d->d, 48)), (GLint)g_st.stencil_ref, rm);
-        glStencilOpSeparate(GL_FRONT, stencil_op(u32at(d->d, 20)), stencil_op(u32at(d->d, 24)), stencil_op(u32at(d->d, 28)));
-        glStencilOpSeparate(GL_BACK, stencil_op(u32at(d->d, 36)), stencil_op(u32at(d->d, 40)), stencil_op(u32at(d->d, 44)));
-        glStencilMask(wmk);
-    } else glDisable(GL_STENCIL_TEST);
+        sc_stencil_func(GL_FRONT, compare(u32at(d->d, 32)), (GLint)g_st.stencil_ref, rm);
+        sc_stencil_func(GL_BACK, compare(u32at(d->d, 48)), (GLint)g_st.stencil_ref, rm);
+        sc_stencil_op(GL_FRONT, stencil_op(u32at(d->d, 20)), stencil_op(u32at(d->d, 24)), stencil_op(u32at(d->d, 28)));
+        sc_stencil_op(GL_BACK, stencil_op(u32at(d->d, 36)), stencil_op(u32at(d->d, 40)), stencil_op(u32at(d->d, 44)));
+        sc_stencil_mask(wmk);
+    } else sc_disable(GL_STENCIL_TEST);
     // rasterizer (default: solid, cull back, clockwise front, no scissor)
     RasterState* r = host<RasterState>(g_st.raster);
     uint32_t cull = r ? u32at(r->d, 4) : 3;
-    if (cull == 1) glDisable(GL_CULL_FACE);
-    else { glEnable(GL_CULL_FACE); glCullFace(cull == 2 ? GL_FRONT : GL_BACK); }
-    glFrontFace(r && u32at(r->d, 8) ? GL_CW : GL_CCW);
+    if (cull == 1) sc_disable(GL_CULL_FACE);
+    else { sc_enable(GL_CULL_FACE); sc_cull_face(cull == 2 ? GL_FRONT : GL_BACK); }
+    sc_front_face(r && u32at(r->d, 8) ? GL_CW : GL_CCW);
     if (r && u32at(r->d, 28)) {
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(g_st.scissor[0], g_st.scissor[1], g_st.scissor[2] - g_st.scissor[0], g_st.scissor[3] - g_st.scissor[1]);
-    } else glDisable(GL_SCISSOR_TEST);
+        sc_enable(GL_SCISSOR_TEST);
+        sc_scissor(g_st.scissor[0], g_st.scissor[1], g_st.scissor[2] - g_st.scissor[0], g_st.scissor[3] - g_st.scissor[1]);
+    } else sc_disable(GL_SCISSOR_TEST);
     if (r && (u32at(r->d, 12) || u32at(r->d, 20))) {
         float slope; std::memcpy(&slope, r->d + 20, 4);
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(slope, (float)(int32_t)u32at(r->d, 12));
-    } else glDisable(GL_POLYGON_OFFSET_FILL);
-    glViewport((GLint)g_st.vp[0], (GLint)g_st.vp[1], (GLsizei)g_st.vp[2], (GLsizei)g_st.vp[3]);
-    glDepthRangef(g_st.vp[4], g_st.vp[5]);
+        sc_enable(GL_POLYGON_OFFSET_FILL);
+        sc_polygon_offset(slope, (float)(int32_t)u32at(r->d, 12));
+    } else sc_disable(GL_POLYGON_OFFSET_FILL);
+    sc_viewport((GLint)g_st.vp[0], (GLint)g_st.vp[1], (GLsizei)g_st.vp[2], (GLsizei)g_st.vp[3]);
+    sc_depth_range(g_st.vp[4], g_st.vp[5]);
 }
 
 // ================================================================ drawing
@@ -1274,7 +1276,12 @@ FN(Ctx_ClearRenderTargetView) {
     if (!v || !v->tex()) return;
     float col[4];
     std::memcpy(col, (void*)(uintptr_t)A(2), 16);
-    clear_target(v->tex(), nullptr);
+    // "Tile-based GPU (Mali) help": the view being drawn to is cleared in the draws' own framebuffer, so the GPU
+    // doesn't end its pass for the clear, and the old contents are marked not needed
+    bool tile = kplat::perf(kplat::PERF_TILE_DISCARD);
+    if (tile && g_st.rtv[0] == A(1)) { bind_targets(); glDisable(GL_SCISSOR_TEST); }
+    else clear_target(v->tex(), nullptr);
+    if (tile) { const GLenum att = GL_COLOR_ATTACHMENT0; glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &att); }
     glColorMask(1, 1, 1, 1);
     glClearBufferfv(GL_COLOR, 0, col);
     gl_check("ClearRenderTargetView");
@@ -1285,7 +1292,15 @@ FN(Ctx_ClearDepthStencilView) {
     uint32_t flags = (uint32_t)A(2);
     float depth = c->x[3].f[0];   // the 4th argument travels in xmm3
     uint8_t stencil = (uint8_t)A(4);
-    clear_target(nullptr, v->tex());
+    bool tile = kplat::perf(kplat::PERF_TILE_DISCARD);   // as for colour clears above
+    if (tile && g_st.dsv == A(1)) { bind_targets(); glDisable(GL_SCISSOR_TEST); }
+    else clear_target(nullptr, v->tex());
+    if (tile) {
+        bool all = (flags & 3) == 3 || !v->tex()->f.stencil;
+        const GLenum att = all ? (v->tex()->f.stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT)
+                               : (flags & 1) ? GL_DEPTH_ATTACHMENT : GL_STENCIL_ATTACHMENT;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &att);
+    }
     glDepthMask(GL_TRUE);
     glStencilMask(0xFF);
     if ((flags & 3) == 3 && v->tex()->f.stencil) glClearBufferfi(GL_DEPTH_STENCIL, 0, depth, stencil);
@@ -1343,6 +1358,7 @@ FN(Ctx_UpdateSubresource) {
 // reads a texture back into a CPU copy (row 0 at the top, like the texture)
 static void read_back(Texture* src, int sx, int sy, int w, int h, uint8_t* dst, size_t pitch, bool to_bgra) {
     if (src->f.gpu_bc) return;   // a compressed texture can't be read back as pixels
+    if (kplat::perf(kplat::PERF_SKIP_READBACK)) return;   // "Skip reading pixels back": the game keeps its last copy
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(src, nullptr));
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     std::vector<uint8_t> tmp((size_t)w * h * 4);
@@ -1420,7 +1436,7 @@ FN(Ctx_GenerateMips) {
     if (v && v->tex() && v->tex()->gl) { glBindTexture(GL_TEXTURE_2D, v->tex()->gl); glGenerateMipmap(GL_TEXTURE_2D); }
 }
 FN(Ctx_ClearState) { g_st = State(); }
-FN(Ctx_Flush) { glFlush(); }
+FN(Ctx_Flush) { if (!kplat::perf(kplat::PERF_SKIP_FLUSH)) glFlush(); }   // "Skip Flush calls": Present still sends the work
 FN(Ctx_Begin) {}
 FN(Ctx_End) {}
 FN(Ctx_GetData) {
@@ -1922,6 +1938,7 @@ FN(Sc_Present) {
         }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         kplat::gl_swap();
+        kgl_sc::forget();   // (the overlay and other parts of the app may have set GL state)
         kplat::on_frame(sc->frame++);
         ++g_frame_no;
         frame_shown();

@@ -1,6 +1,7 @@
 // PocketKiln - Android platform layer: EGL on the game SurfaceView, AAudio output, touch/gamepad input.
 // SPDX-License-Identifier: MIT
 #include "platform.h"
+#include "perf_flags.h"
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -56,6 +57,13 @@ void android_mouse_wheel(int clicks) { g_mwheel += clicks; }
 void android_quit() { g_quit = true; }
 void android_pause(bool p) { g_paused = p; }
 void android_frame_limit(int fps) { g_frame_ns = fps > 0 ? 1000000000LL / fps : 0; }
+// the game's "Performance (testing)" switches (perf_flags.h), set before the game starts
+static std::atomic<uint32_t> g_perf_flags{0};
+void android_perf_flags(uint32_t f) {
+    g_perf_flags = f;
+    if (f) LOGI("performance switches on: %#x", f);
+}
+uint32_t perf_flags() { return g_perf_flags.load(std::memory_order_relaxed); }
 
 // --- EGL ---
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
@@ -107,6 +115,16 @@ void gl_swap() {
         if (next.time_since_epoch().count() == 0 || now - next > std::chrono::milliseconds(100)) next = now;   // start, or fell behind
         if (next > now) std::this_thread::sleep_until(next);
         next += std::chrono::nanoseconds(step);
+    }
+    // "Tell the GPU depth isn't needed": the screen's depth and stencil are never read after the frame, so a
+    // tile-based GPU (Mali) needn't write them out to memory
+    if (perf_flags() & PERF_TILE_DISCARD) {
+        GLint fb = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        const GLenum att[2] = {GL_DEPTH, GL_STENCIL};
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, att);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fb);
     }
     eglSwapBuffers(g_dpy, g_surf);
     while (g_paused && !g_quit) std::this_thread::sleep_for(std::chrono::milliseconds(50));

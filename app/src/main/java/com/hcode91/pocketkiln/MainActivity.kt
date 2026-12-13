@@ -591,9 +591,34 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean("cheat_${cfg.id}_$id", it).apply()
             })
         }
+        // switches to try one at a time if a game runs slowly or won't draw properly; all off unless turned on
+        if (s == State.READY && !cfg.isIphone && !cfg.isPlayerGame) {
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            p.addView(Ui.text(this, "PERFORMANCE (TESTING)", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            p.addView(Ui.text(this, "Try these one at a time and restart the game after each. Turn one off again if it makes no difference or something looks wrong. The Mali ones are only worth trying if the game doesn't run properly as it is.", 12f, Ui.TEXT_DIM).apply {
+                setPadding(dp(4f), 0, dp(4f), dp(6f))
+            })
+            for (sw in PERF_SWITCHES) {
+                p.addView(toggle(sw.label, prefs.getBoolean(perfKey(cfg, sw.bit), false)) {
+                    prefs.edit().putBoolean(perfKey(cfg, sw.bit), it).apply()
+                })
+                p.addView(Ui.text(this, sw.about, 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            }
+        }
         sheet = d
         d.setOnDismissListener { if (sheet === d) sheet = null }
         d.show()
+    }
+
+    /** One of the per-game performance switches (the bits are kiln/runtime/perf_flags.h's). */
+    private class PerfSwitch(val bit: Int, val label: String, val about: String)
+
+    private fun perfKey(cfg: GameConfig, bit: Int) = "perfsw_${bit}_${cfg.id}"
+
+    /** The switches turned on for a game, as the bitmask the runtime reads. */
+    private fun perfFlags(cfg: GameConfig): Int {
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        return PERF_SWITCHES.filter { prefs.getBoolean(perfKey(cfg, it.bit), false) }.fold(0) { f, sw -> f or (1 shl sw.bit) }
     }
 
     /** The Online play switch: one for a game and its expansions. */
@@ -1864,7 +1889,8 @@ class MainActivity : Activity() {
             .putExtra("logDir", (if (!fresh) File(filesDir, "logs") else LogReport.prepareRun(this, cfg.id)).path)
             .putExtra("cheats", cfg.cheats.keys.filter { prefs.getBoolean("cheat_${cfg.id}_$it", false) }.joinToString(","))
             .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true))
-            .putExtra("limit60", !cfg.isWin64 && prefs.getBoolean("fps60_${cfg.id}", cfg.limit60)))
+            .putExtra("limit60", !cfg.isWin64 && prefs.getBoolean("fps60_${cfg.id}", cfg.limit60))
+            .putExtra("perfFlags", perfFlags(cfg)))
     }
 
     private fun hashOf(src: Uri): String {
@@ -1944,6 +1970,17 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        /** The per-game performance switches, in the order shown (the bits are kiln/runtime/perf_flags.h's). */
+        private val PERF_SWITCHES = listOf(
+            PerfSwitch(0, "Skip Flush calls", "Direct3D 10/11 games: the GPU gets its work in one go at the end of each frame instead of whenever the game asks."),
+            PerfSwitch(3, "Skip repeated GL state calls", "Direct3D 10/11 games: settings that haven't changed since the last draw aren't sent again. Less work for the CPU."),
+            PerfSwitch(2, "Streamed vertex data in one buffer", "Direct3D 10 games: changing vertex data is written straight into one buffer the GPU reads, instead of a new buffer each draw. Needs GL_EXT_buffer_storage."),
+            PerfSwitch(5, "DXT textures to the GPU compressed", "Direct3D 9 games: compressed textures stay compressed, so loading is quicker and they take less memory. Only on GPUs with S3TC (most Adreno, not Mali)."),
+            PerfSwitch(7, "Medium precision pixel shaders", "Pixel shaders use 16-bit maths, which many phone GPUs run about twice as fast. Can show banding, flicker or wrong colours in some games."),
+            PerfSwitch(6, "Half-size big textures", "Direct3D 9 games: textures of 1024 pixels or more are kept at half size. Blurrier, but uses less memory and bandwidth."),
+            PerfSwitch(1, "Skip reading pixels back", "Direct3D 10/11 games: when the game asks to read what the GPU drew (brightness adaptation, some screenshots), it gets its last copy instead. Can make lighting or save pictures wrong."),
+            PerfSwitch(4, "Mali / tile-based GPU help", "Tells the GPU old depth and colour don't need keeping when the game clears them or the frame is shown, and clears in the same pass as the drawing. Mainly helps Mali and PowerVR GPUs."),
+        )
         private const val REQ_TREE = 1
         private const val REQ_IPA = 2
         private const val REQ_GOG = 3

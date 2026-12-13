@@ -65,6 +65,7 @@ class GameActivity : Activity() {
         val surface = SurfaceView(this)
         val limit60 = intent.getBooleanExtra("limit60", false)
         Kiln.setFrameLimit(if (limit60) 60 else 0)
+        Kiln.setPerfFlags(intent.getIntExtra("perfFlags", 0))
         // with "Limit to 60 fps" the screen is asked to run at 60 Hz too, so the frames are evenly spaced
         fun rate(h: SurfaceHolder) {
             if (limit60 && android.os.Build.VERSION.SDK_INT >= 30)

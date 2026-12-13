@@ -25,9 +25,10 @@ the sources linked below.
 | Protocol Buffers for Java (used by JavaSteam) | BSD-3-Clause | https://github.com/protocolbuffers/protobuf |
 | SpongyCastle 1.58.0.0 (Bouncy Castle for Android), JavaSteam's cryptography on Android | Bouncy Castle licence (MIT-style) | https://github.com/rtyley/spongycastle |
 | zstd-jni 1.5.7-6 (Android build), unpacks Steam downloads packed with zstd | BSD-2-Clause | https://github.com/luben/zstd-jni |
-| XZ for Java 1.12, unpacks Steam downloads packed with LZMA | 0BSD | https://github.com/tukaani-project/xz-java |
+| XZ for Java 1.12, unpacks Steam downloads packed with LZMA (and .7z mods' LZMA streams) | 0BSD | https://github.com/tukaani-project/xz-java |
 | OkHttp and Okio, Ktor, kotlinx.coroutines and kotlinx.serialization, Apache Commons Lang (used by JavaSteam) | Apache-2.0 | https://square.github.io/okhttp, https://ktor.io, https://github.com/Kotlin, https://commons.apache.org/lang |
 | ZXing core, to draw the Steam sign-in QR code | Apache-2.0 | https://github.com/zxing/zxing |
+| Apache Commons Compress 1.27.1, to unpack mods that come as .zip or .7z archives | Apache-2.0 | https://commons.apache.org/compress |
 | mkxp-z (mkxp-z Reworked for Android v1.0.0, unmodified prebuilt arm64 libraries in `third_party/rgss-player`), to run RPG Maker XP / VX / VX Ace games | GPL-2.0-or-later (built with OpenSSL, so GPL-3.0 in practice) | https://github.com/BookerRues9/mkxp-z-android-reworked (tag v1.0.0), https://github.com/mkxp-z/mkxp-z |
 | Ruby 3.1 (libruby.so, part of the RPG Maker player) | BSD-2-Clause or the Ruby licence | https://www.ruby-lang.org |
 | SDL2_image, SDL2_ttf (with FreeType), SDL2_sound (part of the RPG Maker player) | Zlib (FreeType: FreeType Licence) | https://github.com/libsdl-org, https://freetype.org |
