@@ -34,6 +34,7 @@ void com_addref_obj(uint32_t obj);   // rt_core.cpp
 #define A(n) arg(c, n)
 
 namespace {
+bool g_fast_effects = false;
 
 constexpr uint32_t S_OK_ = 0, E_FAIL_ = 0x80004005u, E_NOTIMPL_ = 0x80004001u, D3DERR_INVALIDCALL_ = 0x8876086Cu,
                    D3DXERR_INVALIDDATA_ = 0x88760B59u;
@@ -387,6 +388,20 @@ void put_value(Regs& r, int table, const CType& t, Param& p, uint32_t& reg, uint
         return;
     }
     if (p.elements && !p.members.empty()) { put_value(r, table, t, p.members[0], reg, end, true); return; }
+    // Full float4 rows already have the register layout. Column-major matrices,
+    // partial rows and conversions still need the component-wise path below.
+    if (g_fast_effects && (table == T_OCONST || table == T_CONST) && p.type == PT_FLOAT &&
+        p.cols == 4 && p.rows >= 1 && p.rows <= 4 && p.bytes >= p.rows * 16 &&
+        ((t.cls == PC_VECTOR && p.rows == 1) || (t.cls == PC_MATRIX_ROWS && t.rows == p.rows))) {
+        if (auto* src = p.data()) {
+            uint32_t rows = std::min(p.rows, end - reg);
+            auto& dst = r.f[table];
+            if (dst.size() < (reg + rows) * 4) dst.resize((reg + rows) * 4);
+            memcpy(dst.data() + reg * 4, src, rows * 16);
+            reg += rows;
+            return;
+        }
+    }
     auto val = [&](uint32_t row, uint32_t col) { return row < p.rows && col < p.cols ? param_num(p, row * p.cols + col) : 0.0; };
     uint32_t cpr = comps_per_reg(table);
     if (cpr == 1) {   // bools: one register a component
@@ -809,6 +824,20 @@ uint32_t dev_call(Effect& e, DevCall k, std::initializer_list<uint32_t> args) {
     static const uint8_t dev_idx[] = {44, 49, 51, 53, 57, 65, 67, 69, 79, 89, 92, 94, 96, 98, 107, 109, 111, 113};
     uint32_t obj = e.manager ? e.manager : e.device;
     uint32_t idx = e.manager ? 3 + (uint32_t)k : dev_idx[k];
+    if (g_fast_effects) {
+        // The Witcher issues thousands of these per frame. Build the stdcall frame directly
+        // from the argument list, keeping the same vtable lookup and dispatch as call_guest.
+        if (args.size() < 1 || args.size() > 3) return E_FAIL_;
+        KCpu* c = cpu_current();
+        uint32_t fn = rd32(rd32(obj) + 4 * idx);
+        uint32_t saved_esp = c->esp;
+        for (auto it = args.end(); it != args.begin();) kpush(c, *--it);
+        kpush(c, obj);
+        kpush(c, KRET_MAGIC);
+        kiln_call(c, fn);
+        c->esp = saved_esp;
+        return c->eax;
+    }
     std::vector<uint32_t> v{obj};
     v.insert(v.end(), args.begin(), args.end());
     KCpu* c = cpu_current();
@@ -856,22 +885,32 @@ void set_shader_constants(Effect& e, Param& sp, bool vs) {
     }
     load_inputs(ev->r, ev->shader_in, shader_table);
     // a commit: only the registers of parameters set since the last one, and the preshader's results if it ran
-    std::vector<std::pair<int, std::pair<uint32_t, uint32_t>>> some;
+    // Keep short commit lists on the stack. Collect all ranges before calling the
+    // state manager, which can change parameter stamps during a callback.
+    using Upload = decltype(ev->uploads)::value_type;
+    Upload local[16];
+    size_t used = 0;
+    std::vector<Upload> some;
+    auto add = [&](Upload u) {
+        if (g_fast_effects && used < 16) local[used++] = u;
+        else some.push_back(u);
+    };
     if (!all) {
         if (pres)
             for (Ins& in : ev->ins) {
                 int t = in.out.reg.table;
                 if (t != T_OCONST && t != T_OICONST && t != T_OBCONST) continue;
-                some.push_back({t, {in.out.reg.offset / comps_per_reg(t), 1}});
+                add({t, {in.out.reg.offset / comps_per_reg(t), 1}});
             }
         for (Input& i : ev->shader_in) {
             if (!i.p || i.p->cls == PC_OBJECT || !changed(e, i.p)) continue;
             int t = shader_table(i.c.regset);
             if (t == T_COUNT || !i.c.count) continue;
-            some.push_back({t, {i.c.reg, i.c.count}});
+            add({t, {i.c.reg, i.c.count}});
         }
     }
-    for (auto& [t, range] : all ? ev->uploads : some) {
+    auto upload = [&](const Upload& u) {
+        auto& [t, range] = u;
         uint32_t first = range.first, n = range.second;
         if (t == T_OCONST) {
             std::vector<float>& f = ev->r.f[T_OCONST];
@@ -886,7 +925,9 @@ void set_shader_constants(Effect& e, Param& sp, bool vs) {
             if (b.size() < first + n) b.resize(first + n);
             dev_call(e, vs ? D_VSB : D_PSB, {first, scratch(e, &b[first], n * 4), n});
         }
-    }
+    };
+    for (size_t i = 0; i < used; ++i) upload(local[i]);
+    for (auto& u : all ? ev->uploads : some) upload(u);
     // samplers the shader reads: their states, on the registers it reads them from
     for (Input& i : ev->shader_in) {
         if (!i.p || i.p->cls != PC_OBJECT || !is_sampler(i.p->type)) continue;
@@ -1692,7 +1733,9 @@ void D3DXCreateEffectCompiler(KCpu* c) {
 
 } // namespace
 
-void register_d3dx_effect() {
+void register_d3dx_effect(bool fast_effects) {
+    g_fast_effects = fast_effects;
+    if (fast_effects) log("D3DX9: Witcher EE fast effect calls enabled");
     for (const char* dll : {"d3dx9_43.dll"}) {
         reg_import(dll, "D3DXCreateEffect", D3DXCreateEffect);
         reg_import(dll, "D3DXCreateEffectEx", D3DXCreateEffectEx);

@@ -28,7 +28,7 @@ void bind_main_thread(KCpu* c);
 void cheat_add(uint32_t addr, uint32_t size, uint32_t value);
 void tasks_configure(uint32_t current_ptr, uint32_t sp_offset, uint32_t scheduler, uint32_t exit_handler, KCpu* cpu);
 void register_d3dx9();
-void register_d3dx9_shader();
+void register_d3dx9_shader(bool fast_effects);
 void stall_watch_start();
 }
 
@@ -424,7 +424,7 @@ int kiln_start(const KilnStartInfo& si) {
     register_d3d9();
     register_d3d10();
     register_d3dx9();
-    register_d3dx9_shader();
+    register_d3dx9_shader(have_config && gc.id == "witcher-ee-gog");
     register_audio_input();
     register_winsock();
     register_gmotor_net();
