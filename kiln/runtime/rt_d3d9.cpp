@@ -636,10 +636,12 @@ static void tex_alloc(Tex* t) {
         uint32_t bw = t->lw(t->skip), bh = t->lh(t->skip);
         if (kplat::perf(kplat::PERF_DXT_GPU) && is_dxt(t->fmt) && bw % 4 == 0 && bh % 4 == 0 && has_s3tc())
             t->cfmt = t->fmt == F_DXT1 ? 0x83F1 : (t->fmt == F_DXT2 || t->fmt == F_DXT3) ? 0x83F2 : 0x83F3;   // DXT1 (RGBA), DXT3, DXT5
-        glTexStorage2D(GL_TEXTURE_2D, (GLsizei)(t->levels - t->skip), t->cfmt ? t->cfmt : GL_RGBA8, (GLsizei)bw, (GLsizei)bh);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)(t->levels - t->skip) - 1);
-        t->allocated = true;
-        return;
+        if (t->cfmt) {
+            glTexStorage2D(GL_TEXTURE_2D, (GLsizei)(t->levels - t->skip), t->cfmt, (GLsizei)bw, (GLsizei)bh);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)(t->levels - t->skip) - 1);
+            t->allocated = true;
+            return;
+        }
     }
     for (uint32_t l = 0; l + t->skip < t->levels; ++l) {
         if (t->kind == 1) {
@@ -656,7 +658,6 @@ static void tex_alloc(Tex* t) {
 }
 
 static void tex_upload(Tex* t, int face, int level) {
-    if (t->pool == 2) return;   // D3DPOOL_SYSTEMMEM: CPU-side staging only until UpdateTexture
     uint32_t idx = face * t->levels + level;
     if (idx >= t->mem.size() || !t->mem[idx]) return;
     gl_touched();
@@ -1164,20 +1165,14 @@ static void program_locations(Program& pr) {
     pr.loc_pc = glGetUniformLocation(pr.prog, "pc");
     pr.loc_pci = glGetUniformLocation(pr.prog, "pci");
     pr.loc_pcb = glGetUniformLocation(pr.prog, "pcb");
-    pr.c_elem.resize(256);
-    bool any_c = false;
-    for (int i = 0; i < 256; ++i) {
-        pr.c_elem[i] = glGetUniformLocation(pr.prog, ("c[" + std::to_string(i) + "]").c_str());
-        if (pr.c_elem[i] >= 0) any_c = true;
+    if (pr.loc_c >= 0) {
+        pr.c_elem.resize(256);
+        for (int i = 0; i < 256; ++i) pr.c_elem[i] = glGetUniformLocation(pr.prog, ("c[" + std::to_string(i) + "]").c_str());
     }
-    if (!any_c) pr.c_elem.clear();
-    pr.pc_elem.resize(224);
-    bool any_pc = false;
-    for (int i = 0; i < 224; ++i) {
-        pr.pc_elem[i] = glGetUniformLocation(pr.prog, ("pc[" + std::to_string(i) + "]").c_str());
-        if (pr.pc_elem[i] >= 0) any_pc = true;
+    if (pr.loc_pc >= 0) {
+        pr.pc_elem.resize(224);
+        for (int i = 0; i < 224; ++i) pr.pc_elem[i] = glGetUniformLocation(pr.prog, ("pc[" + std::to_string(i) + "]").c_str());
     }
-    if (!any_pc) pr.pc_elem.clear();
     for (int k = 0; k < 15; ++k) pr.ff_loc[k] = glGetUniformLocation(pr.prog, k_ff_uniforms[k]);
     glUseProgram(pr.prog);
     gl_touched();
@@ -2896,12 +2891,10 @@ static void Tex_LockRect(KCpu* c) {
 static void Tex_UnlockRect(KCpu* c) { Tex* t = H<Tex>(A(0)); tex_upload(t, 0, (int)A(1)); ret(c, 2, 0); }
 static void Tex_GenerateMipSubLevels(KCpu* c) {
     Tex* t = H<Tex>(A(0));
-    if (t->pool != 2 && (t->usage & 0x400) && !t->cfmt) {   // D3DUSAGE_AUTOGENMIPMAP only; compressed textures can't generate mips
-        tex_alloc(t);
-        gl_touched();
-        glBindTexture(t->target, t->gl);
-        glGenerateMipmap(t->target);
-    }
+    tex_alloc(t);
+    gl_touched();
+    glBindTexture(t->target, t->gl);
+    if (!t->cfmt) glGenerateMipmap(t->target);   // (compressed textures can't make their own levels)
     ret(c, 1, 0);
 }
 static void Cube_GetCubeMapSurface(KCpu* c) {
