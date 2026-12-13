@@ -64,6 +64,12 @@ abstract class SdlPadActivity : SDLActivity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     }
 
+    /** A message box from the engine or the game (an error, or a game's print / p): its text goes into the log too. */
+    override fun messageboxCreateAndShow(args: Bundle) {
+        android.util.Log.i("PocketKiln", "message box: ${args.getString("title") ?: ""}: ${args.getString("message") ?: ""}")
+        super.messageboxCreateAndShow(args)
+    }
+
     /** Set-up the engine needs before SDL loads it (it reads its settings as it starts). */
     protected open fun beforeEngine(cfg: GameConfig?) {}
 
