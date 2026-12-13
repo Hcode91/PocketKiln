@@ -30,7 +30,7 @@ XMP_COMMIT=8201d26cf933688a8be64292457c429fd8e654ab     # libxmp 4.6.0, for SDL_
 
 NDK=$1
 CACHE=$(realpath -m "$2")
-OUT=$3
+OUT=$(realpath -m "$3")   # absolute: the build below runs from inside the cache folder
 HERE=$(cd "$(dirname "$0")" && pwd)
 KEY="$OHR_COMMIT-$FBC_COMMIT-$SDL_COMMIT-$MIXER_COMMIT-$(cat "$HERE/ohrrpgce/"* | sha1sum | cut -c1-12)"
 DONE="$CACHE/done-$KEY"
