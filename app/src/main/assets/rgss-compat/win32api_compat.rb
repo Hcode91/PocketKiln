@@ -569,5 +569,23 @@ end
 class Object
   def type; self.class; end unless method_defined?(:type)
 end
+class Thread
+  # Ruby 1.8's way to stop other threads running (Essentials' WeakRef and caches): RGSS games run one thread, so
+  # it only needs to remember what it was set to
+  unless respond_to?(:critical)
+    @kiln_critical = false
+    def self.critical; @kiln_critical; end
+    def self.critical=(v); @kiln_critical = v; end
+  end
+  def self.exclusive; yield; end unless respond_to?(:exclusive)
+end
+class << File
+  alias_method :exists?, :exist? unless method_defined?(:exists?)
+end
+class << Dir
+  alias_method :exists?, :exist? unless method_defined?(:exists?)
+end
+Fixnum = Integer unless defined?(Fixnum)
+Bignum = Integer unless defined?(Bignum)
 
 KilnScripts.fix_all($RGSS_SCRIPTS)

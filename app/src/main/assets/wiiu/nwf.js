@@ -53,6 +53,36 @@
         }
     };
 
+    // Videos (and sounds) the game gives a src: the web view doesn't load media from the game's folder by itself
+    // (it stays at "nothing loaded"), so the file is fetched like any other and played from memory
+    var media = window.HTMLMediaElement && Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    if (media && media.set && !HTMLMediaElement.prototype.__kilnSrc) {
+        Object.defineProperty(HTMLMediaElement.prototype, '__kilnSrc', { value: true });
+        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+            configurable: true, enumerable: true,
+            get: function () { return this.__kilnUrl || media.get.call(this); },
+            set: function (v) {
+                var u;
+                try { u = new URL(String(v), location.href); } catch (e) { media.set.call(this, v); return; }
+                if (u.origin !== location.origin) { media.set.call(this, v); return; }
+                var el = this, url = u.href;
+                el.__kilnUrl = url;
+                fetch(url).then(function (r) {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.blob();
+                }).then(function (blob) {
+                    if (el.__kilnUrl !== url) return;   // given another src meanwhile
+                    if (el.__kilnBlob) URL.revokeObjectURL(el.__kilnBlob);
+                    el.__kilnBlob = URL.createObjectURL(blob);
+                    media.set.call(el, el.__kilnBlob);
+                }).catch(function (e) {
+                    console.warn('PocketKiln: ' + url + ': ' + e);
+                    if (el.__kilnUrl === url) media.set.call(el, url);
+                });
+            }
+        });
+    }
+
     // ------------------------------------------------------------------ events
     function Emitter() { this._l = {}; }
     Emitter.prototype.addEventListener = function (type, fn, ctx) {

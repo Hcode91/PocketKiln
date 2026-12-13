@@ -19,6 +19,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - Fixed: Pokemon Zeta / Omicron then stopped at "Failed loading ws2_32": their online features (Mystery Gift,
   trades) make Windows network calls as the scripts load. Those calls now fail the way Windows reports no network,
   and any other Windows library the player can't find answers 0 (noted in the log) instead of stopping the game
+- Fixed: Pokemon Zeta / Omicron then stopped at "undefined method critical for Thread": Ruby 1.8's
+  Thread.critical and Thread.exclusive (and File.exists?, Dir.exists?, Fixnum) are back for RPG Maker games
+- Fixed: 3Souls stayed on two black screens: the web view never loaded the game's intro video from its folder, and
+  the game waits for it. Videos are now loaded like the game's other files and played from memory
 - Fixed: Axe Cop didn't start in builds where the OHRRPGCE player had just been rebuilt (the player's libraries
   were left out of the app); it showed portrait, its title menu cycled by itself (the phone's tilt sensor counted as
   a joystick), and its menus ignored taps
