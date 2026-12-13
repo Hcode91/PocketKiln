@@ -198,7 +198,8 @@ class WiiuWebActivity : Activity() {
         }
         val rel = android.net.Uri.decode(path).trimStart('/').ifEmpty { "index.html" }
         if (rel.split('/').any { it == ".." }) return notFound()
-        val file = roots.asSequence().map { File(it, rel) }.firstOrNull { it.isFile } ?: return notFound()
+        val file = roots.asSequence().map { File(it, rel) }.firstOrNull { it.isFile }
+            ?: run { Log.w("PocketKiln", "Wii U: not in the game's folders: $rel"); return notFound() }
         val ext = file.name.substringAfterLast('.', "").lowercase()
         val mime = MIME[ext] ?: "application/octet-stream"
         if (ext == "html" || ext == "htm") {

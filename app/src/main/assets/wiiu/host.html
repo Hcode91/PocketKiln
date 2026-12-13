@@ -189,6 +189,55 @@
     window.addEventListener('resize', layout);
     layout();
 
+    // ---------------------------------------------------------------- what the game is doing, in the log (for now:
+    // every 2 s for the first minute, then every 10 s): which pages, the engine's state, its videos, and whether
+    // anything is being drawn
+    var beats = 0;
+    function lit(c) {
+        try {
+            var d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, n = 0;
+            for (var i = 0; i < d.length; i += 4 * 193) if (d[i] + d[i + 1] + d[i + 2] > 30) n++;
+            return n;
+        } catch (e) { return 'n/a'; }
+    }
+    function beat() {
+        beats++;
+        var r = [];
+        [['tv', tv], ['gp', gp]].forEach(function (f) {
+            var w = f[1].contentWindow, part = f[0] + '=';
+            try {
+                part += w.location.pathname + ' ' + w.document.readyState;
+                var ig = w.ig;
+                if (ig) {
+                    part += ' ig.ready=' + ig.ready + ' game=' + (ig.game ? Object.keys(ig.game).length : 'none');
+                    if (ig.system) part += ' fps=' + Math.round(1 / Math.max(ig.system.tick || 0, 0.001));
+                    if (ig.global && ig.global.pC) part += ' videoPlaying=' + ig.global.pC.videoPlaying;
+                }
+                var c = w.document.getElementById('canvas');
+                if (c) part += ' canvas=' + c.width + 'x' + c.height + ' lit=' + lit(c);
+                Array.prototype.forEach.call(w.document.getElementsByTagName('video'), function (v) {
+                    part += ' video(' + v.src.split('/').pop() + ' ready=' + v.readyState + ' paused=' + v.paused +
+                        ' t=' + v.currentTime.toFixed(1) + (v.error ? ' error=' + v.error.code + ':' + v.error.message : '') + ')';
+                });
+            } catch (e) { part += ' (' + e + ')'; }
+            r.push(part);
+        });
+        host.log('state ' + r.join(' | '));
+        setTimeout(beat, beats < 30 ? 2000 : 10000);
+    }
+    setTimeout(beat, 1000);
+    [tv, gp].forEach(function (f) {
+        f.addEventListener('load', function () {
+            var w = f.contentWindow;
+            host.log((f === tv ? 'TV' : 'GamePad') + ' page loaded: ' + (w.location ? w.location.pathname : '?'));
+            try {
+                w.addEventListener('error', function (e) {
+                    if (e.target && e.target !== w && (e.target.src || e.target.href)) host.log('failed to load ' + (e.target.src || e.target.href));
+                }, true);
+            } catch (e) {}
+        });
+    });
+
     // the game starts on the GamePad page, which loads the TV page
     gp.src = params.get('start') || '/index.html';
 })();
