@@ -1506,7 +1506,7 @@ void FX_BeginPass(KCpu* c) {
 void FX_CommitChanges(KCpu* c) {
     Effect* e = FX(A(0));
     if (!e || !e->active_pass) { ret(c, 1, e ? S_OK_ : D3DERR_INVALIDCALL_); return; }
-    if (e->applied_version != e->version) apply_pass(*e, *e->active_pass, true);
+    if (e->applied_version != e->version || (e->pool && e->commit_stamp != g_stamp)) apply_pass(*e, *e->active_pass, true);
     ret(c, 1, S_OK_);
 }
 void FX_EndPass(KCpu* c) {

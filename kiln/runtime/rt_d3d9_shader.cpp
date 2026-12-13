@@ -345,8 +345,8 @@ struct Translator {
                 Param pa{t[k], 0, false};
                 bool rel = (t[k] >> 13) & 1;
                 k++;
-                if (rel && major >= 3 && k < p) { pa.rel = t[k]; pa.has_rel = true; k++; }
-                else if (rel) { pa.rel = 0; pa.has_rel = true; } // SM2: a0.x implicit
+                if (rel && major >= 2 && k < p) { pa.rel = t[k]; pa.has_rel = true; k++; }
+                else if (rel) { pa.rel = 0; pa.has_rel = true; } // SM1: a0.x implicit
                 if (predicated && !first && prm.size() == 1 && op != 31) { pred_tok = pa.tok; predicated = false; continue; }
                 prm.push_back(pa);
                 first = false;
@@ -535,8 +535,8 @@ struct Translator {
                 }
                 for (int k = 0; k < 12; ++k) g << "vec4 o" << k << ";\n";
             } else {
-                g << "vec4 o_pos; vec4 o_fog; vec4 o_psize; vec4 o_d0; vec4 o_d1;\n";
-                for (int k = 0; k < 8; ++k) g << "vec4 o_t" << k << ";\n";
+                g << "vec4 o_pos = vec4(0.0); vec4 o_fog = vec4(1.0); vec4 o_psize = vec4(1.0); vec4 o_d0 = vec4(1.0); vec4 o_d1 = vec4(0.0);\n";
+                for (int k = 0; k < 8; ++k) g << "vec4 o_t" << k << " = vec4(0.0);\n";
                 g << "out vec4 " << varying_name(10, 0) << ";\nout vec4 " << varying_name(10, 1) << ";\n";
                 for (int k = 0; k < 8; ++k) g << "out vec4 " << varying_name(5, k) << ";\n";
                 g << "out vec4 " << varying_name(11, 0) << ";\n";

@@ -1272,7 +1272,8 @@ static void upload_consts(const float (*src)[4], const uint32_t* ser, int n, uin
     seen = now;
     if (lo < 0 || elem.empty()) return;
     while (hi >= lo && elem[hi] < 0) --hi;  // trailing elements the shader never reads
-    if (hi < lo || elem[lo] < 0) return;
+    while (lo <= hi && elem[lo] < 0) ++lo;  // leading elements the shader never reads
+    if (hi < lo) return;
     float tmp[256][4];
     memcpy(tmp[lo], src[lo], 16 * (hi - lo + 1));
     for (auto& df : deff) if (df.reg >= lo && df.reg <= hi) memcpy(tmp[df.reg], df.v, 16);
@@ -1326,10 +1327,26 @@ static void shader_uniforms(Device* d, Program* pr, VDecl* decl, float vpw, floa
     if (d->ps) upload_consts(d->psc, d->psc_ser, 224, pr->ps_seen, d->cser, d->ps_last, d->ps->tr.deff, pr->pc_elem);
     if (!pr->ints_valid || memcmp(pr->last_ci, d->vsi, sizeof pr->last_ci) || memcmp(pr->last_pci, d->psi, sizeof pr->last_pci) ||
         memcmp(pr->last_cb, d->vsb, sizeof pr->last_cb) || memcmp(pr->last_pcb, d->psb, sizeof pr->last_pcb)) {
-        if (pr->loc_ci >= 0) glUniform4iv(pr->loc_ci, 16, &d->vsi[0][0]);
-        if (pr->loc_pci >= 0) glUniform4iv(pr->loc_pci, 16, &d->psi[0][0]);
-        if (pr->loc_cb >= 0) glUniform1iv(pr->loc_cb, 16, (const GLint*)d->vsb);
-        if (pr->loc_pcb >= 0) glUniform1iv(pr->loc_pcb, 16, (const GLint*)d->psb);
+        if (pr->loc_ci >= 0) {
+            int32_t tmp[16][4]; memcpy(tmp, d->vsi, sizeof tmp);
+            if (d->vs) for (auto& di : d->vs->tr.defi) if (di.reg >= 0 && di.reg < 16) memcpy(tmp[di.reg], di.v, 16);
+            glUniform4iv(pr->loc_ci, 16, &tmp[0][0]);
+        }
+        if (pr->loc_pci >= 0) {
+            int32_t tmp[16][4]; memcpy(tmp, d->psi, sizeof tmp);
+            if (d->ps) for (auto& di : d->ps->tr.defi) if (di.reg >= 0 && di.reg < 16) memcpy(tmp[di.reg], di.v, 16);
+            glUniform4iv(pr->loc_pci, 16, &tmp[0][0]);
+        }
+        if (pr->loc_cb >= 0) {
+            GLint tmp[16]; for (int k = 0; k < 16; ++k) tmp[k] = (GLint)d->vsb[k];
+            if (d->vs) for (auto& db : d->vs->tr.defb) if (db.reg >= 0 && db.reg < 16) tmp[db.reg] = db.v ? 1 : 0;
+            glUniform1iv(pr->loc_cb, 16, tmp);
+        }
+        if (pr->loc_pcb >= 0) {
+            GLint tmp[16]; for (int k = 0; k < 16; ++k) tmp[k] = (GLint)d->psb[k];
+            if (d->ps) for (auto& db : d->ps->tr.defb) if (db.reg >= 0 && db.reg < 16) tmp[db.reg] = db.v ? 1 : 0;
+            glUniform1iv(pr->loc_pcb, 16, tmp);
+        }
         memcpy(pr->last_ci, d->vsi, sizeof pr->last_ci); memcpy(pr->last_pci, d->psi, sizeof pr->last_pci);
         memcpy(pr->last_cb, d->vsb, sizeof pr->last_cb); memcpy(pr->last_pcb, d->psb, sizeof pr->last_pcb);
         pr->ints_valid = true;
@@ -2018,6 +2035,10 @@ static void Dev_CreateOffscreenPlainSurface(KCpu* c) {
     ret(c, 7, 0);
 }
 
+static uint32_t g_sr_trace_frame = 0;
+static int g_sr_trace_lines = 0;
+static bool sr_trace_on() { return g_sr_trace_frame && g_presents.load() == g_sr_trace_frame && g_sr_trace_lines < 140; }
+
 static void Dev_SetRenderTarget(KCpu* c) {
     DEV;
     uint32_t idx = A(1);
@@ -2026,6 +2047,10 @@ static void Dev_SetRenderTarget(KCpu* c) {
     if (idx > 0 && s) {
         static bool logged = false;
         if (!logged) { logged = true; log("MRT SetRenderTarget(%u, %ux%u fmt %u)", idx, s->w, s->h, s->fmt); }
+    }
+    if (sr_trace_on()) {
+        ++g_sr_trace_lines;
+        log("TRACE RT[%u] %ux%u fmt %u bb=%d", idx, s ? s->w : 0, s ? s->h : 0, s ? s->fmt : 0, s == d->backbuffer ? 1 : 0);
     }
     if (idx == 0 && s) {
         d->viewport[0] = d->viewport[1] = 0; d->viewport[2] = s->w; d->viewport[3] = s->h;
@@ -2044,7 +2069,12 @@ static void Dev_GetRenderTarget(KCpu* c) {
     wr32(A(2), s->obj);
     ret(c, 3, 0);
 }
-static void Dev_SetDepthStencilSurface(KCpu* c) { DEV; d->ds = H<Surf>(A(1)); ret(c, 2, 0); }
+static void Dev_SetDepthStencilSurface(KCpu* c) {
+    DEV;
+    d->ds = H<Surf>(A(1));
+    if (sr_trace_on()) { ++g_sr_trace_lines; log("TRACE DS %ux%u", d->ds ? d->ds->w : 0, d->ds ? d->ds->h : 0); }
+    ret(c, 2, 0);
+}
 static void Dev_GetDepthStencilSurface(KCpu* c) {
     DEV;
     if (!d->ds) { wr32(A(1), 0); ret(c, 2, 0x8876086Cu); return; }
@@ -2059,6 +2089,7 @@ static void Dev_Clear(KCpu* c) {
     uint32_t count = A(1), rects = A(2), flags = A(3), color = A(4);
     float z = argf(c, 5);
     uint32_t stencil = A(6);
+    if (sr_trace_on()) { ++g_sr_trace_lines; log("TRACE Clear flags=%X col=%08X z=%g rects=%u", flags, color, z, count); }
     gl_touched();
     bind_fbo(d);
     glViewport((GLint)d->viewport[0], (GLint)d->viewport[1], (GLsizei)d->viewport[2], (GLsizei)d->viewport[3]);
@@ -2357,6 +2388,15 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
 // KILN_DRAWLOG=<frame>: one line per draw in that presented frame with the state that decides how it looks;
 // KILN_DRAWSTOP=<n> leaves out every frame's draws after the n-th (true = skip this draw)
 static bool draw_log(Device* d, const char* kind, uint32_t type, uint32_t count) {
+    if (sr_trace_on()) {
+        ++g_sr_trace_lines;
+        Tex* t0 = d->tex[0];
+        uint32_t inst = (d->freq[0] & 0x40000000u) ? (d->freq[0] & 0x3FFFFFFFu) : 1;
+        log("TRACE %s(%u,%u) rt=%ux%u ds=%d Z=%u/%u/%u AB=%u(%u,%u) cull=%u cw=%X inst=%u vs=%u ps=%u t0=%ux%u(f%u)",
+            kind, type, count, d->rt[0] ? d->rt[0]->w : 0, d->rt[0] ? d->rt[0]->h : 0, d->ds ? 1 : 0,
+            d->rs[7], d->rs[14], d->rs[23], d->rs[27], d->rs[19], d->rs[20], d->rs[22], d->rs[168], inst,
+            d->vs ? d->vs->tr.major : 0, d->ps ? d->ps->tr.major : 0, t0 ? t0->w : 0, t0 ? t0->h : 0, t0 ? t0->fmt : 0);
+    }
     static const char* spec = kiln_switch("KILN_DRAWLOG");
     static const char* stop = kiln_switch("KILN_DRAWSTOP");
     if (!spec && !stop) return false;
@@ -2755,11 +2795,11 @@ static void Dev_StretchRect(KCpu* c) {
             int32_t sr[4] = {0, 0, (int32_t)src->w, (int32_t)src->h}, dr[4] = {0, 0, (int32_t)dst->w, (int32_t)dst->h};
             if (A(2)) memcpy(sr, KMEM + A(2), 16);
             if (A(4)) memcpy(dr, KMEM + A(4), 16);
-            static int sr_logged = 0;
-            if (sr_logged < 16) {
-                ++sr_logged;
-                log("StretchRect #%d: %ux%u[%d,%d,%d,%d] fmt %u -> %ux%u[%d,%d,%d,%d] fmt %u flt %u",
-                    sr_logged, src->w, src->h, sr[0], sr[1], sr[2], sr[3], src->fmt,
+            if (!g_sr_trace_frame) g_sr_trace_frame = g_presents.load() + 60;
+            if (sr_trace_on()) {
+                ++g_sr_trace_lines;
+                log("TRACE SR %ux%u[%d,%d,%d,%d] f%u -> %ux%u[%d,%d,%d,%d] f%u flt %u",
+                    src->w, src->h, sr[0], sr[1], sr[2], sr[3], src->fmt,
                     dst->w, dst->h, dr[0], dr[1], dr[2], dr[3], dst->fmt, A(5));
             }
             glDisable(GL_SCISSOR_TEST);
