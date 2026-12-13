@@ -379,6 +379,7 @@ int kiln_start(const KilnStartInfo& si) {
             ini_set(dst, e.section, e.key, e.value);
             log("settings: %s: [%s] %s=%s", e.file.c_str(), e.section.c_str(), e.key.c_str(), e.value.c_str());
         }
+        if (!gc.registry.empty()) registry_configure(gc.registry);
         if (!gc.host_aliases.empty()) winsock_host_aliases(gc.host_aliases);
         winsock_ws2_sockets(gc.ws2_sockets);
         if (gc.steam_running) steam_running(gc.steam_app);

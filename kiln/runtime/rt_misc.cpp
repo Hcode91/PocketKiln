@@ -21,8 +21,6 @@ namespace krt {
 #define A(n) arg(c, n)
 
 // ------------------------------------------------------------------ advapi32 / shell32 / gdi32 / winmm
-static void RegQueryValueExW(KCpu* c) { ret(c, 6, 2); } // ERROR_FILE_NOT_FOUND
-static void RegOpenKeyW(KCpu* c) { ret(c, 3, 2); }
 static void SHGetSpecialFolderLocation(KCpu* c) { wr32(A(2), galloc(16, true)); ret(c, 3, 0); }
 static void SHGetPathFromIDListA(KCpu* c) { gputs(A(1), "C:\\Game\\UserData"); ret(c, 2, 1); }
 static void GetStockObject(KCpu* c) { ret(c, 1, 0x40001); }
@@ -596,10 +594,96 @@ static void ImmDisableIME(KCpu* c) { ret(c, 1, 1); }
 
 // ------------------------------------------------------------------ the smaller DLLs, for Unreal Engine 2 games
 #define A(n) arg(c, n)
-// registry: empty (keys don't exist; writes are accepted and forgotten)
-static void RegOpenKeyAny(KCpu* c, int n) { set_last_error(2); ret(c, n, 2); }   // ERROR_FILE_NOT_FOUND
-static void RegOpenKeyExA(KCpu* c) { if (A(4)) wr32(A(4), 0); RegOpenKeyAny(c, 5); }
-static void RegOpenKeyA(KCpu* c) { if (A(2)) wr32(A(2), 0); RegOpenKeyAny(c, 3); }
+// registry: only the values the game's config gives (GameConfig::registry); writes are accepted and forgotten
+static std::mutex g_reg_mu;
+static std::map<std::string, std::map<std::string, std::string>> g_reg;   // key path (lower case) -> value name -> text
+static std::map<uint32_t, std::string> g_reg_open;
+static uint32_t g_reg_next = 0x71000;
+static std::string reg_lower(std::string s) { for (auto& ch : s) ch = (char)tolower((unsigned char)ch); return s; }
+static std::string reg_root(const std::string& r) {
+    std::string l = reg_lower(r);
+    if (l == "hkcr" || l == "hkey_classes_root") return "hkcr";
+    if (l == "hkcu" || l == "hkey_current_user") return "hkcu";
+    if (l == "hklm" || l == "hkey_local_machine") return "hklm";
+    if (l == "hku" || l == "hkey_users") return "hku";
+    return l;
+}
+void registry_configure(const std::map<std::string, std::string>& values) {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    for (auto& [path, v] : values) {
+        size_t a = path.find('\\'), b = path.rfind('\\');
+        if (a == std::string::npos || b <= a) continue;
+        g_reg[reg_root(path.substr(0, a)) + reg_lower(path.substr(a, b - a))][reg_lower(path.substr(b + 1))] = v;
+        log("registry: %s = \"%s\"", path.c_str(), v.c_str());
+    }
+}
+static std::string reg_key_path(uint32_t hk, const std::string& sub) {
+    std::string base;
+    switch (hk) {
+    case 0x80000000u: base = "hkcr"; break;
+    case 0x80000001u: base = "hkcu"; break;
+    case 0x80000002u: base = "hklm"; break;
+    case 0x80000003u: base = "hku"; break;
+    default: { auto it = g_reg_open.find(hk); if (it == g_reg_open.end()) return std::string(); base = it->second; }
+    }
+    std::string s = reg_lower(sub);
+    while (!s.empty() && s.back() == '\\') s.pop_back();
+    return s.empty() ? base : base + "\\" + s;
+}
+// a key is there when a value under it (or under a key inside it) was given
+static uint32_t reg_open(uint32_t hk, const std::string& sub) {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    std::string p = reg_key_path(hk, sub);
+    if (p.empty()) return 0;
+    auto it = g_reg.lower_bound(p);
+    if (it == g_reg.end() || (it->first != p && it->first.compare(0, p.size() + 1, p + "\\") != 0)) return 0;
+    g_reg_open[g_reg_next] = p;
+    return g_reg_next++;
+}
+static void RegOpenKeyAny(KCpu* c, int n, uint32_t hk, uint32_t sub, uint32_t out) {
+    uint32_t h = reg_open(hk, sub ? gstr(sub) : std::string());
+    if (out) wr32(out, h);
+    if (!h) { set_last_error(2); ret(c, n, 2); return; }   // ERROR_FILE_NOT_FOUND
+    ret(c, n, 0);
+}
+static void RegOpenKeyExA(KCpu* c) { RegOpenKeyAny(c, 5, A(0), A(1), A(4)); }
+static void RegOpenKeyA(KCpu* c) { RegOpenKeyAny(c, 3, A(0), A(1), A(2)); }
+// (key, name, reserved, type, data, size): string values, as REG_SZ
+static void reg_query(KCpu* c, bool wide) {
+    std::string val;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mu);
+        auto k = g_reg_open.find(A(0));
+        if (k != g_reg_open.end()) {
+            auto key = g_reg.find(k->second);
+            std::string name = reg_lower(A(1) ? (wide ? gwstr_utf8(A(1)) : gstr(A(1))) : std::string());
+            if (key != g_reg.end()) { auto v = key->second.find(name); if (v != key->second.end()) { val = v->second; found = true; } }
+        }
+    }
+    if (!found) { ret(c, 6, 2); return; }
+    uint32_t need = (uint32_t)(val.size() + 1) * (wide ? 2 : 1);
+    if (A(3)) wr32(A(3), 1);   // REG_SZ
+    uint32_t have = A(5) ? rd32(A(5)) : 0;
+    if (A(5)) wr32(A(5), need);
+    if (!A(4)) { ret(c, 6, 0); return; }
+    if (have < need) { ret(c, 6, 234); return; }   // ERROR_MORE_DATA
+    if (wide) { std::u16string w; for (unsigned char ch : val) w += (char16_t)ch; gputws(A(4), w); }
+    else gputs(A(4), val);
+    ret(c, 6, 0);
+}
+static void RegQueryValueExA(KCpu* c) { reg_query(c, false); }
+static void RegOpenKeyW(KCpu* c) {
+    uint32_t h = reg_open(A(0), A(1) ? gwstr_utf8(A(1)) : std::string());
+    if (A(2)) wr32(A(2), h);
+    ret(c, 3, h ? 0 : 2);
+}
+static void RegOpenKeyExW(KCpu* c) {
+    uint32_t h = reg_open(A(0), A(1) ? gwstr_utf8(A(1)) : std::string());
+    if (A(4)) wr32(A(4), h);
+    ret(c, 5, h ? 0 : 2);
+}
+static void RegQueryValueExW2(KCpu* c) { reg_query(c, true); }
 static void RegCreateKeyExA(KCpu* c) { if (A(7)) wr32(A(7), 0x70002); if (A(8)) wr32(A(8), 1); ret(c, 9, 0); }
 static void GetUserNameAny(KCpu* c, bool wide) {
     std::string n = "Player";
@@ -763,6 +847,7 @@ static void register_misc_gmotor() {
 void register_misc_more() {
     register_misc_gmotor();
     reg_import("advapi32.dll", "RegOpenKeyExA", RegOpenKeyExA);
+    reg_import("advapi32.dll", "RegQueryValueExA", RegQueryValueExA);
     reg_import("advapi32.dll", "RegOpenKeyA", RegOpenKeyA);
     reg_import("advapi32.dll", "RegCreateKeyExA", RegCreateKeyExA);
     reg_import("advapi32.dll", "GetUserNameA", GetUserNameA);
@@ -777,7 +862,7 @@ void register_misc_more() {
     // winsock: rt_winsock.cpp
     static const struct { const char* d; const char* n; int a; uint32_t v; } stubs[] = {
         // registry writes and the rest of ADVAPI32
-        {"advapi32.dll", "RegCloseKey", 1, 0}, {"advapi32.dll", "RegQueryValueExA", 6, 2}, {"advapi32.dll", "RegSetValueExA", 6, 0},
+        {"advapi32.dll", "RegCloseKey", 1, 0}, {"advapi32.dll", "RegSetValueExA", 6, 0},
         {"advapi32.dll", "RegDeleteKeyA", 2, 2}, {"advapi32.dll", "RegDeleteValueA", 2, 2}, {"advapi32.dll", "CryptReleaseContext", 2, 1},
         // WINMM
         {"winmm.dll", "timeBeginPeriod", 1, 0}, {"winmm.dll", "timeEndPeriod", 1, 0}, {"winmm.dll", "timeSetEvent", 5, 0},
@@ -827,10 +912,14 @@ void register_misc_more() {
     for (auto& s : stubs) reg_import_stub(s.d, s.n, s.a, s.v);
 }
 
+void register_more();   // rt_more.cpp
+
 void register_misc() {
+    register_more();
     reg_import("imm32.dll", "ImmDisableIME", ImmDisableIME);
-    reg_import("advapi32.dll", "RegQueryValueExW", RegQueryValueExW);
+    reg_import("advapi32.dll", "RegQueryValueExW", RegQueryValueExW2);
     reg_import("advapi32.dll", "RegOpenKeyW", RegOpenKeyW);
+    reg_import("advapi32.dll", "RegOpenKeyExW", RegOpenKeyExW);
     reg_import("shell32.dll", "SHGetSpecialFolderLocation", SHGetSpecialFolderLocation);
     reg_import("shell32.dll", "SHGetPathFromIDListA", SHGetPathFromIDListA);
     reg_import("gdi32.dll", "GetStockObject", GetStockObject);

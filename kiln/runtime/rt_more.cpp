@@ -1,0 +1,387 @@
+// PocketKiln runtime - more Windows functions, first needed by The Witcher (Enhanced Edition): wide-string and
+// path helpers, memory status, file times, folders, rectangles, display modes, more D3DX maths, and stand-ins for
+// what a game only uses for crash reports (dbghelp), automation (OLE) or the input method (IMM).
+// SPDX-License-Identifier: MIT
+#include "rt_host.h"
+
+#include <sys/stat.h>
+
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <string>
+
+namespace krt {
+
+extern uint32_t g_fill_w, g_fill_h;
+
+#define A(n) arg(c, n)
+
+namespace {
+
+// ------------------------------------------------------------------ kernel32
+void lstrlenW(KCpu* c) { ret(c, 1, A(0) ? (uint32_t)gwstr(A(0), 1u << 20).size() : 0); }
+void lstrcpyW(KCpu* c) {
+    if (!A(0) || !A(1)) { ret(c, 2, 0); return; }
+    gputws(A(0), gwstr(A(1), 1u << 20));
+    ret(c, 2, A(0));
+}
+// (src, dst, size): nothing to expand here; the length with its terminator
+void ExpandEnvironmentStringsW(KCpu* c) {
+    std::u16string s = A(0) ? gwstr(A(0)) : std::u16string();
+    if (A(1) && A(2) > s.size()) gputws(A(1), s);
+    ret(c, 3, (uint32_t)s.size() + 1);
+}
+void copy_path_w(KCpu* c) {   // GetLongPathNameW / GetShortPathNameW (src, dst, size): the path as it is
+    std::u16string s = A(0) ? gwstr(A(0)) : std::u16string();
+    if (!A(1) || A(2) <= s.size()) { ret(c, 3, (uint32_t)s.size() + 1); return; }
+    gputws(A(1), s);
+    ret(c, 3, (uint32_t)s.size());
+}
+std::u16string widen(const std::string& s) { std::u16string w; for (unsigned char ch : s) w += (char16_t)ch; return w; }
+void make_dirs_host(const std::string& win) {
+    std::string h = host_path(win, true);
+    for (size_t i = 1; i <= h.size(); ++i)
+        if (i == h.size() || h[i] == '/') mkdir(h.substr(0, i).c_str(), 0755);
+}
+void GetTempPathW(KCpu* c) {
+    make_dirs_host("C:\\Game\\Temp");
+    std::u16string t = widen("C:\\Game\\Temp\\");
+    if (t.size() + 1 > A(0)) { ret(c, 2, (uint32_t)t.size() + 1); return; }
+    gputws(A(1), t);
+    ret(c, 2, (uint32_t)t.size());
+}
+void GlobalMemoryStatusEx(KCpu* c) {   // MEMORYSTATUSEX: 2 GB, most of it free
+    uint32_t p = A(0);
+    if (!p) { ret(c, 1, 0); return; }
+    auto w64 = [&](uint32_t at, uint64_t v) { wr32(p + at, (uint32_t)v); wr32(p + at + 4, (uint32_t)(v >> 32)); };
+    wr32(p, 64); wr32(p + 4, 25);
+    w64(8, 2048ull << 20); w64(16, 1536ull << 20); w64(24, 4096ull << 20); w64(32, 3072ull << 20);
+    w64(40, 2048ull << 20); w64(48, 1536ull << 20); w64(56, 0);
+    ret(c, 1, 1);
+}
+// FILETIME of a fixed date (files keep no times here): 2008-10-01
+constexpr uint64_t k_filetime = 128673792000000000ull;
+void GetFileTime(KCpu* c) {
+    for (int i = 1; i <= 3; ++i) if (A(i)) { wr32(A(i), (uint32_t)k_filetime); wr32(A(i) + 4, (uint32_t)(k_filetime >> 32)); }
+    ret(c, 4, 1);
+}
+void FileTimeToDosDateTime(KCpu* c) {   // (filetime, date, time)
+    uint64_t ft = (uint64_t)rd32(A(0)) | (uint64_t)rd32(A(0) + 4) << 32;
+    time_t t = (time_t)(ft / 10000000ull - 11644473600ull);
+    struct tm tm{};
+    gmtime_r(&t, &tm);
+    if (tm.tm_year < 80) { ret(c, 3, 0); return; }
+    uint16_t d = (uint16_t)(((tm.tm_year - 80) << 9) | ((tm.tm_mon + 1) << 5) | tm.tm_mday);
+    uint16_t tt = (uint16_t)((tm.tm_hour << 11) | (tm.tm_min << 5) | (tm.tm_sec / 2));
+    if (A(1)) wr16(A(1), d);
+    if (A(2)) wr16(A(2), tt);
+    ret(c, 3, 1);
+}
+void LocalSize(KCpu* c) { ret(c, 1, A(0) ? gsize(A(0)) : 0); }
+void OpenMutexA(KCpu* c) { set_last_error(2); ret(c, 3, 0); }   // no other copy of the game is running
+void FatalAppExitA(KCpu* c) { fatal("the game stopped: %s", A(1) ? gstr(A(1)).c_str() : ""); }
+
+// ------------------------------------------------------------------ shell32 / shlwapi
+std::string user_folder(uint32_t csidl) {
+    switch (csidl & 0xFF) {
+    case 0x05: return "C:\\Game\\UserData\\Documents";   // My Documents
+    case 0x1A: return "C:\\Game\\UserData\\AppData";     // Application Data
+    case 0x1C: return "C:\\Game\\UserData\\LocalAppData";
+    default: return "C:\\Game\\UserData";
+    }
+}
+void SHGetFolderPathW(KCpu* c) {   // (hwnd, csidl, token, flags, path)
+    std::string f = user_folder(A(1));
+    make_dirs_host(f);
+    if (A(4)) gputws(A(4), widen(f));
+    ret(c, 5, 0);
+}
+void SHGetFolderPathAndSubDirW(KCpu* c) {   // (hwnd, csidl, token, flags, subdir, path)
+    std::string f = user_folder(A(1));
+    if (A(4)) {
+        std::u16string sub = gwstr(A(4));
+        for (char16_t ch : sub) f += ch < 0x80 ? (char)ch : '_';
+        f.insert(user_folder(A(1)).size(), "\\");
+    }
+    if (A(1) & 0x8000) make_dirs_host(f);   // CSIDL_FLAG_CREATE
+    else make_dirs_host(f);
+    if (A(5)) gputws(A(5), widen(f));
+    ret(c, 6, 0);
+}
+void PathFileExistsW(KCpu* c) {
+    std::string p = A(0) ? gwstr_utf8(A(0)) : std::string();
+    struct stat st;
+    ret(c, 1, !p.empty() && stat(host_path(p).c_str(), &st) == 0);
+}
+
+// ------------------------------------------------------------------ user32: rectangles and display modes
+struct Rect { int32_t l, t, r, b; };
+Rect rd_rect(uint32_t a) { return {(int32_t)rd32(a), (int32_t)rd32(a + 4), (int32_t)rd32(a + 8), (int32_t)rd32(a + 12)}; }
+void wr_rect(uint32_t a, const Rect& r) { wr32(a, (uint32_t)r.l); wr32(a + 4, (uint32_t)r.t); wr32(a + 8, (uint32_t)r.r); wr32(a + 12, (uint32_t)r.b); }
+void EqualRect(KCpu* c) {
+    Rect a = rd_rect(A(0)), b = rd_rect(A(1));
+    ret(c, 2, a.l == b.l && a.t == b.t && a.r == b.r && a.b == b.b);
+}
+void IntersectRect(KCpu* c) {   // (out, a, b)
+    Rect a = rd_rect(A(1)), b = rd_rect(A(2));
+    Rect o{std::max(a.l, b.l), std::max(a.t, b.t), std::min(a.r, b.r), std::min(a.b, b.b)};
+    bool any = o.l < o.r && o.t < o.b;
+    wr_rect(A(0), any ? o : Rect{0, 0, 0, 0});
+    ret(c, 3, any);
+}
+void OffsetRect(KCpu* c) {
+    Rect r = rd_rect(A(0));
+    int32_t dx = (int32_t)A(1), dy = (int32_t)A(2);
+    wr_rect(A(0), {r.l + dx, r.t + dy, r.r + dx, r.b + dy});
+    ret(c, 3, 1);
+}
+void GetDoubleClickTime(KCpu* c) { ret(c, 0, 500); }
+// (device, mode number, DEVMODEA): the usual modes and the screen's own size
+void EnumDisplaySettingsA(KCpu* c) {
+    uint32_t w = g_fill_w ? g_fill_w : 1280, h = g_fill_h ? g_fill_h : 720;
+    static const uint32_t modes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1600, 900}, {1920, 1080}};
+    uint32_t n = A(1), dm = A(2);
+    uint32_t mw, mh;
+    if (n == 0xFFFFFFFFu || n == 0xFFFFFFFEu) { mw = w; mh = h; }   // current / registry settings
+    else if (n < 7) { mw = modes[n][0]; mh = modes[n][1]; }
+    else if (n == 7) { mw = w; mh = h; }
+    else { ret(c, 3, 0); return; }
+    if (dm) {
+        wr16(dm + 36, 0x401); wr16(dm + 38, 0); wr16(dm + 40, 156); wr16(dm + 42, 0);
+        wr32(dm + 44, 0x5C0000);   // DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+        wr32(dm + 104, 32); wr32(dm + 108, mw); wr32(dm + 112, mh); wr32(dm + 116, 0); wr32(dm + 120, 60);
+    }
+    ret(c, 3, 1);
+}
+void GetClipBox(KCpu* c) {   // (dc, rect): SIMPLEREGION of the screen
+    if (A(1)) wr_rect(A(1), {0, 0, (int32_t)(g_fill_w ? g_fill_w : 1280), (int32_t)(g_fill_h ? g_fill_h : 720)});
+    ret(c, 2, 2);
+}
+
+// msvcrt _getdrives (cdecl): drive C: only
+void getdrives(KCpu* c) { ret_cdecl(c, 4); }
+
+// ------------------------------------------------------------------ D3DX maths
+using M = float[16];
+void put_m(uint32_t at, const float* m) { memcpy(hptr(at), m, 64); }
+void get_m(uint32_t at, float* m) { memcpy(m, hptr(at), 64); }
+void mul(const float* a, const float* b, float* o) {
+    float t[16];
+    for (int r = 0; r < 4; ++r)
+        for (int k = 0; k < 4; ++k) { float s = 0; for (int i = 0; i < 4; ++i) s += a[r * 4 + i] * b[i * 4 + k]; t[r * 4 + k] = s; }
+    memcpy(o, t, 64);
+}
+void ident(float* m) { memset(m, 0, 64); m[0] = m[5] = m[10] = m[15] = 1; }
+void quat_matrix(const float* q, float* m) {   // (x, y, z, w)
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    ident(m);
+    m[0] = 1 - 2 * (y * y + z * z); m[1] = 2 * (x * y + z * w); m[2] = 2 * (x * z - y * w);
+    m[4] = 2 * (x * y - z * w); m[5] = 1 - 2 * (x * x + z * z); m[6] = 2 * (y * z + x * w);
+    m[8] = 2 * (x * z + y * w); m[9] = 2 * (y * z - x * w); m[10] = 1 - 2 * (x * x + y * y);
+}
+void translation(float* m, float x, float y, float z) { ident(m); m[12] = x; m[13] = y; m[14] = z; }
+
+void D3DXMatrixScaling(KCpu* c) {
+    float m[16]; ident(m); m[0] = argf(c, 1); m[5] = argf(c, 2); m[10] = argf(c, 3);
+    put_m(A(0), m); ret(c, 4, A(0));
+}
+void D3DXMatrixRotationZ(KCpu* c) {
+    float a = argf(c, 1), s = sinf(a), co = cosf(a), m[16]; ident(m);
+    m[0] = co; m[1] = s; m[4] = -s; m[5] = co;
+    put_m(A(0), m); ret(c, 2, A(0));
+}
+void D3DXMatrixTranspose(KCpu* c) {
+    float a[16], o[16]; get_m(A(1), a);
+    for (int r = 0; r < 4; ++r) for (int k = 0; k < 4; ++k) o[k * 4 + r] = a[r * 4 + k];
+    put_m(A(0), o); ret(c, 2, A(0));
+}
+void D3DXMatrixMultiplyTranspose(KCpu* c) {
+    float a[16], b[16], t[16], o[16]; get_m(A(1), a); get_m(A(2), b);
+    mul(a, b, t);
+    for (int r = 0; r < 4; ++r) for (int k = 0; k < 4; ++k) o[k * 4 + r] = t[r * 4 + k];
+    put_m(A(0), o); ret(c, 3, A(0));
+}
+void D3DXMatrixRotationQuaternion(KCpu* c) {
+    float q[4], m[16]; memcpy(q, hptr(A(1)), 16);
+    quat_matrix(q, m);
+    put_m(A(0), m); ret(c, 2, A(0));
+}
+void D3DXMatrixPerspectiveFovRH(KCpu* c) {
+    float fovy = argf(c, 1), aspect = argf(c, 2), zn = argf(c, 3), zf = argf(c, 4);
+    float ys = 1.0f / tanf(fovy / 2), xs = ys / aspect;
+    float m[16] = {xs, 0, 0, 0, 0, ys, 0, 0, 0, 0, zf / (zn - zf), -1, 0, 0, zn * zf / (zn - zf), 0};
+    put_m(A(0), m); ret(c, 5, A(0));
+}
+void D3DXMatrixPerspectiveOffCenterRH(KCpu* c) {
+    float l = argf(c, 1), r = argf(c, 2), b = argf(c, 3), t = argf(c, 4), zn = argf(c, 5), zf = argf(c, 6);
+    float m[16] = {2 * zn / (r - l), 0, 0, 0, 0, 2 * zn / (t - b), 0, 0,
+                   (l + r) / (r - l), (t + b) / (t - b), zf / (zn - zf), -1, 0, 0, zn * zf / (zn - zf), 0};
+    put_m(A(0), m); ret(c, 7, A(0));
+}
+void D3DXMatrixOrthoOffCenterRH(KCpu* c) {
+    float l = argf(c, 1), r = argf(c, 2), b = argf(c, 3), t = argf(c, 4), zn = argf(c, 5), zf = argf(c, 6);
+    float m[16] = {2 / (r - l), 0, 0, 0, 0, 2 / (t - b), 0, 0, 0, 0, 1 / (zn - zf), 0,
+                   (l + r) / (l - r), (t + b) / (b - t), zn / (zn - zf), 1};
+    put_m(A(0), m); ret(c, 7, A(0));
+}
+void D3DXVec3Transform(KCpu* c) {   // (out vec4, vec3, matrix)
+    float v[3], m[16], o[4]; memcpy(v, hptr(A(1)), 12); get_m(A(2), m);
+    for (int k = 0; k < 4; ++k) o[k] = v[0] * m[k] + v[1] * m[4 + k] + v[2] * m[8 + k] + m[12 + k];
+    memcpy(hptr(A(0)), o, 16); ret(c, 3, A(0));
+}
+// out = (Msc)^-1 (Msr)^-1 Ms Msr Msc (Mrc)^-1 Mr Mrc Mt, with the parts that are null left out
+void D3DXMatrixTransformation(KCpu* c) {   // (out, scaling centre, scaling rotation, scaling, rotation centre, rotation, translation)
+    float o[16], t[16];
+    ident(o);
+    float sc[3] = {0, 0, 0}, rc[3] = {0, 0, 0};
+    if (A(1)) memcpy(sc, hptr(A(1)), 12);
+    if (A(4)) memcpy(rc, hptr(A(4)), 12);
+    translation(t, -sc[0], -sc[1], -sc[2]); mul(o, t, o);
+    float sr[16], srt[16];
+    if (A(2)) {
+        float q[4]; memcpy(q, hptr(A(2)), 16);
+        quat_matrix(q, sr);
+        for (int r = 0; r < 4; ++r) for (int k = 0; k < 4; ++k) srt[k * 4 + r] = sr[r * 4 + k];   // inverse of a rotation
+        mul(o, srt, o);
+    }
+    if (A(3)) { float s[3]; memcpy(s, hptr(A(3)), 12); ident(t); t[0] = s[0]; t[5] = s[1]; t[10] = s[2]; mul(o, t, o); }
+    if (A(2)) mul(o, sr, o);
+    translation(t, sc[0] - rc[0], sc[1] - rc[1], sc[2] - rc[2]); mul(o, t, o);
+    if (A(5)) { float q[4], r[16]; memcpy(q, hptr(A(5)), 16); quat_matrix(q, r); mul(o, r, o); }
+    float tr[3] = {0, 0, 0};
+    if (A(6)) memcpy(tr, hptr(A(6)), 12);
+    translation(t, rc[0] + tr[0], rc[1] + tr[1], rc[2] + tr[2]); mul(o, t, o);
+    put_m(A(0), o);
+    ret(c, 7, A(0));
+}
+// the same in 2D: rotations are angles about z, vectors have x and y
+void D3DXMatrixTransformation2D(KCpu* c) {   // (out, scaling centre, scaling rotation, scaling, rotation centre, rotation, translation)
+    float o[16], t[16];
+    ident(o);
+    float sc[2] = {0, 0}, rc[2] = {0, 0};
+    if (A(1)) memcpy(sc, hptr(A(1)), 8);
+    if (A(4)) memcpy(rc, hptr(A(4)), 8);
+    auto rotz = [](float a, float* m) { ident(m); m[0] = cosf(a); m[1] = sinf(a); m[4] = -sinf(a); m[5] = cosf(a); };
+    float sra = argf(c, 2), ra = argf(c, 5);
+    translation(t, -sc[0], -sc[1], 0); mul(o, t, o);
+    rotz(-sra, t); mul(o, t, o);
+    if (A(3)) { float s[2]; memcpy(s, hptr(A(3)), 8); ident(t); t[0] = s[0]; t[5] = s[1]; mul(o, t, o); }
+    rotz(sra, t); mul(o, t, o);
+    translation(t, sc[0] - rc[0], sc[1] - rc[1], 0); mul(o, t, o);
+    rotz(ra, t); mul(o, t, o);
+    float tr[2] = {0, 0};
+    if (A(6)) memcpy(tr, hptr(A(6)), 8);
+    translation(t, rc[0] + tr[0], rc[1] + tr[1], 0); mul(o, t, o);
+    put_m(A(0), o);
+    ret(c, 7, A(0));
+}
+// (D3DVERTEXELEMENT9 list, stream): the size of the stream's vertex
+void D3DXGetDeclVertexSize(KCpu* c) {
+    static const uint8_t sizes[] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 4, 8};
+    uint32_t size = 0;
+    for (uint32_t e = A(0); e && rd16(e) != 0xFF; e += 8) {
+        if (rd16(e) != A(1)) continue;
+        uint32_t type = rd8(e + 4);
+        if (type < sizeof sizes) size = std::max<uint32_t>(size, rd16(e + 2) + sizes[type]);
+    }
+    ret(c, 2, size);
+}
+
+} // namespace
+
+void register_more() {
+    reg_import("kernel32.dll", "lstrlenW", lstrlenW);
+    reg_import("kernel32.dll", "lstrcpyW", lstrcpyW);
+    reg_import("kernel32.dll", "ExpandEnvironmentStringsW", ExpandEnvironmentStringsW);
+    reg_import("kernel32.dll", "GetLongPathNameW", copy_path_w);
+    reg_import("kernel32.dll", "GetShortPathNameW", copy_path_w);
+    reg_import("kernel32.dll", "GetTempPathW", GetTempPathW);
+    reg_import("kernel32.dll", "GlobalMemoryStatusEx", GlobalMemoryStatusEx);
+    reg_import("kernel32.dll", "GetFileTime", GetFileTime);
+    reg_import("kernel32.dll", "FileTimeToDosDateTime", FileTimeToDosDateTime);
+    reg_import("kernel32.dll", "LocalSize", LocalSize);
+    reg_import("kernel32.dll", "OpenMutexA", OpenMutexA);
+    reg_import("kernel32.dll", "FatalAppExitA", FatalAppExitA);
+    reg_import("shell32.dll", "SHGetFolderPathW", SHGetFolderPathW);
+    reg_import("shell32.dll", "SHGetFolderPathAndSubDirW", SHGetFolderPathAndSubDirW);
+    reg_import("shlwapi.dll", "PathFileExistsW", PathFileExistsW);
+    reg_import("user32.dll", "EqualRect", EqualRect);
+    reg_import("user32.dll", "IntersectRect", IntersectRect);
+    reg_import("user32.dll", "OffsetRect", OffsetRect);
+    reg_import("user32.dll", "GetDoubleClickTime", GetDoubleClickTime);
+    reg_import("user32.dll", "EnumDisplaySettingsA", EnumDisplaySettingsA);
+    reg_import("gdi32.dll", "GetClipBox", GetClipBox);
+    reg_import("msvcrt.dll", "_getdrives", getdrives);
+    for (const char* d : {"d3dx9_43.dll"}) {
+        reg_import(d, "D3DXMatrixScaling", D3DXMatrixScaling);
+        reg_import(d, "D3DXMatrixRotationZ", D3DXMatrixRotationZ);
+        reg_import(d, "D3DXMatrixTranspose", D3DXMatrixTranspose);
+        reg_import(d, "D3DXMatrixMultiplyTranspose", D3DXMatrixMultiplyTranspose);
+        reg_import(d, "D3DXMatrixRotationQuaternion", D3DXMatrixRotationQuaternion);
+        reg_import(d, "D3DXMatrixPerspectiveFovRH", D3DXMatrixPerspectiveFovRH);
+        reg_import(d, "D3DXMatrixPerspectiveOffCenterRH", D3DXMatrixPerspectiveOffCenterRH);
+        reg_import(d, "D3DXMatrixOrthoOffCenterRH", D3DXMatrixOrthoOffCenterRH);
+        reg_import(d, "D3DXVec3Transform", D3DXVec3Transform);
+        reg_import(d, "D3DXMatrixTransformation", D3DXMatrixTransformation);
+        reg_import(d, "D3DXMatrixTransformation2D", D3DXMatrixTransformation2D);
+        reg_import(d, "D3DXGetDeclVertexSize", D3DXGetDeclVertexSize);
+    }
+
+    struct S { const char* d; const char* n; int a; uint32_t v; };
+    static const S stubs[] = {
+        // kernel32: other processes, heaps and modules (crash reports, the launcher's checks)
+        {"kernel32.dll", "IsDBCSLeadByte", 1, 0}, {"kernel32.dll", "HeapLock", 1, 1}, {"kernel32.dll", "HeapUnlock", 1, 1},
+        {"kernel32.dll", "GetProcessHeaps", 2, 0}, {"kernel32.dll", "GetProcessId", 1, 1000}, {"kernel32.dll", "OpenProcess", 3, 0},
+        {"kernel32.dll", "ReadProcessMemory", 5, 0}, {"kernel32.dll", "VirtualAllocEx", 5, 0}, {"kernel32.dll", "VirtualFreeEx", 4, 0},
+        {"kernel32.dll", "VirtualQueryEx", 4, 0}, {"kernel32.dll", "CreateToolhelp32Snapshot", 2, 0xFFFFFFFFu},
+        {"kernel32.dll", "Module32First", 2, 0}, {"kernel32.dll", "Module32Next", 2, 0},
+        {"kernel32.dll", "CreateFileMappingW", 6, 0}, {"kernel32.dll", "WritePrivateProfileStringW", 4, 1},
+        {"psapi.dll", "GetModuleBaseNameA", 4, 0},
+        // version information of files: none
+        {"version.dll", "GetFileVersionInfoSizeW", 2, 0}, {"version.dll", "GetFileVersionInfoW", 4, 0}, {"version.dll", "VerQueryValueW", 4, 0},
+        // advapi32
+        {"advapi32.dll", "AdjustTokenPrivileges", 6, 1}, {"advapi32.dll", "LookupPrivilegeValueA", 3, 1},
+        {"advapi32.dll", "RegEnumKeyExA", 8, 259 /* ERROR_NO_MORE_ITEMS */}, {"shlwapi.dll", "SHDeleteKeyA", 2, 2},
+        // GDI regions and mapping modes (windows are drawn with Direct3D)
+        {"gdi32.dll", "CreateRectRgn", 4, 0x50020}, {"gdi32.dll", "CreateRectRgnIndirect", 1, 0x50020}, {"gdi32.dll", "GdiFlush", 0, 1},
+        {"gdi32.dll", "OffsetViewportOrgEx", 4, 1}, {"gdi32.dll", "SelectClipRgn", 2, 2}, {"gdi32.dll", "SetViewportExtEx", 4, 1},
+        {"gdi32.dll", "SetViewportOrgEx", 4, 1}, {"gdi32.dll", "SetWindowExtEx", 4, 1}, {"gdi32.dll", "SetWindowOrgEx", 4, 1},
+        // user32
+        {"user32.dll", "GetWindowInfo", 2, 0}, {"user32.dll", "InvertRect", 2, 1}, {"user32.dll", "IsClipboardFormatAvailable", 1, 0},
+        {"user32.dll", "RedrawWindow", 4, 1}, {"user32.dll", "SetWindowRgn", 3, 1}, {"user32.dll", "SetWindowTextW", 2, 1},
+        {"user32.dll", "WinHelpA", 4, 0},
+        // the input method: none
+        {"imm32.dll", "ImmIsIME", 1, 0}, {"imm32.dll", "ImmGetConversionStatus", 3, 0}, {"imm32.dll", "ImmSetConversionStatus", 3, 0},
+        {"imm32.dll", "ImmGetOpenStatus", 1, 0}, {"imm32.dll", "ImmSetOpenStatus", 2, 0}, {"imm32.dll", "ImmNotifyIME", 4, 0},
+        // crash reports (dbghelp): no symbols
+        {"dbghelp.dll", "SymInitialize", 3, 1}, {"dbghelp.dll", "SymCleanup", 1, 1}, {"dbghelp.dll", "SymGetOptions", 0, 0},
+        {"dbghelp.dll", "SymSetOptions", 1, 0}, {"dbghelp.dll", "SymSetContext", 3, 0}, {"dbghelp.dll", "SymEnumSymbols", 6, 0},
+        {"dbghelp.dll", "SymFromAddr", 5, 0}, {"dbghelp.dll", "SymFunctionTableAccess", 2, 0}, {"dbghelp.dll", "SymGetModuleBase", 2, 0},
+        {"dbghelp.dll", "SymGetLineFromAddr", 4, 0}, {"dbghelp.dll", "SymGetLineFromAddr64", 5, 0}, {"dbghelp.dll", "SymGetSymFromAddr", 4, 0},
+        {"dbghelp.dll", "SymGetSymFromAddr64", 5, 0}, {"dbghelp.dll", "SymGetModuleInfo64", 4, 0}, {"dbghelp.dll", "SymLoadModule", 6, 0},
+        {"dbghelp.dll", "SymLoadModule64", 7, 0}, {"dbghelp.dll", "SymUnloadModule64", 3, 0}, {"dbghelp.dll", "StackWalk", 9, 0},
+        {"dbghelp.dll", "EnumerateLoadedModules64", 3, 0},
+        // OLE automation (the editor's): not available
+        {"ole32.dll", "CLSIDFromProgID", 2, 0x800401F3u}, {"ole32.dll", "CoLockObjectExternal", 3, 0}, {"ole32.dll", "CoRegisterClassObject", 5, 0x80004005u},
+        {"ole32.dll", "CoRevokeClassObject", 1, 0}, {"ole32.dll", "CreateBindCtx", 2, 0x80004005u}, {"ole32.dll", "CreateOleAdviseHolder", 1, 0x80004005u},
+        {"ole32.dll", "MkParseDisplayName", 4, 0x80004005u}, {"ole32.dll", "OleRegGetUserType", 3, 0x80004005u},
+        {"ole32.dll", "ProgIDFromCLSID", 2, 0x80004005u}, {"ole32.dll", "StringFromIID", 2, 0x80004005u},
+        {"oleaut32.dll", "#7", 1, 0}, {"oleaut32.dll", "#10", 2, 0x80004005u}, {"oleaut32.dll", "#11", 2, 0x80004005u},
+        {"oleaut32.dll", "#12", 4, 0x80004005u}, {"oleaut32.dll", "#15", 3, 0}, {"oleaut32.dll", "#16", 1, 0},
+        {"oleaut32.dll", "#17", 1, 0}, {"oleaut32.dll", "#23", 2, 0x80004005u}, {"oleaut32.dll", "#24", 1, 0},
+        {"oleaut32.dll", "#25", 3, 0x80004005u}, {"oleaut32.dll", "#26", 3, 0x80004005u}, {"oleaut32.dll", "#29", 4, 0x80004005u},
+        {"oleaut32.dll", "#35", 3, 0x800401E3u}, {"oleaut32.dll", "#162", 5, 0x80004005u}, {"oleaut32.dll", "#165", 3, 0},
+        {"oleaut32.dll", "#183", 3, 0x80004005u}, {"oleaut32.dll", "#184", 2, 0}, {"oleaut32.dll", "#185", 3, 0},
+        {"oleaut32.dll", "#186", 5, 0x80004005u}, {"oleaut32.dll", "#411", 3, 0},
+        // asynchronous host lookups (WSAAsyncGetHostByName, WSACancelAsyncRequest)
+        {"ws2_32.dll", "#103", 5, 0}, {"ws2_32.dll", "#108", 1, 0},
+        // D3DX: fonts, matrix stacks, preprocessing and saving pictures aren't here
+        {"d3dx9_43.dll", "D3DXCreateFontIndirectA", 3, 0x80004005u}, {"d3dx9_43.dll", "D3DXCreateMatrixStack", 2, 0x80004005u},
+        {"d3dx9_43.dll", "D3DXPreprocessShader", 6, 0x80004005u}, {"d3dx9_43.dll", "D3DXSaveSurfaceToFileInMemory", 5, 0x80004005u},
+    };
+    for (auto& s : stubs) reg_import_stub(s.d, s.n, s.a, s.v);
+}
+
+} // namespace krt

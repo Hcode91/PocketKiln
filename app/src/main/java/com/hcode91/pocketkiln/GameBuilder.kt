@@ -113,6 +113,7 @@ object GameBuilder {
     fun build(ctx: Context, cfg: GameConfig, gameDir: File, configFile: File, progress: (String, Int) -> Unit,
               exe: File = File(gameDir, cfg.exe)): String {
         if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
+        unpackRedist(cfg, gameDir, progress)
         return buildWith(ctx, cfg, gameDir, progress,
             recompile = { gen ->
                 Kiln.recompile(exe.path, configFile.path, gen.path) { phase, done, total ->
@@ -128,6 +129,22 @@ object GameBuilder {
             // the runtime in libpocketkiln.so, and the system's libm for sin/cos
             linkWith = listOf("libpocketkiln.so"), system = true,
             runtime = Kiln.runtimeId())
+    }
+
+    /** Takes the DLLs the game needs out of the redistributable installer in its folder, unless they're there already. */
+    private fun unpackRedist(cfg: GameConfig, gameDir: File, progress: (String, Int) -> Unit) {
+        for (r in cfg.redist) {
+            val to = File(gameDir, r.to)
+            if (r.files.keys.all { File(to, it).exists() }) continue
+            progress("Getting ${r.files.keys.joinToString(" and ")} from ${File(r.installer).name}", 1)
+            val installer = File(gameDir, r.installer)
+            if (!installer.exists())
+                throw Failed("The game needs ${r.files.keys.joinToString(" and ")}, from ${r.installer} in its folder, which is missing. Install the game again with its installer, or add the whole folder.")
+            to.mkdirs()
+            val names = r.files.keys.toTypedArray()
+            val err = Kiln.redistExtract(installer.path, to.path, names.map { r.files.getValue(it).lowercase() }.toTypedArray(), names)
+            if (err.isNotEmpty()) throw Failed("Couldn't get ${r.files.keys.joinToString(" and ")} from ${r.installer}: $err")
+        }
     }
 
     // Game code's loads are acquires (k64_rt.h keeps x86's memory order): on a CPU with ARMv8.3's LDAPR they're much

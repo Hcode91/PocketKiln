@@ -43,6 +43,8 @@ data class GameConfig(
     val otherSha1: List<String> = emptyList(),
     /** A game split over an exe and its own DLLs: the DLLs, read from the exe's folder when it's built. */
     val modules: List<String> = emptyList(),
+    /** DLLs the game needs that come inside a redistributable installer in its folder (see [Redist]). */
+    val redist: List<Redist> = emptyList(),
     /** "fps" layout: the buttons, as (label, key): "mouse_l", "mouse_r", a letter, "space"... */
     val fpsButtons: List<Pair<String, String>> = emptyList(),
     /** "fps" layout: the keys in the More panel, the same way */
@@ -161,6 +163,13 @@ object GameCatalog {
                 (0 until a.length()).map { k -> a.getJSONObject(k).getString("sha1").lowercase() }
             } ?: emptyList(),
             modules = j.optJSONArray("modules")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+            redist = j.optJSONArray("redist")?.let { a ->
+                (0 until a.length()).map { k ->
+                    val r = a.getJSONObject(k)
+                    val f = r.getJSONObject("files")
+                    Redist(r.getString("installer"), r.optString("to", ""), f.keys().asSequence().associateWith { f.getString(it) })
+                }
+            } ?: emptyList(),
             fpsButtons = j.optJSONArray("fps_buttons")?.let { a ->
                 (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("label") to it.getString("key") } }
             } ?: emptyList(),
@@ -185,3 +194,10 @@ object GameCatalog {
         )
     }
 }
+
+/**
+ * DLLs a game needs that aren't in its folder as they are, but inside a redistributable installer that came with it
+ * (the Visual C++ 2005 runtime in a GOG game's __redist folder): [installer] and [to] are relative to the game folder,
+ * [files] maps each DLL's name to its SHA-1. They're taken out before the game is built.
+ */
+data class Redist(val installer: String, val to: String, val files: Map<String, String>)

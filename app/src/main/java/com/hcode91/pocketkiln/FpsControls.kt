@@ -93,8 +93,10 @@ class FpsControls(
     private val longPress = Runnable {
         // still one finger, not moved: in gameplay, open the command menu
         if (free.size == 1 && group == 1 && !moved && !inMenu()) {
-            tapKey(keyHold)
-            holdOpen = true
+            val f = free.values.first()
+            if (isHere(keyHold)) clickHere(keyHold, f.x0, f.y0)   // a click where the finger is (nothing more on lifting)
+            else { tapKey(keyHold); holdOpen = true }
+            groupActed = true
             performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
         }
     }
@@ -176,6 +178,14 @@ class FpsControls(
             MORE -> if (down) panelOpen = !panelOpen
             else -> Kiln.setKey(key, down)
         }
+    }
+
+    private fun isHere(key: Int) = key == CLICK_HERE || key == RCLICK_HERE
+
+    /** "click_here" / "rclick_here": the pointer goes to the finger, then the left or right button clicks there. */
+    private fun clickHere(key: Int, x: Float, y: Float) {
+        Kiln.mouseTo(x, y)
+        tapKey(if (key == RCLICK_HERE) MOUSE_R else MOUSE_L)
     }
 
     /** A quick press and release, long enough for the game to see it in a frame. */
@@ -306,7 +316,8 @@ class FpsControls(
                 } else if (inMenu()) {   // click where the finger is
                     Kiln.mouseTo(f.x0, f.y0)
                     tapKey(MOUSE_L)
-                } else tapKey(keyTap)
+                } else if (isHere(keyTap)) clickHere(keyTap, f.x0, f.y0)
+                else if (!groupActed) tapKey(keyTap)
             }
             group == 2 && !groupActed && t - groupStart < TAP_MS * 2 && !inMenu() -> {
                 if (t - lastTwoTapAt < DOUBLE_MS) {   // a double tap: the other command instead
@@ -373,6 +384,9 @@ class FpsControls(
         const val WHEEL_UP = -4
         const val WHEEL_DOWN = -5
         private const val MORE = -6
+        /** Gestures only: click (left or right) where the finger is, for games played by clicking on things. */
+        const val CLICK_HERE = -7
+        const val RCLICK_HERE = -8
         private const val DEAD = 0.35f
         private const val TAP_MS = 250L
         private const val LONG_MS = 450L
@@ -395,10 +409,13 @@ class FpsControls(
             "lean_right" to "E", "pinch" to "Z", "flick" to "C", "three_swipe" to "tab",
         )
 
-        /** "mouse_l", "mouse_r", "mouse_m", "wheel_up", "wheel_down", a letter or digit, a key name or "0x.." (0: none). */
+        /** "mouse_l", "mouse_r", "mouse_m", "wheel_up", "wheel_down", a letter or digit, a key name or "0x.." (0: none);
+         *  for gestures also "click_here" and "rclick_here". */
         fun keyCode(k: String): Int = when (val s = k.trim().lowercase()) {
             "" -> 0
             "mouse_l" -> MOUSE_L
+            "click_here" -> CLICK_HERE
+            "rclick_here" -> RCLICK_HERE
             "mouse_r" -> MOUSE_R
             "mouse_m" -> MOUSE_M
             "wheel_up" -> WHEEL_UP

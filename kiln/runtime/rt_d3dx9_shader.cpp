@@ -725,7 +725,10 @@ static void D3DXAssembleShaderFromFileA(KCpu* c) {
 
 #undef A
 
+void register_d3dx_effect();   // rt_d3dx9_effect.cpp
+
 void register_d3dx9_shader() {
+    register_d3dx_effect();
 #define R(n) reg_import("d3dx9_43.dll", #n, n)
     R(D3DXCompileShader); R(D3DXCompileShaderFromFileA); R(D3DXAssembleShader); R(D3DXAssembleShaderFromFileA);
     R(D3DXCreateBuffer);

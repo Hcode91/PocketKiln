@@ -52,6 +52,9 @@ struct GameConfig {
     // host names looked up as others ("swat4.master.gamespy.com" -> a community master server's address), like
     // lines in a Windows hosts file: for online services whose own servers are gone
     std::map<std::string, std::string> host_aliases;
+    // "registry": { "HKLM\\Software\\Company\\Game\\Value": "text" }: values the game's installer would have written
+    // (string values; a key is there when one of its values is). Keys are matched in any case.
+    std::map<std::string, std::string> registry;
     // "ws2_sockets": true: ws2_32's sockets are real, for a game whose own networking (even single player: GTR2 runs
     // a local session) uses ws2_32. Without it they fail, which in-game advert clients (SWAT 4's) need.
     bool ws2_sockets = false;

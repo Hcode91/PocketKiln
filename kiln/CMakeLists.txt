@@ -25,6 +25,7 @@ add_library(kiln_core STATIC
     src/recomp64.cpp
     src/modules64.cpp
     src/inno.cpp
+    src/redist.cpp
 )
 # LZMA SDK decoder (public domain), for unpacking Inno Setup (GOG) installers
 add_library(kiln_lzma STATIC ../third_party/lzma/LzmaDec.c ../third_party/lzma/Lzma2Dec.c)
@@ -35,7 +36,12 @@ if(NOT ANDROID)
     add_compile_definitions(KILN_DEBUG_SWITCHES)
 endif()
 target_include_directories(kiln_core PUBLIC include)
-target_link_libraries(kiln_core PUBLIC Zydis kiln_lzma z)
+# libmspack's cabinet reader (LGPL-2.1), for taking the DLLs a game needs out of its redistributable installer
+add_library(kiln_mspack STATIC ../third_party/libmspack/cabd.c ../third_party/libmspack/lzxd.c ../third_party/libmspack/mszipd.c
+    ../third_party/libmspack/qtmd.c ../third_party/libmspack/system.c)
+target_include_directories(kiln_mspack PUBLIC ../third_party/libmspack)
+target_compile_options(kiln_mspack PRIVATE -w)
+target_link_libraries(kiln_core PUBLIC Zydis kiln_lzma kiln_mspack z)
 
 option(KILN_BUILD_TOOLS "Build host command-line tools" ON)
 if(KILN_BUILD_TOOLS AND NOT ANDROID)
@@ -61,6 +67,8 @@ if(KILN_BUILD_TOOLS AND NOT ANDROID)
     target_link_libraries(kiln-gm-dis PRIVATE kiln_core)
     add_executable(kiln-inno tools/kiln_inno.cpp)
     target_link_libraries(kiln-inno PRIVATE kiln_core)
+    add_executable(kiln-redist tools/kiln_redist.cpp)
+    target_link_libraries(kiln-redist PRIVATE kiln_core)
 endif()
 
 # ---------------------------------------------------------------- runtime (Win32 / D3D9 replacement)
@@ -85,6 +93,8 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_d3d9_shader.cpp
         runtime/rt_d3dx9.cpp
         runtime/rt_d3dx9_shader.cpp
+        runtime/rt_d3dx9_effect.cpp
+        runtime/rt_more.cpp
         runtime/rt_start.cpp
     )
     target_include_directories(kiln_runtime PUBLIC runtime include)

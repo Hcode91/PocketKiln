@@ -28,6 +28,10 @@ object Kiln {
     @JvmStatic
     external fun innoExtract(setupPath: String, outDir: String, listener: ProgressListener?): String
 
+    /** Takes the files with these SHA-1s out of a redistributable installer that came with the game ("" or the error). */
+    @JvmStatic
+    external fun redistExtract(installer: String, outDir: String, sha1s: Array<String>, names: Array<String>): String
+
     /** Changes whenever the interface between the runtime and game code changes (games must be rebuilt). */
     @JvmStatic
     external fun runtimeId(): String

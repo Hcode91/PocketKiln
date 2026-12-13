@@ -10,6 +10,7 @@
 #include "kiln/config.h"
 #include "kiln/modules.h"
 #include "kiln/inno.h"
+#include "kiln/redist.h"
 #include "kiln/pe.h"
 #include "kiln/recomp.h"
 
@@ -159,4 +160,20 @@ Java_com_hcode91_pocketkiln_Kiln_innoExtract(JNIEnv* env, jclass, jstring setupP
         return true;
     });
     return env->NewStringUTF(ok ? "" : err.c_str());
+}
+
+// Takes the files with these SHA-1s (hex) out of a redistributable installer that came with the game, as these names
+// in outDir (the Visual C++ 2005 runtime from a GOG game's __redist folder). "" on success, else the error.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_redistExtract(JNIEnv* env, jclass, jstring installer, jstring outDir, jobjectArray sha1s, jobjectArray names) {
+    std::map<std::string, std::string> want;
+    jsize n = env->GetArrayLength(sha1s);
+    for (jsize i = 0; i < n && i < env->GetArrayLength(names); ++i) {
+        jstring h = (jstring)env->GetObjectArrayElement(sha1s, i), nm = (jstring)env->GetObjectArrayElement(names, i);
+        want[jstr(env, h)] = jstr(env, nm);
+        env->DeleteLocalRef(h); env->DeleteLocalRef(nm);
+    }
+    std::string err;
+    int got = kiln::redist_extract(jstr(env, installer), jstr(env, outDir), want, err);
+    return env->NewStringUTF(got == (int)want.size() ? "" : (err.empty() ? "Not all of the files were found" : err).c_str());
 }

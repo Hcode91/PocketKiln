@@ -4,6 +4,18 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Direct3D 9 games: the D3DX effects framework (ID3DXEffect and effect pools) for compiled effects, the .fxo /
+  .bfx files games ship: parameters, techniques and passes, their render, sampler and texture states, shaders with
+  their constants, and preshaders (the part of a shader the compiler moved to the CPU), worked out as D3DX does.
+  Needed by The Witcher, which is being worked on
+- Games whose installer leaves a needed DLL inside a redistributable (the Visual C++ 2005 runtime in a GOG game's
+  __redist folder): PocketKiln takes the exact files out of it before building the game, so no PC is needed. Only
+  files with the checksums the game was made with are used
+- Game configs can give registry values the game's installer would have written (its language, its folder)
+- Touch controls for games played by clicking on things: a tap can click where it lands, and a press and hold
+  can right-click there
+- More Windows functions: wide-string and path helpers, memory status, file times, user folders, display modes,
+  more D3DX maths, and stand-ins for crash reports and OLE automation
 - Performance switches (testing), per game on its card, all off unless you turn them on, so games run exactly as
   before by default: Skip Flush calls, Skip repeated GL state calls, Streamed vertex data in one buffer (Direct3D
   10), DXT textures to the GPU compressed and Half-size big textures (Direct3D 9), Medium precision pixel shaders,

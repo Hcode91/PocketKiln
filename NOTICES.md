@@ -19,6 +19,7 @@ the sources linked below.
 | stb_image and stb_image_write (Sean Barrett) | MIT or Unlicense (public domain) | https://github.com/nothings/stb |
 | Icon shapes based on Google's Material icons | Apache-2.0 | https://github.com/google/material-design-icons |
 | LZMA SDK decoders (Igor Pavlov), for unpacking GOG installers | Public domain | https://www.7-zip.org/sdk.html |
+| libmspack (Stuart Caie), cabinet reader in `third_party/libmspack`, for taking the DLLs a game needs (such as the Visual C++ 2005 runtime) out of the redistributable installer that came with it | LGPL-2.1 | https://github.com/kyz/libmspack |
 | Godot Engine 4.7.2 Android library, to run Godot games (with the third-party code listed in its COPYRIGHT.txt) | MIT (see Godot-COPYRIGHT.txt for its components) | https://github.com/godotengine/godot |
 | Godot's GDExtension C header (`third_party/gdextension`, from godot-cpp) | MIT | https://github.com/godotengine/godot-cpp |
 | JavaSteam 1.8.0 and its depot downloader, to sign in to Steam and download games the player owns | MIT | https://github.com/Longi94/JavaSteam |
