@@ -113,7 +113,7 @@ object GameBuilder {
     fun build(ctx: Context, cfg: GameConfig, gameDir: File, configFile: File, progress: (String, Int) -> Unit,
               exe: File = File(gameDir, cfg.exe)): String {
         if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
-        unpackRedist(cfg, gameDir, progress)
+        unpackRedist(cfg, gameRootOf(exe, cfg.exe, gameDir), progress)
         return buildWith(ctx, cfg, gameDir, progress,
             recompile = { gen ->
                 Kiln.recompile(exe.path, configFile.path, gen.path) { phase, done, total ->
@@ -131,13 +131,32 @@ object GameBuilder {
             runtime = Kiln.runtimeId())
     }
 
+    /** The root of the game's own folder (where its files live), derived from [exe] and its relative path [relExe]. */
+    private fun gameRootOf(exe: File, relExe: String, fallback: File): File {
+        var cur: File? = exe
+        repeat(relExe.split('/', '\\').count { it.isNotEmpty() }) { cur = cur?.parentFile }
+        return cur ?: fallback
+    }
+
+    /** Finds a relative path under [root], matching segment names case-insensitively if the exact case isn't there. */
+    private fun findFileIgnoreCase(root: File, rel: String): File {
+        val exact = File(root, rel)
+        if (exact.exists()) return exact
+        var cur = root
+        for (part in rel.split('/', '\\').filter { it.isNotEmpty() }) {
+            val next = File(cur, part)
+            cur = if (next.exists()) next else cur.listFiles()?.firstOrNull { it.name.equals(part, ignoreCase = true) } ?: return exact
+        }
+        return cur
+    }
+
     /** Takes the DLLs the game needs out of the redistributable installer in its folder, unless they're there already. */
-    private fun unpackRedist(cfg: GameConfig, gameDir: File, progress: (String, Int) -> Unit) {
+    private fun unpackRedist(cfg: GameConfig, gameFolder: File, progress: (String, Int) -> Unit) {
         for (r in cfg.redist) {
-            val to = File(gameDir, r.to)
-            if (r.files.keys.all { File(to, it).exists() }) continue
+            val to = findFileIgnoreCase(gameFolder, r.to)
+            if (r.files.keys.all { findFileIgnoreCase(to, it).exists() }) continue
             progress("Getting ${r.files.keys.joinToString(" and ")} from ${File(r.installer).name}", 1)
-            val installer = File(gameDir, r.installer)
+            val installer = findFileIgnoreCase(gameFolder, r.installer)
             if (!installer.exists())
                 throw Failed("The game needs ${r.files.keys.joinToString(" and ")}, from ${r.installer} in its folder, which is missing. Install the game again with its installer, or add the whole folder.")
             to.mkdirs()
