@@ -79,7 +79,7 @@ class MainActivity : Activity() {
         val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
         return variants(cfg).firstOrNull { it.id == id } ?: cfg
     }
-    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; else -> "Windows PC" }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -225,6 +225,8 @@ class MainActivity : Activity() {
             cfg.isOhr -> if (godotExe(cfg).exists()) State.READY else State.NOT_ADDED
             // an RPG Maker game runs from its own folder on the RPG Maker player in the app: nothing to build
             cfg.isRgss -> if (gameFolder(cfg)?.let { File(it, cfg.exe).exists() } == true) State.READY else State.NOT_ADDED
+            // a Wii U web game runs from its own folder in the Wii U web player in the app: nothing to build
+            cfg.isWiiuWeb -> if (gameFolder(cfg)?.let { File(it, cfg.exe).exists() } == true) State.READY else State.NOT_ADDED
             BuildManager.isBuilding(cfg.id) -> State.BUILDING
             GameBuilder.unfinished(this, cfg.id, gameDir(cfg.id)) != null -> State.PAUSED
             gameLibrary(cfg) != null -> State.READY
@@ -248,7 +250,7 @@ class MainActivity : Activity() {
 
     private fun refreshLibrary() {
         grid.removeAllViews()
-        platformIcon.setImageResource(if (iphone) R.drawable.ic_phone else R.drawable.ic_pc)
+        platformIcon.setImageResource(when (section) { "iphone" -> R.drawable.ic_phone; "wiiu" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
         platformLabel.text = sectionName(section)
         val list = shown
         val games = list.filter { filter.isBlank() || it.title.contains(filter, ignoreCase = true) }
@@ -476,7 +478,7 @@ class MainActivity : Activity() {
             }
         }
         // start again without anything kept from earlier builds, in case a kept file is ever to blame for a problem
-        if (!cfg.isGodot && !cfg.isOhr && !cfg.isRgss && s != State.NOT_ADDED && s != State.BUILDING && (GameBuilder.hasKeptFiles(this, cfg.id) || s == State.READY)) {
+        if (!cfg.isPlayerGame && s != State.NOT_ADDED && s != State.BUILDING && (GameBuilder.hasKeptFiles(this, cfg.id) || s == State.READY)) {
             p.addView(Ui.button(this, "Clean Rebuild", R.drawable.ic_build, false) {
                 AlertDialog.Builder(this).setTitle("Clean rebuild?")
                     .setMessage("This throws away the compiled parts kept from earlier builds and builds the whole game again from scratch. " +
@@ -528,7 +530,7 @@ class MainActivity : Activity() {
 
         // mods: each switched on and off here; off puts the game's original files back
         val folder = gameFolder(cfg)
-        if (!cfg.isIphone && !cfg.isGodot && !cfg.isOhr && !cfg.isRgss && s != State.NOT_ADDED && folder != null) {
+        if (!cfg.isIphone && !cfg.isPlayerGame && s != State.NOT_ADDED && folder != null) {
             p.addView(Ui.text(this, "MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             val mods = Mods.list(filesDir, cfg, folder)
             if (mods.isEmpty()) p.addView(Ui.text(this, "No mods yet. Add one from its .zip, .7z or folder.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(4f), dp(4f), dp(4f)) })
@@ -569,7 +571,7 @@ class MainActivity : Activity() {
             })
         }
 
-        if (s == State.READY && !cfg.isIphone && !cfg.isWin64 && !cfg.isGodot && !cfg.isOhr && !cfg.isRgss) {
+        if (s == State.READY && !cfg.isIphone && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
@@ -624,7 +626,7 @@ class MainActivity : Activity() {
         val p = sheetPanel()
         val d = bottomSheet(p)
         p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
-        if (!iphone) p.addView(menuItem(R.drawable.ic_folder, "Install from a GOG installer (.exe)") { d.dismiss(); pickInstaller() })
+        if (!iphone && section != "wiiu") p.addView(menuItem(R.drawable.ic_folder, "Install from a GOG installer (.exe)") { d.dismiss(); pickInstaller() })
         p.addView(menuItem(R.drawable.ic_account, SteamAccount.accountName(this)?.let { "Steam account: $it" } ?: "Sign in to Steam") { d.dismiss(); showSteamAccount() })
         p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
         if (!Environment.isExternalStorageManager()) p.addView(menuItem(R.drawable.ic_warning, "Allow file access") {
@@ -694,6 +696,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_pc, "Windows PC (32-bit)", "${count("pc")} · from your game folder", "pc"))
         p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
+        p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
         p.addView(Ui.text(this, "More platforms are on the way.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(8f), dp(6f), 0, 0) })
         d.show()
     }
@@ -1027,7 +1030,7 @@ class MainActivity : Activity() {
                     val hash = copyAndHash(exe.uri, dest)
                     // a Godot game: any version of the exe whose data pack is from the Godot version it runs on
                     // an OHRRPGCE game: any version of its .rpg (the player upgrades older games as it loads them)
-                    if (hash in cfg.sha1s || (cfg.isGodot && GodotPack.madeWith(dest, cfg.godotVersion)) || cfg.isOhr) {
+                    if (hash in cfg.sha1s || (cfg.isGodot && GodotPack.madeWith(dest, cfg.godotVersion)) || cfg.isOhr || cfg.isWiiuWeb) {
                         // other files the game needs from its folder (a GameMaker game's data.win)
                         val missing = cfg.requires.filter { dir.findFile(it) == null }
                         if (missing.isNotEmpty()) {
@@ -1072,7 +1075,7 @@ class MainActivity : Activity() {
                 offerTry(dirs, "No supported game found in that folder.")
             } else if (m == null) {
                 ui.post { setIdle(); showWrongVersion(wrong) }
-            } else if (m.isWin64 || m.hasModules || m.isGodot || m.isOhr || m.isRgss) {
+            } else if (m.isWin64 || m.hasModules || m.isPlayerGame) {
                 // these recompilers read the game when it's built; nothing to analyse first
                 ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
             } else {
@@ -1122,7 +1125,7 @@ class MainActivity : Activity() {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("tree_${cfg.id}", uri)
                 .putString("path_${cfg.id}", dir.path).apply()
-            if (cfg.isWin64 || cfg.hasModules || cfg.isGodot || cfg.isOhr || cfg.isRgss) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
+            if (cfg.isWin64 || cfg.hasModules || cfg.isPlayerGame) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
             else { ui.post { section = cfg.section }; runAnalysis(cfg) }
         }
     }
@@ -1607,6 +1610,7 @@ class MainActivity : Activity() {
         if (cfg.isGodot) { playGodot(cfg); return }
         if (cfg.isOhr) { playOhr(cfg); return }
         if (cfg.isRgss) { playRgss(cfg); return }
+        if (cfg.isWiiuWeb) { playWiiu(cfg); return }
         val lib = gameLibrary(cfg) ?: return
         if (cfg.isIphone) {
             val app = iosApp(cfg) ?: return
@@ -1767,6 +1771,22 @@ class MainActivity : Activity() {
             startActivity(Intent(this, RgssGameActivity::class.java)
                 .putExtra(RgssGameActivity.EXTRA_GAME_ID, cfg.id)
                 .putExtra(RgssGameActivity.EXTRA_GAME_FOLDER, folder.path))
+        }
+    }
+
+    /** Starts a Wii U web game in the Wii U web player in the app, in the ":wiiu" process, from its folder. */
+    private fun playWiiu(cfg: GameConfig) {
+        val folder = gameFolder(cfg) ?: run {
+            AlertDialog.Builder(this).setTitle("Game folder not found")
+                .setMessage("${name(cfg)} plays from its own folder, which isn't where it was when it was added. Add the game's folder again.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        playInProcess(cfg, WiiuWebActivity.RUNNING_FILE, ":wiiu") {
+            startActivity(Intent(this, WiiuWebActivity::class.java)
+                .putExtra(WiiuWebActivity.EXTRA_GAME_ID, cfg.id)
+                .putExtra(WiiuWebActivity.EXTRA_GAME_FOLDER, folder.path)
+                .putExtra(WiiuWebActivity.EXTRA_SAVE_DIR, saveDir(cfg).path))
         }
     }
 

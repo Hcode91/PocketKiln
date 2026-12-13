@@ -83,8 +83,12 @@ data class GameConfig(
     val isOhr get() = platform == "ohrrpgce"
     /** An RPG Maker XP / VX / VX Ace game: runs from its own folder on mkxp-z, the RPG Maker player in the app. */
     val isRgss get() = platform == "rgss"
-    /** The library section it's listed in: "pc", "pc64" or "iphone". */
-    val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; else -> "pc" }
+    /** A Wii U HTML5 game (Nintendo Web Framework): runs from its own folder in the Wii U web player in the app. */
+    val isWiiuWeb get() = platform == "wiiu-nwf"
+    /** Runs as it is on a player in the app: nothing to build, no PC options or mods. */
+    val isPlayerGame get() = isGodot || isOhr || isRgss || isWiiuWeb
+    /** The library section it's listed in: "pc", "pc64", "iphone" or "wiiu". */
+    val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; else -> "pc" }
 }
 
 /** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position. */

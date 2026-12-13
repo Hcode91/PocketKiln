@@ -35,6 +35,9 @@ class PadControls(
         Btn(b, bit, COLOURS[b.button.uppercase()] ?: 0x808090)
     }
 
+    /** Touches that start here, off the buttons, aren't the pad's: they go to the view underneath. */
+    var passThrough: ((x: Float, y: Float) -> Boolean)? = null
+
     private var unit = 0f
     private var stickR = 0f
 
@@ -107,6 +110,9 @@ class PadControls(
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val i = e.actionIndex
+        // (each finger comes here on its own, as its own ACTION_DOWN: the layout splits touches between views)
+        if (e.actionMasked == MotionEvent.ACTION_DOWN && buttonAt(e.getX(i), e.getY(i)) == null &&
+            passThrough?.invoke(e.getX(i), e.getY(i)) == true) return false
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> down(e.getPointerId(i), e.getX(i), e.getY(i))
             MotionEvent.ACTION_MOVE -> for (k in 0 until e.pointerCount) move(e.getPointerId(k), e.getX(k), e.getY(k))

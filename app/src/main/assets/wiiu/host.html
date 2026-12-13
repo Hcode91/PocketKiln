@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<!--
+  PocketKiln: the page a Wii U HTML5 game (Nintendo Web Framework) runs in. The game's GamePad page and TV page each
+  get a frame here, and nwf.js in each of them talks to the shared state below (window.__kiln): the controller (from
+  the on-screen buttons or a real controller, sent by WiiuWebActivity), the GamePad's touch screen (touches on the
+  GamePad frame), motion (the phone's gyroscope and accelerometer), the microphone and the camera.
+-->
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<style>
+    html, body { margin: 0; padding: 0; background: #000; overflow: hidden; width: 100%; height: 100%; }
+    iframe { position: absolute; left: 0; top: 0; border: 0; transform-origin: 0 0; background: #000; }
+    #tv { width: 1280px; height: 720px; }
+    #gp { width: 854px; height: 480px; box-shadow: 0 0 0 1px rgba(255,255,255,0.25); }
+    #note { position: absolute; left: 50%; top: 40%; transform: translate(-50%, -50%); color: #ddd;
+            font: 15px sans-serif; background: rgba(20,20,26,0.85); padding: 8px 14px; border-radius: 8px;
+            pointer-events: none; opacity: 0; transition: opacity 0.4s; }
+</style>
+</head>
+<body>
+<iframe id="tv" allow="autoplay; microphone; camera"></iframe>
+<iframe id="gp" allow="autoplay; microphone; camera"></iframe>
+<div id="note"></div>
+<script>
+(function () {
+    'use strict';
+    var host = window.KilnHost || {
+        vibrate: function () {}, touchRect: function () {}, saveStorage: function () {},
+        loadStorage: function () { return ''; }, log: function (m) { console.log(m); }, language: function () { return 'en'; }
+    };
+    var tv = document.getElementById('tv'), gp = document.getElementById('gp');
+    var params = new URLSearchParams(location.search);
+
+    // ---------------------------------------------------------------- saves: the game keeps them in localStorage,
+    // which is mirrored to a file in PocketKiln's save folder for the game (so Back Up Saves has them)
+    if (localStorage.length === 0) {
+        try {
+            var kept = host.loadStorage();
+            if (kept) { var o = JSON.parse(kept); for (var k in o) localStorage.setItem(k, o[k]); }
+        } catch (e) { host.log('restoring saves: ' + e); }
+    }
+    var lastSaved = '';
+    function saveStorage() {
+        var o = {};
+        for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); o[k] = localStorage.getItem(k); }
+        var s = JSON.stringify(o);
+        if (s !== lastSaved) { lastSaved = s; host.saveStorage(s); }
+    }
+    window.kilnSave = saveStorage;
+    setInterval(saveStorage, 3000);
+    document.addEventListener('visibilitychange', function () { if (document.hidden) saveStorage(); });
+
+    var langs = { en: 1, fr: 2, de: 3, it: 4, es: 5 };
+
+    var K = window.__kiln = {
+        pad: { bits: 0, lx: 0, ly: 0, rx: 0, ry: 0 },
+        touch: { on: false, x: 0, y: 0 },
+        motion: { angleX: 0, angleY: 0, angleZ: 0, rateX: 0, rateY: 0, rateZ: 0, accX: 0, accY: 0, accZ: 0 },
+        buttonTargets: [], sticks: [], blowGates: [],
+        mic: { stream: null, asked: false, waiting: [] },
+        cam: { stream: null, asked: false, waiting: [] },
+        languageCode: langs[(host.language() || 'en').slice(0, 2)] || 1,
+        shown: { tv: true, gp: true },
+        vibrate: function (ms) { host.vibrate(ms | 0); },
+        frameWindow: function (which) { return (which === 'tv' ? tv : gp).contentWindow; },
+        frameName: function (win) { return win === tv.contentWindow ? 'tv' : 'gp'; },
+        loadScreen: function (which, url, base) {
+            var f = which === 'tv' ? tv : gp;
+            f.src = new URL(url, base || location.href).href;
+        },
+        showScreen: function (which, on) { K.shown[which] = on; layout(); },
+        screenShown: function (which) { return K.shown[which]; }
+    };
+
+    // listeners on pages that have gone (a frame moved to another page) are dropped
+    function live(list) {
+        for (var i = list.length - 1; i >= 0; i--) {
+            var w = list[i].win, ok = false;
+            try { ok = !!w.frameElement && w.frameElement.contentWindow === w; } catch (e) {}
+            if (!ok) list.splice(i, 1);
+        }
+        return list;
+    }
+
+    // ---------------------------------------------------------------- controller (from WiiuWebActivity)
+    window.kilnPad = function (bits, lx, ly, rx, ry) {
+        var was = K.pad.bits;
+        K.pad.bits = bits; K.pad.lx = lx; K.pad.ly = ly; K.pad.rx = rx || 0; K.pad.ry = ry || 0;
+        var changed = was ^ bits;
+        live(K.buttonTargets).forEach(function (t) {
+            for (var b = 1; b <= 0x40000; b <<= 1) {
+                if (!(changed & b)) continue;
+                t.target.dispatchEvent({ type: bits & b ? 'buttonpress' : 'buttonrelease', button: b });
+            }
+        });
+        live(K.sticks).forEach(function (s) {
+            s.stick.dispatchEvent({ type: 'movementmove', movementX: K.pad[s.which + 'x'], movementY: K.pad[s.which + 'y'] });
+        });
+    };
+    window.kilnBlow = function (on) {
+        live(K.blowGates).forEach(function (g) { g.gain.value = on ? 0.8 : 0; });
+    };
+
+    // ---------------------------------------------------------------- motion: the phone held like the GamePad
+    // The GamePad's axes: X along its width, Y along its height, Z out of the screen. The phone's sensors use its
+    // portrait axes, so they are turned to the landscape way it is held.
+    var lastT = 0;
+    window.addEventListener('devicemotion', function (e) {
+        var now = e.timeStamp || performance.now();
+        var dt = lastT ? Math.min(0.1, (now - lastT) / 1000) : 0;
+        lastT = now;
+        var turn = (screen.orientation && screen.orientation.angle) || window.orientation || 90;
+        var r = e.rotationRate || {}, a = e.acceleration || e.accelerationIncludingGravity || {};
+        var deg = Math.PI / 180;
+        var ra = (r.alpha || 0) * deg, rb = (r.beta || 0) * deg, rg = (r.gamma || 0) * deg;   // about z, x, y
+        var wx, wy, ax, ay;
+        if (turn === 270 || turn === -90) { wx = rg; wy = -rb; ax = a.y || 0; ay = -(a.x || 0); }
+        else { wx = -rg; wy = rb; ax = -(a.y || 0); ay = a.x || 0; }
+        var m = K.motion;
+        m.rateX = wx; m.rateY = wy; m.rateZ = ra;
+        m.angleX += wx * dt; m.angleY += wy * dt; m.angleZ += ra * dt;
+        m.accX = ax / 9.81; m.accY = ay / 9.81; m.accZ = (a.z || 0) / 9.81;
+    });
+
+    // ---------------------------------------------------------------- microphone and camera
+    function ask(which, constraints, cb) {
+        var s = K[which];
+        if (s.stream || s.asked && !s.waiting.length) { cb(s.stream); return; }
+        s.waiting.push(cb);
+        if (s.asked) return;
+        s.asked = true;
+        var done = function (stream) {
+            s.stream = stream || null;
+            var w = s.waiting; s.waiting = [];
+            w.forEach(function (f) { try { f(s.stream); } catch (e) { console.error(e); } });
+        };
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { done(null); return; }
+        navigator.mediaDevices.getUserMedia(constraints).then(done, function (err) {
+            host.log(which + ': ' + err);
+            note(which === 'mic' ? 'No microphone: hold the Blow button to blow' : 'No camera');
+            done(null);
+        });
+    }
+    K.micStream = function (cb) { ask('mic', { audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: false } }, cb); };
+    K.cameraStream = function (cb) { ask('cam', { video: { facingMode: 'user', width: 640, height: 480 } }, cb); };
+
+    var noteEl = document.getElementById('note'), noteTimer = 0;
+    function note(text) {
+        noteEl.textContent = text; noteEl.style.opacity = 1;
+        clearTimeout(noteTimer); noteTimer = setTimeout(function () { noteEl.style.opacity = 0; }, 2500);
+    }
+
+    // ---------------------------------------------------------------- the two screens on the phone's one
+    var LAYOUTS = ['GamePad and TV side by side', 'TV', 'GamePad (small TV)'];
+    var mode = parseInt(localStorage.getItem('__kilnLayout') || '0', 10) || 0;
+    function place(f, x, y, w, h, show) {
+        f.style.display = show ? 'block' : 'none';
+        f.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + w / (f === tv ? 1280 : 854) + ')';
+    }
+    function fit(w, h, aw, ah) { var s = Math.min(w / aw, h / ah); return { w: aw * s, h: ah * s }; }
+    function layout() {
+        var W = window.innerWidth, H = window.innerHeight, g = null;
+        if (mode === 0) {
+            // the GamePad on the left (the on-screen buttons are mostly on the right), the TV on the right
+            var t = fit(W * 0.62, H, 16, 9), p = fit(W - t.w, H, 16, 9);
+            place(tv, W - t.w, 0, t.w, t.h, true);
+            g = { x: 0, y: 0, w: p.w, h: p.h };
+        } else if (mode === 1) {
+            var f = fit(W, H, 16, 9);
+            place(tv, (W - f.w) / 2, (H - f.h) / 2, f.w, f.h, true);
+        } else {
+            var big = fit(W, H, 16, 9), small = fit(W * 0.3, H * 0.3, 16, 9);
+            g = { x: (W - big.w) / 2, y: (H - big.h) / 2, w: big.w, h: big.h };
+            place(tv, 0, 0, small.w, small.h, true);
+        }
+        if (g) place(gp, g.x, g.y, g.w, g.h, true); else place(gp, 0, 0, 1, 1, false);
+        // the small TV sits over the big GamePad
+        tv.style.zIndex = mode === 2 ? 2 : 0; gp.style.zIndex = mode === 2 ? 1 : 2;
+        if (g) host.touchRect(g.x, g.y, g.w, g.h); else host.touchRect(0, 0, 0, 0);
+    }
+    window.kilnLayout = function () {
+        mode = (mode + 1) % LAYOUTS.length;
+        localStorage.setItem('__kilnLayout', String(mode));
+        layout();
+        note(LAYOUTS[mode]);
+    };
+    window.addEventListener('resize', layout);
+    layout();
+
+    // the game starts on the GamePad page, which loads the TV page
+    gp.src = params.get('start') || '/index.html';
+})();
+</script>
+</body>
+</html>

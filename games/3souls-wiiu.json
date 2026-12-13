@@ -1,0 +1,38 @@
+{
+  "id": "3souls-wiiu",
+  "title": "3Souls (Wii U)",
+  "platform": "wiiu-nwf",
+  "exe": "000500001017e700/content/app/config.xml",
+  "sha1": "e404e94dc14f7bfb61c75972923cb35f5c29a877",
+  "version": "your own dump of the Wii U eShop game (title 000500001017e700), ideally with its update (0005000e1017e700) beside it in the same folder; any version is accepted",
+  "notes": "A Wii U eShop game written in HTML5 for the Nintendo Web Framework. It runs as it is in PocketKiln's Wii U web player: a web view with a stand-in for the console's web framework, written for PocketKiln. Nothing is compiled. Add the folder that holds the game's title folder (000500001017e700) and, if you have it, the update's (0005000e1017e700): the update adds episodes 2 and 3. Its saves are kept in PocketKiln (Back Up Saves works as for other games).",
+  "touch_layout": "pad",
+  "pad_buttons": [
+    {"label": "B", "button": "A"},
+    {"label": "A", "button": "B"},
+    {"label": "Y", "button": "X"},
+    {"label": "X", "button": "Y"},
+    {"label": "L", "button": "LB"},
+    {"label": "R", "button": "RB"},
+    {"label": "ZL", "button": "LT"},
+    {"label": "ZR", "button": "RT"},
+    {"label": "+", "button": "START"},
+    {"label": "-", "button": "BACK"},
+    {"label": "Screens", "button": "LS", "icon": "swap"},
+    {"label": "Blow", "button": "RS"}
+  ],
+  "pad_keys": {"A": "B", "B": "A", "X": "Y", "Y": "X", "LB": "L", "RB": "R", "LT": "ZL", "RT": "ZR", "START": "PLUS", "BACK": "MINUS", "LS": "SCREENS", "RS": "BLOW"},
+  "pad_note": "The GamePad's buttons where they are on a GamePad (B at the bottom, A on the right). The GamePad's touch screen is its frame on the phone's screen: touch it directly.",
+  "controls": [
+    {"do": "D-pad (left thumb)", "does": "Move; up and down look up and down, and move through menus"},
+    {"do": "B", "does": "Jump; back in menus"},
+    {"do": "A", "does": "Choose in menus, and the game's actions"},
+    {"do": "X, Y, L, R, ZL, ZR, -", "does": "The GamePad's other buttons (powers and puzzles ask for them by name)"},
+    {"do": "+", "does": "Pause"},
+    {"do": "Touch the GamePad screen", "does": "The GamePad's touch screen: touch the Soul, Connect, and the touch puzzles"},
+    {"do": "Screens (top left)", "does": "Change how the TV and GamePad screens are shown: GamePad and TV side by side, TV only, or GamePad with a small TV"},
+    {"do": "Tilt and turn the phone", "does": "The GamePad's gyroscope and motion"},
+    {"do": "Microphone / Blow (top right)", "does": "Blowing into the GamePad's microphone: the phone's microphone if you allow it, or hold Blow"},
+    {"do": "Camera", "does": "The GamePad's camera: the phone's front camera if you allow it"}
+  ]
+}

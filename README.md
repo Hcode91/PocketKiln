@@ -38,6 +38,11 @@ Company 2 from your own `.ipa` files. These were first tested natively in
 [PocketPear](https://github.com/Hcode91/PocketPear)'s Compile to Native, whose recompiler and
 player PocketKiln now includes (the recompiler ported to C++, writing exactly the same code).
 
+**Wii U HTML5 games** (new, first test): 3Souls, from your own dump of the Wii U eShop game (and its
+update). Wii U web games were written for the Nintendo Web Framework; PocketKiln runs the game's own files in
+a web view with a stand-in for the framework, written for PocketKiln: the GamePad's buttons, touch screen,
+gyroscope, microphone and camera map to the phone's, and both screens are shown together.
+
 **64-bit Windows games** (new in 0.8.0, first test): NO-SKIN (Steam), a GameMaker game. Its 64-bit
 runner is recompiled from x86-64 and runs on a new 64-bit runtime (Win32, Direct3D 11 on GLES 3 with a
 shader-model-4 → GLSL ES translator, WASAPI, XInput). The game's own code (`data.win`) still runs in
@@ -68,6 +73,10 @@ achievements are kept on the phone.
 For iPhone games, switch the platform to **iPhone** at the top of the library, tap **+** and
 pick the game's `.ipa`. PocketKiln unpacks it into its own storage, then it builds and plays the
 same way.
+
+For Wii U games, switch the platform to **Wii U** and add the folder that holds the game's title
+folder (for 3Souls, `000500001017e700`) and its update's (`0005000e1017e700`). Nothing is built:
+tap **Play**.
 
 > **Heads-up:** building uses every CPU core for several minutes, so your phone will likely get
 > warm or hot and use a fair bit of battery while it builds. That's normal and stops when the
@@ -170,9 +179,9 @@ test key. See [docs/signing.md](docs/signing.md).
 
 ## Legal
 
-PocketKiln is not affiliated with, endorsed by or connected to SEGA, Valve or any other
+PocketKiln is not affiliated with, endorsed by or connected to SEGA, Valve, Nintendo or any other
 game publisher or platform holder. SEGA, Sonic Adventure and Sonic the Hedgehog are
-trademarks of SEGA Corporation, Steam is a trademark of Valve Corporation, and GameMaker is
+trademarks of SEGA Corporation, Steam is a trademark of Valve Corporation, Wii U is a trademark of Nintendo, and GameMaker is
 a trademark of its owner. All
 names are used only to identify compatible software.
 

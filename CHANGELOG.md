@@ -4,6 +4,19 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New platform: Wii U HTML5 games. First game: 3Souls (your own dump of the Wii U eShop game, ideally with its update
+  beside it, which adds episodes 2 and 3). Wii U web games were written for the Nintendo Web Framework, a browser
+  with Nintendo's extras, so PocketKiln runs the game's own files in a web view with a stand-in for those extras,
+  written for PocketKiln: the GamePad's buttons and sticks, its touch screen, gyroscope and accelerometer (the
+  phone's), its microphone and camera (the phone's, asked for only when the game opens them; without the
+  microphone, hold Blow), rumble, and the TV and GamePad screens together. Screens (top left) switches between
+  GamePad and TV side by side, TV only, and GamePad with a small TV. The on-screen buttons are the GamePad's, where
+  they are on a GamePad (B at the bottom, A on the right); a real controller works too. Saves stay in PocketKiln
+  and can be backed up. Nothing is compiled. Not yet tried on a phone
+- Fixed: Axe Cop didn't start in builds where the OHRRPGCE player had just been rebuilt (the player's libraries
+  were left out of the app); it showed portrait, its title menu cycled by itself (the phone's tilt sensor counted as
+  a joystick), and its menus ignored taps
+
 - New: RPG Maker XP / VX / VX Ace games (such as Pokemon Essentials fan games) run on mkxp-z, the open-source RPG
   Maker player, now in the app. Add the game's folder (with Game.ini) and choose Try It: it plays from its folder in
   place and saves there, as on a PC. Before the game's scripts, a compatibility script answers the Windows calls
