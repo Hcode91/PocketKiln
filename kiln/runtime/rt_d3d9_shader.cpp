@@ -117,7 +117,7 @@ struct Translator {
             int base = num + (ty == R_CONST2 ? 2048 : ty == R_CONST3 ? 4096 : ty == R_CONST4 ? 6144 : 0);
             if (base > max_const) max_const = base;
             std::string cn = ps ? "pc[" : "c[";
-            if (has_rel) return cn + rel_expr(rel_tok) + "+" + std::to_string(base) + "]";
+            if (has_rel) return cn + "clamp(" + rel_expr(rel_tok) + "+" + std::to_string(base) + ",0," + (ps ? "223" : "255") + ")]";
             return cn + std::to_string(base) + "]";
         }
         case R_ADDR:

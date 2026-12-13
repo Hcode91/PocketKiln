@@ -1164,14 +1164,20 @@ static void program_locations(Program& pr) {
     pr.loc_pc = glGetUniformLocation(pr.prog, "pc");
     pr.loc_pci = glGetUniformLocation(pr.prog, "pci");
     pr.loc_pcb = glGetUniformLocation(pr.prog, "pcb");
-    if (pr.loc_c >= 0) {
-        pr.c_elem.resize(256);
-        for (int i = 0; i < 256; ++i) pr.c_elem[i] = glGetUniformLocation(pr.prog, ("c[" + std::to_string(i) + "]").c_str());
+    pr.c_elem.resize(256);
+    bool any_c = false;
+    for (int i = 0; i < 256; ++i) {
+        pr.c_elem[i] = glGetUniformLocation(pr.prog, ("c[" + std::to_string(i) + "]").c_str());
+        if (pr.c_elem[i] >= 0) any_c = true;
     }
-    if (pr.loc_pc >= 0) {
-        pr.pc_elem.resize(224);
-        for (int i = 0; i < 224; ++i) pr.pc_elem[i] = glGetUniformLocation(pr.prog, ("pc[" + std::to_string(i) + "]").c_str());
+    if (!any_c) pr.c_elem.clear();
+    pr.pc_elem.resize(224);
+    bool any_pc = false;
+    for (int i = 0; i < 224; ++i) {
+        pr.pc_elem[i] = glGetUniformLocation(pr.prog, ("pc[" + std::to_string(i) + "]").c_str());
+        if (pr.pc_elem[i] >= 0) any_pc = true;
     }
+    if (!any_pc) pr.pc_elem.clear();
     for (int k = 0; k < 15; ++k) pr.ff_loc[k] = glGetUniformLocation(pr.prog, k_ff_uniforms[k]);
     glUseProgram(pr.prog);
     gl_touched();
@@ -2471,26 +2477,38 @@ static void Dev_DrawIndexedPrimitive(KCpu* c) {
     uint32_t minv = A(3), numv = A(4);
     if (draw_log(d, "DIP", type, count)) { ret(c, 7, 0); return; }
     Buf* vb = count && d->ib ? streamed_vb(d) : nullptr;
+    bool drew = false;
     if (vb) {
-        // copy vertices base+minv .. base+minv+numv and rebase the indices onto where they land
+        // scan the drawn indices for the true [imin, imax] range instead of trusting the game's minv/numv hint
         uint32_t stride = d->streams[0].stride;
         uint32_t ni = prim_verts(type, count);
         bool i32 = d->ib->fmt == F_INDEX32;
-        int64_t src = (int64_t)d->streams[0].offset + ((int64_t)base + minv) * stride;
         uint64_t ib_end = (uint64_t)start_index * (i32 ? 4 : 2) + (uint64_t)ni * (i32 ? 4 : 2);
-        if (src >= 0 && (uint64_t)src + (uint64_t)numv * stride <= vb->size && ib_end <= d->ib->size && setup_draw(d, 0, stride)) {
-            uint32_t off = ring_put(g_vring, KMEM + vb->mem + src, numv * stride, stride);
-            int64_t first = (int64_t)(off / stride) - minv;
-            static std::vector<uint32_t> ix;
-            ix.resize(ni);
+        if (ni > 0 && ib_end <= d->ib->size && (uint64_t)ni * 4 <= g_iring.seg) {
             uint32_t ia = d->ib->mem + start_index * (i32 ? 4 : 2);
-            if (i32) for (uint32_t k = 0; k < ni; ++k) ix[k] = (uint32_t)(rd32(ia + 4 * k) + first);
-            else for (uint32_t k = 0; k < ni; ++k) ix[k] = (uint32_t)(rd16(ia + 2 * k) + first);
-            uint32_t ioff = ring_put(g_iring, ix.data(), ni * 4, 4);
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iring.buf);
-            glDrawElements(prim_mode(type), (GLsizei)ni, GL_UNSIGNED_INT, (const void*)(uintptr_t)ioff);
+            uint32_t imin = 0xFFFFFFFFu, imax = 0;
+            if (i32) {
+                for (uint32_t k = 0; k < ni; ++k) { uint32_t v = rd32(ia + 4 * k); if (v < imin) imin = v; if (v > imax) imax = v; }
+            } else {
+                for (uint32_t k = 0; k < ni; ++k) { uint32_t v = rd16(ia + 2 * k); if (v < imin) imin = v; if (v > imax) imax = v; }
+            }
+            uint64_t span = (uint64_t)imax - imin + 1;
+            int64_t src = (int64_t)d->streams[0].offset + ((int64_t)base + imin) * stride;
+            if (src >= 0 && (uint64_t)src + span * stride <= vb->size && span * stride <= g_vring.seg && setup_draw(d, 0, stride)) {
+                uint32_t off = ring_put(g_vring, KMEM + vb->mem + src, (uint32_t)(span * stride), stride);
+                int64_t first = (int64_t)(off / stride) - imin;
+                static std::vector<uint32_t> ix;
+                ix.resize(ni);
+                if (i32) for (uint32_t k = 0; k < ni; ++k) ix[k] = (uint32_t)(rd32(ia + 4 * k) + first);
+                else for (uint32_t k = 0; k < ni; ++k) ix[k] = (uint32_t)(rd16(ia + 2 * k) + first);
+                uint32_t ioff = ring_put(g_iring, ix.data(), ni * 4, 4);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iring.buf);
+                glDrawElements(prim_mode(type), (GLsizei)ni, GL_UNSIGNED_INT, (const void*)(uintptr_t)ioff);
+                drew = true;
+            }
         }
-    } else if (count && d->ib && setup_draw(d, base, 0)) {
+    }
+    if (!drew && count && d->ib && setup_draw(d, base, 0)) {
         upload_dirty(d->ib, GL_ELEMENT_ARRAY_BUFFER);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, d->ib->gl);  // VAO state; the *UP path points it at its ring
         bool i32 = d->ib->fmt == F_INDEX32;
