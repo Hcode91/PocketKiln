@@ -770,6 +770,23 @@ static void GetWindowRectAny(KCpu* c) {
     wr32(r, (uint32_t)x); wr32(r + 4, (uint32_t)y); wr32(r + 8, (uint32_t)(x + cw)); wr32(r + 12, (uint32_t)(y + ch));
     ret(c, 2, 1);
 }
+static void GetWindowInfo(KCpu* c) {   // (hwnd, pwi)
+    uint32_t h = A(0), p = A(1);
+    if (!p) { ret(c, 2, 0); return; }
+    Win* w = win(h);
+    int x = w ? w->x : 0, y = w ? w->y : 0, cw = w ? w->w : g_win_w, ch = w ? w->h : g_win_h;
+    wr32(p + 0, 60);
+    wr32(p + 4, (uint32_t)x); wr32(p + 8, (uint32_t)y); wr32(p + 12, (uint32_t)(x + cw)); wr32(p + 16, (uint32_t)(y + ch));
+    wr32(p + 20, (uint32_t)x); wr32(p + 24, (uint32_t)y); wr32(p + 28, (uint32_t)(x + cw)); wr32(p + 32, (uint32_t)(y + ch));
+    wr32(p + 36, w ? w->style : 0x90000000u);   // WS_POPUP | WS_VISIBLE
+    wr32(p + 40, w ? w->exstyle : 0u);
+    wr32(p + 44, h == g_hwnd ? 1u : 0u);        // WS_ACTIVECAPTION
+    wr32(p + 48, 0);
+    wr32(p + 52, 0);
+    wr16(p + 56, 0xC001);
+    wr16(p + 58, 0x0501);
+    ret(c, 2, 1);
+}
 static void resize(uint32_t h, int x, int y, int cx, int cy, bool move, bool size) {
     Win* w = win(h);
     if (!w) return;
@@ -791,9 +808,8 @@ static void MoveWindow(KCpu* c) { resize(A(0), (int32_t)A(1), (int32_t)A(2), (in
 // positions in that window as back buffer pixels. Only the size is recorded (no WM_SIZE), as nothing else changes.
 void window_fit_mode(uint32_t h, int cx, int cy) {
     if (!h) h = g_hwnd;
-    Win* w = win(h);
-    if (!w || cx <= 0 || cy <= 0) return;
-    w->x = 0; w->y = 0; w->w = cx; w->h = cy;
+    if (cx <= 0 || cy <= 0) return;
+    if (Win* w = win(h)) { w->x = 0; w->y = 0; w->w = cx; w->h = cy; }
     if (h == g_hwnd) { g_win_w = cx; g_win_h = cy; }
 }
 static void AdjustWindowRect(KCpu* c) { ret(c, 3, 1); }     // no borders
@@ -836,7 +852,7 @@ void register_user32_more() {
     R(RegisterClassExA); R(RegisterClassExW); R(GetClassInfoExA); R(GetClassInfoExW); R(CreateWindowExW); R(DestroyWindow);
     R(DefWindowProcW); R(IsWindowVisible); R(IsWindow); R(GetWindowLongA); R(GetWindowLongW);
     R(GetPropA); R(GetPropW); R(SetPropA); R(SetPropW); R(RemovePropA); R(RemovePropW); R(PostThreadMessageA);
-    R(GetMessageA); R(GetClientRect); R(MoveWindow); R(AdjustWindowRect); R(AdjustWindowRectEx); R(ClientToScreen);
+    R(GetMessageA); R(GetClientRect); R(GetWindowInfo); R(MoveWindow); R(AdjustWindowRect); R(AdjustWindowRectEx); R(ClientToScreen);
     R(ScreenToClient); R(MapWindowPoints); R(GetParent); R(GetWindowThreadProcessId); R(GetAsyncKeyState); R(GetMessageTime);
     R(MessageBoxW); R(BeginPaint); R(GetWindowTextA); R(keybd_event);
 #undef R

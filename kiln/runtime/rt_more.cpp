@@ -488,7 +488,7 @@ void register_more() {
         {"gdi32.dll", "OffsetViewportOrgEx", 4, 1}, {"gdi32.dll", "SelectClipRgn", 2, 2}, {"gdi32.dll", "SetViewportExtEx", 4, 1},
         {"gdi32.dll", "SetViewportOrgEx", 4, 1}, {"gdi32.dll", "SetWindowExtEx", 4, 1}, {"gdi32.dll", "SetWindowOrgEx", 4, 1},
         // user32
-        {"user32.dll", "GetWindowInfo", 2, 0}, {"user32.dll", "InvertRect", 2, 1}, {"user32.dll", "IsClipboardFormatAvailable", 1, 0},
+        {"user32.dll", "InvertRect", 2, 1}, {"user32.dll", "IsClipboardFormatAvailable", 1, 0},
         {"user32.dll", "RedrawWindow", 4, 1}, {"user32.dll", "SetWindowRgn", 3, 1}, {"user32.dll", "SetWindowTextW", 2, 1},
         {"user32.dll", "WinHelpA", 4, 0},
         // the input method: none
