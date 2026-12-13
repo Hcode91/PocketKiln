@@ -364,6 +364,8 @@ struct Device {
     std::map<std::pair<GLuint, GLuint>, GLuint> fbos;
     GLuint vao = 0, up_vbo = 0, up_ibo = 0;
     GLuint blit_prog = 0, blit_vbo = 0;
+    GLuint fb_copy_tex = 0;
+    uint32_t fb_copy_w = 0, fb_copy_h = 0;
     GLuint samplers[16] = {};
     std::unordered_map<uint32_t, VDecl*> fvf_decls;
     int frame = 0;
@@ -699,7 +701,11 @@ static uint32_t tex_new(Device* d, int kind, uint32_t w, uint32_t h, uint32_t de
     t->surfs.assign(faces * levels, 0);
     t->obj = com_new(kind == 1 ? c_cube : kind == 2 ? c_vol : c_tex, t);
     (void)d;
-    if (t->is_rt) tex_alloc(t);
+    if (t->is_rt) {
+        static int rt_logged = 0;
+        if (rt_logged < 8) { ++rt_logged; log("RT texture: %ux%u levels %u usage %X fmt %u", t->w, t->h, t->levels, t->usage, t->fmt); }
+        tex_alloc(t);
+    }
     return t->obj;
 }
 
@@ -877,6 +883,9 @@ static void bind_textures(Device* d, const std::vector<ShaderSampler>* samplers,
         used = ff_mask & 0xFFFF;
         for (int u = 0; u < 16; ++u) target[u] = GL_TEXTURE_2D;
     }
+    Surf* rt0 = d->rt[0];
+    GLuint rt_gl = (rt0 && rt0->tex) ? rt0->tex->gl : (rt0 ? rt0->gl_tex : 0);
+    bool rt_copied = false;
     for (int u = 0; u < 16; ++u) {
         if (!((used >> u) & 1)) continue;
         Tex* t = d->tex[u];
@@ -884,6 +893,27 @@ static void bind_textures(Device* d, const std::vector<ShaderSampler>* samplers,
         Unit& U = units[u];
         GLenum tg = t ? t->target : target[u];
         GLuint gl = t ? t->gl : 0;
+        bool fb_loop = gl && gl == rt_gl && tg == GL_TEXTURE_2D && rt0 && rt0->w && rt0->h;
+        if (fb_loop) {
+            if (!rt_copied) {
+                static bool logged = false;
+                if (!logged) { logged = true; log("RT feedback loop on unit %d (%ux%u): copying to scratch texture", u, rt0->w, rt0->h); }
+                glActiveTexture(GL_TEXTURE0 + u);
+                if (!d->fb_copy_tex || d->fb_copy_w != rt0->w || d->fb_copy_h != rt0->h) {
+                    if (!d->fb_copy_tex) glGenTextures(1, &d->fb_copy_tex);
+                    glBindTexture(GL_TEXTURE_2D, d->fb_copy_tex);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)rt0->w, (GLsizei)rt0->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+                    d->fb_copy_w = rt0->w; d->fb_copy_h = rt0->h;
+                } else {
+                    glBindTexture(GL_TEXTURE_2D, d->fb_copy_tex);
+                }
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (GLsizei)rt0->w, (GLsizei)rt0->h);
+                U.gl = d->fb_copy_tex; U.target = GL_TEXTURE_2D; U.epoch = g_gl_epoch; U.smp_bound = 0;
+                rt_copied = true;
+            }
+            gl = d->fb_copy_tex;
+        }
         if (U.epoch != g_gl_epoch || U.gl != gl || U.target != tg) {
             glActiveTexture(GL_TEXTURE0 + u);
             glBindTexture(tg, gl);
@@ -896,7 +926,7 @@ static void bind_textures(Device* d, const std::vector<ShaderSampler>* samplers,
         p[0] = wrap_mode(ss[1]); p[1] = wrap_mode(ss[2]); p[2] = wrap_mode(ss[3]);
         p[3] = ss[5] == 1 ? GL_NEAREST : GL_LINEAR;
         bool lin = ss[6] != 1;
-        if (t->levels <= 1 || ss[7] == 0) p[4] = lin ? GL_LINEAR : GL_NEAREST;
+        if (fb_loop || t->levels <= 1 || ss[7] == 0) p[4] = lin ? GL_LINEAR : GL_NEAREST;
         else if (ss[7] == 1) p[4] = lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
         else p[4] = lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
         static const GLenum pn[5] = {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER};
@@ -1421,7 +1451,7 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
     g_dt[1] += st2 - st1;
     struct VTime { uint64_t t; ~VTime() { g_dt[2] += dticks() - t; } } vtime{st2};
     // vertex attributes: re-point them only when the layout or the buffers behind it changed
-    uint64_t key[2 + 16 * 2];
+    uint64_t key[2 + 16 * 3];
     int nk = 0;
     key[nk++] = (uint64_t)(uintptr_t)decl;
     key[nk++] = d->vs ? (uint64_t)(uintptr_t)d->vs : 1;
@@ -1436,10 +1466,11 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         Stream& s = d->streams[st];
         if (s.buf) upload_dirty(s.buf, GL_ARRAY_BUFFER);
         bool inst = (d->freq[st] & 0x80000000u) != 0;
-        key[nk++] = (uint64_t)(uintptr_t)s.buf ^ ((uint64_t)d->freq[st] << 48);
-        key[nk++] = ((uint64_t)s.stride << 32) | (uint32_t)(s.offset + (inst ? 0u : (uint32_t)((int64_t)base_vertex * s.stride)));
+        key[nk++] = (uint64_t)(uintptr_t)s.buf;
+        key[nk++] = ((uint64_t)d->freq[st] << 32) | s.stride;
+        key[nk++] = (uint32_t)(s.offset + (inst ? 0u : (uint32_t)((int64_t)base_vertex * s.stride)));
     }
-    static uint64_t last_key[2 + 16 * 2];
+    static uint64_t last_key[2 + 16 * 3];
     static int last_nk = -1;
     static uint32_t last_epoch = 0;
     glBindVertexArray(d->vao);
@@ -1992,6 +2023,10 @@ static void Dev_SetRenderTarget(KCpu* c) {
     uint32_t idx = A(1);
     Surf* s = H<Surf>(A(2));
     if (idx < 4) d->rt[idx] = s;
+    if (idx > 0 && s) {
+        static bool logged = false;
+        if (!logged) { logged = true; log("MRT SetRenderTarget(%u, %ux%u fmt %u)", idx, s->w, s->h, s->fmt); }
+    }
     if (idx == 0 && s) {
         d->viewport[0] = d->viewport[1] = 0; d->viewport[2] = s->w; d->viewport[3] = s->h;
         float z0 = 0, z1 = 1;
@@ -2397,6 +2432,10 @@ static void Dev_SetStreamSourceFreq(KCpu* c) {   // (this, stream, setting)
     DEV;
     if (A(1) >= 16) { ret(c, 3, D3DERR_INVALIDCALL); return; }
     d->freq[A(1)] = A(2) ? A(2) : 1;
+    if (A(2) && A(2) != 1) {
+        static bool logged = false;
+        if (!logged) { logged = true; log("SetStreamSourceFreq(stream=%u, setting=%08X)", A(1), A(2)); }
+    }
     ret(c, 3, 0);
 }
 static void Dev_GetStreamSourceFreq(KCpu* c) { DEV; if (A(1) < 16 && A(2)) wr32(A(2), d->freq[A(1)]); ret(c, 3, A(1) < 16 ? 0 : D3DERR_INVALIDCALL); }
@@ -2694,6 +2733,8 @@ static void Dev_StretchRect(KCpu* c) {
     Surf* src = H<Surf>(A(1));
     Surf* dst = H<Surf>(A(3));
     if (src && dst) {
+        static bool logged = false;
+        if (!logged) { logged = true; log("StretchRect(%ux%u fmt %u -> %ux%u fmt %u)", src->w, src->h, src->fmt, dst->w, dst->h, dst->fmt); }
         int sl, dl;
         GLenum st, dt;
         GLuint stx = surf_color_tex(src, &sl, &st), dtx = surf_color_tex(dst, &dl, &dt);
