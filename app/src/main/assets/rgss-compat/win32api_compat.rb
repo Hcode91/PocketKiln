@@ -623,6 +623,24 @@ end
   Object.const_get(n).prepend(KilnUninitDispose) if Object.const_defined?(n)
 end
 
+# Ruby 1.8's proc {} made a lambda, so `return` inside one (Essentials' event handlers: "Events.onMapChange +=
+# proc { return if ... }") just ended that proc. In Ruby 1.9 and later it tries to return from the method that made
+# the proc, long gone by the time the event fires, and stops the game with "unexpected return". A return that has
+# nowhere to go now ends the proc, as it did in RPG Maker; a proc whose method is still running is not affected.
+module KilnProcReturn
+  def call(*args, **kw, &blk)
+    super
+  rescue LocalJumpError => e
+    raise unless e.reason == :return
+    e.exit_value
+  end
+
+  def [](*args, **kw, &blk)
+    call(*args, **kw, &blk)
+  end
+end
+Proc.prepend(KilnProcReturn)
+
 Fixnum = Integer unless defined?(Fixnum)
 Bignum = Integer unless defined?(Bignum)
 

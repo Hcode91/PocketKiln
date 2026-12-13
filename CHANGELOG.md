@@ -34,6 +34,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   released in the same instant, too fast for games that check keys once a frame. Keys are now held for a moment
 - Fixed: Pokemon Zeta stopped after naming ("instance of IO needed"): Essentials' StringInput gets the getbyte that
   Ruby's Marshal.load now asks for
+- Fixed: Pokemon Zeta stopped on changing map ("LocalJumpError: unexpected return" in PokemonRoaming): Essentials'
+  event handlers use return inside proc {}, which in Ruby 1.8 just ended the handler. It does again
 - Fixed: Axe Cop didn't start in builds where the OHRRPGCE player had just been rebuilt (the player's libraries
   were left out of the app); it showed portrait, its title menu cycled by itself (the phone's tilt sensor counted as
   a joystick), and its menus ignored taps
