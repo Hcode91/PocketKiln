@@ -32,7 +32,7 @@ NDK=$1
 CACHE=$(realpath -m "$2")
 OUT=$(realpath -m "$3")   # absolute: the build below runs from inside the cache folder
 HERE=$(cd "$(dirname "$0")" && pwd)
-KEY="$OHR_COMMIT-$FBC_COMMIT-$SDL_COMMIT-$MIXER_COMMIT-$(cat "$HERE/ohrrpgce/"* | sha1sum | cut -c1-12)"
+KEY="touchmenus1-$OHR_COMMIT-$FBC_COMMIT-$SDL_COMMIT-$MIXER_COMMIT-$(cat "$HERE/ohrrpgce/"* | sha1sum | cut -c1-12)"
 DONE="$CACHE/done-$KEY"
 
 fetch() {   # fetch <repo url> <commit> <dir>: just that commit
@@ -80,6 +80,11 @@ if [ ! -f "$DONE" ]; then
     pip install --quiet scons==4.9.1
     fetch https://github.com/ohrrpgce/ohrrpgce.git "$OHR_COMMIT" ohr
     echo "Revision: $OHR_REVISION" > ohr/revision.txt   # (a one-commit checkout has no history to count)
+    # on a touch screen the game's menus always take taps: the engine only reads the mouse in menus when the game
+    # turned on its "Mouse support on menus" setting, which older games (Axe Cop) have off. The arrow keys and the
+    # on-screen buttons still work as before.
+    grep -rl --include='*.bas' --include='*.rbas' 'get_gen_bool("/mouse/mouse_menus")' ohr \
+        | xargs sed -i 's|get_gen_bool("/mouse/mouse_menus")|YES|g'
     (cd ohr && PATH="$CACHE/fbc-install/bin:$PATH" scons -j"$(nproc)" android-source=1 arch=arm64 gfx=sdl2 \
         music=sdl2 debug=1 transpiledir="$CACHE/ohr-c" game)
 
