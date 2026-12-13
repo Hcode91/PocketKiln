@@ -608,8 +608,40 @@ static std::string reg_root(const std::string& r) {
     if (l == "hku" || l == "hkey_users") return "hku";
     return l;
 }
+// What the game writes (RegSetValueEx) is kept in the game's save folder, so its options last between runs, as
+// they would in the Windows registry. Only for games whose config gives registry values (the others keep writes
+// accepted and forgotten). One value a line: key path, tab, value name, tab, value.
+static bool g_reg_writable = false;
+static std::string reg_file() { return g_proc.save_dir.empty() ? std::string() : g_proc.save_dir + "/kiln_registry.txt"; }
+static void reg_save_locked() {
+    std::string f = reg_file();
+    if (f.empty()) return;
+    std::string tmp = f + ".tmp";
+    FILE* o = fopen(tmp.c_str(), "w");
+    if (!o) return;
+    for (auto& [k, vals] : g_reg)
+        for (auto& [n, v] : vals)
+            if (k.compare(0, 4, "hkcu") == 0) fprintf(o, "%s\t%s\t%s\n", k.c_str(), n.c_str(), v.c_str());
+    fclose(o);
+    rename(tmp.c_str(), f.c_str());
+}
 void registry_configure(const std::map<std::string, std::string>& values) {
     std::lock_guard<std::mutex> lk(g_reg_mu);
+    g_reg_writable = true;
+    if (FILE* in = fopen(reg_file().c_str(), "r")) {   // what the game wrote in earlier runs (its own settings)
+        char line[4096];
+        int n = 0;
+        while (fgets(line, sizeof line, in)) {
+            std::string l = line;
+            while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+            size_t a = l.find('\t'), b = a == std::string::npos ? a : l.find('\t', a + 1);
+            if (b == std::string::npos) continue;
+            g_reg[l.substr(0, a)][l.substr(a + 1, b - a - 1)] = l.substr(b + 1);
+            ++n;
+        }
+        fclose(in);
+        log("registry: %d values the game saved before", n);
+    }
     for (auto& [path, v] : values) {
         size_t a = path.find('\\'), b = path.rfind('\\');
         if (a == std::string::npos || b <= a) continue;
@@ -677,6 +709,18 @@ static void reg_query(KCpu* c, bool wide) {
         ret(c, 6, 0);
         return;
     }
+    if (val.compare(0, 4, "bin:") == 0) {   // REG_BINARY (as the game wrote it)
+        std::vector<uint8_t> b;
+        for (size_t i = 4; i + 1 < val.size(); i += 2) b.push_back((uint8_t)strtoul(val.substr(i, 2).c_str(), nullptr, 16));
+        if (A(3)) wr32(A(3), 3);
+        uint32_t have = A(5) ? rd32(A(5)) : 0;
+        if (A(5)) wr32(A(5), (uint32_t)b.size());
+        if (!A(4)) { ret(c, 6, 0); return; }
+        if (have < b.size()) { ret(c, 6, 234); return; }
+        if (!b.empty()) memcpy(KMEM + A(4), b.data(), b.size());
+        ret(c, 6, 0);
+        return;
+    }
     uint32_t need = (uint32_t)(val.size() + 1) * (wide ? 2 : 1);
     if (A(3)) wr32(A(3), 1);   // REG_SZ
     uint32_t have = A(5) ? rd32(A(5)) : 0;
@@ -699,7 +743,51 @@ static void RegOpenKeyExW(KCpu* c) {
     ret(c, 5, h ? 0 : 2);
 }
 static void RegQueryValueExW2(KCpu* c) { reg_query(c, true); }
-static void RegCreateKeyExA(KCpu* c) { if (A(7)) wr32(A(7), 0x70002); if (A(8)) wr32(A(8), 1); ret(c, 9, 0); }
+static void RegCreateKeyAny(KCpu* c, int nargs, const std::string& sub, uint32_t out, uint32_t disp) {
+    if (!g_reg_writable) { if (out) wr32(out, 0x70002); if (disp) wr32(disp, 1); ret(c, nargs, 0); return; }
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    std::string p = reg_key_path(A(0), sub);
+    if (p.empty()) { if (out) wr32(out, 0); ret(c, nargs, 2); return; }
+    bool had = g_reg.count(p) != 0;
+    g_reg[p];   // the key is there from now on
+    g_reg_open[g_reg_next] = p;
+    if (out) wr32(out, g_reg_next);
+    ++g_reg_next;
+    if (disp) wr32(disp, had ? 2u : 1u);   // REG_OPENED_EXISTING_KEY / REG_CREATED_NEW_KEY
+    ret(c, nargs, 0);
+}
+static void RegCreateKeyExA(KCpu* c) { RegCreateKeyAny(c, 9, A(1) ? gstr(A(1)) : std::string(), A(7), A(8)); }
+static void RegCreateKeyExW(KCpu* c) { RegCreateKeyAny(c, 9, A(1) ? gwstr_utf8(A(1)) : std::string(), A(7), A(8)); }
+// (key, name, reserved, type, data, size): REG_SZ / REG_EXPAND_SZ as text, REG_DWORD as "dword:N", others as "bin:<hex>"
+static void reg_set(KCpu* c, bool wide) {
+    if (!g_reg_writable) { ret(c, 6, 0); return; }
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    auto k = g_reg_open.find(A(0));
+    std::string key = k != g_reg_open.end() ? k->second : reg_key_path(A(0), std::string());
+    if (key.empty()) { ret(c, 6, 6); return; }   // ERROR_INVALID_HANDLE
+    std::string name = reg_lower(A(1) ? (wide ? gwstr_utf8(A(1)) : gstr(A(1))) : std::string());
+    uint32_t type = A(3), data = A(4), size = A(5);
+    std::string v;
+    if ((type == 1 || type == 2) && data) v = wide ? gwstr_utf8(data, size / 2) : gstr(data, size);
+    else if (type == 4 && data && size >= 4) v = "dword:" + std::to_string(rd32(data));
+    else { static const char* hx = "0123456789abcdef"; v = "bin:"; for (uint32_t i = 0; data && i < size; ++i) { v += hx[rd8(data + i) >> 4]; v += hx[rd8(data + i) & 15]; } }
+    if (v.find('\n') != std::string::npos || v.find('\t') != std::string::npos) v = v.substr(0, v.find_first_of("\n\t"));
+    auto& slot = g_reg[key][name];
+    if (slot != v) { slot = v; reg_save_locked(); }
+    ret(c, 6, 0);
+}
+static void RegSetValueExA(KCpu* c) { reg_set(c, false); }
+static void RegSetValueExW(KCpu* c) { reg_set(c, true); }
+static void RegDeleteValueA(KCpu* c) {
+    if (!g_reg_writable) { ret(c, 2, 2); return; }
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    auto k = g_reg_open.find(A(0));
+    if (k == g_reg_open.end()) { ret(c, 2, 2); return; }
+    auto key = g_reg.find(k->second);
+    size_t erased = key == g_reg.end() ? 0 : key->second.erase(reg_lower(A(1) ? gstr(A(1)) : std::string()));
+    if (erased) reg_save_locked();
+    ret(c, 2, erased ? 0 : 2);
+}
 static void GetUserNameAny(KCpu* c, bool wide) {
     std::string n = "Player";
     if (A(1) && rd32(A(1)) <= n.size()) { wr32(A(1), (uint32_t)n.size() + 1); set_last_error(122); ret(c, 2, 0); return; }
@@ -901,6 +989,10 @@ void register_misc_more() {
     reg_import("advapi32.dll", "RegQueryValueExA", RegQueryValueExA);
     reg_import("advapi32.dll", "RegOpenKeyA", RegOpenKeyA);
     reg_import("advapi32.dll", "RegCreateKeyExA", RegCreateKeyExA);
+    reg_import("advapi32.dll", "RegCreateKeyExW", RegCreateKeyExW);
+    reg_import("advapi32.dll", "RegSetValueExA", RegSetValueExA);
+    reg_import("advapi32.dll", "RegSetValueExW", RegSetValueExW);
+    reg_import("advapi32.dll", "RegDeleteValueA", RegDeleteValueA);
     reg_import("advapi32.dll", "GetUserNameA", GetUserNameA);
     reg_import("advapi32.dll", "GetUserNameW", GetUserNameW);
     reg_import("advapi32.dll", "CryptGenRandom", CryptGenRandom);
@@ -915,8 +1007,8 @@ void register_misc_more() {
     // winsock: rt_winsock.cpp
     static const struct { const char* d; const char* n; int a; uint32_t v; } stubs[] = {
         // registry writes and the rest of ADVAPI32
-        {"advapi32.dll", "RegCloseKey", 1, 0}, {"advapi32.dll", "RegSetValueExA", 6, 0},
-        {"advapi32.dll", "RegDeleteKeyA", 2, 2}, {"advapi32.dll", "RegDeleteValueA", 2, 2}, {"advapi32.dll", "CryptReleaseContext", 2, 1},
+        {"advapi32.dll", "RegCloseKey", 1, 0}, 
+        {"advapi32.dll", "RegDeleteKeyA", 2, 2}, {"advapi32.dll", "CryptReleaseContext", 2, 1},
         // WINMM
         {"winmm.dll", "timeBeginPeriod", 1, 0}, {"winmm.dll", "timeEndPeriod", 1, 0}, {"winmm.dll", "timeSetEvent", 5, 0},
         {"winmm.dll", "timeKillEvent", 1, 0}, {"winmm.dll", "waveOutClose", 1, 0},

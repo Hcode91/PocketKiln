@@ -584,7 +584,9 @@ struct Translator {
                 }
             } else {
                 pos = "o_pos";
-                g << "  " << varying_name(10, 0) << " = o_d0;\n  " << varying_name(10, 1) << " = o_d1;\n";
+                // vs_1_x / vs_2_x colour outputs (oD0, oD1) are clamped to 0..1 on the way out, as Direct3D 9 does;
+                // a lit colour above 1 would otherwise brighten the texture it's multiplied with (The Witcher's menu)
+                g << "  " << varying_name(10, 0) << " = clamp(o_d0, 0.0, 1.0);\n  " << varying_name(10, 1) << " = clamp(o_d1, 0.0, 1.0);\n";
                 for (int k = 0; k < 8; ++k) g << "  " << varying_name(5, k) << " = o_t" << k << ";\n";
                 g << "  " << varying_name(11, 0) << " = o_fog;\n";
             }

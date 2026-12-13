@@ -2327,10 +2327,17 @@ static bool draw_log(Device* d, const char* kind, uint32_t type, uint32_t count)
         tx.c_str());
     if (kiln_switch("KILN_DRAWSHADERS")) {   // and the shaders' GLSL (each once) and the first constants
         static std::set<const void*> shown;
-        if (d->vs && shown.insert(d->vs).second) log("draw vs %p:\n%s", (void*)d->vs, d->vs->tr.glsl.c_str());
-        if (d->ps && shown.insert(d->ps).second) log("draw ps %p:\n%s", (void*)d->ps, d->ps->tr.glsl.c_str());
-        for (int r = 0; r < 12; ++r)
+        auto dump = [](const char* kind, const void* sh, const std::string& glsl) {   // whole, to a file (the log cuts lines)
+            char name[64]; snprintf(name, sizeof name, "draw%s_%p.glsl", kind, sh);
+            if (FILE* f = fopen(name, "w")) { fputs(glsl.c_str(), f); fclose(f); }
+            log("draw %s %p: %s", kind, sh, name);
+        };
+        if (d->vs && shown.insert(d->vs).second) dump("vs", d->vs, d->vs->tr.glsl);
+        if (d->ps && shown.insert(d->ps).second) dump("ps", d->ps, d->ps->tr.glsl);
+        static const int nvsc = kiln_switch("KILN_DRAWSHADERS") ? std::max(12, atoi(kiln_switch("KILN_DRAWSHADERS"))) : 12;
+        for (int r = 0; r < nvsc && r < 256; ++r)
             log("  vsc%d %g %g %g %g", r, d->vsc[r][0], d->vsc[r][1], d->vsc[r][2], d->vsc[r][3]);
+        log("  vsi0 %d %d %d %d", d->vsi[0][0], d->vsi[0][1], d->vsi[0][2], d->vsi[0][3]);
         for (int r = 0; r < 4; ++r)
             log("  psc%d %g %g %g %g", r, d->psc[r][0], d->psc[r][1], d->psc[r][2], d->psc[r][3]);
         if (VDecl* dc = d->decl) {

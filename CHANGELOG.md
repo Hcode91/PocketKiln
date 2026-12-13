@@ -29,6 +29,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - The Witcher: the main menu's picture (the medallion and the village behind it) now shows. D3DX effects'
   CommitChanges sent every shader constant again, wiping out the matrices the game sets itself between draws; now
   it sends only the parameters set since the last commit (and what their preshaders work out), as D3DX does
+- Direct3D 9 shaders: the colours a vs_1_x / vs_2_x vertex shader outputs are clamped to 0..1, as Direct3D 9 does.
+  Lit colours above 1 brightened the textures they were multiplied with: The Witcher's menu sky came out white
+  instead of stormy
+- Games whose config gives registry values can now write to the registry too, and what they write is kept in
+  their save folder: The Witcher's options (video, sound, key bindings) last between runs
 - The Witcher: a tap on a menu item clicks it (the pointer goes to the finger first)
 - Direct3D 9 UpdateTexture pairs levels by size when the two textures have different level counts
 - Desktop test switches for finding where bad numbers come from: KILN_ARGS (a function's arguments when it's

@@ -612,6 +612,20 @@ void make_eval(Effect& e, Param& p, const uint8_t* code, size_t size, uint32_t t
         return;
     }
     for (Input& i : ev->pres_in) { auto it = e.by_name.find(i.c.name); if (it != e.by_name.end()) i.p = it->second; }
+    if (kiln_switch("KILN_FXLOG") && is_shader(type)) {   // debug: what a shader reads, and from where
+        std::string m;
+        for (Input& i : ev->shader_in) { char b[160]; snprintf(b, sizeof b, " %s%s@%u:%u%s", i.c.regset == 2 ? "c" : i.c.regset == 1 ? "i" : "b", i.c.name.c_str(), i.c.reg, i.c.count, i.p ? "" : "(none)"); m += b; }
+        std::string pi;
+        for (Input& i : ev->pres_in) { char b[160]; snprintf(b, sizeof b, " %s@%u:%u%s", i.c.name.c_str(), i.c.reg, i.c.count, i.p ? "" : "(none)"); pi += b; }
+        std::string po;
+        for (Ins& in : ev->ins) {
+            char b[160]; int n = snprintf(b, sizeof b, " [op%X x%u t%d.%u <-", in.op, in.comps, in.out.reg.table, in.out.reg.offset);
+            for (uint32_t k = 0; k < in.nin && n < 140; ++k) n += snprintf(b + n, sizeof b - n, " t%d.%u", in.in[k].reg.table, in.in[k].reg.offset);
+            snprintf(b + n, sizeof b - n, "]"); po += b;
+        }
+        if (!ev->r.immed.empty()) { po += " immed:"; for (double v : ev->r.immed) { char b[24]; snprintf(b, sizeof b, " %g", v); po += b; } }
+        log("fx %08X shader %s:%s | pres in:%s | pres out:%s", e.self, p.name.c_str(), m.c_str(), pi.c_str(), po.c_str());
+    }
     // the registers sent to the shader: its inputs' ranges, and the preshader's outputs
     if (is_shader(type)) {
         std::map<int, std::vector<bool>> used;
@@ -1025,11 +1039,17 @@ uint32_t gname(uint32_t& cache, const std::string& s) { if (!cache) cache = gstr
 void addref(uint32_t obj) { if (obj) call_guest(cpu_current(), rd32(rd32(obj) + 4), {obj}); }
 void release(uint32_t obj) { if (obj) call_guest(cpu_current(), rd32(rd32(obj) + 8), {obj}); }
 
-void dirty(Effect& e, const Param& p) {
+void dirty(Effect& e, Param& p) {
     ++e.version;
     static const bool lg = kiln_switch("KILN_FXLOG") != nullptr;   // debug: which parameters a game sets
     static int n = 0;
-    if (lg && n < 3000) { ++n; log("fx %08X set %s (%s)", e.self, p.full_name.empty() ? p.name.c_str() : p.full_name.c_str(), p.semantic.c_str()); }
+    static const char* only = kiln_switch("KILN_FXLOG");
+    if (lg && n < 3000 && (strlen(only) < 2 || p.name.find(only) != std::string::npos)) {
+        ++n;
+        std::string v;
+        for (uint32_t i = 0; p.data() && p.cls != PC_OBJECT && i < p.bytes / 4 && i < 4; ++i) { float f; memcpy(&f, p.data() + 4 * i, 4); char b[24]; snprintf(b, sizeof b, " %g", f); v += b; }
+        log("fx %08X set %s:%s", e.self, p.full_name.empty() ? p.name.c_str() : p.full_name.c_str(), v.c_str());
+    }
     if (p.root && p.root->buf) g_param_stamp[p.root->buf.get()] = ++g_stamp;
 }
 
@@ -1642,6 +1662,13 @@ uint32_t create_effect(KCpu* c, uint32_t device, uint32_t src, uint32_t len, uin
     addref(device);
     e->self = com_new(c_effect, e);
     wr32(out, e->self);
+    if (kiln_switch("KILN_FXLOG"))   // debug: the parameters' starting values
+        for (Param& p : e->params) {
+            if (p.cls == PC_OBJECT || !p.data()) continue;
+            std::string v;
+            for (uint32_t i = 0; i < p.bytes / 4 && i < 4; ++i) { float f; memcpy(&f, p.data() + 4 * i, 4); char b[24]; snprintf(b, sizeof b, " %g", p.type == PT_FLOAT ? f : (float)p.u32(i)); v += b; }
+            log("fx %08X param %s%s:%s", e->self, p.name.c_str(), p.flags & 1 ? " (shared)" : "", v.c_str());
+        }
     static int n = 0;
     if (n++ < 8 || n % 50 == 0)
         log("D3DX effect %d: %zu parameters, %zu techniques, %zu objects%s", n, e->params.size(), e->techniques.size(),
