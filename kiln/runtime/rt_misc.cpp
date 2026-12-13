@@ -859,6 +859,42 @@ static void register_misc_gmotor() {
     for (auto& s : stubs) reg_import_stub(s.d, s.n, s.a, s.v);
 }
 
+static std::mutex g_dib_mu;
+static std::unordered_map<uint32_t, uint32_t> g_dib_bits;
+static uint32_t g_dib_next = 0x51000;
+
+static void Gdi_CreateDIBSection(KCpu* c) {   // (hdc, pbmi, usage, ppvBits, hSection, offset)
+    uint32_t pbmi = arg(c, 1), ppv = arg(c, 3);
+    int32_t w = pbmi ? (int32_t)rd32(pbmi + 4) : 16;
+    int32_t h = pbmi ? (int32_t)rd32(pbmi + 8) : 16;
+    uint16_t bpp = pbmi ? rd16(pbmi + 14) : 32;
+    uint32_t aw = (uint32_t)(w < 0 ? -w : w), ah = (uint32_t)(h < 0 ? -h : h);
+    if (!aw) aw = 1;
+    if (!ah) ah = 1;
+    if (!bpp) bpp = 32;
+    uint64_t stride = ((uint64_t)aw * bpp + 31) / 32 * 4;
+    uint64_t bytes = stride * ah;
+    if (bytes < 64) bytes = 64;
+    if (bytes > (64ull << 20)) { if (ppv) wr32(ppv, 0); ret(c, 6, 0); return; }
+    uint32_t bits = galloc((uint32_t)bytes, true);
+    if (!bits) { if (ppv) wr32(ppv, 0); ret(c, 6, 0); return; }
+    if (ppv) wr32(ppv, bits);
+    uint32_t hbm;
+    { std::lock_guard<std::mutex> lk(g_dib_mu); hbm = g_dib_next++; g_dib_bits[hbm] = bits; }
+    ret(c, 6, hbm);
+}
+
+static void Gdi_DeleteObject(KCpu* c) {
+    uint32_t h = arg(c, 0), bits = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_dib_mu);
+        auto it = g_dib_bits.find(h);
+        if (it != g_dib_bits.end()) { bits = it->second; g_dib_bits.erase(it); }
+    }
+    if (bits) gfree(bits);
+    ret(c, 1, 1);
+}
+
 void register_misc_more() {
     register_misc_gmotor();
     reg_import("advapi32.dll", "RegOpenKeyExA", RegOpenKeyExA);
@@ -872,6 +908,8 @@ void register_misc_more() {
     reg_import("winmm.dll", "timeGetDevCaps", timeGetDevCaps);
     reg_import("ole32.dll", "CoCreateGuid", CoCreateGuid);
     reg_import("gdi32.dll", "GetDeviceCaps", GetDeviceCaps);
+    reg_import("gdi32.dll", "CreateDIBSection", Gdi_CreateDIBSection);
+    reg_import("gdi32.dll", "DeleteObject", Gdi_DeleteObject);
     reg_import("oleaut32.dll", "#8", VariantInit);
     reg_import("oleaut32.dll", "#9", VariantClear);
     // winsock: rt_winsock.cpp
@@ -886,10 +924,10 @@ void register_misc_more() {
         {"winmm.dll", "waveOutSetVolume", 2, 0},
         // GDI: drawing on window DCs does nothing (the game draws with Direct3D)
         {"gdi32.dll", "BitBlt", 9, 1}, {"gdi32.dll", "CreateBitmap", 5, 0x50010}, {"gdi32.dll", "CreateCompatibleBitmap", 3, 0x50011},
-        {"gdi32.dll", "CreateCompatibleDC", 1, 0x40002}, {"gdi32.dll", "CreateDCA", 4, 0x40003}, {"gdi32.dll", "CreateDIBSection", 6, 0},
+        {"gdi32.dll", "CreateCompatibleDC", 1, 0x40002}, {"gdi32.dll", "CreateDCA", 4, 0x40003},
         {"gdi32.dll", "CreateDIBitmap", 6, 0x50012}, {"gdi32.dll", "CreateFontA", 14, 0x50013}, {"gdi32.dll", "CreateFontW", 14, 0x50013},
         {"gdi32.dll", "CreatePen", 3, 0x50014}, {"gdi32.dll", "CreateSolidBrush", 1, 0x50015}, {"gdi32.dll", "DeleteDC", 1, 1},
-        {"gdi32.dll", "DeleteObject", 1, 1}, {"gdi32.dll", "ExtTextOutA", 8, 1}, {"gdi32.dll", "GetDIBits", 7, 0},
+        {"gdi32.dll", "ExtTextOutA", 8, 1}, {"gdi32.dll", "GetDIBits", 7, 0},
         {"gdi32.dll", "GetObjectA", 3, 0}, {"gdi32.dll", "GetPixel", 3, 0}, {"gdi32.dll", "GetTextExtentPoint32A", 4, 0},
         {"gdi32.dll", "GetTextExtentPoint32W", 4, 0}, {"gdi32.dll", "LineTo", 3, 1}, {"gdi32.dll", "MoveToEx", 4, 1},
         {"gdi32.dll", "PatBlt", 6, 1}, {"gdi32.dll", "Polygon", 3, 1}, {"gdi32.dll", "Rectangle", 5, 1},
