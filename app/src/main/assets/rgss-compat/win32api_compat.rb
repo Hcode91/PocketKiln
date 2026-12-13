@@ -539,7 +539,10 @@ module KilnScripts
   # "String can't be coerced into Integer". Only that line, in a script with that class, is changed.
   def fix_meaning(code)
     return code unless code.include?("class StringInput")
-    code.gsub(/^(\s*)ch = @string\[@pos\](\s*)$/) { "#{$1}ch = @string.getbyte(@pos)#{$2}" }
+    code = code.gsub(/^(\s*)ch = @string\[@pos\](\s*)$/) { "#{$1}ch = @string.getbyte(@pos)#{$2}" }
+    # Marshal.load reads an IO-like object with getbyte now (Ruby 1.8 used getc): StringInput gets one, its getc
+    # (a byte as a number, with the line above)
+    code.sub(/^([ \t]*)class StringInput\b[^\n]*\n/) { "#{$&}#{$1}  def getbyte; getc; end\n" }
   end
 
   def fix_all(scripts)

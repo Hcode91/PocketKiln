@@ -2011,7 +2011,7 @@ class SDLInputConnection extends BaseInputConnection {
             if (beforeLength > 0 && afterLength == 0) {
                 // backspace(s)
                 while (beforeLength-- > 0) {
-                    nativeGenerateScancodeForUnichar('\b');
+                    typeChar('\b');
                 }
                 return true;
            }
@@ -2045,7 +2045,7 @@ class SDLInputConnection extends BaseInputConnection {
         /* FIXME: This doesn't handle graphemes, like '🌬️' */
         for (offset = matchLength; offset < mCommittedText.length(); ) {
             int codePoint = mCommittedText.codePointAt(offset);
-            nativeGenerateScancodeForUnichar('\b');
+            typeChar('\b');
             offset += Character.charCount(codePoint);
         }
 
@@ -2060,7 +2060,7 @@ class SDLInputConnection extends BaseInputConnection {
                 }
                 /* Higher code points don't generate simulated scancodes */
                 if (codePoint < 128) {
-                    nativeGenerateScancodeForUnichar((char)codePoint);
+                    typeChar((char)codePoint);
                 }
                 offset += Character.charCount(codePoint);
             }
@@ -2072,6 +2072,44 @@ class SDLInputConnection extends BaseInputConnection {
     public static native void nativeCommitText(String text, int newCursorPosition);
 
     public static native void nativeGenerateScancodeForUnichar(char c);
+
+    /*
+     * PocketKiln: a key typed on the phone's keyboard, pressed and released over a few frames. SDL's own
+     * nativeGenerateScancodeForUnichar sends the press and the release together, so games that read the keyboard's
+     * state each frame (RPG Maker's Input.repeatex?, OHRRPGCE) never see the key down. The keys a character takes
+     * (Shift, then the key) come from the virtual keyboard's key map, spaced KEY_STEP_MS apart, in order.
+     */
+    private static final Handler sKeyHandler = new Handler(android.os.Looper.getMainLooper());
+    private static final long KEY_STEP_MS = 40;
+    private static long sNextKeyTime = 0;
+    private static android.view.KeyCharacterMap sKeyMap;
+
+    static void typeChar(char c) {
+        KeyEvent[] events;
+        if (c == '\b') {
+            events = new KeyEvent[] {
+                new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL), new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL) };
+        } else {
+            if (sKeyMap == null) sKeyMap = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD);
+            events = sKeyMap.getEvents(new char[] { c });
+        }
+        if (events == null || events.length == 0) {
+            nativeGenerateScancodeForUnichar(c);
+            return;
+        }
+        long now = android.os.SystemClock.uptimeMillis();
+        if (sNextKeyTime < now) sNextKeyTime = now;
+        for (KeyEvent e : events) {
+            final int code = e.getKeyCode();
+            final boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+            sKeyHandler.postAtTime(new Runnable() {
+                @Override public void run() {
+                    if (down) SDLActivity.onNativeKeyDown(code); else SDLActivity.onNativeKeyUp(code);
+                }
+            }, sNextKeyTime);
+            sNextKeyTime += KEY_STEP_MS;
+        }
+    }
 }
 
 class SDLClipboardHandler implements

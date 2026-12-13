@@ -30,6 +30,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   string reader takes a byte the Ruby 1.8 way; that line is now changed to read it as a number
 - RPG Maker games: the phone's keyboard comes up while a game's typing window is open (naming your character in
   Pokemon Essentials games) and goes away when it closes; its keys reach the game as key presses
+- Fixed: typing on the phone's keyboard did nothing in RPG Maker games (and OHRRPGCE): each key was pressed and
+  released in the same instant, too fast for games that check keys once a frame. Keys are now held for a moment
+- Fixed: Pokemon Zeta stopped after naming ("instance of IO needed"): Essentials' StringInput gets the getbyte that
+  Ruby's Marshal.load now asks for
 - Fixed: Axe Cop didn't start in builds where the OHRRPGCE player had just been rebuilt (the player's libraries
   were left out of the app); it showed portrait, its title menu cycled by itself (the phone's tilt sensor counted as
   a joystick), and its menus ignored taps
