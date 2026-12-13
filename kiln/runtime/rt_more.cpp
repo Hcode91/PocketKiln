@@ -6,11 +6,13 @@
 
 #include <sys/stat.h>
 
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <vector>
 
 namespace krt {
 
@@ -79,7 +81,7 @@ void FileTimeToDosDateTime(KCpu* c) {   // (filetime, date, time)
     if (A(2)) wr16(A(2), tt);
     ret(c, 3, 1);
 }
-void LocalSize(KCpu* c) { ret(c, 1, A(0) ? gsize(A(0)) : 0); }
+void LocalSize(KCpu* c) { ret(c, 1, A(0) ? gsize_requested(A(0)) : 0); }
 void OpenMutexA(KCpu* c) { set_last_error(2); ret(c, 3, 0); }   // no other copy of the game is running
 void FatalAppExitA(KCpu* c) { fatal("the game stopped: %s", A(1) ? gstr(A(1)).c_str() : ""); }
 
@@ -167,6 +169,7 @@ void getdrives(KCpu* c) { ret_cdecl(c, 4); }
 using M = float[16];
 void put_m(uint32_t at, const float* m) { memcpy(hptr(at), m, 64); }
 void get_m(uint32_t at, float* m) { memcpy(m, hptr(at), 64); }
+float rdf(uint32_t at) { float f; memcpy(&f, hptr(at), 4); return f; }
 void mul(const float* a, const float* b, float* o) {
     float t[16];
     for (int r = 0; r < 4; ++r)
@@ -289,9 +292,145 @@ void D3DXGetDeclVertexSize(KCpu* c) {
     ret(c, 2, size);
 }
 
+// ------------------------------------------------------------------ ID3DXMatrixStack
+// A stack of matrices; operations change the top one, either after it (M) or before it ("Local"). GetTop returns
+// a pointer the game reads, so the top is kept in guest memory too.
+struct MatStack { std::vector<std::array<float, 16>> st; uint32_t top = 0; };
+MatStack* ms(KCpu* c) { return (MatStack*)com_host(A(0)); }
+void ms_sync(MatStack* m) { put_m(m->top, m->st.back().data()); }
+void ms_apply(KCpu* c, const float* r, bool local, int nargs) {   // top = top*r, or r*top for the Local forms
+    MatStack* m = ms(c);
+    float* t = m->st.back().data();
+    if (local) mul(r, t, t); else mul(t, r, t);
+    ms_sync(m);
+    ret(c, nargs, 0);
+}
+void axis_matrix(float* m, float x, float y, float z, float a) {
+    float l = sqrtf(x * x + y * y + z * z);
+    if (l > 0) { x /= l; y /= l; z /= l; }
+    float s = sinf(a), co = cosf(a), t = 1 - co;
+    ident(m);
+    m[0] = t * x * x + co; m[1] = t * x * y + s * z; m[2] = t * x * z - s * y;
+    m[4] = t * x * y - s * z; m[5] = t * y * y + co; m[6] = t * y * z + s * x;
+    m[8] = t * x * z + s * y; m[9] = t * y * z - s * x; m[10] = t * z * z + co;
+}
+void ypr_matrix(float* m, float yaw, float pitch, float roll) {   // roll (z), then pitch (x), then yaw (y)
+    float rz[16], rx[16], ry[16];
+    ident(rz); ident(rx); ident(ry);
+    rz[0] = cosf(roll); rz[1] = sinf(roll); rz[4] = -sinf(roll); rz[5] = cosf(roll);
+    rx[5] = cosf(pitch); rx[6] = sinf(pitch); rx[9] = -sinf(pitch); rx[10] = cosf(pitch);
+    ry[0] = cosf(yaw); ry[2] = -sinf(yaw); ry[8] = sinf(yaw); ry[10] = cosf(yaw);
+    mul(rz, rx, m); mul(m, ry, m);
+}
+void MS_QueryInterface(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, 0x80004002u); }
+void MS_Pop(KCpu* c) { MatStack* m = ms(c); if (m->st.size() > 1) m->st.pop_back(); ms_sync(m); ret(c, 1, 0); }
+void MS_Push(KCpu* c) { MatStack* m = ms(c); m->st.push_back(m->st.back()); ret(c, 1, 0); }
+void MS_LoadIdentity(KCpu* c) { MatStack* m = ms(c); ident(m->st.back().data()); ms_sync(m); ret(c, 1, 0); }
+void MS_LoadMatrix(KCpu* c) { MatStack* m = ms(c); get_m(A(1), m->st.back().data()); ms_sync(m); ret(c, 2, 0); }
+void MS_MultMatrix(KCpu* c) { float r[16]; get_m(A(1), r); ms_apply(c, r, false, 2); }
+void MS_MultMatrixLocal(KCpu* c) { float r[16]; get_m(A(1), r); ms_apply(c, r, true, 2); }
+void MS_RotateAxis(KCpu* c) { float r[16]; axis_matrix(r, rdf(A(1)), rdf(A(1) + 4), rdf(A(1) + 8), argf(c, 2)); ms_apply(c, r, false, 3); }
+void MS_RotateAxisLocal(KCpu* c) { float r[16]; axis_matrix(r, rdf(A(1)), rdf(A(1) + 4), rdf(A(1) + 8), argf(c, 2)); ms_apply(c, r, true, 3); }
+void MS_RotateYPR(KCpu* c) { float r[16]; ypr_matrix(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, false, 4); }
+void MS_RotateYPRLocal(KCpu* c) { float r[16]; ypr_matrix(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, true, 4); }
+void MS_Scale(KCpu* c) { float r[16]; ident(r); r[0] = argf(c, 1); r[5] = argf(c, 2); r[10] = argf(c, 3); ms_apply(c, r, false, 4); }
+void MS_ScaleLocal(KCpu* c) { float r[16]; ident(r); r[0] = argf(c, 1); r[5] = argf(c, 2); r[10] = argf(c, 3); ms_apply(c, r, true, 4); }
+void MS_Translate(KCpu* c) { float r[16]; translation(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, false, 4); }
+void MS_TranslateLocal(KCpu* c) { float r[16]; translation(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, true, 4); }
+void MS_GetTop(KCpu* c) { ret(c, 1, ms(c)->top); }
+ComClass g_matstack = {"ID3DXMatrixStack", {
+    {"QueryInterface", 3, MS_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
+    {"Pop", 1, MS_Pop}, {"Push", 1, MS_Push}, {"LoadIdentity", 1, MS_LoadIdentity}, {"LoadMatrix", 2, MS_LoadMatrix},
+    {"MultMatrix", 2, MS_MultMatrix}, {"MultMatrixLocal", 2, MS_MultMatrixLocal},
+    {"RotateAxis", 3, MS_RotateAxis}, {"RotateAxisLocal", 3, MS_RotateAxisLocal},
+    {"RotateYawPitchRoll", 4, MS_RotateYPR}, {"RotateYawPitchRollLocal", 4, MS_RotateYPRLocal},
+    {"Scale", 4, MS_Scale}, {"ScaleLocal", 4, MS_ScaleLocal}, {"Translate", 4, MS_Translate},
+    {"TranslateLocal", 4, MS_TranslateLocal}, {"GetTop", 1, MS_GetTop},
+}};
+// D3DXCreateMatrixStack (flags, out): one identity matrix on it
+void D3DXCreateMatrixStack(KCpu* c) {
+    if (!A(1)) { ret(c, 2, 0x8876086Cu); return; }
+    MatStack* m = new MatStack;
+    m->st.emplace_back();
+    ident(m->st.back().data());
+    m->top = galloc(64);
+    ms_sync(m);
+    wr32(A(1), com_new(g_matstack, m));
+    ret(c, 2, 0);
+}
+
+// ------------------------------------------------------------------ DirectDraw (device list and video memory only)
+// The Witcher lists the display devices and asks DirectDraw how much video memory there is before it starts
+// Direct3D 9, and stops (with a C runtime error) if the list is empty. One device and a memory figure is all.
+constexpr uint32_t kVidMem = 1024u << 20;   // what the game is told it has (it picks its texture budget from this)
+
+void DD_QueryInterface(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, 0x80004002u); }
+void DD_ok(KCpu* c) { ret(c, 3, 0); }   // SetCooperativeLevel (this, hwnd, flags)
+// GetAvailableVidMem (this, caps, total, free)
+void DD_GetAvailableVidMem(KCpu* c) {
+    if (A(2)) wr32(A(2), kVidMem);
+    if (A(3)) wr32(A(3), kVidMem - (64u << 20));
+    ret(c, 4, 0);
+}
+// GetDeviceIdentifier (this, DDDEVICEIDENTIFIER2*, flags): driver and description strings, the rest zero
+void DD_GetDeviceIdentifier(KCpu* c) {
+    if (A(1)) {
+        for (uint32_t k = 0; k < 1072; k += 4) wr32(A(1) + k, 0);
+        gputs(A(1), "pocketkiln.dll");
+        gputs(A(1) + 512, "PocketKiln Graphics");
+    }
+    ret(c, 3, 0);
+}
+ComClass g_dd7 = {"IDirectDraw7", {
+    {"QueryInterface", 3, DD_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
+    {"Compact", 1, nullptr}, {"CreateClipper", 4, nullptr, 0x80004001u}, {"CreatePalette", 5, nullptr, 0x80004001u},
+    {"CreateSurface", 4, nullptr, 0x80004001u}, {"DuplicateSurface", 3, nullptr, 0x80004001u},
+    {"EnumDisplayModes", 5, nullptr}, {"EnumSurfaces", 5, nullptr}, {"FlipToGDISurface", 1, nullptr},
+    {"GetCaps", 3, nullptr, 0x80004001u}, {"GetDisplayMode", 2, nullptr, 0x80004001u}, {"GetFourCCCodes", 3, nullptr, 0x80004001u},
+    {"GetGDISurface", 2, nullptr, 0x80004001u}, {"GetMonitorFrequency", 2, nullptr, 0x80004001u},
+    {"GetScanLine", 2, nullptr, 0x80004001u}, {"GetVerticalBlankStatus", 2, nullptr, 0x80004001u}, {"Initialize", 2, nullptr},
+    {"RestoreDisplayMode", 1, nullptr}, {"SetCooperativeLevel", 3, DD_ok}, {"SetDisplayMode", 6, nullptr},
+    {"WaitForVerticalBlank", 3, nullptr}, {"GetAvailableVidMem", 4, DD_GetAvailableVidMem},
+    {"GetSurfaceFromDC", 3, nullptr, 0x80004001u}, {"RestoreAllSurfaces", 1, nullptr}, {"TestCooperativeLevel", 1, nullptr},
+    {"GetDeviceIdentifier", 3, DD_GetDeviceIdentifier}, {"StartModeTest", 4, nullptr, 0x80004001u},
+    {"EvaluateMode", 3, nullptr, 0x80004001u},
+}};
+// DirectDrawCreateEx (guid, out, iid, outer)
+void DirectDrawCreateEx(KCpu* c) {
+    if (!A(1)) { ret(c, 4, 0x80070057u); return; }
+    wr32(A(1), com_new(g_dd7, nullptr));
+    ret(c, 4, 0);
+}
+// DirectDrawEnumerateExA (callback, context, flags): the one primary display (no GUID), callback(guid, desc,
+// name, context, monitor)
+void DirectDrawEnumerateExA(KCpu* c) {
+    if (A(0)) {
+        uint32_t desc = galloc(32), name = galloc(16);
+        gputs(desc, "Primary Display Driver");
+        gputs(name, "display");
+        call_guest(c, A(0), {0, desc, name, A(1), 0});
+        gfree(desc); gfree(name);
+    }
+    ret(c, 3, 0);
+}
+void DirectDrawEnumerateA(KCpu* c) {   // (callback, context): callback(guid, desc, name, context)
+    if (A(0)) {
+        uint32_t desc = galloc(32), name = galloc(16);
+        gputs(desc, "Primary Display Driver");
+        gputs(name, "display");
+        call_guest(c, A(0), {0, desc, name, A(1)});
+        gfree(desc); gfree(name);
+    }
+    ret(c, 2, 0);
+}
+
 } // namespace
 
 void register_more() {
+    reg_import("d3dx9_43.dll", "D3DXCreateMatrixStack", D3DXCreateMatrixStack);
+    reg_import("ddraw.dll", "DirectDrawCreateEx", DirectDrawCreateEx);
+    reg_import("ddraw.dll", "DirectDrawEnumerateExA", DirectDrawEnumerateExA);
+    reg_import("ddraw.dll", "DirectDrawEnumerateA", DirectDrawEnumerateA);
     reg_import("kernel32.dll", "lstrlenW", lstrlenW);
     reg_import("kernel32.dll", "lstrcpyW", lstrcpyW);
     reg_import("kernel32.dll", "ExpandEnvironmentStringsW", ExpandEnvironmentStringsW);
@@ -378,7 +517,7 @@ void register_more() {
         // asynchronous host lookups (WSAAsyncGetHostByName, WSACancelAsyncRequest)
         {"ws2_32.dll", "#103", 5, 0}, {"ws2_32.dll", "#108", 1, 0},
         // D3DX: fonts, matrix stacks, preprocessing and saving pictures aren't here
-        {"d3dx9_43.dll", "D3DXCreateFontIndirectA", 3, 0x80004005u}, {"d3dx9_43.dll", "D3DXCreateMatrixStack", 2, 0x80004005u},
+        {"d3dx9_43.dll", "D3DXCreateFontIndirectA", 3, 0x80004005u}, 
         {"d3dx9_43.dll", "D3DXPreprocessShader", 6, 0x80004005u}, {"d3dx9_43.dll", "D3DXSaveSurfaceToFileInMemory", 5, 0x80004005u},
     };
     for (auto& s : stubs) reg_import_stub(s.d, s.n, s.a, s.v);

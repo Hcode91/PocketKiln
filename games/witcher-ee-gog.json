@@ -1,0 +1,200 @@
+{
+  "id": "witcher-ee-gog",
+  "title": "The Witcher: Enhanced Edition (GOG)",
+  "variant_name": "The Witcher: Enhanced Edition",
+  "platform": "win32-x86",
+  "exe": "System/witcher.exe",
+  "sha1": "4c24619cadab385e100332321d9bc4d34814e0ba",
+  "version": "the GOG version: Enhanced Edition Director's Cut 1.5 (witcher.exe 1.5.0.1304)",
+  "notes": "GOG Enhanced Edition, DRM-free. CD Projekt's Aurora engine (from Neverwinter Nights) with Direct3D 9, Miles sound and Bink videos. witcher.exe is recompiled with CommonLibs.dll and the Visual C++ 2005 runtime (msvcr80/msvcp80, from the game's own __redist installer). The Solidshield and Tages files in System/ belong to the D'jinni editor and are never loaded.",
+  "modules": [
+    "commonlibs.dll",
+    "msvcr80.dll",
+    "msvcp80.dll",
+    "mss32.dll",
+    "binkw32.dll"
+  ],
+  "redist": [
+    {
+      "installer": "__redist/MSVC2005/vcredist_x86.exe",
+      "to": "System",
+      "files": {
+        "msvcr80.dll": "9fd3a7f0522d36c2bf0e64fc510c6eea3603b564",
+        "msvcp80.dll": "d0a27f553c0fe0e507c7df079485b601d5b592e6"
+      }
+    }
+  ],
+  "touch_layout": "fps",
+  "fps_buttons": [
+    {
+      "label": "Sign",
+      "key": "mouse_r"
+    },
+    {
+      "label": "Steel",
+      "key": "Q"
+    },
+    {
+      "label": "Silver",
+      "key": "E"
+    },
+    {
+      "label": "Highlight",
+      "key": "alt"
+    }
+  ],
+  "fps_more": [
+    {
+      "label": "Strong",
+      "key": "Z"
+    },
+    {
+      "label": "Fast",
+      "key": "X"
+    },
+    {
+      "label": "Group",
+      "key": "C"
+    },
+    {
+      "label": "Aard",
+      "key": "1"
+    },
+    {
+      "label": "Quen",
+      "key": "2"
+    },
+    {
+      "label": "Yrden",
+      "key": "3"
+    },
+    {
+      "label": "Igni",
+      "key": "4"
+    },
+    {
+      "label": "Axii",
+      "key": "5"
+    },
+    {
+      "label": "Sheathe",
+      "key": "tab"
+    },
+    {
+      "label": "Inventory",
+      "key": "I"
+    },
+    {
+      "label": "Journal",
+      "key": "J"
+    },
+    {
+      "label": "Map",
+      "key": "M"
+    },
+    {
+      "label": "Hero",
+      "key": "H"
+    },
+    {
+      "label": "Alchemy",
+      "key": "L"
+    },
+    {
+      "label": "Pause",
+      "key": "space"
+    },
+    {
+      "label": "Save",
+      "key": "F5"
+    },
+    {
+      "label": "Load",
+      "key": "F9"
+    },
+    {
+      "label": "Turn",
+      "key": "F"
+    },
+    {
+      "label": "Shoulder",
+      "key": "G"
+    },
+    {
+      "label": "Cam 1",
+      "key": "F1"
+    },
+    {
+      "label": "Cam 2",
+      "key": "F2"
+    },
+    {
+      "label": "Cam 3",
+      "key": "F3"
+    },
+    {
+      "label": "Pointer",
+      "key": "shift"
+    }
+  ],
+  "fps_gestures": {
+    "tap": "click_here",
+    "intro_tap": "mouse_l",
+    "hold": "rclick_here",
+    "two_tap": "space",
+    "two_double_tap": "F5",
+    "lean_left": "",
+    "lean_right": "",
+    "pinch": "M",
+    "flick": "tab",
+    "three_swipe": "I"
+  },
+  "controls": [
+    {
+      "do": "Tap",
+      "does": "Click there: walk, attack, talk, open, pick up (in combat, tap again in rhythm for the next blow); in menus, click"
+    },
+    {
+      "do": "Press and hold",
+      "does": "Right-click there: cast the chosen sign at it, or dodge"
+    },
+    {
+      "do": "Stick (bottom left)",
+      "does": "W A S D: walk; A and D sidestep in combat"
+    },
+    {
+      "do": "Drag with one finger",
+      "does": "Move the pointer (or the camera, over the shoulder)"
+    },
+    {
+      "do": "Two-finger tap",
+      "does": "Pause (Space); double two-finger tap: quicksave"
+    },
+    {
+      "do": "Pinch",
+      "does": "Map"
+    },
+    {
+      "do": "Two-finger flick up or down",
+      "does": "Sheathe the sword (Tab)"
+    },
+    {
+      "do": "Three-finger swipe",
+      "does": "Inventory"
+    },
+    {
+      "do": "Sign, Steel, Silver, Highlight",
+      "does": "Right mouse button, Q, E, Alt (shows things you can pick up)"
+    },
+    {
+      "do": "More",
+      "does": "Fighting styles (Z X C), the five signs (1-5), Journal, Map, Hero, Alchemy, Pause, Save (F5), Load (F9), camera views (F1-F3), Shift for the pointer"
+    }
+  ],
+  "registry": {
+    "HKLM\\Software\\CD Projekt RED\\The Witcher\\Language": "3",
+    "HKLM\\Software\\CD Projekt RED\\The Witcher\\InstallFolder": "C:\\Game\\",
+    "HKLM\\Software\\CD Projekt RED\\The Witcher\\RegionVersion": "WE"
+  },
+  "registry_note": "The values GOG's installer writes: the game's folder, and its language (3: English, FinalEnglish_Short in languages.2da: dialog_3.tlk, lang_3.key)"
+}

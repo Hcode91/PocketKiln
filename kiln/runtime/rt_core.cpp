@@ -73,6 +73,7 @@ static void dump_ring() {
     for (uint32_t k = 0; k < cnt; ++k) n += snprintf(buf + n, sizeof buf - n, "%08X ", kiln_ring[(kiln_ring_i - cnt + k) & 4095]);
     fprintf(stderr, "[kiln] last guest functions entered (oldest first): %s\n", buf);
 }
+void dump_guest_ring() { dump_ring(); }
 Process g_proc;
 
 // ------------------------------------------------------------------ logging
@@ -154,6 +155,7 @@ extern "C" void kiln_watch_check(uint32_t va) {
 extern "C" uint32_t kiln_heap_top() { return krt::g_heap_top; }
 namespace krt {
 static std::unordered_map<uint32_t, uint32_t> g_blocks;     // ptr -> usable size
+static std::unordered_map<uint32_t, uint32_t> g_requested;  // ptr -> the size asked for (HeapSize, _msize)
 static std::map<uint32_t, std::vector<uint32_t>> g_free;     // size class -> free ptrs
 
 static uint32_t size_class(uint32_t n) {
@@ -233,6 +235,7 @@ uint32_t galloc(uint32_t size, bool zero) {
             g_heap_top = top + sc;
         }
         g_blocks[p] = sc;
+        g_requested[p] = size;
     }
     if (zero) memset(KMEM + p, 0, sc);
     return p;
@@ -244,6 +247,12 @@ void gfree(uint32_t p) {
     if (it == g_blocks.end()) return;
     g_free[it->second].push_back(p);
     g_blocks.erase(it);
+    g_requested.erase(p);
+}
+uint32_t gsize_requested(uint32_t p) {
+    std::lock_guard<std::mutex> lk(g_heap_mu);
+    auto it = g_requested.find(p);
+    return it == g_requested.end() ? 0 : it->second;
 }
 uint32_t gsize(uint32_t p) {
     std::lock_guard<std::mutex> lk(g_heap_mu);
@@ -253,7 +262,7 @@ uint32_t gsize(uint32_t p) {
 uint32_t grealloc(uint32_t p, uint32_t size) {
     if (!p) return galloc(size);
     uint32_t old = gsize(p);
-    if (size <= old) return p;
+    if (size <= old) { std::lock_guard<std::mutex> lk(g_heap_mu); g_requested[p] = size; return p; }
     uint32_t n = galloc(size);
     if (!n) return 0;
     memcpy(KMEM + n, KMEM + p, old);

@@ -281,10 +281,11 @@ static void HeapAlloc(KCpu* c) {
     ret(c, 3, p);
 }
 static void HeapFree(KCpu* c) { gfree(A(2)); ret(c, 3, 1); }
-static void HeapSize(KCpu* c) { uint32_t s = gsize(A(2)); ret(c, 3, s ? s : 0xFFFFFFFFu); }
+// the size asked for, as Windows reports it (a game's own allocator can tell its blocks apart by it)
+static void HeapSize(KCpu* c) { uint32_t s = gsize(A(2)) ? gsize_requested(A(2)) : 0xFFFFFFFFu; ret(c, 3, s); }
 static void HeapReAlloc(KCpu* c) {
     uint32_t flags = A(1), p = A(2), size = A(3);
-    uint32_t old = gsize(p);
+    uint32_t old = gsize_requested(p);
     uint32_t n = grealloc(p, size);
     if (n && (flags & 8) && size > old) memset(KMEM + n + old, 0, size - old);
     ret(c, 4, n);
@@ -672,6 +673,7 @@ static void GetFullPathNameA(KCpu* c) {
     std::string rel = win_rel(gstr(A(0)));
     std::string full = "C:\\Game";
     if (!rel.empty()) { full += "\\"; for (char ch : rel) full += ch == '/' ? '\\' : ch; }
+    { std::string in = gstr(A(0)); if (!in.empty() && (in.back() == '\\' || in.back() == '/') && full.back() != '\\') full += '\\'; }
     uint32_t n = A(1), buf = A(2), part = A(3);
     if (full.size() + 1 > n) { ret(c, 4, (uint32_t)full.size() + 1); return; }
     gputs(buf, full);
@@ -901,7 +903,16 @@ static void GetProcAddress(KCpu* c) {
 static void GetCurrentProcess(KCpu* c) { ret(c, 0, 0xFFFFFFFFu); }
 static void GetCurrentProcessId(KCpu* c) { ret(c, 0, 1); }
 static void ExitProcess(KCpu* c) { log("ExitProcess(%u)", A(0)); std::fflush(stderr); _exit((int)A(0)); }
-static void TerminateProcess(KCpu* c) { log("TerminateProcess(%u)", A(1)); std::fflush(stderr); _exit((int)A(1)); }
+static void TerminateProcess(KCpu* c) {
+    log("TerminateProcess(%u)", A(1));
+    if (A(1)) {   // an abnormal exit (a CRT error, a failed check): show where it came from
+        std::string st;
+        for (int k = 0, n = 0; k < 1024 && n < 40; ++k) { uint32_t v = rd32(c->esp + 4 * k); if (v < 0x00400000u || v > 0x7FFFFFFFu || (v & 0xFFF00000u) == 0x08800000u) continue; char b[12]; snprintf(b, sizeof b, " %08X", v); st += b; ++n; }
+        log("  stack:%s", st.c_str());
+        dump_guest_ring();
+    }
+    std::fflush(stderr); _exit((int)A(1));
+}
 static void GetCommandLineA(KCpu* c) { ret(c, 0, g_proc.cmdline_a); }
 static void GetStartupInfoW(KCpu* c) { memset(KMEM + A(0), 0, 68); wr32(A(0), 68); ret(c, 1, 0); }
 static void GetVersionExA(KCpu* c) {
@@ -1416,6 +1427,8 @@ static void fill_findw(uint32_t fd, FindObj* f) {   // WIN32_FIND_DATAW
 }
 static void FindFirstFileW(KCpu* c) {
     FindObj* f = find_first(gwstr_utf8(A(0)));
+    static const bool file_log = kiln_switch("KILN_FILELOG") != nullptr;
+    if (file_log) log("FindFirstFileW(\"%s\") -> %zu", gwstr_utf8(A(0)).c_str(), f ? f->names.size() : (size_t)0);
     if (!f) { ret(c, 2, 0xFFFFFFFFu); return; }
     fill_findw(A(1), f);
     ret(c, 2, handle_new(f));
@@ -1429,11 +1442,15 @@ static void FindNextFileW(KCpu* c) {
 static std::string full_win(const std::string& n) {
     std::string rel = win_rel(n), full = "C:\\Game";
     if (!rel.empty()) { full += "\\"; for (char ch : rel) full += ch == '/' ? '\\' : ch; }
+    // as Windows does, a path given with a trailing separator keeps it (games compare folder prefixes)
+    if (!n.empty() && (n.back() == '\\' || n.back() == '/') && full.back() != '\\') full += '\\';
     return full;
 }
 static void GetFullPathNameW(KCpu* c) {
     std::u16string w = utf8_to_utf16(full_win(gwstr_utf8(A(0))));
     uint32_t n = A(1), buf = A(2), part = A(3);
+    static const bool file_log = kiln_switch("KILN_FILELOG") != nullptr;
+    if (file_log) log("GetFullPathNameW(\"%s\", %u) -> %s", gwstr_utf8(A(0)).c_str(), n, full_win(gwstr_utf8(A(0))).c_str());
     if (w.size() + 1 > n) { ret(c, 4, (uint32_t)w.size() + 1); return; }
     gputws(buf, w);
     if (part) wr32(part, buf + 2 * (uint32_t)(w.rfind(u'\\') + 1));

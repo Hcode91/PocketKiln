@@ -33,6 +33,11 @@ The Stetchkov Syndicate, each from the GOG installer. Unreal Engine 2 games spli
 the exe and its engine and game DLLs are recompiled together. They fill the screen at the phone's
 shape with a wider view, and have gesture touch controls.
 
+**The Witcher: Enhanced Edition (GOG)** (work in progress, not playable yet): the exe and the DLLs it ships
+(its own CommonLibs, Miles Sound System, Bink, and the Visual C++ 2005 runtime, taken out of the redistributable in
+GOG's `__redist` folder on the phone) are recompiled together. Its compiled D3DX effects run through a D3DX effects
+framework written for PocketKiln. It gets as far as starting Direct3D 9 and its sound in testing so far.
+
 **iPhone games** (new in 0.7.0): Marble Blast Mobile, Glyder 2 (iPad) and Battlefield: Bad
 Company 2 from your own `.ipa` files. These were first tested natively in
 [PocketPear](https://github.com/Hcode91/PocketPear)'s Compile to Native, whose recompiler and

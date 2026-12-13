@@ -55,6 +55,8 @@ void mem_reserve(uint32_t lo, uint32_t hi);          // keeps the heap out of [l
 void gfree(uint32_t p);
 uint32_t grealloc(uint32_t p, uint32_t size);
 uint32_t gsize(uint32_t p);
+uint32_t gsize_requested(uint32_t p);   // the size the block was asked for (what HeapSize reports)
+void dump_guest_ring();   // the last guest functions entered (crash reports)
 inline uint8_t* hptr(uint32_t a) { return KMEM + a; }
 std::string gstr(uint32_t a, size_t max = 4096);          // read guest char*
 std::u16string gwstr(uint32_t a, size_t max = 4096);      // read guest wchar_t*

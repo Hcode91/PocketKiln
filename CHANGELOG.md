@@ -11,7 +11,17 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - Games whose installer leaves a needed DLL inside a redistributable (the Visual C++ 2005 runtime in a GOG game's
   __redist folder): PocketKiln takes the exact files out of it before building the game, so no PC is needed. Only
   files with the checksums the game was made with are used
-- Game configs can give registry values the game's installer would have written (its language, its folder)
+- Game configs can give registry values the game's installer would have written (its language, its folder),
+  as text or as numbers ("dword:N")
+- New game (being worked on, not playable yet): The Witcher: Enhanced Edition Director's Cut (GOG). On the
+  desktop test build it now reads its archives and language files, starts Direct3D 9 and its sound, and stops
+  where it needs archives not tested here yet (voices, textures, meshes). Touch controls are set up for it: tap
+  to click, hold to right-click, buttons for the sword styles, signs, menus and quick save
+- DirectDraw's device list and video memory figure (asked for by The Witcher before it starts Direct3D 9),
+  DirectSoundCreate and DirectSoundEnumerateA (Miles Sound System), and D3DX matrix stacks
+- Full paths keep a trailing backslash when one was given, as on Windows (The Witcher builds its archive paths
+  from them), and HeapSize reports the size that was asked for rather than the size set aside
+- A game that quits with an error code shows where it came from in the log
 - Touch controls for games played by clicking on things: a tap can click where it lands, and a press and hold
   can right-click there
 - More Windows functions: wide-string and path helpers, memory status, file times, user folders, display modes,

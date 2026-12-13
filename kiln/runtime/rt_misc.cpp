@@ -634,6 +634,8 @@ static std::string reg_key_path(uint32_t hk, const std::string& sub) {
 static uint32_t reg_open(uint32_t hk, const std::string& sub) {
     std::lock_guard<std::mutex> lk(g_reg_mu);
     std::string p = reg_key_path(hk, sub);
+    static int logged = 0;
+    if (logged < 40 && !g_reg.empty()) { ++logged; log("registry: open %s", p.c_str()); }
     if (p.empty()) return 0;
     auto it = g_reg.lower_bound(p);
     if (it == g_reg.end() || (it->first != p && it->first.compare(0, p.size() + 1, p + "\\") != 0)) return 0;
@@ -661,7 +663,20 @@ static void reg_query(KCpu* c, bool wide) {
             if (key != g_reg.end()) { auto v = key->second.find(name); if (v != key->second.end()) { val = v->second; found = true; } }
         }
     }
+    static int logged = 0;
+    if (logged < 40) { ++logged; log("registry: read %s -> %s", A(1) ? (wide ? gwstr_utf8(A(1)) : gstr(A(1))).c_str() : "(default)", found ? val.c_str() : "(none)"); }
     if (!found) { ret(c, 6, 2); return; }
+    if (val.compare(0, 6, "dword:") == 0) {   // REG_DWORD
+        uint32_t v = (uint32_t)strtoul(val.c_str() + 6, nullptr, 0);
+        if (A(3)) wr32(A(3), 4);
+        uint32_t have = A(5) ? rd32(A(5)) : 0;
+        if (A(5)) wr32(A(5), 4);
+        if (!A(4)) { ret(c, 6, 0); return; }
+        if (have < 4) { ret(c, 6, 234); return; }
+        wr32(A(4), v);
+        ret(c, 6, 0);
+        return;
+    }
     uint32_t need = (uint32_t)(val.size() + 1) * (wide ? 2 : 1);
     if (A(3)) wr32(A(3), 1);   // REG_SZ
     uint32_t have = A(5) ? rd32(A(5)) : 0;
