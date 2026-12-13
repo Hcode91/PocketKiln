@@ -2147,6 +2147,7 @@ struct StateSnap {
     VDecl* decl = nullptr;
     uint32_t fvf = 0;
     Stream streams[16];
+    uint32_t freq[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     Buf* ib = nullptr;
     float material[17] = {};
     float lights[8][26] = {};
@@ -2154,7 +2155,7 @@ struct StateSnap {
 };
 struct SnapMask {   // which parts a block holds
     bool rs[256], tss[8][33], ss[20][14], tex[20], tr[512], vp, sc, vsc[256], psc[224], vsi[16], psi[16], vsb[16], psb[16];
-    bool vs, ps, decl, fvf, streams[16], ib, material, lights[8], light_on[8];
+    bool vs, ps, decl, fvf, streams[16], freq[16], ib, material, lights[8], light_on[8];
 };
 static void snap_get(const Device* d, StateSnap& s) {
     memcpy(s.rs, d->rs, sizeof s.rs); memcpy(s.tss, d->tss, sizeof s.tss); memcpy(s.ss, d->ss, sizeof s.ss);
@@ -2163,7 +2164,7 @@ static void snap_get(const Device* d, StateSnap& s) {
     memcpy(s.vsc, d->vsc, sizeof s.vsc); memcpy(s.psc, d->psc, sizeof s.psc); memcpy(s.vsi, d->vsi, sizeof s.vsi);
     memcpy(s.psi, d->psi, sizeof s.psi); memcpy(s.vsb, d->vsb, sizeof s.vsb); memcpy(s.psb, d->psb, sizeof s.psb);
     s.vs = d->vs; s.ps = d->ps; s.decl = d->decl; s.fvf = d->fvf;
-    for (int i = 0; i < 16; ++i) s.streams[i] = d->streams[i];
+    for (int i = 0; i < 16; ++i) { s.streams[i] = d->streams[i]; s.freq[i] = d->freq[i]; }
     s.ib = d->ib;
     memcpy(s.material, d->material, sizeof s.material); memcpy(s.lights, d->lights, sizeof s.lights);
     memcpy(s.light_on, d->light_on, sizeof s.light_on);
@@ -2186,7 +2187,10 @@ static void snap_copy(To& to, const From& from, const SnapMask& m, bool& vsc_cha
     if (m.ps) to.ps = from.ps;
     if (m.decl) to.decl = from.decl;
     if (m.fvf) to.fvf = from.fvf;
-    for (int i = 0; i < 16; ++i) if (m.streams[i]) to.streams[i] = from.streams[i];
+    for (int i = 0; i < 16; ++i) {
+        if (m.streams[i]) to.streams[i] = from.streams[i];
+        if (m.freq[i]) to.freq[i] = from.freq[i];
+    }
     if (m.ib) to.ib = from.ib;
     if (m.material) memcpy(to.material, from.material, sizeof to.material);
     for (int i = 0; i < 8; ++i) if (m.lights[i]) memcpy(to.lights[i], from.lights[i], sizeof to.lights[i]);
@@ -2209,7 +2213,8 @@ static void mask_type(SnapMask& m, uint32_t type) {   // D3DSBT_ALL 1, PIXELSTAT
     if (vx) {
         for (int k = 16; k < 20; ++k) memset(m.ss[k], 1, sizeof m.ss[k]);
         m.vs = m.decl = m.fvf = true; memset(m.vsc, 1, sizeof m.vsc); memset(m.vsi, 1, sizeof m.vsi);
-        memset(m.vsb, 1, sizeof m.vsb); m.material = true; memset(m.lights, 1, sizeof m.lights);
+        memset(m.vsb, 1, sizeof m.vsb); memset(m.freq, 1, sizeof m.freq);
+        m.material = true; memset(m.lights, 1, sizeof m.lights);
         memset(m.light_on, 1, sizeof m.light_on);
     }
 }
@@ -2225,9 +2230,11 @@ static void mask_diff(SnapMask& m, const StateSnap& a, const StateSnap& b) {
     m.vp = memcmp(a.viewport, b.viewport, sizeof a.viewport) != 0;
     m.sc = memcmp(a.scissor, b.scissor, sizeof a.scissor) != 0;
     m.vs = a.vs != b.vs; m.ps = a.ps != b.ps; m.decl = a.decl != b.decl; m.fvf = a.fvf != b.fvf;
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < 16; ++i) {
         m.streams[i] = a.streams[i].buf != b.streams[i].buf || a.streams[i].offset != b.streams[i].offset ||
                        a.streams[i].stride != b.streams[i].stride;
+        m.freq[i] = a.freq[i] != b.freq[i];
+    }
     m.ib = a.ib != b.ib;
     m.material = memcmp(a.material, b.material, sizeof a.material) != 0;
 }
@@ -2236,12 +2243,12 @@ struct SnapRef {   // the device's state seen as a copy, so snap_copy can read o
     uint32_t (&rs)[256]; uint32_t (&tss)[8][33]; uint32_t (&ss)[20][14]; Tex* (&tex)[20]; float (&transforms)[512][16];
     uint32_t (&viewport)[6]; int32_t (&scissor)[4]; float (&vsc)[256][4]; float (&psc)[224][4];
     int32_t (&vsi)[16][4]; int32_t (&psi)[16][4]; uint32_t (&vsb)[16]; uint32_t (&psb)[16];
-    Shader*& vs; Shader*& ps; VDecl*& decl; uint32_t& fvf; Stream (&streams)[16]; Buf*& ib;
+    Shader*& vs; Shader*& ps; VDecl*& decl; uint32_t& fvf; Stream (&streams)[16]; uint32_t (&freq)[16]; Buf*& ib;
     float (&material)[17]; float (&lights)[8][26]; bool (&light_on)[8];
 };
 static SnapRef dev_ref(Device* d) {
     return {d->rs, d->tss, d->ss, d->tex, d->transforms, d->viewport, d->scissor, d->vsc, d->psc, d->vsi, d->psi, d->vsb,
-            d->psb, d->vs, d->ps, d->decl, d->fvf, d->streams, d->ib, d->material, d->lights, d->light_on};
+            d->psb, d->vs, d->ps, d->decl, d->fvf, d->streams, d->freq, d->ib, d->material, d->lights, d->light_on};
 }
 static void constants_changed(Device* d, bool vsc, bool psc) {   // the shader constants must be uploaded again
     if (vsc) { uint32_t ser = ++d->cser; for (int i = 0; i < 256; ++i) d->vsc_ser[i] = ser; d->vs_last = ser; }
@@ -2337,6 +2344,7 @@ static void Dev_GetScissorRect(KCpu* c) { DEV; memcpy(KMEM + A(1), d->scissor, 1
 // reading makes mobile drivers stall or copy the whole buffer on every draw, so such draws instead
 // copy just the vertices they use into the stream ring, as the *UP draws do.
 static Buf* streamed_vb(Device* d) {
+    if (d->freq[0] != 1) return nullptr;
     Stream& s0 = d->streams[0];
     if (!s0.buf || !(s0.buf->usage & 0x200) || !s0.stride) return nullptr;
     VDecl* decl = d->decl ? d->decl : (d->fvf ? fvf_to_decl(d, d->fvf) : nullptr);
@@ -2433,8 +2441,8 @@ static void Dev_SetStreamSourceFreq(KCpu* c) {   // (this, stream, setting)
     if (A(1) >= 16) { ret(c, 3, D3DERR_INVALIDCALL); return; }
     d->freq[A(1)] = A(2) ? A(2) : 1;
     if (A(2) && A(2) != 1) {
-        static bool logged = false;
-        if (!logged) { logged = true; log("SetStreamSourceFreq(stream=%u, setting=%08X)", A(1), A(2)); }
+        static int logged = 0;
+        if (logged < 8) { ++logged; log("SetStreamSourceFreq(stream=%u, setting=%08X)", A(1), A(2)); }
     }
     ret(c, 3, 0);
 }
@@ -2733,8 +2741,6 @@ static void Dev_StretchRect(KCpu* c) {
     Surf* src = H<Surf>(A(1));
     Surf* dst = H<Surf>(A(3));
     if (src && dst) {
-        static bool logged = false;
-        if (!logged) { logged = true; log("StretchRect(%ux%u fmt %u -> %ux%u fmt %u)", src->w, src->h, src->fmt, dst->w, dst->h, dst->fmt); }
         int sl, dl;
         GLenum st, dt;
         GLuint stx = surf_color_tex(src, &sl, &st), dtx = surf_color_tex(dst, &dl, &dt);
@@ -2749,6 +2755,13 @@ static void Dev_StretchRect(KCpu* c) {
             int32_t sr[4] = {0, 0, (int32_t)src->w, (int32_t)src->h}, dr[4] = {0, 0, (int32_t)dst->w, (int32_t)dst->h};
             if (A(2)) memcpy(sr, KMEM + A(2), 16);
             if (A(4)) memcpy(dr, KMEM + A(4), 16);
+            static int sr_logged = 0;
+            if (sr_logged < 16) {
+                ++sr_logged;
+                log("StretchRect #%d: %ux%u[%d,%d,%d,%d] fmt %u -> %ux%u[%d,%d,%d,%d] fmt %u flt %u",
+                    sr_logged, src->w, src->h, sr[0], sr[1], sr[2], sr[3], src->fmt,
+                    dst->w, dst->h, dr[0], dr[1], dr[2], dr[3], dst->fmt, A(5));
+            }
             glDisable(GL_SCISSOR_TEST);
             glBlitFramebuffer(sr[0], sr[1], sr[2], sr[3], dr[0], dr[1], dr[2], dr[3], GL_COLOR_BUFFER_BIT, A(5) == 1 ? GL_NEAREST : GL_LINEAR);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
