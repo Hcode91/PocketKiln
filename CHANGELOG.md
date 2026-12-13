@@ -26,8 +26,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   its size (WM_SIZE) after it's shown; PocketKiln never said, so the interface had a size of 0 and every menu
   position worked out as not-a-number. A game config can now ask for WM_SIZE when the window is shown
   ("show_sends_size"), as Windows sends it
+- The Witcher: the main menu's picture (the medallion and the village behind it) now shows. D3DX effects'
+  CommitChanges sent every shader constant again, wiping out the matrices the game sets itself between draws; now
+  it sends only the parameters set since the last commit (and what their preshaders work out), as D3DX does
+- The Witcher: a tap on a menu item clicks it (the pointer goes to the finger first)
+- Direct3D 9 UpdateTexture pairs levels by size when the two textures have different level counts
 - Desktop test switches for finding where bad numbers come from: KILN_ARGS (a function's arguments when it's
-  entered), KILN_FPTRAP, KILN_NANCHECK, KILN_MSLOG, KILN_PEEK / KILN_POKE and KILN_DRAWSHADERS (none exist in the
+  entered), KILN_FPTRAP, KILN_NANCHECK, KILN_MSLOG, KILN_PEEK / KILN_POKE, KILN_DRAWSHADERS, KILN_FXLOG and KILN_UPDLOG (none exist in the
   Android build)
 - Direct3D 9 state blocks work: a block made with CreateStateBlock keeps all, pixel or vertex state, and a recorded
   one (BeginStateBlock .. EndStateBlock) keeps only what was set while recording and leaves the device as it was,

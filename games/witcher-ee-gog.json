@@ -141,7 +141,6 @@
   ],
   "fps_gestures": {
     "tap": "click_here",
-    "intro_tap": "mouse_l",
     "hold": "rclick_here",
     "two_tap": "space",
     "two_double_tap": "F5",

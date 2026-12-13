@@ -12,6 +12,7 @@
 // The file layout and the meaning of the preshader code follow Wine's d3dx9 (dlls/d3dx9_36/effect.c, preshader.c),
 // read for reference; this is PocketKiln's own implementation.
 // SPDX-License-Identifier: MIT
+#include "kiln/debug_switches.h"
 #include "rt_host.h"
 
 #include <strings.h>
@@ -439,6 +440,10 @@ struct Effect {
     bool begun = false;
     uint32_t begin_flags = 0, saved_state = 0;
     uint32_t version = 1, applied_version = 0;
+    // CommitChanges sends only what changed since the last pass was applied, as D3DX does: parameters carry a stamp
+    // (g_param_stamp) when set, and a commit sends the states and constants whose parameters are newer than it
+    uint32_t commit_stamp = 0;
+    bool only_changed = false;
     uint8_t light[8][104] = {};
     uint32_t light_dirty = 0;
     uint8_t material[68] = {};
@@ -811,15 +816,48 @@ uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
 void apply_state(Effect& e, State& s, uint32_t parent_index);
 
+// when each parameter tree (by its value buffer, so a pool's shared ones count for every effect) was last set
+std::unordered_map<const void*, uint32_t> g_param_stamp;
+uint32_t g_stamp = 1;
+uint32_t stamp_of(const Param* p) {
+    if (!p || !p->root || !p->root->buf) return 0;
+    auto it = g_param_stamp.find(p->root->buf.get());
+    return it == g_param_stamp.end() ? 0 : it->second;
+}
+bool changed(Effect& e, const Param* p) { return stamp_of(p) > e.commit_stamp; }
+bool inputs_changed(Effect& e, Eval* ev, bool shader_inputs) {
+    if (!ev) return false;
+    for (Input& i : shader_inputs ? ev->shader_in : ev->pres_in) if (changed(e, i.p)) return true;
+    return false;
+}
+
 void set_shader_constants(Effect& e, Param& sp, bool vs) {
     Eval* ev = sp.eval.get();
     if (!ev) return;
-    if (!ev->ins.empty()) {
+    bool all = !e.only_changed;
+    bool pres = !ev->ins.empty() && (all || inputs_changed(e, ev, false));
+    if (pres) {
         load_inputs(ev->r, ev->pres_in, pres_table);
         run_preshader(*ev);
     }
     load_inputs(ev->r, ev->shader_in, shader_table);
-    for (auto& [t, range] : ev->uploads) {
+    // a commit: only the registers of parameters set since the last one, and the preshader's results if it ran
+    std::vector<std::pair<int, std::pair<uint32_t, uint32_t>>> some;
+    if (!all) {
+        if (pres)
+            for (Ins& in : ev->ins) {
+                int t = in.out.reg.table;
+                if (t != T_OCONST && t != T_OICONST && t != T_OBCONST) continue;
+                some.push_back({t, {in.out.reg.offset / comps_per_reg(t), 1}});
+            }
+        for (Input& i : ev->shader_in) {
+            if (!i.p || i.p->cls == PC_OBJECT || !changed(e, i.p)) continue;
+            int t = shader_table(i.c.regset);
+            if (t == T_COUNT || !i.c.count) continue;
+            some.push_back({t, {i.c.reg, i.c.count}});
+        }
+    }
+    for (auto& [t, range] : all ? ev->uploads : some) {
         uint32_t first = range.first, n = range.second;
         if (t == T_OCONST) {
             std::vector<float>& f = ev->r.f[T_OCONST];
@@ -880,9 +918,19 @@ Param* state_value(Effect& e, State& s) {
 }
 
 void apply_state(Effect& e, State& s, uint32_t parent_index) {
+    const StateKind& k = state_table()[s.op];
+    bool shader_state = k.cls == SC_VERTEXSHADER || k.cls == SC_PIXELSHADER;
+    bool resend = true;   // in a commit: whether the state's value itself changed
+    if (e.only_changed) {
+        switch (s.type) {
+        case ST_PARAMETER: resend = changed(e, s.ref); break;
+        case ST_CONSTANT: resend = false; break;
+        case ST_FXLC: case ST_ARRAY_SELECTOR: resend = inputs_changed(e, s.param.eval.get(), false); break;
+        }
+        if (!resend && !shader_state && k.cls != SC_SETSAMPLER) return;
+    }
     Param* p = state_value(e, s);
     if (!p) return;
-    const StateKind& k = state_table()[s.op];
     uint32_t v = p->u32();
     switch (k.cls) {
     case SC_RENDERSTATE: dev_call(e, D_RENDERSTATE, {k.op, v}); break;
@@ -897,8 +945,13 @@ void apply_state(Effect& e, State& s, uint32_t parent_index) {
     case SC_PIXELSHADER: {
         bool vs = k.cls == SC_VERTEXSHADER;
         uint32_t sh = is_shader(p->type) ? v : 0;
-        dev_call(e, vs ? D_VS : D_PS, {sh});
-        if (sh) set_shader_constants(e, *p, vs);
+        if (resend) dev_call(e, vs ? D_VS : D_PS, {sh});
+        if (sh) {   // a newly chosen shader gets all its constants; the same one, only those that changed
+            bool keep = e.only_changed;
+            if (resend) e.only_changed = false;
+            set_shader_constants(e, *p, vs);
+            e.only_changed = keep;
+        }
         break;
     }
     case SC_TRANSFORM:
@@ -933,8 +986,11 @@ void apply_state(Effect& e, State& s, uint32_t parent_index) {
     }
 }
 
-void apply_pass(Effect& e, Pass& ps) {
+void apply_pass(Effect& e, Pass& ps, bool only_changed = false) {
+    e.only_changed = only_changed;
     for (State& s : ps.states) apply_state(e, s, ~0u);
+    e.only_changed = false;
+    e.commit_stamp = g_stamp;
     for (uint32_t i = 0; i < 8; ++i)
         if (e.light_dirty & (1u << i)) dev_call(e, D_LIGHT, {i, scratch(e, e.light[i], 104)});
     e.light_dirty = 0;
@@ -969,7 +1025,13 @@ uint32_t gname(uint32_t& cache, const std::string& s) { if (!cache) cache = gstr
 void addref(uint32_t obj) { if (obj) call_guest(cpu_current(), rd32(rd32(obj) + 4), {obj}); }
 void release(uint32_t obj) { if (obj) call_guest(cpu_current(), rd32(rd32(obj) + 8), {obj}); }
 
-void dirty(Effect& e) { ++e.version; }
+void dirty(Effect& e, const Param& p) {
+    ++e.version;
+    static const bool lg = kiln_switch("KILN_FXLOG") != nullptr;   // debug: which parameters a game sets
+    static int n = 0;
+    if (lg && n < 3000) { ++n; log("fx %08X set %s (%s)", e.self, p.full_name.empty() ? p.name.c_str() : p.full_name.c_str(), p.semantic.c_str()); }
+    if (p.root && p.root->buf) g_param_stamp[p.root->buf.get()] = ++g_stamp;
+}
 
 // writes an object value (texture, shader, string) keeping references as D3DX does
 void set_object(Param& p, uint32_t v) {
@@ -1138,7 +1200,7 @@ void write_numbers(Effect& e, Param& p, uint32_t src, uint32_t count, uint32_t s
             uint32_t v = convert(l->type, src_type, rd32(src + 4 * k));
             memcpy(l->data() + 4 * i, &v, 4);
         }
-    dirty(e);
+    dirty(e, p);
 }
 void read_numbers(Param& p, uint32_t dst, uint32_t count, uint32_t dst_type) {
     std::vector<Param*> lv;
@@ -1159,7 +1221,7 @@ void FX_SetValue(KCpu* c) {   // (this, h, data, bytes)
         if (p->elements) for (Param& m : p->members) objs.push_back(&m); else objs.push_back(p);
         for (size_t i = 0; i < objs.size(); ++i) set_object(*objs[i], rd32(A(2) + 4 * (uint32_t)i));
     } else if (p->data()) memcpy(p->data(), hptr(A(2)), p->bytes);
-    dirty(*e);
+    dirty(*e, *p);
     ret(c, 4, S_OK_);
 }
 void FX_GetValue(KCpu* c) {
@@ -1181,7 +1243,7 @@ void set_one(KCpu* c, uint32_t type) {
     uint32_t v = A(2);
     uint32_t w = convert(p->type, type, v);
     if (p->data()) memcpy(p->data(), &w, 4);
-    dirty(*e);
+    dirty(*e, *p);
     ret(c, 3, S_OK_);
 }
 void get_one(KCpu* c, uint32_t type) {
@@ -1225,7 +1287,7 @@ void FX_GetFloatArray(KCpu* c) { get_array(c, PT_FLOAT); }
 void vec_write(Effect& e, Param& p, uint32_t src) {
     uint32_t n = std::max(1u, p.rows * p.cols);
     for (uint32_t i = 0; i < n && i < 4; ++i) { uint32_t v = from_f(p.type, to_f(PT_FLOAT, rd32(src + 4 * i))); memcpy(p.data() + 4 * i, &v, 4); }
-    dirty(e);
+    dirty(e, p);
 }
 void vec_read(Param& p, uint32_t dst) {
     uint32_t n = std::max(1u, p.rows * p.cols);
@@ -1272,7 +1334,7 @@ void mat_write(Effect& e, Param& p, uint32_t src, bool transpose) {
             v = from_f(p.type, to_f(PT_FLOAT, v));
             memcpy(p.data() + 4 * (i * p.cols + k), &v, 4);
         }
-    dirty(e);
+    dirty(e, p);
 }
 void mat_read(Param& p, uint32_t dst, bool transpose) {
     for (uint32_t i = 0; i < 4; ++i)
@@ -1337,7 +1399,7 @@ void FX_SetTexture(KCpu* c) {
     EFFECT
     Param* p = find_param(*e, A(1));
     if (!p || !is_texture(p->type) || p->elements) { ret(c, 3, D3DERR_INVALIDCALL_); return; }
-    if (p->u32() != A(2)) { set_object(*p, A(2)); dirty(*e); }
+    if (p->u32() != A(2)) { set_object(*p, A(2)); dirty(*e, *p); }
     ret(c, 3, S_OK_);
 }
 void FX_GetTexture(KCpu* c) {
@@ -1424,7 +1486,7 @@ void FX_BeginPass(KCpu* c) {
 void FX_CommitChanges(KCpu* c) {
     Effect* e = FX(A(0));
     if (!e || !e->active_pass) { ret(c, 1, e ? S_OK_ : D3DERR_INVALIDCALL_); return; }
-    if (e->applied_version != e->version) apply_pass(*e, *e->active_pass);
+    if (e->applied_version != e->version) apply_pass(*e, *e->active_pass, true);
     ret(c, 1, S_OK_);
 }
 void FX_EndPass(KCpu* c) {
@@ -1486,7 +1548,7 @@ void FX_SetRawValue(KCpu* c) {   // (this, h, data, byte offset, bytes)
     Param* p = e ? find_param(*e, A(1)) : nullptr;
     if (!p || !A(2) || A(3) + A(4) > p->bytes || !p->data()) { ret(c, 5, D3DERR_INVALIDCALL_); return; }
     memcpy(p->data() + A(3), hptr(A(2)), A(4));
-    dirty(*e);
+    dirty(*e, *p);
     ret(c, 5, S_OK_);
 }
 

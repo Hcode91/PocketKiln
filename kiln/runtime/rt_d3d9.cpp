@@ -2716,14 +2716,22 @@ static void Dev_UpdateTexture(KCpu* c) {
     Tex* t = H<Tex>(A(2));
     if (s && t) {
         int faces = s->kind == 1 ? 6 : 1;
+        // levels pair up by size, as Direct3D does when the two have different level counts (a game streaming in a
+        // texture's small levels first updates from a source with fewer, smaller levels)
+        uint32_t off_s = 0, off_t = 0;
+        while (off_s < s->levels && s->lw(off_s) > t->lw(0)) ++off_s;
+        while (off_t < t->levels && t->lw(off_t) > s->lw(0)) ++off_t;
+        static const bool ulog = kiln_switch("KILN_UPDLOG") != nullptr;
+        if (ulog) log("UpdateTexture %ux%u/%u levels -> %ux%u/%u levels (from %u, to %u) fmt %X", s->w, s->h, s->levels, t->w, t->h, t->levels, off_s, off_t, s->fmt);
         for (int f = 0; f < faces; ++f)
-            for (uint32_t l = 0; l < std::min(s->levels, t->levels); ++l) {
-                uint32_t si = f * s->levels + l, ti = f * t->levels + l;
+            for (uint32_t l = 0; l + off_s < s->levels && l + off_t < t->levels; ++l) {
+                uint32_t si = f * s->levels + l + off_s, ti = f * t->levels + l + off_t;
                 if (!s->mem[si]) continue;
-                uint32_t bytes = level_bytes(s->fmt, s->lw(l), s->kind == 1 ? s->lw(l) : s->lh(l)) * (s->kind == 2 ? std::max(1u, s->d >> l) : 1);
+                uint32_t sl = l + off_s;
+                uint32_t bytes = level_bytes(s->fmt, s->lw(sl), s->kind == 1 ? s->lw(sl) : s->lh(sl)) * (s->kind == 2 ? std::max(1u, s->d >> sl) : 1);
                 if (!t->mem[ti]) t->mem[ti] = galloc(bytes);
                 memcpy(KMEM + t->mem[ti], KMEM + s->mem[si], bytes);
-                tex_upload(t, f, (int)l);
+                tex_upload(t, f, (int)(l + off_t));
             }
     }
     (void)d;
