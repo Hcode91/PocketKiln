@@ -636,12 +636,10 @@ static void tex_alloc(Tex* t) {
         uint32_t bw = t->lw(t->skip), bh = t->lh(t->skip);
         if (kplat::perf(kplat::PERF_DXT_GPU) && is_dxt(t->fmt) && bw % 4 == 0 && bh % 4 == 0 && has_s3tc())
             t->cfmt = t->fmt == F_DXT1 ? 0x83F1 : (t->fmt == F_DXT2 || t->fmt == F_DXT3) ? 0x83F2 : 0x83F3;   // DXT1 (RGBA), DXT3, DXT5
-        if (t->cfmt) {
-            glTexStorage2D(GL_TEXTURE_2D, (GLsizei)(t->levels - t->skip), t->cfmt, (GLsizei)bw, (GLsizei)bh);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)(t->levels - t->skip) - 1);
-            t->allocated = true;
-            return;
-        }
+        glTexStorage2D(GL_TEXTURE_2D, (GLsizei)(t->levels - t->skip), t->cfmt ? t->cfmt : GL_RGBA8, (GLsizei)bw, (GLsizei)bh);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)(t->levels - t->skip) - 1);
+        t->allocated = true;
+        return;
     }
     for (uint32_t l = 0; l + t->skip < t->levels; ++l) {
         if (t->kind == 1) {
@@ -658,6 +656,7 @@ static void tex_alloc(Tex* t) {
 }
 
 static void tex_upload(Tex* t, int face, int level) {
+    if (t->pool == 2) return;   // D3DPOOL_SYSTEMMEM: CPU-side staging only until UpdateTexture
     uint32_t idx = face * t->levels + level;
     if (idx >= t->mem.size() || !t->mem[idx]) return;
     gl_touched();
@@ -701,11 +700,7 @@ static uint32_t tex_new(Device* d, int kind, uint32_t w, uint32_t h, uint32_t de
     t->surfs.assign(faces * levels, 0);
     t->obj = com_new(kind == 1 ? c_cube : kind == 2 ? c_vol : c_tex, t);
     (void)d;
-    if (t->is_rt) {
-        static int rt_logged = 0;
-        if (rt_logged < 8) { ++rt_logged; log("RT texture: %ux%u levels %u usage %X fmt %u", t->w, t->h, t->levels, t->usage, t->fmt); }
-        tex_alloc(t);
-    }
+    if (t->is_rt) tex_alloc(t);
     return t->obj;
 }
 
@@ -903,8 +898,6 @@ static void bind_textures(Device* d, const std::vector<ShaderSampler>* samplers,
         bool fb_loop = gl && gl == rt_gl && tg == GL_TEXTURE_2D && rt0 && rt0->w && rt0->h;
         if (fb_loop) {
             if (!rt_copied) {
-                static bool logged = false;
-                if (!logged) { logged = true; log("RT feedback loop on unit %d (%ux%u): copying to scratch texture", u, rt0->w, rt0->h); }
                 glActiveTexture(GL_TEXTURE0 + u);
                 if (!d->fb_copy_tex || d->fb_copy_w != rt0->w || d->fb_copy_h != rt0->h) {
                     if (!d->fb_copy_tex) glGenTextures(1, &d->fb_copy_tex);
@@ -1917,7 +1910,6 @@ double g_last_present_secs = 0;
 std::atomic<int> g_bb_w{0}, g_bb_h{0};  // back buffer size, for mapping screen taps
 std::atomic<uint32_t> g_presents{0};     // frames shown so far
 
-static uint32_t g_sr_trace_frame = 0, g_frame_draws = 0;
 static void present(Device* d) {
     double present_t0 = now_seconds();
     gl_touched();
@@ -1938,8 +1930,6 @@ static void present(Device* d) {
     float bw = (float)d->backbuffer->w, bh = (float)d->backbuffer->h;
     g_bb_w = d->backbuffer->w; g_bb_h = d->backbuffer->h;
     g_presents++;
-    if (!g_sr_trace_frame && g_frame_draws > 300) g_sr_trace_frame = g_presents.load() + 30;
-    g_frame_draws = 0;
     float sx = sw / bw, sy = sh / bh, s = std::min(sx, sy);
     float w = bw * s / sw * 2, h = bh * s / sh * 2;
     glUseProgram(d->blit_prog);
@@ -2046,22 +2036,11 @@ static void Dev_CreateOffscreenPlainSurface(KCpu* c) {
     ret(c, 7, 0);
 }
 
-static int g_sr_trace_lines = 0;
-static bool sr_trace_on() { return g_sr_trace_frame && g_presents.load() == g_sr_trace_frame && g_sr_trace_lines < 300; }
-
 static void Dev_SetRenderTarget(KCpu* c) {
     DEV;
     uint32_t idx = A(1);
     Surf* s = H<Surf>(A(2));
     if (idx < 4) d->rt[idx] = s;
-    if (idx > 0 && s) {
-        static bool logged = false;
-        if (!logged) { logged = true; log("MRT SetRenderTarget(%u, %ux%u fmt %u)", idx, s->w, s->h, s->fmt); }
-    }
-    if (sr_trace_on()) {
-        ++g_sr_trace_lines;
-        log("TRACE RT[%u] %ux%u fmt %u bb=%d", idx, s ? s->w : 0, s ? s->h : 0, s ? s->fmt : 0, s == d->backbuffer ? 1 : 0);
-    }
     if (idx == 0 && s) {
         d->viewport[0] = d->viewport[1] = 0; d->viewport[2] = s->w; d->viewport[3] = s->h;
         float z0 = 0, z1 = 1;
@@ -2082,7 +2061,6 @@ static void Dev_GetRenderTarget(KCpu* c) {
 static void Dev_SetDepthStencilSurface(KCpu* c) {
     DEV;
     d->ds = H<Surf>(A(1));
-    if (sr_trace_on()) { ++g_sr_trace_lines; log("TRACE DS %ux%u", d->ds ? d->ds->w : 0, d->ds ? d->ds->h : 0); }
     ret(c, 2, 0);
 }
 static void Dev_GetDepthStencilSurface(KCpu* c) {
@@ -2099,7 +2077,6 @@ static void Dev_Clear(KCpu* c) {
     uint32_t count = A(1), rects = A(2), flags = A(3), color = A(4);
     float z = argf(c, 5);
     uint32_t stencil = A(6);
-    if (sr_trace_on()) { ++g_sr_trace_lines; log("TRACE Clear flags=%X col=%08X z=%g rects=%u", flags, color, z, count); }
     gl_touched();
     bind_fbo(d);
     glViewport((GLint)d->viewport[0], (GLint)d->viewport[1], (GLsizei)d->viewport[2], (GLsizei)d->viewport[3]);
@@ -2398,26 +2375,6 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
 // KILN_DRAWLOG=<frame>: one line per draw in that presented frame with the state that decides how it looks;
 // KILN_DRAWSTOP=<n> leaves out every frame's draws after the n-th (true = skip this draw)
 static bool draw_log(Device* d, const char* kind, uint32_t type, uint32_t count) {
-    ++g_frame_draws;
-    if (sr_trace_on()) {
-        static int bb_draws = 0;
-        bool is_bb = d->rt[0] == d->backbuffer;
-        bool samp_rt = false;
-        for (int k = 0; k < 4; ++k) if (d->tex[k] && d->tex[k]->is_rt) samp_rt = true;
-        bool interesting = !is_bb || samp_rt || d->rs[52] != 0 || bb_draws < 25;
-        if (is_bb) ++bb_draws;
-        if (interesting) {
-            ++g_sr_trace_lines;
-            char tx[128] = "";
-            int p = 0;
-            for (int k = 0; k < 4; ++k)
-                if (Tex* t = d->tex[k]) p += snprintf(tx + p, sizeof tx - p, " t%d=%ux%u(f%u%s)", k, t->w, t->h, t->fmt, t->is_rt ? ",RT" : "");
-            log("TRACE #%u %s(%u,%u) rt=%ux%u%s Z=%u/%u AB=%u(%u,%u) ST=%u/%u cw=%X vs=%u ps=%u%s",
-                g_frame_draws, kind, type, count, d->rt[0] ? d->rt[0]->w : 0, d->rt[0] ? d->rt[0]->h : 0, is_bb ? "bb" : "",
-                d->rs[7], d->rs[14], d->rs[27], d->rs[19], d->rs[20], d->rs[52], d->rs[185], d->rs[168],
-                d->vs ? d->vs->tr.major : 0, d->ps ? d->ps->tr.major : 0, tx);
-        }
-    }
     static const char* spec = kiln_switch("KILN_DRAWLOG");
     static const char* stop = kiln_switch("KILN_DRAWSTOP");
     if (!spec && !stop) return false;
@@ -2501,10 +2458,6 @@ static void Dev_SetStreamSourceFreq(KCpu* c) {   // (this, stream, setting)
     DEV;
     if (A(1) >= 16) { ret(c, 3, D3DERR_INVALIDCALL); return; }
     d->freq[A(1)] = A(2) ? A(2) : 1;
-    if (A(2) && A(2) != 1) {
-        static int logged = 0;
-        if (logged < 8) { ++logged; log("SetStreamSourceFreq(stream=%u, setting=%08X)", A(1), A(2)); }
-    }
     ret(c, 3, 0);
 }
 static void Dev_GetStreamSourceFreq(KCpu* c) { DEV; if (A(1) < 16 && A(2)) wr32(A(2), d->freq[A(1)]); ret(c, 3, A(1) < 16 ? 0 : D3DERR_INVALIDCALL); }
@@ -2816,12 +2769,6 @@ static void Dev_StretchRect(KCpu* c) {
             int32_t sr[4] = {0, 0, (int32_t)src->w, (int32_t)src->h}, dr[4] = {0, 0, (int32_t)dst->w, (int32_t)dst->h};
             if (A(2)) memcpy(sr, KMEM + A(2), 16);
             if (A(4)) memcpy(dr, KMEM + A(4), 16);
-            if (sr_trace_on()) {
-                ++g_sr_trace_lines;
-                log("TRACE SR %ux%u[%d,%d,%d,%d] f%u -> %ux%u[%d,%d,%d,%d] f%u flt %u",
-                    src->w, src->h, sr[0], sr[1], sr[2], sr[3], src->fmt,
-                    dst->w, dst->h, dr[0], dr[1], dr[2], dr[3], dst->fmt, A(5));
-            }
             glDisable(GL_SCISSOR_TEST);
             glBlitFramebuffer(sr[0], sr[1], sr[2], sr[3], dr[0], dr[1], dr[2], dr[3], GL_COLOR_BUFFER_BIT, A(5) == 1 ? GL_NEAREST : GL_LINEAR);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -2878,14 +2825,7 @@ static void Dev_UpdateTexture(KCpu* c) {
     ret(c, 3, 0);
 }
 static void Dev_GetRenderTargetData(KCpu* c) { ret(c, 3, 0); }
-static void Dev_UpdateSurface(KCpu* c) {
-    static int n = 0;
-    if (n++ < 5) {
-        Surf* s = H<Surf>(A(1)); Surf* d = H<Surf>(A(3));
-        log("UpdateSurface(stub) %ux%u(f%u) -> %ux%u(f%u)", s ? s->w : 0, s ? s->h : 0, s ? s->fmt : 0, d ? d->w : 0, d ? d->h : 0, d ? d->fmt : 0);
-    }
-    ret(c, 5, 0);
-}
+static void Dev_UpdateSurface(KCpu* c) { ret(c, 5, 0); }
 static void Dev_CreateQuery(KCpu* c) {
     if (A(2)) wr32(A(2), com_new(c_query, nullptr));
     ret(c, 3, 0);
@@ -2938,10 +2878,12 @@ static void Tex_LockRect(KCpu* c) {
 static void Tex_UnlockRect(KCpu* c) { Tex* t = H<Tex>(A(0)); tex_upload(t, 0, (int)A(1)); ret(c, 2, 0); }
 static void Tex_GenerateMipSubLevels(KCpu* c) {
     Tex* t = H<Tex>(A(0));
-    tex_alloc(t);
-    gl_touched();
-    glBindTexture(t->target, t->gl);
-    if (!t->cfmt) glGenerateMipmap(t->target);   // (compressed textures can't make their own levels)
+    if (t->pool != 2 && (t->usage & 0x400) && !t->cfmt) {   // D3DUSAGE_AUTOGENMIPMAP only; compressed textures can't generate mips
+        tex_alloc(t);
+        gl_touched();
+        glBindTexture(t->target, t->gl);
+        glGenerateMipmap(t->target);
+    }
     ret(c, 1, 0);
 }
 static void Cube_GetCubeMapSurface(KCpu* c) {
