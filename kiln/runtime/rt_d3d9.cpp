@@ -811,7 +811,7 @@ static GLenum stencil_op(uint32_t o) {
 static void apply_states(Device* d) {
     const uint32_t* rs = d->rs;
     {
-        static const uint16_t used[] = {7, 14, 19, 20, 22, 23, 27, 52, 53, 54, 55, 56, 57, 58, 59, 168, 171, 174, 175, 193, 195, 206, 207, 208, 209};
+        static const uint16_t used[] = {7, 14, 19, 20, 22, 23, 27, 52, 53, 54, 55, 56, 57, 58, 59, 168, 171, 174, 175, 185, 186, 187, 188, 189, 193, 195, 206, 207, 208, 209};
         constexpr int nu = sizeof used / sizeof used[0];
         uint32_t key[nu + 11];
         for (int k = 0; k < nu; ++k) key[k] = rs[used[k]];
@@ -839,12 +839,19 @@ static void apply_states(Device* d) {
         glBlendColor(((bf >> 16) & 255) / 255.0f, ((bf >> 8) & 255) / 255.0f, (bf & 255) / 255.0f, (bf >> 24) / 255.0f);
     } else glDisable(GL_BLEND);
     uint32_t cull = rs[22];
-    if (cull == 1) glDisable(GL_CULL_FACE);
+    if (cull == 1) { glDisable(GL_CULL_FACE); glFrontFace(GL_CCW); }
     else { glEnable(GL_CULL_FACE); glCullFace(GL_BACK); glFrontFace(cull == 3 ? GL_CCW : GL_CW); }
     if (rs[52]) {
         glEnable(GL_STENCIL_TEST);
-        glStencilFunc(0x200 + (rs[56] ? rs[56] - 1 : 7), (GLint)rs[57], rs[58]);
-        glStencilOp(stencil_op(rs[53]), stencil_op(rs[54]), stencil_op(rs[55]));
+        if (rs[185]) {
+            glStencilFuncSeparate(GL_FRONT, 0x200 + (rs[56] ? rs[56] - 1 : 7), (GLint)rs[57], rs[58]);
+            glStencilOpSeparate(GL_FRONT, stencil_op(rs[53]), stencil_op(rs[54]), stencil_op(rs[55]));
+            glStencilFuncSeparate(GL_BACK, 0x200 + (rs[189] ? rs[189] - 1 : 7), (GLint)rs[57], rs[58]);
+            glStencilOpSeparate(GL_BACK, stencil_op(rs[186]), stencil_op(rs[187]), stencil_op(rs[188]));
+        } else {
+            glStencilFunc(0x200 + (rs[56] ? rs[56] - 1 : 7), (GLint)rs[57], rs[58]);
+            glStencilOp(stencil_op(rs[53]), stencil_op(rs[54]), stencil_op(rs[55]));
+        }
         glStencilMask(rs[59]);
     } else glDisable(GL_STENCIL_TEST);
     uint32_t cw = rs[168];
@@ -1649,6 +1656,7 @@ static void init_default_states(Device* d) {
     uint32_t* rs = d->rs;
     rs[7] = 1; rs[8] = 3; rs[9] = 2; rs[14] = 1; rs[16] = 1; rs[19] = 2; rs[20] = 1; rs[22] = 3; rs[23] = 4; rs[25] = 8;
     rs[53] = rs[54] = rs[55] = 1; rs[56] = 8; rs[58] = rs[59] = 0xFFFFFFFFu; rs[60] = 0xFFFFFFFFu;
+    rs[186] = rs[187] = rs[188] = 1; rs[189] = 8;
     rs[136] = 1; rs[137] = 1; rs[141] = 1; rs[145] = 1; rs[146] = 2; rs[168] = 0xF; rs[171] = 1; rs[207] = 2; rs[208] = 1; rs[209] = 1;
     float one = 1.0f;
     memcpy(&rs[37], &one, 4); memcpy(&rs[38], &one, 4); memcpy(&rs[154], &one, 4);
@@ -1909,6 +1917,7 @@ double g_last_present_secs = 0;
 std::atomic<int> g_bb_w{0}, g_bb_h{0};  // back buffer size, for mapping screen taps
 std::atomic<uint32_t> g_presents{0};     // frames shown so far
 
+static uint32_t g_sr_trace_frame = 0, g_frame_draws = 0;
 static void present(Device* d) {
     double present_t0 = now_seconds();
     gl_touched();
@@ -1929,6 +1938,8 @@ static void present(Device* d) {
     float bw = (float)d->backbuffer->w, bh = (float)d->backbuffer->h;
     g_bb_w = d->backbuffer->w; g_bb_h = d->backbuffer->h;
     g_presents++;
+    if (!g_sr_trace_frame && g_frame_draws > 300) g_sr_trace_frame = g_presents.load() + 30;
+    g_frame_draws = 0;
     float sx = sw / bw, sy = sh / bh, s = std::min(sx, sy);
     float w = bw * s / sw * 2, h = bh * s / sh * 2;
     glUseProgram(d->blit_prog);
@@ -2035,9 +2046,8 @@ static void Dev_CreateOffscreenPlainSurface(KCpu* c) {
     ret(c, 7, 0);
 }
 
-static uint32_t g_sr_trace_frame = 0;
 static int g_sr_trace_lines = 0;
-static bool sr_trace_on() { return g_sr_trace_frame && g_presents.load() == g_sr_trace_frame && g_sr_trace_lines < 140; }
+static bool sr_trace_on() { return g_sr_trace_frame && g_presents.load() == g_sr_trace_frame && g_sr_trace_lines < 300; }
 
 static void Dev_SetRenderTarget(KCpu* c) {
     DEV;
@@ -2388,14 +2398,25 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
 // KILN_DRAWLOG=<frame>: one line per draw in that presented frame with the state that decides how it looks;
 // KILN_DRAWSTOP=<n> leaves out every frame's draws after the n-th (true = skip this draw)
 static bool draw_log(Device* d, const char* kind, uint32_t type, uint32_t count) {
+    ++g_frame_draws;
     if (sr_trace_on()) {
-        ++g_sr_trace_lines;
-        Tex* t0 = d->tex[0];
-        uint32_t inst = (d->freq[0] & 0x40000000u) ? (d->freq[0] & 0x3FFFFFFFu) : 1;
-        log("TRACE %s(%u,%u) rt=%ux%u ds=%d Z=%u/%u/%u AB=%u(%u,%u) cull=%u cw=%X inst=%u vs=%u ps=%u t0=%ux%u(f%u)",
-            kind, type, count, d->rt[0] ? d->rt[0]->w : 0, d->rt[0] ? d->rt[0]->h : 0, d->ds ? 1 : 0,
-            d->rs[7], d->rs[14], d->rs[23], d->rs[27], d->rs[19], d->rs[20], d->rs[22], d->rs[168], inst,
-            d->vs ? d->vs->tr.major : 0, d->ps ? d->ps->tr.major : 0, t0 ? t0->w : 0, t0 ? t0->h : 0, t0 ? t0->fmt : 0);
+        static int bb_draws = 0;
+        bool is_bb = d->rt[0] == d->backbuffer;
+        bool samp_rt = false;
+        for (int k = 0; k < 4; ++k) if (d->tex[k] && d->tex[k]->is_rt) samp_rt = true;
+        bool interesting = !is_bb || samp_rt || d->rs[52] != 0 || bb_draws < 25;
+        if (is_bb) ++bb_draws;
+        if (interesting) {
+            ++g_sr_trace_lines;
+            char tx[128] = "";
+            int p = 0;
+            for (int k = 0; k < 4; ++k)
+                if (Tex* t = d->tex[k]) p += snprintf(tx + p, sizeof tx - p, " t%d=%ux%u(f%u%s)", k, t->w, t->h, t->fmt, t->is_rt ? ",RT" : "");
+            log("TRACE #%u %s(%u,%u) rt=%ux%u%s Z=%u/%u AB=%u(%u,%u) ST=%u/%u cw=%X vs=%u ps=%u%s",
+                g_frame_draws, kind, type, count, d->rt[0] ? d->rt[0]->w : 0, d->rt[0] ? d->rt[0]->h : 0, is_bb ? "bb" : "",
+                d->rs[7], d->rs[14], d->rs[27], d->rs[19], d->rs[20], d->rs[52], d->rs[185], d->rs[168],
+                d->vs ? d->vs->tr.major : 0, d->ps ? d->ps->tr.major : 0, tx);
+        }
     }
     static const char* spec = kiln_switch("KILN_DRAWLOG");
     static const char* stop = kiln_switch("KILN_DRAWSTOP");
@@ -2795,7 +2816,6 @@ static void Dev_StretchRect(KCpu* c) {
             int32_t sr[4] = {0, 0, (int32_t)src->w, (int32_t)src->h}, dr[4] = {0, 0, (int32_t)dst->w, (int32_t)dst->h};
             if (A(2)) memcpy(sr, KMEM + A(2), 16);
             if (A(4)) memcpy(dr, KMEM + A(4), 16);
-            if (!g_sr_trace_frame) g_sr_trace_frame = g_presents.load() + 60;
             if (sr_trace_on()) {
                 ++g_sr_trace_lines;
                 log("TRACE SR %ux%u[%d,%d,%d,%d] f%u -> %ux%u[%d,%d,%d,%d] f%u flt %u",
@@ -2858,7 +2878,14 @@ static void Dev_UpdateTexture(KCpu* c) {
     ret(c, 3, 0);
 }
 static void Dev_GetRenderTargetData(KCpu* c) { ret(c, 3, 0); }
-static void Dev_UpdateSurface(KCpu* c) { ret(c, 5, 0); }
+static void Dev_UpdateSurface(KCpu* c) {
+    static int n = 0;
+    if (n++ < 5) {
+        Surf* s = H<Surf>(A(1)); Surf* d = H<Surf>(A(3));
+        log("UpdateSurface(stub) %ux%u(f%u) -> %ux%u(f%u)", s ? s->w : 0, s ? s->h : 0, s ? s->fmt : 0, d ? d->w : 0, d ? d->h : 0, d ? d->fmt : 0);
+    }
+    ret(c, 5, 0);
+}
 static void Dev_CreateQuery(KCpu* c) {
     if (A(2)) wr32(A(2), com_new(c_query, nullptr));
     ret(c, 3, 0);
