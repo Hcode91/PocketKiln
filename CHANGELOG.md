@@ -16,6 +16,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - Fixed: Pokemon Zeta / Omicron (and other Pokemon Essentials games) stopped at start-up with "uninitialized
   constant Zlib": the RPG Maker player's Ruby has no zlib. The compatibility script now brings its own, in plain
   Ruby (inflate, deflate, crc32), checked against real zlib on every one of the games' scripts
+- Fixed: Pokemon Zeta / Omicron then stopped at "Failed loading ws2_32": their online features (Mystery Gift,
+  trades) make Windows network calls as the scripts load. Those calls now fail the way Windows reports no network,
+  and any other Windows library the player can't find answers 0 (noted in the log) instead of stopping the game
 - Fixed: Axe Cop didn't start in builds where the OHRRPGCE player had just been rebuilt (the player's libraries
   were left out of the app); it showed portrait, its title menu cycled by itself (the phone's tilt sensor counted as
   a joystick), and its menus ignored taps

@@ -416,7 +416,19 @@ module KilnWin32
   on("winmm", "waveOutGetNumDevs") { 0 }
   on("winmm", "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader", "waveOutClose",
      "waveOutSetVolume", "waveOutReset") { 2 }   # MMSYSERR_BADDEVICEID
+  # Winsock: no network play (Mystery Gift, online trades); every socket call fails the way Windows reports it
+  on("ws2_32", "socket") { -1 }                                    # INVALID_SOCKET
+  on("ws2_32", "bind", "connect", "send", "recv", "select", "setsockopt", "closesocket", "listen", "accept",
+     "sendto", "recvfrom", "shutdown", "ioctlsocket", "WSAStartup", "WSACleanup") { -1 }   # SOCKET_ERROR
+  on("ws2_32", "gethostbyname", "gethostbyaddr") { 0 }             # NULL: host not found
+  on("ws2_32", "WSAGetLastError") { 10050 }                        # WSAENETDOWN
+  on("ws2_32", "htons", "ntohs") { |v| x = v.to_i & 0xFFFF; ((x & 0xFF) << 8) | (x >> 8) }
+  # the C runtime's console reads and writes (a debug console)
+  on("msvcrt", "_read", "_write") { -1 }
   # Pokemon Essentials' helper DLLs (beside Game.exe on Windows)
+  on("audio", "AudioContextInitialize", "AudioContextFree", "AudioContextPlay", "AudioContextSEPlay", "AudioContextStop",
+     "AudioContextFadeIn", "AudioContextFadeOut", "AudioContextSetVolume", "AudioContextIsActive",
+     "AudioContextGetPosition") { 0 }
   on("gif", "GifToPngFiles", "GifToPngFilesInMemory", "CopyDataString", "FreeDataString") { 0 }
   on("rubyscreen", "TakeScreenshot") { |path| KilnWin32.screenshot(path) }
   on("rubyscreen", "SwapRgb") { 0 }
@@ -434,7 +446,18 @@ class MiniFFI
   def initialize(dll, func, *rest)
     @kiln_fake = KilnWin32.lookup(dll, func)
     @kiln_name = "#{dll}!#{func}"
-    kiln_native_initialize(dll, func, *rest) unless @kiln_fake
+    return if @kiln_fake
+    begin
+      kiln_native_initialize(dll, func, *rest)
+    rescue RuntimeError => e
+      # a Windows library (or a game's helper DLL) that isn't here and has no stand-in above: games make these
+      # objects as their scripts load, often for features never used, so the call answers 0 (Windows' usual
+      # "failed" / NULL) instead of stopping the game; the log says which
+      raise unless e.message.start_with?("Failed loading")
+      name = @kiln_name
+      KilnWin32.log("#{name} is not available on Android (it answers 0)")
+      @kiln_fake = proc { |*| KilnWin32.log("#{name} called: answered 0"); 0 }
+    end
   end
 
   def call(*args)
