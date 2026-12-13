@@ -24,6 +24,8 @@
       }
     }
   ],
+  "show_sends_size": true,
+  "show_sends_size_note": "The game sizes its interface when its window gets WM_SIZE after ShowWindow; without it the menu text is placed with a size of 0 and is not drawn",
   "touch_layout": "fps",
   "fps_buttons": [
     {

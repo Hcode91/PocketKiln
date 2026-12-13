@@ -2,6 +2,7 @@
 // path helpers, memory status, file times, folders, rectangles, display modes, more D3DX maths, and stand-ins for
 // what a game only uses for crash reports (dbghelp), automation (OLE) or the input method (IMM).
 // SPDX-License-Identifier: MIT
+#include "kiln/debug_switches.h"
 #include "rt_host.h"
 
 #include <sys/stat.h>
@@ -167,7 +168,12 @@ void getdrives(KCpu* c) { ret_cdecl(c, 4); }
 
 // ------------------------------------------------------------------ D3DX maths
 using M = float[16];
-void put_m(uint32_t at, const float* m) { memcpy(hptr(at), m, 64); }
+void put_m(uint32_t at, const float* m) {
+    memcpy(hptr(at), m, 64);
+    static bool lg = kiln_switch("KILN_MSLOG") != nullptr;
+    static int n = 0;
+    if (lg) for (int i = 0; i < 16; ++i) if (m[i] != m[i] && n++ < 10) { log("D3DX maths wrote NaN to %08X (element %d)", at, i); dump_guest_ring(); break; }
+}
 void get_m(uint32_t at, float* m) { memcpy(m, hptr(at), 64); }
 float rdf(uint32_t at) { float f; memcpy(&f, hptr(at), 4); return f; }
 void mul(const float* a, const float* b, float* o) {
@@ -295,9 +301,27 @@ void D3DXGetDeclVertexSize(KCpu* c) {
 // ------------------------------------------------------------------ ID3DXMatrixStack
 // A stack of matrices; operations change the top one, either after it (M) or before it ("Local"). GetTop returns
 // a pointer the game reads, so the top is kept in guest memory too.
+const char* g_msop = "";
+uint32_t g_msargs[4];
 struct MatStack { std::vector<std::array<float, 16>> st; uint32_t top = 0; };
-MatStack* ms(KCpu* c) { return (MatStack*)com_host(A(0)); }
-void ms_sync(MatStack* m) { put_m(m->top, m->st.back().data()); }
+MatStack* ms(KCpu* c) { for (int k = 0; k < 4; ++k) g_msargs[k] = A(k + 1); return (MatStack*)com_host(A(0)); }
+void ms_sync(MatStack* m) {
+    put_m(m->top, m->st.back().data());
+    static bool lg = kiln_switch("KILN_MSLOG") != nullptr;   // debug: matrix stack changes that leave NaN
+    if (lg) {
+        const float* t = m->st.back().data();
+        static int n = 0;
+        for (int i = 0; i < 16; ++i) if (t[i] != t[i] && n++ < 20) {
+            log("matrix stack %08X: NaN after %s(%08X %08X %08X %08X):", m->top, g_msop, g_msargs[0], g_msargs[1], g_msargs[2], g_msargs[3]); log("   %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", m->top, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
+            if (g_msargs[0] > 0x10000) {
+                float a[16]; get_m(g_msargs[0], a);
+                log("  input: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+            }
+            dump_guest_ring();
+            break;
+        }
+    }
+}
 void ms_apply(KCpu* c, const float* r, bool local, int nargs) {   // top = top*r, or r*top for the Local forms
     MatStack* m = ms(c);
     float* t = m->st.back().data();
@@ -323,20 +347,20 @@ void ypr_matrix(float* m, float yaw, float pitch, float roll) {   // roll (z), t
     mul(rz, rx, m); mul(m, ry, m);
 }
 void MS_QueryInterface(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, 0x80004002u); }
-void MS_Pop(KCpu* c) { MatStack* m = ms(c); if (m->st.size() > 1) m->st.pop_back(); ms_sync(m); ret(c, 1, 0); }
-void MS_Push(KCpu* c) { MatStack* m = ms(c); m->st.push_back(m->st.back()); ret(c, 1, 0); }
-void MS_LoadIdentity(KCpu* c) { MatStack* m = ms(c); ident(m->st.back().data()); ms_sync(m); ret(c, 1, 0); }
-void MS_LoadMatrix(KCpu* c) { MatStack* m = ms(c); get_m(A(1), m->st.back().data()); ms_sync(m); ret(c, 2, 0); }
-void MS_MultMatrix(KCpu* c) { float r[16]; get_m(A(1), r); ms_apply(c, r, false, 2); }
-void MS_MultMatrixLocal(KCpu* c) { float r[16]; get_m(A(1), r); ms_apply(c, r, true, 2); }
-void MS_RotateAxis(KCpu* c) { float r[16]; axis_matrix(r, rdf(A(1)), rdf(A(1) + 4), rdf(A(1) + 8), argf(c, 2)); ms_apply(c, r, false, 3); }
-void MS_RotateAxisLocal(KCpu* c) { float r[16]; axis_matrix(r, rdf(A(1)), rdf(A(1) + 4), rdf(A(1) + 8), argf(c, 2)); ms_apply(c, r, true, 3); }
-void MS_RotateYPR(KCpu* c) { float r[16]; ypr_matrix(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, false, 4); }
-void MS_RotateYPRLocal(KCpu* c) { float r[16]; ypr_matrix(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, true, 4); }
-void MS_Scale(KCpu* c) { float r[16]; ident(r); r[0] = argf(c, 1); r[5] = argf(c, 2); r[10] = argf(c, 3); ms_apply(c, r, false, 4); }
-void MS_ScaleLocal(KCpu* c) { float r[16]; ident(r); r[0] = argf(c, 1); r[5] = argf(c, 2); r[10] = argf(c, 3); ms_apply(c, r, true, 4); }
-void MS_Translate(KCpu* c) { float r[16]; translation(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, false, 4); }
-void MS_TranslateLocal(KCpu* c) { float r[16]; translation(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, true, 4); }
+void MS_Pop(KCpu* c) { g_msop = "Pop"; ms(c); MatStack* m = ms(c); if (m->st.size() > 1) m->st.pop_back(); ms_sync(m); ret(c, 1, 0); }
+void MS_Push(KCpu* c) { g_msop = "Push"; ms(c); MatStack* m = ms(c); m->st.push_back(m->st.back()); ret(c, 1, 0); }
+void MS_LoadIdentity(KCpu* c) { g_msop = "LoadIdentity"; ms(c); MatStack* m = ms(c); ident(m->st.back().data()); ms_sync(m); ret(c, 1, 0); }
+void MS_LoadMatrix(KCpu* c) { g_msop = "LoadMatrix"; ms(c); MatStack* m = ms(c); get_m(A(1), m->st.back().data()); ms_sync(m); ret(c, 2, 0); }
+void MS_MultMatrix(KCpu* c) { g_msop = "MultMatrix"; ms(c); float r[16]; get_m(A(1), r); ms_apply(c, r, false, 2); }
+void MS_MultMatrixLocal(KCpu* c) { g_msop = "MultMatrixLocal"; ms(c); float r[16]; get_m(A(1), r); ms_apply(c, r, true, 2); }
+void MS_RotateAxis(KCpu* c) { g_msop = "RotateAxis"; ms(c); float r[16]; axis_matrix(r, rdf(A(1)), rdf(A(1) + 4), rdf(A(1) + 8), argf(c, 2)); ms_apply(c, r, false, 3); }
+void MS_RotateAxisLocal(KCpu* c) { g_msop = "RotateAxisLocal"; ms(c); float r[16]; axis_matrix(r, rdf(A(1)), rdf(A(1) + 4), rdf(A(1) + 8), argf(c, 2)); ms_apply(c, r, true, 3); }
+void MS_RotateYPR(KCpu* c) { g_msop = "RotateYPR"; ms(c); float r[16]; ypr_matrix(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, false, 4); }
+void MS_RotateYPRLocal(KCpu* c) { g_msop = "RotateYPRLocal"; ms(c); float r[16]; ypr_matrix(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, true, 4); }
+void MS_Scale(KCpu* c) { g_msop = "Scale"; ms(c); float r[16]; ident(r); r[0] = argf(c, 1); r[5] = argf(c, 2); r[10] = argf(c, 3); ms_apply(c, r, false, 4); }
+void MS_ScaleLocal(KCpu* c) { g_msop = "ScaleLocal"; ms(c); float r[16]; ident(r); r[0] = argf(c, 1); r[5] = argf(c, 2); r[10] = argf(c, 3); ms_apply(c, r, true, 4); }
+void MS_Translate(KCpu* c) { g_msop = "Translate"; ms(c); float r[16]; translation(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, false, 4); }
+void MS_TranslateLocal(KCpu* c) { g_msop = "TranslateLocal"; ms(c); float r[16]; translation(r, argf(c, 1), argf(c, 2), argf(c, 3)); ms_apply(c, r, true, 4); }
 void MS_GetTop(KCpu* c) { ret(c, 1, ms(c)->top); }
 ComClass g_matstack = {"ID3DXMatrixStack", {
     {"QueryInterface", 3, MS_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},

@@ -22,6 +22,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - Full paths keep a trailing backslash when one was given, as on Windows (The Witcher builds its archive paths
   from them), and HeapSize reports the size that was asked for rather than the size set aside
 - A game that quits with an error code shows where it came from in the log
+- The Witcher: fixed the black screen after the intro videos. The game sizes its interface when its window is told
+  its size (WM_SIZE) after it's shown; PocketKiln never said, so the interface had a size of 0 and every menu
+  position worked out as not-a-number. A game config can now ask for WM_SIZE when the window is shown
+  ("show_sends_size"), as Windows sends it
+- Desktop test switches for finding where bad numbers come from: KILN_ARGS (a function's arguments when it's
+  entered), KILN_FPTRAP, KILN_NANCHECK, KILN_MSLOG, KILN_PEEK / KILN_POKE and KILN_DRAWSHADERS (none exist in the
+  Android build)
 - Direct3D 9 state blocks work: a block made with CreateStateBlock keeps all, pixel or vertex state, and a recorded
   one (BeginStateBlock .. EndStateBlock) keeps only what was set while recording and leaves the device as it was,
   as on Windows. Before, they did nothing

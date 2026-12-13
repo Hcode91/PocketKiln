@@ -518,6 +518,7 @@ static uint32_t g_next_atom = 0xC100;
 struct Win {
     uint32_t proc = 0, parent = 0, style = 0, exstyle = 0, id = 0, user = 0, inst = 0;
     int x = 0, y = 0, w = 0, h = 0;
+    uint32_t size_state = 0;   // the last WM_SIZE state sent by ShowWindow (show_sends_size)
     std::map<std::string, uint32_t> props;
     std::map<int32_t, uint32_t> longs;
 };
@@ -657,16 +658,41 @@ static void DefWindowProcW(KCpu* c) {
     }
     ret(c, 4, r);
 }
+static bool g_show_sends_size = false;
+void user32_show_sends_size(bool on) { g_show_sends_size = on; }
 static void ShowWindowW(KCpu* c) {   // registered as ShowWindow: SW_HIDE (0) hides, anything else shows
     uint32_t h = A(0);
     if (kiln_switch("KILN_WINLOG")) log("ShowWindow(%08X, %u), main %08X", h, A(1), g_hwnd);
     if (Win* w = win(h)) {
         bool was = (w->style & 0x10000000) != 0;
         if (A(1)) { w->style |= 0x10000000; make_main(h); if (g_hwnd == h) activate_once(h); } else w->style &= ~0x10000000u;
+        // Windows sends WM_SIZE when a window is first shown, maximized or restored: SIZE_MAXIMIZED (2) for
+        // SW_MAXIMIZE, SIZE_RESTORED (0) for the others that show it (not minimizing ones: 2, 6, 7, 11)
+        uint32_t cmd = A(1);
+        if (g_show_sends_size && cmd && cmd != 2 && cmd != 6 && cmd != 7 && cmd != 11) {
+            uint32_t state = cmd == 3 ? 2u : 0u;
+            if (!was || state != w->size_state) {
+                w->size_state = state;
+                call_wndproc(w->proc, h, 0x0005, state, ((uint32_t)(uint16_t)w->h << 16) | (uint16_t)w->w);
+            }
+        }
         ret(c, 2, was);
         return;
     }
-    if (A(1) && A(0) && A(0) == g_hwnd) activate_once(A(0));   // the window CreateWindowExA made
+    if (A(1) && A(0) && A(0) == g_hwnd) {   // the window CreateWindowExA made
+        activate_once(A(0));
+        static bool shown = false;
+        static uint32_t state = 0;
+        uint32_t cmd = A(1);
+        if (g_show_sends_size && cmd != 2 && cmd != 6 && cmd != 7 && cmd != 11) {   // as above
+            uint32_t st = cmd == 3 ? 2u : 0u;
+            if (!shown || st != state) {
+                shown = true;
+                state = st;
+                call_wndproc(g_wndproc, g_hwnd, 0x0005, st, ((uint32_t)(uint16_t)g_win_h << 16) | (uint16_t)g_win_w);
+            }
+        }
+    }
     ret(c, 2, 0);
 }
 static void IsWindowVisible(KCpu* c) { Win* w = win(A(0)); ret(c, 1, w ? (w->style & 0x10000000) != 0 : A(0) == g_hwnd); }

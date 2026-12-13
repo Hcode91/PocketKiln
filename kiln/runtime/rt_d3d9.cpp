@@ -19,7 +19,9 @@
 #include <atomic>
 #include <sys/stat.h>
 #include <cmath>
+#include <fenv.h>
 #include <cstring>
+#include <set>
 #include <map>
 #include <tuple>
 #include <memory>
@@ -1891,7 +1893,30 @@ static void present(Device* d) {
     kplat::on_frame(d->frame++);
     g_last_present_secs = now_seconds() - present_t0;
 }
-static void Dev_Present(KCpu* c) { DEV; present(d); ret(c, 5, 0); }
+static void debug_poke() {   // debug: KILN_POKE=addr=value,... written before every present
+    static const char* q0 = kiln_switch("KILN_POKE");
+    for (const char* q = q0; q && *q;) {
+        uint32_t ad = (uint32_t)strtoul(q, (char**)&q, 16);
+        if (*q != '=') break;
+        uint32_t v = (uint32_t)strtoul(q + 1, (char**)&q, 16);
+        wr32(ad, v);
+        if (*q == ',') ++q;
+    }
+}
+static void Dev_Present(KCpu* c) {
+    DEV;
+    debug_poke();
+    if (const char* t = kiln_switch("KILN_FPTRAP")) {   // debug: trap the first invalid float operation after frame n
+        static bool on = false;
+#if defined(__x86_64__) || defined(__i386__)
+        if (!on && g_dbg_frame >= atoi(t)) { on = true; feenableexcept(FE_INVALID); log("FP trap on"); }
+#else
+        (void)on; (void)t;
+#endif
+    }
+    present(d);
+    ret(c, 5, 0);
+}
 static void Dev_GetBackBuffer(KCpu* c) {
     DEV;
     com_addref_obj(d->backbuffer->obj);
@@ -2300,6 +2325,27 @@ static bool draw_log(Device* d, const char* kind, uint32_t type, uint32_t count)
         d->viewport[2], d->viewport[3], (void*)d->vs, (void*)d->ps, d->decl ? 0xDEC1u : d->fvf, d->rs[168], d->rs[7], d->rs[14], d->rs[27], d->rs[19],
         d->rs[20], d->rs[15], d->rs[24], d->rs[28], d->rs[22], d->tss[0][1], d->tss[0][2], d->tss[0][3], d->tss[0][4], d->tss[1][1],
         tx.c_str());
+    if (kiln_switch("KILN_DRAWSHADERS")) {   // and the shaders' GLSL (each once) and the first constants
+        static std::set<const void*> shown;
+        if (d->vs && shown.insert(d->vs).second) log("draw vs %p:\n%s", (void*)d->vs, d->vs->tr.glsl.c_str());
+        if (d->ps && shown.insert(d->ps).second) log("draw ps %p:\n%s", (void*)d->ps, d->ps->tr.glsl.c_str());
+        for (int r = 0; r < 12; ++r)
+            log("  vsc%d %g %g %g %g", r, d->vsc[r][0], d->vsc[r][1], d->vsc[r][2], d->vsc[r][3]);
+        for (int r = 0; r < 4; ++r)
+            log("  psc%d %g %g %g %g", r, d->psc[r][0], d->psc[r][1], d->psc[r][2], d->psc[r][3]);
+        if (VDecl* dc = d->decl) {
+            std::string el;
+            for (auto& e : dc->elems) { char b[48]; snprintf(b, sizeof b, " s%u+%u t%u u%u.%u", e.stream, e.offset, e.type, e.usage, e.index); el += b; }
+            log("  decl%s", el.c_str());
+        }
+        if (Buf* vb = d->streams[0].buf) {
+            uint32_t st = d->streams[0].stride, at = vb->mem + d->streams[0].offset;
+            for (int k = 0; k < 3 && st; ++k) {
+                const float* f = (const float*)(KMEM + at + k * st);
+                log("  v%d %g %g %g %g | %g %g %g %g", k, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+            }
+        }
+    }
     return false;
 }
 static void Dev_DrawPrimitive(KCpu* c) {
@@ -2314,6 +2360,17 @@ static void Dev_DrawPrimitive(KCpu* c) {
         uint32_t stride = d->streams[0].stride;
         uint64_t src = (uint64_t)d->streams[0].offset + (uint64_t)start * stride;
         if (src + (uint64_t)nv * stride <= vb->size) quad_log(d, KMEM + vb->mem + src, nv, stride);
+        static const int dp_dump = kiln_switch("KILN_DRAWSHADERS") && kiln_switch("KILN_DRAWLOG") ? atoi(kiln_switch("KILN_DRAWLOG")) : -1;
+        if (dp_dump >= 0 && g_dbg_frame + 1 == dp_dump)
+            for (uint32_t k = 0; k < 3 && k < nv; ++k) {
+                const float* f = (const float*)(KMEM + vb->mem + src + k * stride);
+                if (k == 0 && kiln_switch("KILN_PEEK")) {   // debug: guest words, KILN_PEEK=addr,addr,...
+                    std::string pk; const char* q = kiln_switch("KILN_PEEK");
+                    while (*q) { uint32_t ad = (uint32_t)strtoul(q, (char**)&q, 16); char t[40]; snprintf(t, sizeof t, " [%X]=%08X", ad, rd32(ad)); pk += t; if (*q == ',') ++q; else break; }
+                    log("  peek%s", pk.c_str());
+                }
+                log("  DP start %u stride %u: v%u %g %g %g | %08X | %g %g", start, stride, k, f[0], f[1], f[2], *(const uint32_t*)&f[3], f[4], f[5]);
+            }
         if (src + (uint64_t)nv * stride <= vb->size && setup_draw(d, 0, stride)) {
             uint32_t off = ring_put(g_vring, KMEM + vb->mem + src, nv * stride, stride);
             glDrawArrays(prim_mode(type), (GLint)(off / stride), (GLsizei)nv);
@@ -2842,7 +2899,31 @@ static void Buf_Lock(KCpu* c) {
     wr32(A(3), b->mem + off);
     ret(c, 5, 0);
 }
-static void Buf_Unlock(KCpu* c) { ret(c, 1, 0); }
+static void Buf_Unlock(KCpu* c) {
+    static const bool nancheck = kiln_switch("KILN_NANCHECK") != nullptr;
+    if (nancheck) {   // debug: who filled a vertex buffer with NaN positions
+        Buf* b = H<Buf>(A(0));
+        static int shown = 0;
+        if (b && !b->index && b->dirty_hi > b->dirty_lo && shown < 8) {
+            const uint32_t* w = (const uint32_t*)(KMEM + b->mem + b->dirty_lo);
+            uint32_t n = (b->dirty_hi - b->dirty_lo) / 4;
+            for (uint32_t i = 0; i < n && i < 4096; ++i)
+                if (i + 2 < n && ((w[i] & 0x7F800000u) == 0x7F800000u && (w[i] & 0x7FFFFFu)) &&
+                    ((w[i + 1] & 0x7F800000u) == 0x7F800000u && (w[i + 1] & 0x7FFFFFu)) &&
+                    ((w[i + 2] & 0x7F800000u) == 0x7F800000u && (w[i + 2] & 0x7FFFFFu))) {
+                    std::string st;
+                    for (int k = 0; k < 64; ++k) { uint32_t v = rd32(c->esp + 4 * k); if (v >= 0x400000 && v < 0x1600000) { char t[12]; snprintf(t, sizeof t, " %08X", v); st += t; } }
+                    log("NaN in vertex buffer (word %u of %u, %08X, fvf %X size %u lo %u), called from%s", i, n, w[i], b->fvf, b->size, b->dirty_lo, st.c_str());
+                    std::string ws;
+                    for (uint32_t k = i >= 12 ? i - 12 : 0; k < i + 12 && k < n; ++k) { char t[12]; snprintf(t, sizeof t, " %08X", w[k]); ws += t; }
+                    log("  words:%s", ws.c_str());
+                    ++shown;
+                    break;
+                }
+        }
+    }
+    ret(c, 1, 0);
+}
 static void VB_GetDesc(KCpu* c) {
     Buf* b = H<Buf>(A(0));
     uint32_t p = A(1);

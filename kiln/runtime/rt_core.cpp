@@ -134,10 +134,40 @@ static uint32_t g_heap_top = HEAP_LO;
 extern "C" { uint32_t kiln_watch_addr = 0; }
 static uint32_t g_watch_last = 0;
 static int g_watch_hits = 0;
+static uint32_t g_args_fn = 0;   // KILN_ARGS=<function>: log its stack arguments when it's entered (debug)
+namespace krt { static KCpu* args_cpu(); }
+using krt::args_cpu;
 static void watch_init() {
     if (const char* w = kiln_switch("KILN_WATCH")) { kiln_watch_addr = (uint32_t)strtoul(w, nullptr, 16); g_watch_last = 0xDEADBEEFu; }
+    if (const char* w = kiln_switch("KILN_ARGS")) {
+        g_args_fn = (uint32_t)strtoul(w, nullptr, 16);
+        if (!kiln_watch_addr) { kiln_watch_addr = 0x400000; g_watch_last = 0xDEADBEEFu; }
+    }
 }
 extern "C" void kiln_watch_check(uint32_t va) {
+    if (g_args_fn && va == g_args_fn) {
+        static int n = 0;
+        static uint32_t want_ret = kiln_switch("KILN_ARGS_RET") ? (uint32_t)strtoul(kiln_switch("KILN_ARGS_RET"), nullptr, 16) : 0;
+        KCpu* c0 = args_cpu();
+        uint32_t ra = 0; if (c0) memcpy(&ra, KMEM + c0->esp, 4);
+        if (KCpu* c = c0; c && (!want_ret || ra == want_ret) && n++ < 40) {
+            std::string a;
+            for (int k = 0; k < 16; ++k) {
+                uint32_t v; memcpy(&v, KMEM + c->esp + 4 * k, 4); float f; memcpy(&f, &v, 4);
+                char b[40]; snprintf(b, sizeof b, " %08X(%g)", v, f); a += b;
+            }
+            krt::log("args %08X: eax %08X ecx %08X edx %08X ebx %08X esi %08X edi %08X ebp %08X esp %08X:%s", va, c->eax, c->ecx, c->edx, c->ebx, c->esi, c->edi, c->ebp, c->esp, a.c_str());
+            for (const char* q = kiln_switch("KILN_ARGS_DEREF"); q && *q;) {   // 16 floats at those arguments
+                int k = (int)strtol(q, (char**)&q, 10);
+                uint32_t p; memcpy(&p, KMEM + c->esp + 4 * (k + 1), 4);
+                std::string m;
+                for (int j = 0; j < 16 && p > 0x10000 && p < 0xF0000000u; ++j) { float f; memcpy(&f, KMEM + p + 4 * j, 4); char b[20]; snprintf(b, sizeof b, " %g", f); m += b; }
+                krt::log("  arg%d -> %08X:%s", k, p, m.c_str());
+                if (*q == ',') ++q; else break;
+            }
+        }
+    }
+    if (kiln_watch_addr == 0x400000 && g_args_fn) return;
     uint32_t v;
     memcpy(&v, KMEM + kiln_watch_addr, 4);
     if (v == g_watch_last) return;
@@ -931,6 +961,7 @@ KCpu* cpu_new(uint32_t stack_size) {
 }
 
 static void bind_thread(KCpu* c) { t_cpu = c; }
+static KCpu* args_cpu() { return t_cpu; }
 
 uint32_t call_guest(KCpu* c, uint32_t fn, std::initializer_list<uint32_t> args, bool cdecl_) {
     uint32_t saved_esp = c->esp;

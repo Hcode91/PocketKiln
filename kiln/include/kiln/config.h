@@ -58,6 +58,9 @@ struct GameConfig {
     // "ws2_sockets": true: ws2_32's sockets are real, for a game whose own networking (even single player: GTR2 runs
     // a local session) uses ws2_32. Without it they fail, which in-game advert clients (SWAT 4's) need.
     bool ws2_sockets = false;
+    // "show_sends_size": true: ShowWindow sends WM_SIZE when it shows, maximizes or restores the window, as Windows
+    // does. For games that size their interface there (The Witcher); off by default so other games see no change.
+    bool show_sends_size = false;
     // "first_open_set": settings changed in a game's own save files (Key="value" lines, as gMotor2's .PLR profiles
     // have) once per file: the first time the game opens it for reading, and only if every "if" line still has its
     // value (the game's defaults). Each file is then listed in the save folder's kiln_first_open_set.txt and left
