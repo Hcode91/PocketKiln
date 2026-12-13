@@ -1,6 +1,8 @@
 package com.hcode91.pocketkiln
 
+import android.content.pm.ActivityInfo
 import android.os.Bundle
+import android.system.Os
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewGroup
@@ -39,6 +41,10 @@ abstract class SdlPadActivity : SDLActivity() {
         runCatching { File(filesDir, runningFile).writeText("$id\n${android.os.Process.myPid()}\n") }
         gameConfig = runCatching { GameCatalog.load(this).firstOrNull { it.id == id } }.getOrNull()
         beforeEngine(gameConfig)
+        // SDL reads its hints from the environment too, before the engine starts: the phone's tilt sensor is not a
+        // joystick here (SDL adds it as one by default, and its tilt kept moving the game's menu cursor)
+        runCatching { Os.setenv("SDL_ACCELEROMETER_AS_JOYSTICK", "0", true) }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         super.onCreate(savedInstanceState)
         val cfg = gameConfig
         val names = ARROWS.split(',').associate { it.substringBefore(':') to it.substringAfter(':') } + (cfg?.padKeys ?: emptyMap())
@@ -51,6 +57,11 @@ abstract class SdlPadActivity : SDLActivity() {
             press(b or (if (lt > 0) PadControls.LT_BIT else 0) or (if (rt > 0) PadControls.RT_BIT else 0))
         }
         mLayout?.addView(pad, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    /** Always landscape (either way up): SDL would otherwise follow the engine's resizable window into portrait. */
+    override fun setOrientationBis(w: Int, h: Int, resizable: Boolean, hint: String) {
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     }
 
     /** Set-up the engine needs before SDL loads it (it reads its settings as it starts). */
