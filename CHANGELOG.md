@@ -26,6 +26,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - Wii U games: a fourth screen layout, GamePad and TV side by side at the same size (Screens button)
 - Fixed: Pokemon Zeta then stopped leaving its title screen ("No instance data for variable"): disposing a plane or
   sprite whose class skipped the player's own set-up (Essentials' LargePlane) now passes, as in RPG Maker
+- Fixed: Pokemon Zeta then stopped reading its data ("String can't be coerced into Integer"): Essentials' own
+  string reader takes a byte the Ruby 1.8 way; that line is now changed to read it as a number
 - Fixed: Axe Cop didn't start in builds where the OHRRPGCE player had just been rebuilt (the player's libraries
   were left out of the app); it showed portrait, its title menu cycled by itself (the phone's tilt sensor counted as
   a joystick), and its menus ignored taps

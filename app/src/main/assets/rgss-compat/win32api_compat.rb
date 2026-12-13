@@ -534,6 +534,14 @@ module KilnScripts
     changed ? lines.join : nil
   end
 
+  # Ruby 1.8 code that compiles but means something else now. Essentials' StringInput (its own StringIO) reads a
+  # byte with @string[@pos]: an Integer in Ruby 1.8, a one-letter String now, so reading game data stops with
+  # "String can't be coerced into Integer". Only that line, in a script with that class, is changed.
+  def fix_meaning(code)
+    return code unless code.include?("class StringInput")
+    code.gsub(/^(\s*)ch = @string\[@pos\](\s*)$/) { "#{$1}ch = @string.getbyte(@pos)#{$2}" }
+  end
+
   def fix_all(scripts)
     return unless scripts.is_a?(Array)
     scripts.each_with_index do |s, i|
@@ -541,6 +549,11 @@ module KilnScripts
       name = format("Section%03d", i)
       code = s[3].dup.force_encoding("UTF-8")
       changed = false
+      meant = fix_meaning(code)
+      if meant != code
+        code = meant
+        changed = true
+      end
       20.times do
         err = compiles?(code, name) or break
         better = fix(code, err, name) or break
@@ -549,7 +562,7 @@ module KilnScripts
       end
       next unless changed
       s[3] = code
-      KilnWin32.log("fixed old Ruby syntax in script #{i} (#{s[1]})")
+      KilnWin32.log("fixed old Ruby in script #{i} (#{s[1]})")
     end
   rescue StandardError => e
     KilnWin32.log("script check skipped: #{e.class}: #{e.message}")
