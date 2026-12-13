@@ -30,7 +30,7 @@
     {"do": "X, Y, L, R, ZL, ZR, -", "does": "The GamePad's other buttons (powers and puzzles ask for them by name)"},
     {"do": "+", "does": "Pause"},
     {"do": "Touch the GamePad screen", "does": "The GamePad's touch screen: touch the Soul, Connect, and the touch puzzles"},
-    {"do": "Screens (top left)", "does": "Change how the TV and GamePad screens are shown: GamePad and TV side by side, TV only, or GamePad with a small TV"},
+    {"do": "Screens (top left)", "does": "Change how the TV and GamePad screens are shown: GamePad and TV side by side (GamePad smaller, or both the same size), TV only, or GamePad with a small TV"},
     {"do": "Tilt and turn the phone", "does": "The GamePad's gyroscope and motion"},
     {"do": "Microphone / Blow (top right)", "does": "Blowing into the GamePad's microphone: the phone's microphone if you allow it, or hold Blow"},
     {"do": "Camera", "does": "The GamePad's camera: the phone's front camera if you allow it"}
