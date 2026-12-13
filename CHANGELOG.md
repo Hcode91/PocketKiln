@@ -32,6 +32,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - Direct3D 9 shaders: the colours a vs_1_x / vs_2_x vertex shader outputs are clamped to 0..1, as Direct3D 9 does.
   Lit colours above 1 brightened the textures they were multiplied with: The Witcher's menu sky came out white
   instead of stormy
+- Direct3D 9 hardware instancing (SetStreamSourceFreq): per-instance streams step once per instance and indexed
+  draws draw every instance. It did nothing before, so instanced objects (The Witcher's ground clutter, it looks
+  like) were drawn from the wrong data. Not yet checked in the game
 - Games whose config gives registry values can now write to the registry too, and what they write is kept in
   their save folder: The Witcher's options (video, sound, key bindings) last between runs
 - The Witcher: a tap on a menu item clicks it (the pointer goes to the finger first)

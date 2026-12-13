@@ -353,6 +353,9 @@ struct Device {
     VDecl* decl = nullptr;
     uint32_t fvf = 0;
     Stream streams[16];
+    // SetStreamSourceFreq: D3DSTREAMSOURCE_INDEXEDDATA (0x40000000) | instances on the geometry stream,
+    // D3DSTREAMSOURCE_INSTANCEDATA (0x80000000) | step on the per-instance ones; 1 = plain vertex data
+    uint32_t freq[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     Buf* ib = nullptr;
     std::map<std::pair<Shader*, Shader*>, Program> programs;
     std::map<std::string, Program> ff_programs;
@@ -1432,8 +1435,9 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         }
         Stream& s = d->streams[st];
         if (s.buf) upload_dirty(s.buf, GL_ARRAY_BUFFER);
-        key[nk++] = (uint64_t)(uintptr_t)s.buf;
-        key[nk++] = ((uint64_t)s.stride << 32) | (uint32_t)(s.offset + (uint32_t)((int64_t)base_vertex * s.stride));
+        bool inst = (d->freq[st] & 0x80000000u) != 0;
+        key[nk++] = (uint64_t)(uintptr_t)s.buf ^ ((uint64_t)d->freq[st] << 48);
+        key[nk++] = ((uint64_t)s.stride << 32) | (uint32_t)(s.offset + (inst ? 0u : (uint32_t)((int64_t)base_vertex * s.stride)));
     }
     static uint64_t last_key[2 + 16 * 2];
     static int last_nk = -1;
@@ -1453,7 +1457,7 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
             if (loc < 0 && e.usage == 9) for (auto& in : d->vs->tr.inputs) if (in.usage == 0 && in.index == e.index) { loc = in.reg; break; }
         } else loc = ff_location(e.usage, e.index);
         if (loc < 0 || loc >= 16) continue;
-        uint32_t stride, base;
+        uint32_t stride, base, divisor = 0;
         GLuint vbo;
         if (up_stride) {
             if (e.stream != 0) continue;
@@ -1462,7 +1466,9 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
             Stream& s = d->streams[e.stream];
             if (!s.buf) continue;
             stride = s.stride;
-            base = s.offset + (uint32_t)((int64_t)base_vertex * stride);
+            uint32_t f = d->freq[e.stream];
+            if (f & 0x80000000u) divisor = std::max(1u, f & 0x3FFFFFFFu);   // per instance: the base vertex doesn't apply
+            base = s.offset + (divisor ? 0u : (uint32_t)((int64_t)base_vertex * stride));
             vbo = s.buf->gl;
         }
         GLint n;
@@ -1489,6 +1495,7 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         glEnableVertexAttribArray(loc);
         glVertexAttribPointer(loc, n, ty, norm, stride, (const void*)(uintptr_t)(base + e.offset));
+        glVertexAttribDivisor(loc, divisor);
     }
     return true;
 }
@@ -2386,6 +2393,13 @@ static void Dev_DrawPrimitive(KCpu* c) {
         glDrawArrays(prim_mode(type), (GLint)start, (GLsizei)nv);
     ret(c, 4, 0);
 }
+static void Dev_SetStreamSourceFreq(KCpu* c) {   // (this, stream, setting)
+    DEV;
+    if (A(1) >= 16) { ret(c, 3, D3DERR_INVALIDCALL); return; }
+    d->freq[A(1)] = A(2) ? A(2) : 1;
+    ret(c, 3, 0);
+}
+static void Dev_GetStreamSourceFreq(KCpu* c) { DEV; if (A(1) < 16 && A(2)) wr32(A(2), d->freq[A(1)]); ret(c, 3, A(1) < 16 ? 0 : D3DERR_INVALIDCALL); }
 static void Dev_DrawIndexedPrimitive(KCpu* c) {
     DEV;
     g_draw_count++;
@@ -2419,8 +2433,13 @@ static void Dev_DrawIndexedPrimitive(KCpu* c) {
         upload_dirty(d->ib, GL_ELEMENT_ARRAY_BUFFER);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, d->ib->gl);  // VAO state; the *UP path points it at its ring
         bool i32 = d->ib->fmt == F_INDEX32;
-        glDrawElements(prim_mode(type), (GLsizei)prim_verts(type, count), i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
-                       (const void*)(uintptr_t)(start_index * (i32 ? 4 : 2)));
+        uint32_t inst = (d->freq[0] & 0x40000000u) ? (d->freq[0] & 0x3FFFFFFFu) : 1;   // hardware instancing
+        if (inst > 1)
+            glDrawElementsInstanced(prim_mode(type), (GLsizei)prim_verts(type, count), i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                                    (const void*)(uintptr_t)(start_index * (i32 ? 4 : 2)), (GLsizei)inst);
+        else
+            glDrawElements(prim_mode(type), (GLsizei)prim_verts(type, count), i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                           (const void*)(uintptr_t)(start_index * (i32 ? 4 : 2)));
     }
     ret(c, 7, 0);
 }
@@ -3051,7 +3070,7 @@ void register_d3d9() {
         {"SetVertexShaderConstantI", 4, Dev_SetVertexShaderConstantI}, {"GetVertexShaderConstantI", 4, nullptr},
         {"SetVertexShaderConstantB", 4, Dev_SetVertexShaderConstantB}, {"GetVertexShaderConstantB", 4, nullptr},
         {"SetStreamSource", 5, Dev_SetStreamSource}, {"GetStreamSource", 5, Dev_GetStreamSource},
-        {"SetStreamSourceFreq", 3, nullptr}, {"GetStreamSourceFreq", 3, nullptr}, {"SetIndices", 2, Dev_SetIndices},
+        {"SetStreamSourceFreq", 3, Dev_SetStreamSourceFreq}, {"GetStreamSourceFreq", 3, Dev_GetStreamSourceFreq}, {"SetIndices", 2, Dev_SetIndices},
         {"GetIndices", 2, Dev_GetIndices}, {"CreatePixelShader", 3, Dev_CreatePixelShader}, {"SetPixelShader", 2, Dev_SetPixelShader},
         {"GetPixelShader", 2, Dev_GetPixelShader}, {"SetPixelShaderConstantF", 4, Dev_SetPixelShaderConstantF},
         {"GetPixelShaderConstantF", 4, Dev_GetPixelShaderConstantF}, {"SetPixelShaderConstantI", 4, Dev_SetPixelShaderConstantI},
