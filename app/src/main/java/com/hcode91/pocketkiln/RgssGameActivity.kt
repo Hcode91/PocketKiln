@@ -42,7 +42,21 @@ class RgssGameActivity : SdlPadActivity() {
         val folder = File(intent.getStringExtra(EXTRA_GAME_FOLDER) ?: "")
         val runtime = File(filesDir, "rgss/$id").apply { mkdirs() }
         val compat = File(runtime, "win32api_compat.rb")
-        runCatching { assets.open("rgss-compat/win32api_compat.rb").use { i -> compat.outputStream().use { i.copyTo(it) } } }
+        // which Ruby the game was written for, decided here from its folder and set before the compatibility script
+        // (the script works it out itself too, when it's used without this line, as in RPG Pocket)
+        val names = folder.listFiles()?.map { it.name.lowercase() } ?: emptyList()
+        val ruby = when {
+            names.any { it.contains("ruby3") && it.endsWith(".dll") } -> "3"
+            cfg?.rgssVersion == 3 || "game.rgss3a" in names || File(folder, "Data/Scripts.rvdata2").exists() -> "1.9"
+            else -> "1.8"
+        }
+        android.util.Log.i("PocketKiln", "RPG Maker: ${cfg?.title ?: id} was written for Ruby $ruby")
+        runCatching {
+            compat.outputStream().use { out ->
+                out.write("KILN_RUBY = \"$ruby\" unless defined?(KILN_RUBY)\n".toByteArray())
+                assets.open("rgss-compat/win32api_compat.rb").use { it.copyTo(out) }
+            }
+        }
         val ini = folder.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".ini", true) && File(folder, it.name.dropLast(4) + ".exe").exists() }
             ?: folder.listFiles()?.firstOrNull { it.isFile && it.name.equals("Game.ini", true) }
         val config = JSONObject()

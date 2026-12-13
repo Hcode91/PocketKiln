@@ -36,6 +36,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   Ruby's Marshal.load now asks for
 - Fixed: Pokemon Zeta stopped on changing map ("LocalJumpError: unexpected return" in PokemonRoaming): Essentials'
   event handlers use return inside proc {}, which in Ruby 1.8 just ended the handler. It does again
+- RPG Maker games: PocketKiln now works out which Ruby each game was written for (XP and VX: Ruby 1.8, VX Ace:
+  Ruby 1.9, games already made for mkxp-z: Ruby 3) and makes the Ruby 1.8 changes only for Ruby 1.8 games
+- RPG Maker (Ruby 1.8 games), from a sweep of every Pokemon Zeta / Omicron script for Ruby 1.8 behaviour: a
+  string's character compared or added with a number acts as its byte (GIF detection, text marks), arrays as text
+  run their items together, text read with Marshal.load is UTF-8 (accented names no longer clash with the scripts'
+  own text), and Array#choice / indexes / indices are back
 - Fixed: Axe Cop didn't start in builds where the OHRRPGCE player had just been rebuilt (the player's libraries
   were left out of the app); it showed portrait, its title menu cycled by itself (the phone's tilt sensor counted as
   a joystick), and its menus ignored taps

@@ -11,6 +11,25 @@
 # The player's own Input methods are kept here before the game can replace them (Essentials redefines
 # Input.pressex? and Input.update in Ruby on top of these Windows calls).
 
+# Which Ruby the game was written for, from what's in its folder (the player starts in the game's folder):
+#   "1.8"  RPG Maker XP and VX (Game.rgssad / .rgss2a, .rxdata / .rvdata): Ruby 1.8
+#   "1.9"  RPG Maker VX Ace (Game.rgss3a, .rvdata2): Ruby 1.9
+#   "3"    games already made for mkxp-z (newer Pokemon Essentials, v19 and later: a Ruby 3 DLL beside Game.exe)
+# The Ruby 1.8 changes below are made only for "1.8" games; a game made for a newer Ruby isn't changed by them.
+unless defined?(KILN_RUBY)
+  KILN_RUBY = begin
+    if !Dir.glob("*ruby3*.dll", File::FNM_CASEFOLD).empty?
+      "3"
+    elsif File.exist?("Game.rgss3a") || File.exist?("Data/Scripts.rvdata2")
+      "1.9"
+    else
+      "1.8"
+    end
+  rescue StandardError
+    "1.8"
+  end
+end
+
 # Zlib for RPG Maker games, in plain Ruby: this player's Ruby has no zlib extension, and RPG Maker XP/VX games
 # (Pokemon Essentials among them) use Zlib::Inflate.inflate for their scripts and data, Zlib::Deflate.deflate for
 # some of their own files, and Zlib.crc32. Only defined when the player has no Zlib of its own.
@@ -552,7 +571,7 @@ module KilnScripts
       name = format("Section%03d", i)
       code = s[3].dup.force_encoding("UTF-8")
       changed = false
-      meant = fix_meaning(code)
+      meant = KILN_RUBY == "1.8" ? fix_meaning(code) : code
       if meant != code
         code = meant
         changed = true
@@ -572,28 +591,92 @@ module KilnScripts
   end
 end
 
-# Ruby 1.8 methods that RGSS games use and Ruby 3.1 no longer has (added only where missing)
-class Hash
-  alias_method :index, :key unless method_defined?(:index)
-end
-class Array
-  def nitems; count { |x| !x.nil? }; end unless method_defined?(:nitems)
-end
-class String
-  def each(*a, &b); each_line(*a, &b); end unless method_defined?(:each)
-end
-class Object
-  def type; self.class; end unless method_defined?(:type)
-end
-class Thread
-  # Ruby 1.8's way to stop other threads running (Essentials' WeakRef and caches): RGSS games run one thread, so
-  # it only needs to remember what it was set to
-  unless respond_to?(:critical)
-    @kiln_critical = false
-    def self.critical; @kiln_critical; end
-    def self.critical=(v); @kiln_critical = v; end
+if KILN_RUBY == "1.8"
+  # Ruby 1.8 methods that RGSS games use and Ruby 3.1 no longer has (added only where missing)
+  class Hash
+    alias_method :index, :key unless method_defined?(:index)
   end
-  def self.exclusive; yield; end unless respond_to?(:exclusive)
+  class Array
+    def nitems; count { |x| !x.nil? }; end unless method_defined?(:nitems)
+    def choice; sample; end unless method_defined?(:choice)
+    def indexes(*i); values_at(*i); end unless method_defined?(:indexes)
+    def indices(*i); values_at(*i); end unless method_defined?(:indices)
+    # Ruby 1.8: an array as text is its items run together ("#{[1, 2]}" is "12"); now it's "[1, 2]"
+    def to_s; join; end
+  end
+  class String
+    def each(*a, &b); each_line(*a, &b); end unless method_defined?(:each)
+  end
+  class Object
+    def type; self.class; end unless method_defined?(:type)
+  end
+  class Thread
+    # Ruby 1.8's way to stop other threads running (Essentials' WeakRef and caches): RGSS games run one thread, so
+    # it only needs to remember what it was set to
+    unless respond_to?(:critical)
+      @kiln_critical = false
+      def self.critical; @kiln_critical; end
+      def self.critical=(v); @kiln_critical = v; end
+    end
+    def self.exclusive; yield; end unless respond_to?(:exclusive)
+  end
+
+  # Ruby 1.8: a string's one character (str[i]) was its byte, a number, so games compare it with numbers
+  # (Essentials: file[0]==0x47 to spot a GIF, line[0]==0xEF for a UTF-8 mark) or do sums with it. Now it's a
+  # one-letter string, and those comparisons are quietly false. A one-byte string compared or added with a number
+  # now acts as that byte; anything else is as before.
+  module KilnByteString
+    def ==(o)
+      o.is_a?(Integer) ? (bytesize == 1 && getbyte(0) == o) : super
+    end
+
+    def <=>(o)
+      o.is_a?(Integer) && bytesize == 1 ? getbyte(0) <=> o : super
+    end
+
+    %i[< > <= >=].each do |op|
+      define_method(op) { |o| o.is_a?(Integer) && bytesize == 1 ? getbyte(0).send(op, o) : super(o) }
+    end
+
+    def +(o)
+      o.is_a?(Integer) && bytesize == 1 ? getbyte(0) + o : super
+    end
+
+    def -(o)
+      return getbyte(0) - o if o.is_a?(Integer) && bytesize == 1
+      raise NoMethodError, "undefined method `-' for #{inspect}:String"
+    end
+
+    def &(o)
+      return getbyte(0) & o if o.is_a?(Integer) && bytesize == 1
+      raise NoMethodError, "undefined method `&' for #{inspect}:String"
+    end
+
+    def |(o)
+      return getbyte(0) | o if o.is_a?(Integer) && bytesize == 1
+      raise NoMethodError, "undefined method `|' for #{inspect}:String"
+    end
+  end
+  String.prepend(KilnByteString)
+
+  # Ruby 1.8 strings had no encoding. Text a game reads with Marshal.load (Essentials' messages, trainer and map
+  # data, which hold "Pokemon" with an accent) arrives as raw bytes, and mixing it with the scripts' own UTF-8 text
+  # stops the game ("incompatible character encodings"). Loaded text that is valid UTF-8 is marked as UTF-8;
+  # anything that isn't stays raw bytes.
+  module KilnMarshalText
+    def load(source, prc = nil, **kw)
+      mark = lambda do |o|
+        if o.is_a?(String) && o.encoding == Encoding::ASCII_8BIT && !o.frozen? && !o.ascii_only?
+          o.force_encoding(Encoding::UTF_8)
+          o.force_encoding(Encoding::ASCII_8BIT) unless o.valid_encoding?
+        end
+        prc ? prc.call(o) : o
+      end
+      super(source, mark, **kw)
+    end
+    alias_method :restore, :load
+  end
+  Marshal.singleton_class.prepend(KilnMarshalText)
 end
 class << File
   alias_method :exists?, :exist? unless method_defined?(:exists?)
@@ -619,8 +702,10 @@ module KilnUninitDispose
     true
   end
 end
-%w[Plane Sprite Window Viewport Tilemap].each do |n|
-  Object.const_get(n).prepend(KilnUninitDispose) if Object.const_defined?(n)
+if KILN_RUBY != "3"
+  %w[Plane Sprite Window Viewport Tilemap].each do |n|
+    Object.const_get(n).prepend(KilnUninitDispose) if Object.const_defined?(n)
+  end
 end
 
 # Ruby 1.8's proc {} made a lambda, so `return` inside one (Essentials' event handlers: "Events.onMapChange +=
@@ -639,7 +724,7 @@ module KilnProcReturn
     call(*args, **kw, &blk)
   end
 end
-Proc.prepend(KilnProcReturn)
+Proc.prepend(KilnProcReturn) if KILN_RUBY == "1.8"
 
 Fixnum = Integer unless defined?(Fixnum)
 Bignum = Integer unless defined?(Bignum)
@@ -705,4 +790,4 @@ module KilnTyping
 end
 KilnTyping.watch
 
-KilnScripts.fix_all($RGSS_SCRIPTS)
+KilnScripts.fix_all($RGSS_SCRIPTS) unless KILN_RUBY == "3"
