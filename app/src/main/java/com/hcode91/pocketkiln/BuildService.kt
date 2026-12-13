@@ -115,6 +115,8 @@ class BuildService : Service() {
                 else -> BuildManager.State.FAILED
             }
             status.message = e.message ?: e.toString()
+            if (status.state == BuildManager.State.FAILED)
+                android.util.Log.e("PocketKiln", "build failed (${status.id}): ${status.message}")
         }
         BuildManager.task = null
         BuildManager.changed(status)

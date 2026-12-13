@@ -113,7 +113,7 @@ object GameBuilder {
     fun build(ctx: Context, cfg: GameConfig, gameDir: File, configFile: File, progress: (String, Int) -> Unit,
               exe: File = File(gameDir, cfg.exe)): String {
         if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
-        unpackRedist(cfg, gameRootOf(exe, cfg.exe, gameDir), progress)
+        unpackRedist(cfg, gameRootOf(exe, cfg.exe, gameDir), gameDir, progress)
         return buildWith(ctx, cfg, gameDir, progress,
             recompile = { gen ->
                 Kiln.recompile(exe.path, configFile.path, gen.path) { phase, done, total ->
@@ -151,14 +151,17 @@ object GameBuilder {
     }
 
     /** Takes the DLLs the game needs out of the redistributable installer in its folder, unless they're there already. */
-    private fun unpackRedist(cfg: GameConfig, gameFolder: File, progress: (String, Int) -> Unit) {
+    private fun unpackRedist(cfg: GameConfig, gameFolder: File, fallbackDir: File, progress: (String, Int) -> Unit) {
         for (r in cfg.redist) {
             val to = findFileIgnoreCase(gameFolder, r.to)
             if (r.files.keys.all { findFileIgnoreCase(to, it).exists() }) continue
             progress("Getting ${r.files.keys.joinToString(" and ")} from ${File(r.installer).name}", 1)
-            val installer = findFileIgnoreCase(gameFolder, r.installer)
+            val candidates = listOfNotNull(gameFolder, gameFolder.parentFile, fallbackDir).distinct()
+            val installer = candidates.map { findFileIgnoreCase(it, r.installer) }.firstOrNull { it.exists() }
+                ?: findFileIgnoreCase(gameFolder, r.installer)
+            android.util.Log.i("PocketKiln", "redist: gameFolder=${gameFolder.path} to=${to.path} installer=${installer.path} exists=${installer.exists()}")
             if (!installer.exists())
-                throw Failed("The game needs ${r.files.keys.joinToString(" and ")}, from ${r.installer} in its folder, which is missing. Install the game again with its installer, or add the whole folder.")
+                throw Failed("The game needs ${r.files.keys.joinToString(" and ")}, from ${r.installer} in its folder, which is missing (looked at ${installer.path}). Install the game again with its installer, or add the whole folder.")
             to.mkdirs()
             val names = r.files.keys.toTypedArray()
             val err = Kiln.redistExtract(installer.path, to.path, names.map { r.files.getValue(it).lowercase() }.toTypedArray(), names)
