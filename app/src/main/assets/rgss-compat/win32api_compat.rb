@@ -11,6 +11,229 @@
 # The player's own Input methods are kept here before the game can replace them (Essentials redefines
 # Input.pressex? and Input.update in Ruby on top of these Windows calls).
 
+# Zlib for RPG Maker games, in plain Ruby: this player's Ruby has no zlib extension, and RPG Maker XP/VX games
+# (Pokemon Essentials among them) use Zlib::Inflate.inflate for their scripts and data, Zlib::Deflate.deflate for
+# some of their own files, and Zlib.crc32. Only defined when the player has no Zlib of its own.
+unless defined?(Zlib)
+  module Zlib
+    class Error < StandardError; end
+    class DataError < Error; end
+    class BufError < Error; end
+    class StreamError < Error; end
+
+    CRC_TABLE = (0...256).map { |n| c = n; 8.times { c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1) }; c }.freeze
+
+    def self.crc32(str = nil, crc = 0)
+      return 0 if str.nil?
+      c = crc ^ 0xFFFFFFFF
+      t = CRC_TABLE
+      str.each_byte { |b| c = t[(c ^ b) & 0xFF] ^ (c >> 8) }
+      c ^ 0xFFFFFFFF
+    end
+
+    def self.adler32(str = nil, adler = 1)
+      return 1 if str.nil?
+      a = adler & 0xFFFF; b = (adler >> 16) & 0xFFFF
+      str.each_byte { |x| a += x; a -= 65521 if a >= 65521; b += a; b %= 65521 }
+      (b << 16) | a
+    end
+
+    # A DEFLATE decoder (RFC 1951) for zlib streams (RFC 1950) and raw ones
+    module KilnInflate
+      LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258].freeze
+      LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0].freeze
+      DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073,
+                   4097, 6145, 8193, 12289, 16385, 24577].freeze
+      DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13].freeze
+      CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15].freeze
+
+      # a Huffman table as a lookup by the next bits (least significant first): entry = symbol << 4 | code length
+      def self.table(lengths)
+        max = lengths.max || 0
+        max = 1 if max == 0
+        counts = Array.new(16, 0)
+        lengths.each { |l| counts[l] += 1 }
+        counts[0] = 0
+        code = 0
+        nxt = Array.new(16, 0)
+        (1..15).each { |b| code = (code + counts[b - 1]) << 1; nxt[b] = code }
+        tab = Array.new(1 << max, 0)
+        lengths.each_with_index do |l, sym|
+          next if l == 0
+          c = nxt[l]; nxt[l] += 1
+          r = 0
+          l.times { r = (r << 1) | (c & 1); c >>= 1 }
+          entry = (sym << 4) | l
+          step = 1 << l
+          i = r
+          while i < tab.size
+            tab[i] = entry
+            i += step
+          end
+        end
+        [tab, max]
+      end
+
+      FIXED_LIT = table(Array.new(144, 8) + Array.new(112, 9) + Array.new(24, 7) + Array.new(8, 8))
+      FIXED_DIST = table(Array.new(30, 5))
+
+      def self.run(data, raw = false) = Decoder.new(data, raw).run
+
+      class Decoder
+        def initialize(data, raw)
+          @src = data.to_s.b
+          @size = @src.bytesize
+          @pos = 0
+          @buf = 0
+          @cnt = 0
+          unless raw
+            b0 = @src.getbyte(0) || 0; b1 = @src.getbyte(1) || 0
+            raise DataError, "incorrect header check" if @size < 2 || ((b0 << 8) | b1) % 31 != 0 || (b0 & 0x0F) != 8
+            @pos = 2
+          end
+        end
+
+        def bits(n)
+          while @cnt < n
+            byte = @src.getbyte(@pos) or raise BufError, "unexpected end of data"
+            @buf |= byte << @cnt
+            @pos += 1
+            @cnt += 8
+          end
+          v = @buf & ((1 << n) - 1)
+          @buf >>= n
+          @cnt -= n
+          v
+        end
+
+        def decode(t)
+          tab, max = t
+          while @cnt < max
+            byte = @src.getbyte(@pos)
+            if byte.nil?
+              break if @cnt > 0   # the last code may be shorter than the table's longest
+              raise BufError, "unexpected end of data"
+            end
+            @buf |= byte << @cnt
+            @pos += 1
+            @cnt += 8
+          end
+          e = tab[@buf & ((1 << max) - 1)]
+          l = e & 15
+          raise DataError, "invalid code" if l == 0 || l > @cnt
+          @buf >>= l
+          @cnt -= l
+          e >> 4
+        end
+
+        def run
+          out = String.new(capacity: @size * 4, encoding: Encoding::BINARY)
+          loop do
+            final = bits(1)
+            type = bits(2)
+            case type
+            when 0
+              @buf = 0; @cnt = 0
+              raise BufError, "unexpected end of data" if @pos + 4 > @size
+              len = @src.getbyte(@pos) | (@src.getbyte(@pos + 1) << 8)
+              @pos += 4
+              raise BufError, "unexpected end of data" if @pos + len > @size
+              out << @src.byteslice(@pos, len)
+              @pos += len
+            when 1, 2
+              if type == 1
+                lit = FIXED_LIT; dist = FIXED_DIST
+              else
+                hlit = bits(5) + 257; hdist = bits(5) + 1; hclen = bits(4) + 4
+                cl = Array.new(19, 0)
+                hclen.times { |i| cl[CL_ORDER[i]] = bits(3) }
+                clt = KilnInflate.table(cl)
+                lens = []
+                while lens.size < hlit + hdist
+                  sym = decode(clt)
+                  if sym < 16 then lens << sym
+                  elsif sym == 16
+                    raise DataError, "invalid repeat" if lens.empty?
+                    (3 + bits(2)).times { lens << lens[-1] }
+                  elsif sym == 17 then (3 + bits(3)).times { lens << 0 }
+                  else (11 + bits(7)).times { lens << 0 }
+                  end
+                end
+                lit = KilnInflate.table(lens[0, hlit]); dist = KilnInflate.table(lens[hlit, hdist])
+              end
+              while true
+                sym = decode(lit)
+                if sym < 256
+                  out << sym
+                elsif sym == 256
+                  break
+                else
+                  sym -= 257
+                  raise DataError, "invalid length" if sym >= 29
+                  e = LEN_EXTRA[sym]
+                  len = LEN_BASE[sym] + (e > 0 ? bits(e) : 0)
+                  d = decode(dist)
+                  raise DataError, "invalid distance" if d >= 30
+                  e = DIST_EXTRA[d]
+                  back = DIST_BASE[d] + (e > 0 ? bits(e) : 0)
+                  size = out.bytesize
+                  raise DataError, "invalid distance too far back" if back > size
+                  if back >= len
+                    out << out.byteslice(size - back, len)
+                  else   # the copy overlaps what it writes: the last `back` bytes repeat
+                    out << (out.byteslice(size - back, back) * (len / back + 1)).byteslice(0, len)
+                  end
+                end
+              end
+            else
+              raise DataError, "invalid block type"
+            end
+            break if final == 1
+          end
+          out
+        end
+      end
+    end
+
+    class Inflate
+      def self.inflate(str) = KilnInflate.run(str.to_s)
+      def initialize(window_bits = 15) = (@raw = window_bits.to_i < 0; @buf = +"".b)
+      def inflate(str) = (@buf << str.to_s.b if str; str.nil? ? finish : KilnInflate.run(@buf, @raw))
+      def <<(str) = (@buf << str.to_s.b; self)
+      def finish = KilnInflate.run(@buf, @raw)
+      def close; end
+      def finished? = true
+    end
+
+    # Deflate writes the data as it is ("stored" blocks): a valid zlib stream any zlib reads, just not smaller
+    class Deflate
+      def self.deflate(str, _level = nil)
+        s = str.to_s.b
+        out = +"\x78\x01".b
+        if s.empty?
+          out << [1, 0, 0xFFFF].pack("Cvv")
+        else
+          i = 0
+          while i < s.bytesize
+            chunk = s.byteslice(i, 65535)
+            i += chunk.bytesize
+            out << [i >= s.bytesize ? 1 : 0, chunk.bytesize, chunk.bytesize ^ 0xFFFF].pack("Cvv") << chunk
+          end
+        end
+        out << [Zlib.adler32(s)].pack("N")
+      end
+      def initialize(_level = nil, *_rest) = (@buf = +"".b)
+      def deflate(str, _flush = nil) = (@buf << str.to_s.b; _flush == FINISH ? finish : "")
+      def <<(str) = (@buf << str.to_s.b; self)
+      def finish = Deflate.deflate(@buf)
+      def close; end
+    end
+
+    NO_FLUSH = 0; SYNC_FLUSH = 2; FULL_FLUSH = 3; FINISH = 4
+    BEST_SPEED = 1; BEST_COMPRESSION = 9; DEFAULT_COMPRESSION = -1
+  end
+end
+
 module KilnWin32
   WINDOW = 0x10000   # the one game window
   THREAD = 571       # the thread that owns it (same answer from GetCurrentThreadId and GetWindowThreadProcessId)

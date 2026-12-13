@@ -13,6 +13,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   GamePad and TV side by side, TV only, and GamePad with a small TV. The on-screen buttons are the GamePad's, where
   they are on a GamePad (B at the bottom, A on the right); a real controller works too. Saves stay in PocketKiln
   and can be backed up. Nothing is compiled. Not yet tried on a phone
+- Fixed: Pokemon Zeta / Omicron (and other Pokemon Essentials games) stopped at start-up with "uninitialized
+  constant Zlib": the RPG Maker player's Ruby has no zlib. The compatibility script now brings its own, in plain
+  Ruby (inflate, deflate, crc32), checked against real zlib on every one of the games' scripts
 - Fixed: Axe Cop didn't start in builds where the OHRRPGCE player had just been rebuilt (the player's libraries
   were left out of the app); it showed portrait, its title menu cycled by itself (the phone's tilt sensor counted as
   a joystick), and its menus ignored taps
