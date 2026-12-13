@@ -23,6 +23,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   Thread.critical and Thread.exclusive (and File.exists?, Dir.exists?, Fixnum) are back for RPG Maker games
 - Fixed: 3Souls stayed on two black screens: the web view never loaded the game's intro video from its folder, and
   the game waits for it. Videos are now loaded like the game's other files and played from memory
+- Fixed: Pokemon Zeta then stopped leaving its title screen ("No instance data for variable"): disposing a plane or
+  sprite whose class skipped the player's own set-up (Essentials' LargePlane) now passes, as in RPG Maker
 - Fixed: Axe Cop didn't start in builds where the OHRRPGCE player had just been rebuilt (the player's libraries
   were left out of the app); it showed portrait, its title menu cycled by itself (the phone's tilt sensor counted as
   a joystick), and its menus ignored taps

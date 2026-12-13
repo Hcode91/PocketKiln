@@ -585,6 +585,28 @@ end
 class << Dir
   alias_method :exists?, :exist? unless method_defined?(:exists?)
 end
+# Disposing a sprite, plane or window whose class never called the player's own initialize (Essentials' LargePlane
+# is a Plane that keeps its own sprite and skips super, then calls super in dispose): RPG Maker let that pass, this
+# player stops the game ("No instance data for variable"). There is nothing of the player's to dispose, so it passes.
+module KilnUninitDispose
+  def dispose
+    super
+  rescue Exception => e
+    raise unless e.message.include?("No instance data")
+    nil
+  end
+
+  def disposed?
+    super
+  rescue Exception => e
+    raise unless e.message.include?("No instance data")
+    true
+  end
+end
+%w[Plane Sprite Window Viewport Tilemap].each do |n|
+  Object.const_get(n).prepend(KilnUninitDispose) if Object.const_defined?(n)
+end
+
 Fixnum = Integer unless defined?(Fixnum)
 Bignum = Integer unless defined?(Bignum)
 
