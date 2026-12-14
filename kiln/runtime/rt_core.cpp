@@ -348,7 +348,9 @@ static bool thunk_is_cheap(const std::string& name) {
     static const char* const names[] = {"GetLastError", "SetLastError", "TlsGetValue", "TlsSetValue", "FlsGetValue",
         "FlsSetValue", "GetCurrentThreadId", "GetCurrentThread", "InterlockedIncrement", "InterlockedDecrement",
         "InterlockedExchange", "InterlockedCompareExchange", "InterlockedExchangeAdd", "EnterCriticalSection",
-        "LeaveCriticalSection", "timeGetTime", "GetTickCount", "QueryPerformanceCounter"};
+        "LeaveCriticalSection", "timeGetTime", "GetTickCount", "QueryPerformanceCounter",
+        "ID3DXMatrixStack::GetTop", "ID3DXEffect::SetInt", "ID3DXEffect::SetBool", "ID3DXEffect::SetFloat",
+        "ID3DXEffect::SetVector", "ID3DXEffect::SetMatrix", "ID3DXEffect::SetTexture"};
     size_t bang = name.find('!');
     std::string fn = bang == std::string::npos ? name : name.substr(bang + 1);
     for (const char* n : names) if (fn == n) return true;
@@ -599,7 +601,7 @@ void perf_log_top(uint32_t frames, int n) {
 
 // indirect calls and jumps (virtual calls, function pointers): a per-thread cache of recent targets in front
 // of the function tables' binary search. Unreal Engine games make thousands of distinct virtual calls a frame.
-static constexpr uint32_t kCacheSlots = 4096;
+static constexpr uint32_t kCacheSlots = 16384;
 static thread_local uint32_t t_cache_va[kCacheSlots];
 static thread_local KFunc t_cache_fn[kCacheSlots];
 

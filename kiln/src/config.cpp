@@ -110,6 +110,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     if (const J* o = root.get("online")) out.online = o->t == J::BOOL && o->b;
     if (const J* o = root.get("ws2_sockets")) out.ws2_sockets = o->t == J::BOOL && o->b;
     if (const J* o = root.get("show_sends_size")) out.show_sends_size = o->t == J::BOOL && o->b;
+    if (const J* o = root.get("no_dinput_pad")) out.no_dinput_pad = o->t == J::BOOL && o->b;
     if (const J* o = root.get("steam_running")) out.steam_running = o->t == J::BOOL && o->b;
     if (const J* o = root.get("steam_app")) if (o->t == J::NUM) out.steam_app = (uint32_t)o->n;
     if (const J* o = root.get("cpu_count")) if (o->t == J::NUM && o->n >= 1 && o->n <= 32) out.cpu_count = (uint32_t)o->n;

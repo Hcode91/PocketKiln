@@ -455,6 +455,7 @@ class MainActivity : Activity() {
             }
             State.READY -> {
                 p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
+                p.addView(Ui.button(this, "Add to Home Screen", R.drawable.ic_add, false) { pinShortcut(cfg) }, gap())
                 if (GameBuilder.canImprove(gameDir(cfg.id), cfg)) {
                     p.addView(Ui.text(this, "This version of PocketKiln compiles games better than the one that built this game. " +
                         "Rebuilding is optional: the game still plays as it is. Parts that come out the same are kept, so it can be quick.",
@@ -591,6 +592,50 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean("cheat_${cfg.id}_$id", it).apply()
             })
         }
+        // pre-launch graphics settings for The Witcher (stored in kiln_registry.txt before the game reads HKCU)
+        if (s == State.READY && cfg.id == "witcher-ee-gog") {
+            val key = "hkcu\\software\\cd projekt red\\witcher\\settings"
+            val reg = readRegistry(cfg)
+            val curPreset = when (reg[key to "settings"]) {
+                "0" -> "Low"
+                "1" -> "Medium"
+                "2" -> "High"
+                "3" -> "Custom"
+                else -> "Default"
+            }
+            val curW = reg[key to "videomodewidth"]
+            val curH = reg[key to "videomodeheight"]
+            val curRes = if (curW != null && curH != null) "${curW}×${curH}" else "Default"
+            val envOn = reg[key to "environmenteffectsenabled"] != "0"
+            p.addView(Ui.text(this, "GRAPHICS (BEFORE LAUNCH)", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            p.addView(Ui.text(this, "Applied when the game starts. Try Low quality if gameplay runs slowly or has issues.", 12f, Ui.TEXT_DIM).apply {
+                setPadding(dp(4f), 0, dp(4f), dp(6f))
+            })
+            p.addView(Ui.button(this, "Graphics Quality: $curPreset", R.drawable.ic_menu, false) {
+                val labels = arrayOf("Low (fastest)", "Medium", "High")
+                val presets = arrayOf(
+                    mapOf("settings" to "0", "anisotropicfiltering" to "1", "antialiasingmode" to "0"),
+                    mapOf("settings" to "1", "anisotropicfiltering" to "4", "antialiasingmode" to "0"),
+                    mapOf("settings" to "2", "anisotropicfiltering" to "8", "antialiasingmode" to "0")
+                )
+                AlertDialog.Builder(this).setTitle("Graphics Quality").setItems(labels) { _, which ->
+                    writeRegistry(cfg, key, presets[which])
+                    d.dismiss(); showSheet(cfg)
+                }.show()
+            }, gap())
+            p.addView(Ui.button(this, "Resolution: $curRes", R.drawable.ic_menu, false) {
+                val labels = arrayOf("800×600 (fastest)", "960×540", "1280×720")
+                val sizes = arrayOf("800" to "600", "960" to "540", "1280" to "720")
+                AlertDialog.Builder(this).setTitle("Resolution").setItems(labels) { _, which ->
+                    val (w, h) = sizes[which]
+                    writeRegistry(cfg, key, mapOf("videomodewidth" to w, "videomodeheight" to h))
+                    d.dismiss(); showSheet(cfg)
+                }.show()
+            }, gap())
+            p.addView(toggle("Environment effects (blur & fog)", envOn) { v ->
+                writeRegistry(cfg, key, mapOf("environmenteffectsenabled" to if (v) "1" else "0"))
+            })
+        }
         // switches to try one at a time if a game runs slowly or won't draw properly; all off unless turned on
         if (s == State.READY && !cfg.isIphone && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -608,6 +653,69 @@ class MainActivity : Activity() {
         sheet = d
         d.setOnDismissListener { if (sheet === d) sheet = null }
         d.show()
+    }
+
+    /** Pins a home-screen shortcut that launches this game directly via MainActivity.launchFromIntent. */
+    private fun pinShortcut(cfg: GameConfig) {
+        val sm = getSystemService(android.content.pm.ShortcutManager::class.java)
+        if (sm == null || !sm.isRequestPinShortcutSupported) {
+            Toast.makeText(this, "Your home screen doesn't support app shortcuts", Toast.LENGTH_LONG).show()
+            return
+        }
+        val intent = Intent(this, MainActivity::class.java)
+            .setAction("com.hcode91.pocketkiln.PLAY")
+            .putExtra("game_id", cfg.id)
+        val bmp = Covers.get(this, cfg.id)
+        val icon = if (bmp != null) android.graphics.drawable.Icon.createWithAdaptiveBitmap(squareIcon(bmp))
+                   else android.graphics.drawable.Icon.createWithResource(this, R.mipmap.ic_launcher)
+        val label = name(cfg)
+        val info = android.content.pm.ShortcutInfo.Builder(this, "play_${cfg.id}")
+            .setShortLabel(label.take(25))
+            .setLongLabel(label)
+            .setIcon(icon)
+            .setIntent(intent)
+            .build()
+        sm.requestPinShortcut(info, null)
+    }
+
+    /** Center-crops a game's cover/icon bitmap into a 192x192 square for an adaptive launcher shortcut icon. */
+    private fun squareIcon(src: android.graphics.Bitmap): android.graphics.Bitmap {
+        val side = minOf(src.width, src.height)
+        val x = (src.width - side) / 2
+        val y = (src.height - side) / 2
+        val out = android.graphics.Bitmap.createBitmap(192, 192, android.graphics.Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(out).drawBitmap(src, android.graphics.Rect(x, y, x + side, y + side), android.graphics.Rect(0, 0, 192, 192),
+            android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+        return out
+    }
+
+    /** Reads saved HKCU values from a game's kiln_registry.txt (key\tname\tvalue per line). */
+    private fun readRegistry(cfg: GameConfig): LinkedHashMap<Pair<String, String>, String> {
+        val out = LinkedHashMap<Pair<String, String>, String>()
+        val f = File(saveDir(cfg), "kiln_registry.txt")
+        if (!f.exists()) return out
+        runCatching {
+            f.forEachLine { line ->
+                val parts = line.split('\t', limit = 3)
+                if (parts.size == 3) out[parts[0] to parts[1]] = parts[2]
+            }
+        }
+        return out
+    }
+
+    /** Updates specific HKCU values in a game's kiln_registry.txt, keeping everything else untouched. */
+    private fun writeRegistry(cfg: GameConfig, key: String, updates: Map<String, String>) {
+        val map = readRegistry(cfg)
+        val k = key.lowercase()
+        for ((n, v) in updates) map[k to n.lowercase()] = v
+        val dir = saveDir(cfg)
+        dir.mkdirs()
+        val f = File(dir, "kiln_registry.txt")
+        val tmp = File(dir, "kiln_registry.txt.tmp")
+        tmp.writeText(buildString {
+            for ((kn, v) in map) append(kn.first).append('\t').append(kn.second).append('\t').append(v).append('\n')
+        })
+        tmp.renameTo(f)
     }
 
     /** One of the per-game performance switches (the bits are kiln/runtime/perf_flags.h's). */
@@ -804,7 +912,7 @@ class MainActivity : Activity() {
             else -> null
         } ?: return
         val cfg = catalog.firstOrNull { it.id == id }
-        if (cfg == null || gameLibrary(cfg) == null) {
+        if (cfg == null || state(cfg) != State.READY) {
             Toast.makeText(this, "PocketKiln: \"$id\" isn't set up on this phone yet", Toast.LENGTH_LONG).show()
             return
         }

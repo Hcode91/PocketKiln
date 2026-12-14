@@ -61,6 +61,9 @@ struct GameConfig {
     // "show_sends_size": true: ShowWindow sends WM_SIZE when it shows, maximizes or restores the window, as Windows
     // does. For games that size their interface there (The Witcher); off by default so other games see no change.
     bool show_sends_size = false;
+    // "no_dinput_pad": true: DirectInput EnumDevices skips the virtual game controller. For games that read both
+    // XInput and DirectInput at once (Sonic Adventure DX), where the same button fires two actions simultaneously.
+    bool no_dinput_pad = false;
     // "first_open_set": settings changed in a game's own save files (Key="value" lines, as gMotor2's .PLR profiles
     // have) once per file: the first time the game opens it for reading, and only if every "if" line still has its
     // value (the game's defaults). Each file is then listed in the save folder's kiln_first_open_set.txt and left

@@ -12,6 +12,8 @@
     "0x005A4D70": "task_yield",
     "0x005A4E00": "task_resume"
   },
+  "no_dinput_pad": true,
+  "no_dinput_pad_note": "SADX reads both XInput and DirectInput controllers at once, so pressing Jump (A) also triggers DirectInput button 0 (Attack), which cancels Sonic's homing attack in action stages.",
   "touch": {
     "mode_addr": "0x05B3E05C",
     "play_modes": [

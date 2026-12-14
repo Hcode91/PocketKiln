@@ -883,7 +883,7 @@ void set_shader_constants(Effect& e, Param& sp, bool vs) {
         load_inputs(ev->r, ev->pres_in, pres_table);
         run_preshader(*ev);
     }
-    load_inputs(ev->r, ev->shader_in, shader_table);
+    if (all) load_inputs(ev->r, ev->shader_in, shader_table);
     // a commit: only the registers of parameters set since the last one, and the preshader's results if it ran
     // Keep short commit lists on the stack. Collect all ranges before calling the
     // state manager, which can change parameter stamps during a callback.
@@ -906,6 +906,8 @@ void set_shader_constants(Effect& e, Param& sp, bool vs) {
             if (!i.p || i.p->cls == PC_OBJECT || !changed(e, i.p)) continue;
             int t = shader_table(i.c.regset);
             if (t == T_COUNT || !i.c.count) continue;
+            uint32_t reg = i.c.reg;
+            put_value(ev->r, t, i.c.t, *i.p, reg, i.c.reg + i.c.count);
             add({t, {i.c.reg, i.c.count}});
         }
     }

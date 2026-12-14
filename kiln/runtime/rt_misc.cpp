@@ -519,6 +519,9 @@ static void DIDev_GetProperty(KCpu* c) {
 }
 static void DIDev_Poll(KCpu* c) { ret(c, 1, 0); }
 
+static bool g_hide_dinput_pad = false;
+void dinput_hide_pad(bool on) { g_hide_dinput_pad = on; }
+
 // EnumDevices(this, dwDevType, lpCallback, pvRef, dwFlags): callback(const DIDEVICEINSTANCEA*, pvRef) per device
 static void DI_EnumDevices(KCpu* c) {
     uint32_t type = A(1), cb = A(2), ref = A(3);
@@ -527,7 +530,7 @@ static void DI_EnumDevices(KCpu* c) {
     // DI8DEVCLASS_ALL 0, DEVICE 1, POINTER 2, KEYBOARD 3, GAMECTRL 4; or a DI8DEVTYPE_* (0x11-0x1D)
     bool want_mouse = cls == 0 || cls == 2 || cls == 0x12;
     bool want_keyboard = cls == 0 || cls == 3 || cls == 0x13;
-    bool want_pad = cls == 0 || cls == 4 || cls == 0x14 || cls == 0x15 || cls == 0x16;
+    bool want_pad = !g_hide_dinput_pad && (cls == 0 || cls == 4 || cls == 0x14 || cls == 0x15 || cls == 0x16);
     uint32_t inst = galloc(580, true);
     for (int k = 0; k < 3; ++k) {
         if (k == 0 ? !want_keyboard : k == 1 ? !want_mouse : !want_pad) continue;

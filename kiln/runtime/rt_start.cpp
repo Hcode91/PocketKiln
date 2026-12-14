@@ -383,6 +383,7 @@ int kiln_start(const KilnStartInfo& si) {
         if (!gc.host_aliases.empty()) winsock_host_aliases(gc.host_aliases);
         winsock_ws2_sockets(gc.ws2_sockets);
         user32_show_sends_size(gc.show_sends_size);
+        dinput_hide_pad(gc.no_dinput_pad);
         if (gc.steam_running) steam_running(gc.steam_app);
         if (gc.cpu_count) set_cpu_count(gc.cpu_count);
         {

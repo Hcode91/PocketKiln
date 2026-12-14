@@ -190,6 +190,7 @@ void registry_configure(const std::map<std::string, std::string>& values);   // 
 struct FirstOpenSet { std::string ext; std::vector<std::pair<std::string, std::string>> when, set; bool repeat = false; };
 void files_first_open_set(const std::vector<FirstOpenSet>& rules);
 void user32_show_sends_size(bool on);   // GameConfig::show_sends_size
+void dinput_hide_pad(bool on);          // GameConfig::no_dinput_pad
 void winsock_ws2_sockets(bool on);   // GameConfig::ws2_sockets (before register_winsock)
 void winsock_async_poll();            // WSAAsyncSelect: posts the sockets' window messages (from the message pump)
 void post_window_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);   // as PostMessage
