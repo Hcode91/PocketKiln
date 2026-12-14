@@ -510,6 +510,21 @@ struct Translator {
             write(d, F, "(1.0 / " + src(a, d.mask, F) + ")", sat);
             break;
         }
+        case 130: case 131: {   // f32tof16 / f16tof32, one half in each low word
+            Operand d = operand(), a = operand();
+            bool pack = op == 130;
+            int nn = popcount4(d.mask);
+            std::string x = src(a, d.mask, pack ? F : I);
+            std::string result = vtype(pack ? I : F, nn) + "(";
+            for (int k = 0; k < nn; ++k) {
+                if (k) result += ", ";
+                auto lane = comp(x, nn, k);
+                result += pack ? "int(packHalf2x16(vec2(" + lane + ", 0.0)))"
+                               : "unpackHalf2x16(uint(" + lane + ")).x";
+            }
+            write(d, pack ? I : F, result + ")", !pack && sat);
+            break;
+        }
         case 138: {   // ubfe
             Operand d = operand(), w = operand(), off = operand(), val = operand();
             int nn = popcount4(d.mask);

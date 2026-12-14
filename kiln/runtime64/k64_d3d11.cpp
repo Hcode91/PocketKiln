@@ -579,7 +579,12 @@ static GLuint fbo_for_mrt(Texture* const colors[8], int ncolors, Texture* depth)
     }
     if (depth && depth->gl) glFramebufferTexture2D(GL_FRAMEBUFFER, depth->f.stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth->gl, 0);
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (st != GL_FRAMEBUFFER_COMPLETE) log("framebuffer incomplete (%#x)", st);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        log("framebuffer incomplete (%#x)", st);
+        for (int i = 0; i < max_c; ++i)
+            if (auto* t = colors[i]) log("  color %d: %ux%u DXGI %u layers %u", i, t->w, t->h, t->format, t->array);
+        if (depth) log("  depth: %ux%u DXGI %u layers %u", depth->w, depth->h, depth->format, depth->array);
+    }
     g_fbos[key] = f;
     return f;
 }
@@ -643,6 +648,7 @@ static bool vertex_format(uint32_t f, GLint& n, GLenum& type, GLboolean& norm, b
     case 6: n = 3; type = GL_FLOAT; return true;
     case 16: n = 2; type = GL_FLOAT; return true;
     case 41: n = 1; type = GL_FLOAT; return true;
+    case 42: n = 1; type = GL_UNSIGNED_INT; return true;   // R32_UINT
     case 10: n = 4; type = GL_HALF_FLOAT; return true;
     case 34: n = 2; type = GL_HALF_FLOAT; return true;
     case 28: n = 4; type = GL_UNSIGNED_BYTE; norm = GL_TRUE; return true;
@@ -833,8 +839,10 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
         return false;
     }
     glUseProgram(pr->gl);
+    if (!g_frame_no) gl_check("program setup or earlier commands");
     bind_targets();
     apply_state();
+    if (!g_frame_no) gl_check("targets and fixed state");
     // constant buffers
     for (int s = 0; s < 2; ++s)
         for (int k = 0; k < 16; ++k) {
@@ -861,6 +869,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             ++unit;
         }
     glActiveTexture(GL_TEXTURE0);
+    if (!g_frame_no) gl_check("constants and textures");
     // vertex attributes
     glBindVertexArray(g_vao);
     static uint32_t enabled = 0;
@@ -926,6 +935,7 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     if (instances <= 1) track_draw(0, count, ix, isz, base, &skip);
     ib->ensure(off, off + count * isz);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl);
+    if (!g_frame_no) gl_check("vertex and index setup");
     GLenum t = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
     if (instances > 1) glDrawElementsInstanced(topology(), (GLsizei)count, t, (const void*)off, (GLsizei)instances);
     else draw_runs(0, count, skip, [&](uint32_t a, uint32_t k) { glDrawElements(topology(), (GLsizei)k, t, (const void*)(off + a * isz)); });
@@ -1656,7 +1666,11 @@ FN(Dev_CreateInputLayout) {
         if (e.offset == 0xFFFFFFFFu) e.offset = next[e.slot];
         GLint cnt; GLenum ty; GLboolean nm; bool bg;
         uint32_t size = 16;
-        if (vertex_format(e.format, cnt, ty, nm, bg)) size = (uint32_t)cnt * (ty == GL_FLOAT ? 4 : ty == GL_HALF_FLOAT || ty == GL_SHORT || ty == GL_UNSIGNED_SHORT ? 2 : 1);
+        if (vertex_format(e.format, cnt, ty, nm, bg)) {
+            uint32_t bytes = ty == GL_FLOAT || ty == GL_UNSIGNED_INT ? 4 :
+                             ty == GL_HALF_FLOAT || ty == GL_SHORT || ty == GL_UNSIGNED_SHORT ? 2 : 1;
+            size = (uint32_t)cnt * bytes;
+        }
         next[e.slot] = e.offset + size;
         il->elems.push_back(e);
     }
