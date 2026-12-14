@@ -131,6 +131,18 @@ NM(s_init_bytes_copy) {   /* initWithBytes:length:encoding: (UTF-16 isn't conver
     memcpy(M + buf, M + bytes, len); M[buf + len] = 0;
     ST32(self + 4, 0x7c8); ST32(self + 8, buf); ST32(self + 12, len);
 }
+NM(s_init_chars) {   /* initWithCharacters:length: — UTF-16 units to UTF-8 */
+    uint32_t self = SELF, src = c->r[2], n = c->r[3];
+    uint32_t buf = gmalloc(n * 3 + 1), o = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t u = M[src + 2 * i] | (M[src + 2 * i + 1] << 8);
+        if (u < 0x80) M[buf + o++] = (uint8_t)u;
+        else if (u < 0x800) { M[buf + o++] = (uint8_t)(0xc0 | u >> 6); M[buf + o++] = (uint8_t)(0x80 | (u & 63)); }
+        else { M[buf + o++] = (uint8_t)(0xe0 | u >> 12); M[buf + o++] = (uint8_t)(0x80 | ((u >> 6) & 63)); M[buf + o++] = (uint8_t)(0x80 | (u & 63)); }
+    }
+    M[buf + o] = 0;
+    ST32(self + 4, 0x7c8); ST32(self + 8, buf); ST32(self + 12, o);
+}
 NM(s_init_cstring) { uint32_t self = SELF; const char *s = STR(c->r[2]); size_t n = strlen(s);
     uint32_t buf = gmalloc((uint32_t)n + 1); memcpy(M + buf, s, n + 1);
     ST32(self + 4, 0x7c8); ST32(self + 8, buf); ST32(self + 12, (uint32_t)n); }
@@ -788,7 +800,7 @@ void foundation_setup(void) {
     DEF("floatValue", s_float_value); DEF("doubleValue", s_double_value); DEF("boolValue", s_bool_value);
     DEF("+stringWithFileSystemRepresentation:length:", s_with_fsrep);
     DEF("initWithBytesNoCopy:length:encoding:freeWhenDone:", s_init_bytes);
-    DEF("initWithBytes:length:encoding:", s_init_bytes_copy);
+    DEF("initWithBytes:length:encoding:", s_init_bytes_copy); DEF("initWithCharacters:length:", s_init_chars);
     DEF("initWithUTF8String:", s_init_cstring); DEF("initWithCString:encoding:", s_init_cstring); DEF("init", s_init);
     DEF("UTF8String", s_utf8); DEF("lengthOfBytesUsingEncoding:", s_bytes_len); DEF("maximumLengthOfBytesUsingEncoding:", s_bytes_len);
     DEF("+defaultCStringEncoding", s_default_cenc); DEF("dataUsingEncoding:", s_data_enc); DEF("dataUsingEncoding:allowLossyConversion:", s_data_enc); DEF("cStringUsingEncoding:", s_cstring_enc); DEF("cString", s_utf8);

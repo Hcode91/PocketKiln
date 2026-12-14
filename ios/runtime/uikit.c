@@ -128,8 +128,12 @@ NM(v_add_subview) {
     ns_array_add(s->subviews, sub);
     view_of(sub)->superview = self;
     rt_log("[ui] %s addSubview: %s", class_name(object_class(self)), class_name(object_class(sub)));
-    if (!ui_touch_view || responds(sub, S("touchesBegan:withEvent:"))) {
-        if (responds(sub, S("touchesBegan:withEvent:"))) ui_touch_view = sub;
+    /* touches go to the newest view that handles them: one with the game's own touchesBegan: wins over
+       a plain one (a hidden UITextField a game adds for its keyboard must not take the touches) */
+    {
+        uint32_t imp = lookup_imp(object_class(sub), S("touchesBegan:withEvent:"));
+        uint32_t cur = ui_touch_view ? lookup_imp(object_class(ui_touch_view), S("touchesBegan:withEvent:")) : 0;
+        if (imp && (!ui_touch_view || imp < NATIVE_BASE || cur >= NATIVE_BASE)) ui_touch_view = sub;
     }
     /* as UIKit does when a view joins the hierarchy: it hears about it, then is laid out (GL views
      * often make their framebuffers in layoutSubviews) */
@@ -413,6 +417,21 @@ NM(anim_begin) { (void)c; }
 
 /* ------------------------------------------------------------------ the run loop */
 int platform_pump(void);   /* events; returns 0 when the app should quit */
+
+/* CFRunLoopRunInMode (mode, seconds, returnAfterSourceHandled): a game that runs its own frame loop inside
+   a timer callback (Gangstar Vegas's event pump) calls this for its input: the events are handled here
+   (touches, accelerometer, text, the main queue), not the timers, which would call back into the game's
+   loop. It returns "timed out" (3), which ends such a loop's wait for more input. */
+IMP(_CFRunLoopRunInMode) {
+    if (!platform_pump()) exit(0);
+    pool_push();
+    deliver_touches(c);
+    deliver_accel(c);
+    text_input_pump(c);
+    pool_pop(c);
+    extern void dispatch_drain_main(CPU *c); dispatch_drain_main(c);
+    RET(c, 3);
+}
 
 void run_loop_once(CPU *c, double max_wait) {
     if (!platform_pump()) exit(0);
