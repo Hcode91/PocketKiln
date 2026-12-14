@@ -142,11 +142,23 @@ jobs:
         # message it gives when refusing a game outside the APK, which the build here doesn't have)
         run: |
           unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/libgodot_android.so > "$RUNNER_TEMP/godot.so"
-          ls -l "$RUNNER_TEMP/godot.so" app/godot-libs/arm64-v8a/libgodot_android.so
+          unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/libc++_shared.so > "$RUNNER_TEMP/libc++_shared.so"
+          unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/libmkxp-z.so > "$RUNNER_TEMP/libmkxp-z.so"
+          ls -l "$RUNNER_TEMP/godot.so" app/godot-libs/arm64-v8a/libgodot_android.so "$RUNNER_TEMP/libc++_shared.so"
           if grep -q "compiled without support for path overrides" "$RUNNER_TEMP/godot.so"; then
             echo "::error::The APK has the Maven Godot engine, not the one built with path overrides"
             exit 1
           fi
+          # Make sure an older NDK's libc++_shared.so didn't shadow the one Godot (NDK 29) and mkxp-z both need
+          readelf -Ws --wide "$RUNNER_TEMP/libc++_shared.so" | awk '$7!="UND" && $7!="Ndx" {sub(/@.*/, "", $8); print $8}' | sort -u > "$RUNNER_TEMP/cxx_defs.txt"
+          for lib in "$RUNNER_TEMP/godot.so" "$RUNNER_TEMP/libmkxp-z.so"; do
+            missing=$(readelf -Ws --wide "$lib" | awk '$7=="UND" && $5!="WEAK" && $8 ~ /__ndk1/ {sub(/@.*/, "", $8); print $8}' | sort -u | comm -23 - "$RUNNER_TEMP/cxx_defs.txt")
+            if [ -n "$missing" ]; then
+              echo "::error::$(basename "$lib") has std::__ndk1 symbols missing from the APK's libc++_shared.so:"
+              echo "$missing" | head -n 10
+              exit 1
+            fi
+          done
 
       - name: Remove the key file
         if: always()
