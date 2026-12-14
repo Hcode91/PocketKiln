@@ -259,3 +259,24 @@ IMP(__ZNSt3__119__thread_local_dataEv) {
     if (!obj) { obj = gcalloc(1, 8); ST32(obj, nkeys++); }
     RET(c, obj);
 }
+
+/* ------------------------------------------------------------------ NSThread: a guest thread running [target sel:arg] */
+typedef struct { uint32_t target, sel, arg; CPU *cpu; } ObjcStart;
+extern void pool_push(void); extern void pool_pop(CPU *c);
+static void *objc_thread_main(void *p) {
+    ObjcStart s = *(ObjcStart *)p; free(p);
+    current_cpu = s.cpu;
+    pool_push();
+    objc_send(s.cpu, s.target, s.sel, 1, s.arg);
+    pool_pop(s.cpu);
+    return NULL;
+}
+void spawn_objc_thread(uint32_t target, uint32_t sel, uint32_t arg, uint32_t stack) {
+    ObjcStart *s = malloc(sizeof *s);
+    s->target = target; s->sel = sel; s->arg = arg; s->cpu = cpu_new();
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, stack > (16u << 20) ? stack : (16u << 20));
+    pthread_create(&t, &at, objc_thread_main, s);
+    pthread_detach(t);
+    rt_log("[thread] NSThread -[%s %s]", class_name(object_class(target)), sel_name(sel));
+}

@@ -109,8 +109,11 @@ static uint32_t rune_flags(int ch) {
 IMP(___maskrune) { RET(c, rune_flags((int)ARG(c, 0)) & ARG(c, 1)); }
 
 /* _DefaultRuneLocale: the game indexes __runetype[ch] directly (offset 52) for ch < 256 */
+static uint32_t rune_locale;
+uint32_t rune_table_addr(void) { return rune_locale ? rune_locale + 52 : 0; }
 uint32_t make_rune_locale(void) {
     uint32_t loc = gcalloc(1, 52 + 4 * 256 + 4 * 256 * 2 + 64);
+    rune_locale = loc;
     memcpy(M + loc, "RuneMagA", 8);
     for (int ch = 0; ch < 256; ch++) {
         ST32(loc + 52 + 4 * ch, rune_flags(ch));
@@ -216,9 +219,9 @@ char *guest_format(const char *fmt, ArgCursor *a) {
 
 #ifdef __ANDROID__
 #include <android/log.h>
-static void out_console(const char *s) { __android_log_write(ANDROID_LOG_INFO, "PocketKiln.iPhone.game", s); }
+void out_console(const char *s) { __android_log_write(ANDROID_LOG_INFO, "PocketKiln.iPhone.game", s); }
 #else
-static void out_console(const char *s) { fputs(s, stdout); fflush(stdout); }
+void out_console(const char *s) { fputs(s, stdout); fflush(stdout); }
 #endif
 
 IMP(_printf) { ArgCursor a = regs_from(c, 1); char *s = guest_format(STR(ARG(c, 0)), &a); out_console(s); RET(c, (uint32_t)strlen(s)); free(s); }
@@ -1064,7 +1067,15 @@ IMP(_host_get_clock_service) { if (ARG(c, 2)) ST32(ARG(c, 2), 0x3001); RET(c, 0)
 
 /* dynamic loading: there is nothing else to load */
 IMP(_dlopen) { RET(c, ARG(c, 0) ? 0 : 0x1000); }
-IMP(_dlsym) { rt_log("[dl] dlsym(%s): not found", ARG(c, 1) ? STR(ARG(c, 1)) : "(null)"); RET(c, 0); }
+/* dlsym: a game's optional libraries (SQLite for an SDK's cache, say) aren't here. Rather than a null the
+ * caller may not check, it gets a function that fails: SQLite's return SQLITE_ERROR, others 0. */
+static void dl_fail_sqlite(CPU *c) { c->r[0] = 1; c->r[1] = 0; }
+static void dl_fail(CPU *c) { c->r[0] = 0; c->r[1] = 0; }
+IMP(_dlsym) {
+    const char *n = ARG(c, 1) ? STR(ARG(c, 1)) : "(null)";
+    rt_log("[dl] dlsym(%s): not here; a stand-in that fails", n);
+    RET(c, native_address(!strncmp(n, "sqlite3_", 8) ? dl_fail_sqlite : dl_fail, n));
+}
 IMP(_dlclose) { RET(c, 0); }
 IMP(_dladdr) { RET(c, 0); }
 IMP(__dyld_image_count) { RET(c, 1); }

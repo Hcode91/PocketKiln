@@ -113,6 +113,18 @@ IMP(_CFDataAppendBytes) { data_append(ARG(c, 0), PTR(ARG(c, 1)), ARG(c, 2)); }
 NM(dt_length) { c->r[0] = LD32(SELF + 4); }
 NM(dt_bytes) { c->r[0] = LD32(SELF + 8); }
 NM(dt_with_bytes) { c->r[0] = autorelease(data_new(SELF, PTR(c->r[2]), c->r[3], 0)); }
+NM(dt_get_bytes) {   /* getBytes:length: */
+    uint32_t n = c->r[3], have = LD32(SELF + 4);
+    if (n > have) n = have;
+    if (n) memcpy(PTR(c->r[2]), PTR(LD32(SELF + 8)), n);
+}
+NM(dt_get_all) { uint32_t n = LD32(SELF + 4); if (n) memcpy(PTR(c->r[2]), PTR(LD32(SELF + 8)), n); }   /* getBytes: */
+NM(dt_get_range) {   /* getBytes:range: (NSRange in r3 and the stack) */
+    uint32_t loc = c->r[3], n = LD32(c->r[13]), have = LD32(SELF + 4);
+    if (loc > have) loc = have;
+    if (n > have - loc) n = have - loc;
+    if (n) memcpy(PTR(c->r[2]), PTR(LD32(SELF + 8) + loc), n);
+}
 NM(dt_init_bytes) {
     uint32_t self = SELF, n = c->r[3], p = gmalloc(n ? n : 1);
     if (n) memcpy(PTR(p), PTR(c->r[2]), n);
@@ -184,7 +196,8 @@ static NClass *K;
 void net_setup(void) {
     K = native_class("NSData", "NSObject", 16); cls_data = native_class_addr(K);
     DEF("length", dt_length); DEF("bytes", dt_bytes); DEF("+dataWithBytes:length:", dt_with_bytes);
-    DEF("initWithBytes:length:", dt_init_bytes); DEF("init", dt_init); DEF("+data", dt_data);
+    DEF("initWithBytes:length:", dt_init_bytes);
+    DEF("getBytes:length:", dt_get_bytes); DEF("getBytes:", dt_get_all); DEF("getBytes:range:", dt_get_range); DEF("init", dt_init); DEF("+data", dt_data);
     DEF("+dataWithContentsOfFile:", dt_with_file); DEF("writeToFile:atomically:", dt_write_file);
     DEF("dealloc", dt_dealloc); DEF("copy", dt_copy);
     K = native_class("NSMutableData", "NSData", 16); cls_mdata = native_class_addr(K);

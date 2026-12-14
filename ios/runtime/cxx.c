@@ -270,6 +270,6 @@ void cxx_setup(void) {
     static const char *const vt[] = {"__ZTVSt12length_error", "__ZTVSt12out_of_range", "__ZTVSt13runtime_error", "__ZTVSt11logic_error"};
     for (unsigned i = 0; i < sizeof vt / sizeof *vt; i++) rt_define_data(vt[i], gcalloc(1, 64));
     /* locale facet ids and std::nothrow: objects that only need an address */
-    static const char *const objs[] = {"__ZNSt3__15ctypeIcE2idE", "__ZNSt3__17collateIcE2idE", "__ZNSt3__18numpunctIcE2idE", "__ZSt7nothrow"};
+    static const char *const objs[] = {"__ZSt7nothrow"};   /* (the facet ids are streams.c's) */
     for (unsigned i = 0; i < sizeof objs / sizeof *objs; i++) rt_define_data(objs[i], gcalloc(1, 16));
 }

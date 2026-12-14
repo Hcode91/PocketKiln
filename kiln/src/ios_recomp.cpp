@@ -1124,6 +1124,7 @@ public:
     uint32_t text_lo, text_hi;
     std::map<uint32_t, ImportInfo> imports;
     std::unordered_map<uint32_t, std::string> stubs;
+    mutable std::set<uint32_t> addr_tables;   // jump tables switched on the target address (Thumb rows of branches)
     std::unordered_map<std::string, uint32_t> own;
     std::map<uint32_t, std::string> funcs;
     std::vector<uint32_t> symbol_starts;
@@ -1335,6 +1336,7 @@ public:
     std::optional<std::vector<int64_t>> jump_table(const Function& f, const Insn& i) {
         if (i.kind == K_T2) return table_branch(f, i);
         if (f.thumb) {
+            if (auto t = thumb_jump_table(f, i)) return t;
             if (i.kind != K_BX && !(i.kind == K_LDM && i.rn == 13)) problems["Thumb computed jump"]++;
             return std::nullopt;
         }
@@ -1361,6 +1363,58 @@ public:
                 out.push_back(base + 4 * k);
             }
         }
+        return out;
+    }
+
+    // Thumb: adr rb, table; add rd, rb, rx, lsl #1/2; mov pc, rd -- a row of branches. The targets are the
+    // row's entries; the switch is on the address jumped to (addr_tables).
+    std::optional<std::vector<int64_t>> thumb_jump_table(const Function& f, const Insn& i) {
+        if (!(i.kind == K_DP && i.op == OP_MOV && i.rd == 15 && i.has_rm && !i.has_rs && (!i.has_sh || i.sh == 0))) return std::nullopt;
+        int rd = i.rm;
+        auto prev = [&](int64_t from) -> const Insn* {
+            auto it = f.insns.find((uint32_t)from);
+            if (it == f.insns.begin() || it == f.insns.end()) return nullptr;
+            --it; return &it->second;
+        };
+        const Insn* add = prev(i.addr);
+        if (!add || !(add->kind == K_DP && add->op == OP_ADD && add->rd == rd && add->has_rm && add->has_stype && add->stype == 0 &&
+                      add->has_sh && (add->sh == 1 || add->sh == 2) && !add->has_rs)) return std::nullopt;
+        int rb = add->rn, rx = add->rm, sh = add->sh;
+        std::optional<int64_t> base, n;
+        int64_t p = add->addr, block = add->addr;   // block: the first instruction of the straight run before the add
+        bool rx_written = false;
+        for (int back = 0; back < 12 && (!base || !n); ++back) {
+            const Insn* q = prev(p);
+            if (!q) break;
+            if (q->kind == K_B && q->cond == 14) break;   // falls through from nowhere: the run starts at 'block'
+            if (!base && q->kind == K_DP && q->op == OP_MOV && q->rd == rb && q->has_imm && q->cond == 14) base = q->imm;
+            else if (!n && q->kind == K_DP && q->op == OP_CMP && q->rn == rx && q->has_imm) n = q->imm + 1;
+            else if (q->has_rd && (q->rd == rb || q->rd == rx) && q->kind != K_STR && q->kind != K_STRH && q->kind != K_STRD && q->kind != K_B) {
+                if (q->rd == rx) rx_written = true;
+                break;
+            }
+            p = q->addr; block = q->addr;
+        }
+        // the bound can sit before a branch into the run instead (cmp rx, #n; bls run): look there
+        if (base && !n && !rx_written) {
+            for (const auto& [a, q] : f.insns) {
+                if (q.kind != K_B || q.cond == 14 || q.target < block || q.target > add->addr) continue;
+                if (q.cond != 9 && q.cond != 3) continue;   // ls / cc: unsigned "at most" / "below"
+                const Insn* c = prev(a);
+                for (int back = 0; c && back < 4; ++back, c = prev(c->addr)) {
+                    if (c->kind == K_DP && c->op == OP_CMP && c->rn == rx && c->has_imm) {
+                        int64_t m = q.cond == 9 ? c->imm + 1 : c->imm;
+                        if (!n || m > *n) n = m;
+                        break;
+                    }
+                    if (c->has_rd && c->rd == rx && c->kind != K_STR && c->kind != K_STRH && c->kind != K_STRD) break;
+                }
+            }
+        }
+        if (!base || !n || *n > 4096) { problems["Thumb jump table without a base or bound"]++; return std::nullopt; }
+        std::vector<int64_t> out;
+        for (int64_t k = 0; k < *n; ++k) out.push_back(*base + (k << sh));
+        addr_tables.insert(i.addr);
         return out;
     }
 
@@ -1850,6 +1904,13 @@ public:
 
     Lines emit_switch(const Function& f, const Insn& i) const {
         auto& table = f.tables.at(i.addr);
+        if (addr_tables.count(i.addr)) {   // keyed by the address jumped to
+            Lines out{"switch (c->r[" + dec(i.rm) + "] & ~1u) {"};
+            for (size_t n = 0; n < table.size(); ++n) out.push_back("  case " + hx(table[n]) + "u: goto L_" + hxn(table[n]) + ";");
+            out.push_back("  default: dispatch(c, c->r[" + dec(i.rm) + "]); return;");
+            out.push_back("}");
+            return out;
+        }
         Lines out{"switch (c->r[" + dec(i.rm) + "]) {"};
         for (size_t n = 0; n < table.size(); ++n) out.push_back("  case " + dec(n) + ": goto L_" + hxn(table[n]) + ";");
         out.push_back("  default: trap(c, " + hx(i.addr) + "u); return;");
@@ -2115,10 +2176,23 @@ public:
             if (progress) progress("writing", std::min(fs.size(), k + FUNCS_PER_FILE), fs.size());
         }
         std::string t = "#include \"game.h\"\nvoid missing_import(CPU *c, const char *name);\n\n";
+        // the function table, plus aliases for stubs of symbols the game defines itself (weak definitions
+        // bound back to the image): a jump or function pointer to such a stub goes to the game's own code
+        std::vector<std::tuple<uint32_t, uint32_t, std::string>> table;   // address, function, name
+        for (auto* f : fs) table.emplace_back(f->entry, f->entry, f->name);
+        for (auto& [addr, ii] : imports) {
+            if (!ii.stub) continue;
+            auto o = own.find(ii.name);
+            if (o == own.end()) continue;
+            auto fn = functions.find(o->second & ~1u);
+            if (fn == functions.end() || functions.count(addr)) continue;
+            table.emplace_back(addr, fn->first, ii.name);
+        }
+        std::sort(table.begin(), table.end(), [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
         t += "static const FuncEntry functions[] = {\n";
-        for (auto* f : fs) t += "  {" + hx(f->entry) + "u, F_" + hxn(f->entry) + "},\n";
+        for (auto& [a, fn, nm] : table) t += "  {" + hx(a) + "u, F_" + hxn(fn) + "},\n";
         t += "};\nstatic const char *const function_names[] = {\n";
-        for (auto* f : fs) t += "  \"" + utf8(f->name) + "\",\n";
+        for (auto& [a, fn, nm] : table) t += "  \"" + utf8(nm) + "\",\n";
         t += "};\nstatic const char *const imp_names[] = {\n";
         for (auto& n : names) t += "  \"" + utf8(n) + "\",\n";
         t += "};\n";

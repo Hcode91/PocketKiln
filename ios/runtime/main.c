@@ -78,6 +78,7 @@ void rt_define_data_symbols(void) {
     rt_define_data("___stdoutp", ptr_to(guest_stdout));
     rt_define_data("___stderrp", ptr_to(guest_stderr));
     rt_define_data("__DefaultRuneLocale", make_rune_locale());
+    extern void streams_setup(void); streams_setup();
     rt_define_data("_kCFAllocatorDefault", ptr_to(0));
     rt_define_data("_kCFAllocatorSystemDefault", ptr_to(0));
     extern uint32_t ns_string_new(const char *s);

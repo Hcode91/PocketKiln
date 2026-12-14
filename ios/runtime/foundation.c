@@ -1,5 +1,6 @@
 /* Foundation and Core Foundation, as much as the game uses. */
 #include "objc.h"
+#include <pthread.h>
 #include <ctype.h>
 #include <errno.h>
 #include <time.h>
@@ -36,8 +37,19 @@ void autorelease_bytes(uint32_t p) { uint32_t o = objc_alloc(cls_bytes); ST32(o 
 NM(bytes_dealloc) { uint32_t self = SELF; gfree(LD32(self + 4)); gfree(self); }
 
 /* ------------------------------------------------------------------ NSObject */
-NM(o_alloc) { c->r[0] = objc_alloc(SELF); }
-NM(o_new) { uint32_t o = objc_alloc(SELF); c->r[0] = objc_send(c, o, S("init"), 0); }
+/* classes with C++ members: their constructors run, superclass first, as the runtime does at alloc */
+static void cxx_construct(CPU *c, uint32_t cls, uint32_t o) {
+    if (!cls) return;
+    cxx_construct(c, class_super(cls), o);
+    if ((LD32(class_ro(cls)) & 4) && lookup_imp(cls, S(".cxx_construct"))) {
+        uint32_t imp = 0, ml = LD32(class_ro(cls) + 20);   /* this class's own, not an inherited one */
+        if (ml) { uint32_t es = LD32(ml) & ~3u, n = LD32(ml + 4); if (es < 12) es = 12;
+            for (uint32_t i = 0; i < n; i++) if (LD32(ml + 8 + es * i) == S(".cxx_construct")) imp = LD32(ml + 8 + es * i + 8); }
+        if (imp) call_guest4(c, imp, o, S(".cxx_construct"), 0, 0);
+    }
+}
+NM(o_alloc) { uint32_t cls = SELF, o = objc_alloc(cls); cxx_construct(c, cls, o); c->r[0] = o; }
+NM(o_new) { uint32_t cls = SELF, o = objc_alloc(cls); cxx_construct(c, cls, o); c->r[0] = objc_send(c, o, S("init"), 0); }
 NM(o_self) { (void)c; }
 NM(o_class_m) { c->r[0] = object_class(SELF); }
 NM(o_superclass) { c->r[0] = class_super(object_class(SELF)); }
@@ -84,9 +96,25 @@ const char *ns_cstr(uint32_t str) {
 }
 static uint32_t str_len(uint32_t s) { return s ? LD32(s + 12) : 0; }
 
+/* a freed string's memory is kept for a while before it's reused, as the iPhone's allocator in
+   practice does: some games keep an autoreleased string past its pool (Gangstar Vegas keeps its
+   bundle identifier that way) and still read it later */
+#define STRING_QUARANTINE 8192
+static uint32_t quarantine[STRING_QUARANTINE];
+static unsigned quarantine_at;
+static pthread_mutex_t quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
 NM(s_dealloc) {
-    if (object_class(SELF) != objc_class("__NSCFConstantString")) gfree(LD32(SELF + 8));
-    set_native_state(SELF, NULL); gfree(SELF);
+    uint32_t self = SELF;
+    set_native_state(self, NULL);
+    pthread_mutex_lock(&quarantine_lock);
+    uint32_t old = quarantine[quarantine_at];
+    quarantine[quarantine_at] = self;
+    quarantine_at = (quarantine_at + 1) % STRING_QUARANTINE;
+    pthread_mutex_unlock(&quarantine_lock);
+    if (old) {
+        if (object_class(old) != objc_class("__NSCFConstantString")) gfree(LD32(old + 8));
+        gfree(old);
+    }
 }
 NM(s_with_cstring) { c->r[0] = autorelease(make_string(cls_string, STR(c->r[2]), strlen(STR(c->r[2])))); }
 NM(s_with_fsrep) { c->r[0] = autorelease(make_string(cls_string, STR(c->r[2]), c->r[3])); }
@@ -124,6 +152,11 @@ NM(s_cstring_enc) {   /* cStringUsingEncoding: UTF-16 for NSUnicodeStringEncodin
     c->r[0] = out;
 }
 NM(s_length) { c->r[0] = str_len(SELF); }
+NM(s_bytes_len) {   /* lengthOfBytesUsingEncoding: / maximumLengthOfBytesUsingEncoding: */
+    uint32_t enc = c->r[2];
+    c->r[0] = (enc == 10 || enc == 0x94000100u || enc == 0x90000100u) ? 2 * str_len(SELF) : (uint32_t)strlen(ns_cstr(SELF));
+}
+NM(s_default_cenc) { c->r[0] = 30; }   /* NSMacOSRomanStringEncoding, as on the iPhone */
 NM(s_char_at) { c->r[0] = M[LD32(SELF + 8) + c->r[2]]; }
 NM(s_is_equal) {
     uint32_t o = c->r[2];
@@ -740,7 +773,8 @@ void foundation_setup(void) {
     DEF("initWithBytesNoCopy:length:encoding:freeWhenDone:", s_init_bytes);
     DEF("initWithBytes:length:encoding:", s_init_bytes_copy);
     DEF("initWithUTF8String:", s_init_cstring); DEF("initWithCString:encoding:", s_init_cstring); DEF("init", s_init);
-    DEF("UTF8String", s_utf8); DEF("cStringUsingEncoding:", s_cstring_enc); DEF("cString", s_utf8);
+    DEF("UTF8String", s_utf8); DEF("lengthOfBytesUsingEncoding:", s_bytes_len); DEF("maximumLengthOfBytesUsingEncoding:", s_bytes_len);
+    DEF("+defaultCStringEncoding", s_default_cenc); DEF("cStringUsingEncoding:", s_cstring_enc); DEF("cString", s_utf8);
     DEF("fileSystemRepresentation", s_utf8);
     DEF("length", s_length); DEF("characterAtIndex:", s_char_at); DEF("isEqualToString:", s_is_equal);
     DEF("isEqual:", s_is_equal); DEF("hash", s_hash); DEF("compare:", s_compare); DEF("compare:options:", s_compare_opts);
@@ -823,4 +857,325 @@ void foundation_setup(void) {
     DEF("setInteger:forKey:", ud_set_int); DEF("setBool:forKey:", ud_set_bool); DEF("setFloat:forKey:", ud_set_float);
     DEF("removeObjectForKey:", ud_remove); DEF("synchronize", ud_sync); DEF("registerDefaults:", ud_register);
     (void)cls_mstring; (void)cls_marray;
+    void foundation3_setup(void); foundation3_setup();
+}
+
+/* ------------------------------------------------------------------ more Foundation (newer games and their SDKs) */
+static int is_kind_of_class(uint32_t k, uint32_t want);
+/* nil-terminated object arguments from r2 on */
+static uint32_t va_objects(CPU *c, uint32_t *out, uint32_t max) {
+    uint32_t n = 0, sp = c->r[13];
+    for (int k = 0; n < max; k++) {
+        uint32_t o = k == 0 ? c->r[2] : k == 1 ? c->r[3] : LD32(sp + 4 * (uint32_t)(k - 2));
+        if (!o) break;
+        out[n++] = o;
+    }
+    return n;
+}
+static uint32_t arr_n(uint32_t a) { return a ? LD32(a + 4) : 0; }
+static uint32_t arr_at(uint32_t a, uint32_t i) { return LD32(LD32(a + 8) + 4 * i); }
+static void call_block3(CPU *c, uint32_t b, uint32_t a1, uint32_t a2, uint32_t a3) { if (b) call_guest4(c, LD32(b + 12), b, a1, a2, a3); }
+static uint32_t new_mutable_array(void) { uint32_t a = ns_array(NULL, 0); ST32(a, cls_marray); return a; }
+
+/* NSThread: everything the game asks about runs on the main thread or a thread it made itself */
+extern int rt_is_main_thread(void);
+NM(th_is_main) { c->r[0] = (uint32_t)rt_is_main_thread(); }
+NM(th_current) { static uint32_t t; if (!t) t = objc_alloc(objc_class("NSThread")); c->r[0] = t; }
+NM(th_sleep) { double d = ARGD(c, 2); if (d > 0) usleep((useconds_t)(d * 1e6)); }
+void spawn_objc_thread(uint32_t target, uint32_t sel, uint32_t arg, uint32_t stack);
+NM(th_detach) { spawn_objc_thread(c->r[3], c->r[2], LD32(c->r[13]), 0); }   /* detachNewThreadSelector:toTarget:withObject: */
+/* an NSThread object: {isa, target, sel, arg, stack size} */
+NM(th_init_target) { uint32_t self = SELF; ST32(self + 4, c->r[2]); ST32(self + 8, c->r[3]); ST32(self + 12, LD32(c->r[13])); obj_retain(c->r[2]); c->r[0] = self; }
+NM(th_start) { uint32_t self = SELF; if (LD32(self + 4)) spawn_objc_thread(LD32(self + 4), LD32(self + 8), LD32(self + 12), LD32(self + 16)); }
+NM(th_set_stack) { ST32(SELF + 16, c->r[2]); }
+NM(th_nop) { (void)c; }
+
+/* NSArray */
+NM(a_with_objects_count) { uint32_t n = c->r[3]; c->r[0] = autorelease(ns_array((uint32_t *)PTR(c->r[2]), n)); if (SELF == cls_marray || is_kind_of_class(SELF, cls_marray)) ST32(c->r[0], cls_marray); }
+NM(a_init_objects_count) {
+    uint32_t self = SELF, n = c->r[3], src = c->r[2], cls = object_class(self);
+    gfree(self);
+    uint32_t a = ns_array((uint32_t *)PTR(src), n); ST32(a, cls); c->r[0] = a;
+}
+NM(a_init_array) {
+    uint32_t self = SELF, src = c->r[2], cls = object_class(self);
+    gfree(self);
+    uint32_t a = ns_array(src ? (uint32_t *)PTR(LD32(src + 8)) : NULL, arr_n(src)); ST32(a, cls); c->r[0] = a;
+}
+NM(a_with_array) { uint32_t src = c->r[2]; uint32_t a = ns_array(src ? (uint32_t *)PTR(LD32(src + 8)) : NULL, arr_n(src)); ST32(a, SELF); c->r[0] = autorelease(a); }
+NM(a_first) { uint32_t n = LD32(SELF + 4); c->r[0] = n ? arr_at(SELF, 0) : 0; }
+NM(a_copy_mutable) { uint32_t s = SELF; uint32_t a = ns_array((uint32_t *)PTR(LD32(s + 8)), LD32(s + 4)); ST32(a, cls_marray); c->r[0] = a; }
+NM(a_copy_imm) { uint32_t s = SELF; uint32_t a = ns_array((uint32_t *)PTR(LD32(s + 8)), LD32(s + 4)); c->r[0] = a; }
+NM(a_enum_block) {   /* enumerateObjectsUsingBlock: ^(obj, idx, *stop) */
+    uint32_t self = SELF, b = c->r[2], stop = gcalloc(1, 4), n = LD32(self + 4);
+    for (uint32_t i = 0; i < n && i < LD32(self + 4) && !M[stop]; i++) call_block3(c, b, arr_at(self, i), i, stop);
+    gfree(stop);
+}
+NM(a_by_adding) { uint32_t s = SELF; uint32_t a = ns_array((uint32_t *)PTR(LD32(s + 8)), LD32(s + 4)); ns_array_add(a, c->r[2]); c->r[0] = autorelease(a); }
+NM(a_by_adding_array) {
+    uint32_t s = SELF, o = c->r[2]; uint32_t a = ns_array((uint32_t *)PTR(LD32(s + 8)), LD32(s + 4));
+    for (uint32_t i = 0; i < arr_n(o); i++) ns_array_add(a, arr_at(o, i));
+    c->r[0] = autorelease(a);
+}
+NM(a_subarray) {   /* subarrayWithRange: (location r2, length r3) */
+    uint32_t s = SELF, loc = c->r[2], len = c->r[3], n = LD32(s + 4);
+    if (loc > n) loc = n; if (len > n - loc) len = n - loc;
+    c->r[0] = autorelease(ns_array((uint32_t *)PTR(LD32(s + 8) + 4 * loc), len));
+}
+NM(a_add_from) { uint32_t self = SELF, o = c->r[2]; for (uint32_t i = 0; i < arr_n(o); i++) ns_array_add(self, arr_at(o, i)); }
+NM(a_replace_at) {
+    uint32_t self = SELF, i = c->r[2], o = c->r[3];
+    if (i >= LD32(self + 4)) return;
+    uint32_t p = LD32(self + 8) + 4 * i, old = LD32(p);
+    obj_retain(o); ST32(p, o); release_obj(c, old);
+}
+NM(a_set_at_subscript) {   /* setObject:atIndexedSubscript: */
+    uint32_t self = SELF, o = c->r[2], i = c->r[3];
+    if (i == LD32(self + 4)) ns_array_add(self, o);
+    else { uint32_t t = c->r[2]; c->r[2] = i; c->r[3] = t; a_replace_at(c); }
+}
+NM(a_make_perform) { uint32_t self = SELF, sel = c->r[2]; for (uint32_t i = 0; i < LD32(self + 4); i++) objc_send(c, arr_at(self, i), sel, 0); }
+NM(a_is_equal_array) {
+    uint32_t a = SELF, b = c->r[2], n = arr_n(a);
+    if (!b || arr_n(b) != n) { c->r[0] = 0; return; }
+    for (uint32_t i = 0; i < n; i++) if (arr_at(a, i) != arr_at(b, i) && !objc_send(c, arr_at(a, i), S("isEqual:"), 1, arr_at(b, i))) { c->r[0] = 0; return; }
+    c->r[0] = 1;
+}
+static uint32_t sort_sel; static CPU *sort_cpu;
+static int sort_cmp(const void *x, const void *y) { return (int)objc_send(sort_cpu, *(const uint32_t *)x, sort_sel, 1, *(const uint32_t *)y); }
+NM(a_sorted_sel) {
+    uint32_t s = SELF; uint32_t a = ns_array((uint32_t *)PTR(LD32(s + 8)), LD32(s + 4));
+    uint32_t n = LD32(a + 4); uint32_t *tmp = malloc(4 * (n ? n : 1)); memcpy(tmp, M + LD32(a + 8), 4 * n);
+    sort_sel = c->r[2]; sort_cpu = c; qsort(tmp, n, 4, sort_cmp); memcpy(M + LD32(a + 8), tmp, 4 * n); free(tmp);
+    c->r[0] = autorelease(a);
+}
+NM(a_reverse_enum) { uint32_t s = SELF, n = LD32(s + 4); uint32_t *t = malloc(4 * (n ? n : 1)); for (uint32_t i = 0; i < n; i++) t[i] = arr_at(s, n - 1 - i);
+    uint32_t a = ns_array(t, n); free(t); extern uint32_t enumerator_over(uint32_t); c->r[0] = enumerator_over(a); release_obj(c, a); }
+NM(a_object_enum) { extern uint32_t enumerator_over(uint32_t); c->r[0] = enumerator_over(SELF); }
+
+/* NSEnumerator over an array: {isa, array, index} */
+static uint32_t cls_enum;
+uint32_t enumerator_over(uint32_t arr) { uint32_t e = objc_alloc(cls_enum); obj_retain(arr); ST32(e + 4, arr); ST32(e + 8, 0); return autorelease(e); }
+NM(en_next) { uint32_t e = SELF, a = LD32(e + 4), i = LD32(e + 8); if (i < arr_n(a)) { ST32(e + 8, i + 1); c->r[0] = arr_at(a, i); } else c->r[0] = 0; }
+NM(en_all) { uint32_t e = SELF, a = LD32(e + 4), i = LD32(e + 8), n = arr_n(a); c->r[0] = autorelease(ns_array(i < n ? (uint32_t *)PTR(LD32(a + 8) + 4 * i) : NULL, i < n ? n - i : 0)); ST32(e + 8, n); }
+NM(en_dealloc) { release_obj(c, LD32(SELF + 4)); gfree(SELF); }
+
+/* NSSet / NSMutableSet (an array without duplicates) */
+static uint32_t cls_mset;
+static void set_add(CPU *c, uint32_t s, uint32_t o) { if (o && index_of(c, s, o) < 0) ns_array_add(s, o); }
+NM(set_init_objects) {
+    uint32_t items[256], n = va_objects(c, items, 256), self = SELF, cls = object_class(self);
+    gfree(self); uint32_t s = ns_array(NULL, 0); ST32(s, cls);
+    for (uint32_t i = 0; i < n; i++) set_add(c, s, items[i]);
+    c->r[0] = s;
+}
+NM(set_with_objects) { uint32_t items[256], n = va_objects(c, items, 256), s = ns_array(NULL, 0); ST32(s, SELF); for (uint32_t i = 0; i < n; i++) set_add(c, s, items[i]); c->r[0] = autorelease(s); }
+NM(set_with_array) { uint32_t src = c->r[2], s = ns_array(NULL, 0); ST32(s, SELF); for (uint32_t i = 0; i < arr_n(src); i++) set_add(c, s, arr_at(src, i)); c->r[0] = autorelease(s); }
+NM(set_init_array) { uint32_t src = c->r[2], self = SELF, cls = object_class(self); gfree(self); uint32_t s = ns_array(NULL, 0); ST32(s, cls); for (uint32_t i = 0; i < arr_n(src); i++) set_add(c, s, arr_at(src, i)); c->r[0] = s; }
+NM(set_new) { uint32_t s = ns_array(NULL, 0); ST32(s, SELF); c->r[0] = autorelease(s); }
+NM(set_init) { uint32_t self = SELF; if (!LD32(self + 12)) { ST32(self + 8, gmalloc(16)); ST32(self + 12, 4); ST32(self + 4, 0); } c->r[0] = self; }
+NM(set_contains) { c->r[0] = c->r[2] && index_of(c, SELF, c->r[2]) >= 0; }
+NM(set_member) { int i = c->r[2] ? index_of(c, SELF, c->r[2]) : -1; c->r[0] = i >= 0 ? arr_at(SELF, (uint32_t)i) : 0; }
+NM(set_add_m) { uint32_t self = SELF; if (!LD32(self + 12)) { ST32(self + 8, gmalloc(16)); ST32(self + 12, 4); } set_add(c, self, c->r[2]); }
+NM(set_add_from_array) { uint32_t self = SELF, src = c->r[2]; if (!LD32(self + 12)) { ST32(self + 8, gmalloc(16)); ST32(self + 12, 4); } for (uint32_t i = 0; i < arr_n(src); i++) set_add(c, self, arr_at(src, i)); }
+NM(set_remove) { uint32_t self = SELF; int i = c->r[2] && LD32(self + 12) ? index_of(c, self, c->r[2]) : -1; if (i >= 0) remove_at(c, self, (uint32_t)i); }
+NM(set_copy_mutable) { uint32_t s = SELF; uint32_t a = ns_array((uint32_t *)PTR(LD32(s + 8)), LD32(s + 4)); ST32(a, cls_mset); c->r[0] = a; }
+NM(set_enum_block) { uint32_t self = SELF, b = c->r[2], stop = gcalloc(1, 4); for (uint32_t i = 0; i < LD32(self + 4) && !M[stop]; i++) call_block3(c, b, arr_at(self, i), stop, 0); gfree(stop); }
+
+/* NSDictionary */
+NM(d_with_objects_keys_count) {   /* (objects, keys, count) */
+    uint32_t objs = c->r[2], keys = c->r[3], n = LD32(c->r[13]);
+    uint32_t d = objc_alloc(SELF); dict_ready(d);
+    for (uint32_t i = 0; i < n; i++) { CPU t = *c; t.r[0] = d; t.r[2] = LD32(objs + 4 * i); t.r[3] = LD32(keys + 4 * i); md_set(&t); }
+    c->r[0] = autorelease(d);
+}
+NM(d_init_objects_keys_count) {
+    uint32_t self = SELF, objs = c->r[2], keys = c->r[3], n = LD32(c->r[13]);
+    dict_ready(self);
+    for (uint32_t i = 0; i < n; i++) { CPU t = *c; t.r[0] = self; t.r[2] = LD32(objs + 4 * i); t.r[3] = LD32(keys + 4 * i); md_set(&t); }
+    c->r[0] = self;
+}
+static void dict_copy_into(CPU *c, uint32_t d, uint32_t src) {
+    dict_ready(d);
+    if (!src || !LD32(src + 8)) return;
+    for (uint32_t i = 0; i < LD32(src + 4); i++) { CPU t = *c; t.r[0] = d; t.r[2] = arr_at(LD32(src + 12), i); t.r[3] = arr_at(LD32(src + 8), i); md_set(&t); }
+}
+NM(d_with_dict) { uint32_t d = objc_alloc(SELF); dict_copy_into(c, d, c->r[2]); c->r[0] = autorelease(d); }
+NM(d_init_dict) { uint32_t self = SELF; dict_copy_into(c, self, c->r[2]); c->r[0] = self; }
+NM(d_add_entries) { uint32_t self = SELF; dict_copy_into(c, self, c->r[2]); }
+NM(d_copy_mutable) { uint32_t d = objc_alloc(objc_class("NSMutableDictionary")); dict_copy_into(c, d, SELF); c->r[0] = d; }
+NM(d_copy_imm) { uint32_t d = objc_alloc(cls_dict); dict_copy_into(c, d, SELF); c->r[0] = d; }
+NM(d_key_enum) { uint32_t d = SELF; c->r[0] = enumerator_over(LD32(d + 8) ? LD32(d + 8) : autorelease(ns_array(NULL, 0))); }
+NM(d_obj_enum) { uint32_t d = SELF; c->r[0] = enumerator_over(LD32(d + 12) ? LD32(d + 12) : autorelease(ns_array(NULL, 0))); }
+NM(d_enum_block) {   /* enumerateKeysAndObjectsUsingBlock: ^(key, obj, *stop) */
+    uint32_t d = SELF, b = c->r[2], stop = gcalloc(1, 4);
+    if (LD32(d + 8)) {
+        uint32_t keys = LD32(d + 8), vals = LD32(d + 12), n = LD32(d + 4);
+        obj_retain(keys); obj_retain(vals);
+        for (uint32_t i = 0; i < n && i < arr_n(keys) && !M[stop]; i++) call_block3(c, b, arr_at(keys, i), arr_at(vals, i), stop);
+        release_obj(c, keys); release_obj(c, vals);
+    }
+    gfree(stop);
+}
+NM(d_set_subscript) { uint32_t t = c->r[2]; md_set(c); (void)t; }   /* setObject:forKeyedSubscript: has the same arguments */
+NM(d_objects_for_keys) {   /* objectsForKeys:notFoundMarker: */
+    uint32_t d = SELF, keys = c->r[2], marker = c->r[3], a = autorelease(ns_array(NULL, 0));
+    for (uint32_t i = 0; i < arr_n(keys); i++) { uint32_t v = LD32(d + 8) ? dict_get(c, d, arr_at(keys, i)) : 0; ns_array_add(a, v ? v : marker); }
+    c->r[0] = a;
+}
+
+/* NSString */
+static uint32_t str_new(const char *s, size_t n) { return autorelease(make_string(cls_string, s, n)); }
+static uint32_t str_new0(const char *s) { return str_new(s, strlen(s)); }
+NM(s_components_by_string) {
+    const char *s = ns_cstr(SELF), *sep = ns_cstr(c->r[2]);
+    size_t sl = strlen(sep);
+    uint32_t arr = autorelease(ns_array(NULL, 0));
+    if (!sl) { uint32_t p = make_string(cls_string, s, strlen(s)); ns_array_add(arr, p); release_obj(c, p); c->r[0] = arr; return; }
+    const char *p = s;
+    for (;;) {
+        const char *q = strstr(p, sep);
+        size_t n = q ? (size_t)(q - p) : strlen(p);
+        uint32_t part = make_string(cls_string, p, n); ns_array_add(arr, part); release_obj(c, part);
+        if (!q) break;
+        p = q + sl;
+    }
+    c->r[0] = arr;
+}
+NM(s_has_prefix) { const char *a = ns_cstr(SELF), *b = ns_cstr(c->r[2]); c->r[0] = c->r[2] && *b && !strncmp(a, b, strlen(b)); }
+NM(s_has_suffix) { const char *a = ns_cstr(SELF), *b = ns_cstr(c->r[2]); size_t la = strlen(a), lb = strlen(b); c->r[0] = c->r[2] && lb && lb <= la && !strcmp(a + la - lb, b); }
+NM(s_contains) { c->r[0] = c->r[2] && strstr(ns_cstr(SELF), ns_cstr(c->r[2])) != NULL; }
+NM(s_lower) { char *t = strdup(ns_cstr(SELF)); for (char *p = t; *p; p++) *p = (char)tolower((unsigned char)*p); c->r[0] = str_new0(t); free(t); }
+NM(s_upper) { char *t = strdup(ns_cstr(SELF)); for (char *p = t; *p; p++) *p = (char)toupper((unsigned char)*p); c->r[0] = str_new0(t); free(t); }
+NM(s_replace) {   /* stringByReplacingOccurrencesOfString:withString: */
+    const char *s = ns_cstr(SELF), *a = ns_cstr(c->r[2]), *b = ns_cstr(c->r[3]);
+    size_t la = strlen(a), lb = strlen(b);
+    if (!la) { c->r[0] = str_new0(s); return; }
+    size_t cap = strlen(s) * (lb > la ? lb / la + 1 : 1) + 1, k = 0; char *o = malloc(cap + 1);
+    for (const char *p = s; *p;) {
+        if (!strncmp(p, a, la)) { if (k + lb >= cap) { cap = cap * 2 + lb; o = realloc(o, cap + 1); } memcpy(o + k, b, lb); k += lb; p += la; }
+        else { if (k + 1 >= cap) { cap *= 2; o = realloc(o, cap + 1); } o[k++] = *p++; }
+    }
+    o[k] = 0; c->r[0] = str_new(o, k); free(o);
+}
+NM(s_trim) {   /* stringByTrimmingCharactersInSet: */
+    const char *s = ns_cstr(SELF); uint32_t set = c->r[2]; size_t n = strlen(s), a = 0;
+    while (a < n && set && M[set + 4 + (uint8_t)s[a]]) a++;
+    while (n > a && set && M[set + 4 + (uint8_t)s[n - 1]]) n--;
+    c->r[0] = str_new(s + a, n - a);
+}
+NM(cs_whitespace) { uint32_t o = objc_alloc(cls_charset); M[o + 4 + ' '] = M[o + 4 + '\t'] = 1; c->r[0] = autorelease(o); }
+NM(cs_whitespace_nl) { uint32_t o = objc_alloc(cls_charset); M[o + 4 + ' '] = M[o + 4 + '\t'] = M[o + 4 + '\n'] = M[o + 4 + '\r'] = 1; c->r[0] = autorelease(o); }
+NM(s_integer) { c->r[0] = (uint32_t)atol(ns_cstr(SELF)); }
+NM(s_longlong) { long long v = atoll(ns_cstr(SELF)); c->r[0] = (uint32_t)v; c->r[1] = (uint32_t)((unsigned long long)v >> 32); }
+NM(s_path_ext) { const char *s = ns_cstr(SELF), *sl = strrchr(s, '/'), *d = strrchr(s, '.'); c->r[0] = str_new0(d && (!sl || d > sl) ? d + 1 : ""); }
+NM(s_last_component) { const char *s = ns_cstr(SELF); size_t n = strlen(s); while (n > 1 && s[n - 1] == '/') n--; size_t b = n; while (b && s[b - 1] != '/') b--; c->r[0] = str_new(s + b, n - b); }
+NM(s_delete_last_component) { const char *s = ns_cstr(SELF); const char *sl = strrchr(s, '/'); c->r[0] = sl ? str_new(s, sl == s ? 1 : (size_t)(sl - s)) : str_new0(""); }
+NM(s_delete_ext) { const char *s = ns_cstr(SELF), *sl = strrchr(s, '/'), *d = strrchr(s, '.'); c->r[0] = str_new(s, d && (!sl || d > sl) ? (size_t)(d - s) : strlen(s)); }
+NM(s_append_ext) { const char *s = ns_cstr(SELF), *e = ns_cstr(c->r[2]); char *t = malloc(strlen(s) + strlen(e) + 2); sprintf(t, "%s.%s", s, e); c->r[0] = str_new0(t); free(t); }
+NM(s_with_string) { c->r[0] = autorelease(make_string(SELF == cls_mstring ? cls_mstring : cls_string, ns_cstr(c->r[2]), str_len(c->r[2]))); }
+NM(s_init_string) { uint32_t self = SELF, cls = object_class(self); gfree(self); c->r[0] = make_string(cls, ns_cstr(c->r[2]), str_len(c->r[2])); }
+NM(s_mutable_copy) { c->r[0] = make_string(cls_mstring, ns_cstr(SELF), str_len(SELF)); }
+NM(s_substring_range) {   /* substringWithRange: (location r2, length r3) */
+    uint32_t n = str_len(SELF), loc = c->r[2], len = c->r[3];
+    if (loc > n) loc = n; if (len > n - loc) len = n - loc;
+    c->r[0] = str_new(ns_cstr(SELF) + loc, len);
+}
+NM(s_range_of) {   /* rangeOfString: returns NSRange through r0 (objc_msgSend_stret): (ret, self, _cmd, str) */
+    uint32_t ret = c->r[0], self = c->r[1], str = c->r[3];
+    const char *s = ns_cstr(self), *f = str ? ns_cstr(str) : "";
+    const char *p = *f ? strstr(s, f) : NULL;
+    ST32(ret, p ? (uint32_t)(p - s) : 0x7fffffffu); ST32(ret + 4, p ? (uint32_t)strlen(f) : 0);
+}
+/* NSMutableString: edits in place, with a fresh buffer */
+static void mstr_set(uint32_t self, const char *s, size_t n) {
+    uint32_t buf = gmalloc((uint32_t)n + 1); memcpy(M + buf, s, n); M[buf + n] = 0;
+    uint32_t old = LD32(self + 8); ST32(self + 8, buf); ST32(self + 12, (uint32_t)n); if (old) gfree(old);
+}
+NM(ms_append) { uint32_t self = SELF; const char *a = ns_cstr(self), *b = c->r[2] ? ns_cstr(c->r[2]) : ""; size_t la = str_len(self), lb = strlen(b); char *t = malloc(la + lb + 1); memcpy(t, a, la); memcpy(t + la, b, lb); mstr_set(self, t, la + lb); free(t); }
+NM(ms_append_format) { uint32_t self = SELF; char *f = format_from(c, c->r[2], 3); size_t la = str_len(self), lb = strlen(f); char *t = malloc(la + lb + 1); memcpy(t, ns_cstr(self), la); memcpy(t + la, f, lb); mstr_set(self, t, la + lb); free(t); free(f); }
+NM(ms_set) { uint32_t self = SELF; mstr_set(self, c->r[2] ? ns_cstr(c->r[2]) : "", c->r[2] ? str_len(c->r[2]) : 0); }
+NM(ms_new) { c->r[0] = autorelease(make_string(cls_mstring, "", 0)); }
+NM(s_percent_escape) {   /* stringByAddingPercentEscapesUsingEncoding: */
+    const char *s = ns_cstr(SELF); size_t n = strlen(s); char *o = malloc(n * 3 + 1), *q = o;
+    for (size_t i = 0; i < n; i++) { unsigned char ch = (unsigned char)s[i];
+        if (isalnum(ch) || strchr("-_.!~*'()/:?=&#+;,@$", ch)) *q++ = (char)ch; else { sprintf(q, "%%%02X", ch); q += 3; } }
+    *q = 0; c->r[0] = str_new0(o); free(o);
+}
+NM(s_percent_unescape) {
+    const char *s = ns_cstr(SELF); size_t n = strlen(s); char *o = malloc(n + 1), *q = o;
+    for (size_t i = 0; i < n; i++) { if (s[i] == '%' && i + 2 < n && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) { char h[3] = {s[i + 1], s[i + 2], 0}; *q++ = (char)strtol(h, NULL, 16); i += 2; } else *q++ = s[i]; }
+    *q = 0; c->r[0] = str_new0(o); free(o);
+}
+IMP(_NSStringFromSelector) { RET(c, ARG(c, 0) ? str_new0(STR(ARG(c, 0))) : 0); }
+IMP(_NSSelectorFromString) { RET(c, ARG(c, 0) ? objc_sel(ns_cstr(ARG(c, 0))) : 0); }
+IMP(_NSHomeDirectory) { RET(c, str_new0(rt_documents_path)); }   /* (Documents is where the game may write) */
+
+/* NSURL: {isa, string} */
+NM(u_absolute) { c->r[0] = LD32(SELF + 4); }
+NM(u_query) { const char *s = ns_cstr(LD32(SELF + 4)), *q = strchr(s, '?'); c->r[0] = q ? str_new0(q + 1) : 0; }
+NM(u_scheme) { const char *s = ns_cstr(LD32(SELF + 4)), *q = strstr(s, "://"); c->r[0] = q ? str_new(s, (size_t)(q - s)) : 0; }
+NM(u_host) { const char *s = ns_cstr(LD32(SELF + 4)), *q = strstr(s, "://"); if (!q) { c->r[0] = 0; return; } q += 3; size_t n = strcspn(q, "/:?#"); c->r[0] = str_new(q, n); }
+NM(u_path) { const char *s = ns_cstr(LD32(SELF + 4)), *q = strstr(s, "://"); if (q) { q += 3; q += strcspn(q, "/"); } else q = s; size_t n = strcspn(q, "?#"); c->r[0] = str_new(q, n); }
+NM(u_file_with_path) { char *t = malloc(strlen(ns_cstr(c->r[2])) + 8); sprintf(t, "file://%s", ns_cstr(c->r[2])); c->r[0] = autorelease(url_with(t)); free(t); }
+NM(u_is_file) { c->r[0] = !strncmp(ns_cstr(LD32(SELF + 4)), "file://", 7); }
+NM(u_append_component) { const char *s = ns_cstr(LD32(SELF + 4)), *p = ns_cstr(c->r[2]); char *t = malloc(strlen(s) + strlen(p) + 2); sprintf(t, "%s%s%s", s, s[0] && s[strlen(s) - 1] == '/' ? "" : "/", p); c->r[0] = autorelease(url_with(t)); free(t); }
+
+static int is_kind_of_class(uint32_t k, uint32_t want) { for (; k; k = class_super(k)) if (k == want) return 1; return 0; }
+
+void foundation3_setup(void) {
+    K = native_class("NSThread", "NSObject", 24);
+    DEF("+detachNewThreadSelector:toTarget:withObject:", th_detach); DEF("initWithTarget:selector:object:", th_init_target);
+    DEF("start", th_start); DEF("setStackSize:", th_set_stack); DEF("setName:", th_nop); DEF("setThreadPriority:", th_nop);
+    DEF("setQualityOfService:", th_nop);
+    DEF("+isMainThread", th_is_main); DEF("isMainThread", th_is_main); DEF("+currentThread", th_current); DEF("+mainThread", th_current);
+    DEF("+sleepForTimeInterval:", th_sleep);
+    K = native_class("NSEnumerator", "NSObject", 12); cls_enum = native_class_addr(K);
+    DEF("nextObject", en_next); DEF("allObjects", en_all); DEF("dealloc", en_dealloc);
+    K = native_class("NSArray", "NSObject", 16);
+    DEF("+arrayWithObjects:count:", a_with_objects_count); DEF("initWithObjects:count:", a_init_objects_count);
+    DEF("initWithArray:", a_init_array); DEF("+arrayWithArray:", a_with_array); DEF("objectAtIndexedSubscript:", a_object_at);
+    DEF("firstObject", a_first); DEF("mutableCopy", a_copy_mutable); DEF("copy", a_copy_imm); DEF("enumerateObjectsUsingBlock:", a_enum_block);
+    DEF("arrayByAddingObject:", a_by_adding); DEF("arrayByAddingObjectsFromArray:", a_by_adding_array); DEF("subarrayWithRange:", a_subarray);
+    DEF("makeObjectsPerformSelector:", a_make_perform); DEF("isEqualToArray:", a_is_equal_array); DEF("sortedArrayUsingSelector:", a_sorted_sel);
+    DEF("objectEnumerator", a_object_enum); DEF("reverseObjectEnumerator", a_reverse_enum); DEF("initWithObjects:", set_init_objects);
+    K = native_class("NSMutableArray", "NSArray", 16);
+    DEF("addObjectsFromArray:", a_add_from); DEF("replaceObjectAtIndex:withObject:", a_replace_at); DEF("setObject:atIndexedSubscript:", a_set_at_subscript);
+    DEF("+array", a_with_capacity);
+    K = native_class("NSSet", "NSObject", 16);
+    DEF("initWithObjects:", set_init_objects); DEF("+setWithObjects:", set_with_objects); DEF("+setWithArray:", set_with_array);
+    DEF("initWithArray:", set_init_array); DEF("+set", set_new); DEF("init", set_init); DEF("containsObject:", set_contains);
+    DEF("member:", set_member); DEF("mutableCopy", set_copy_mutable); DEF("enumerateObjectsUsingBlock:", set_enum_block);
+    DEF("+setWithObject:", set_with_objects); DEF("objectEnumerator", a_object_enum);
+    K = native_class("NSMutableSet", "NSSet", 16); cls_mset = native_class_addr(K);
+    DEF("addObject:", set_add_m); DEF("removeObject:", set_remove); DEF("addObjectsFromArray:", set_add_from_array);
+    DEF("+setWithCapacity:", set_new); DEF("initWithCapacity:", set_init); DEF("removeAllObjects", a_remove_all);
+    K = native_class("NSDictionary", "NSObject", 16);
+    DEF("+dictionaryWithObjects:forKeys:count:", d_with_objects_keys_count); DEF("initWithObjects:forKeys:count:", d_init_objects_keys_count);
+    DEF("+dictionaryWithDictionary:", d_with_dict); DEF("initWithDictionary:", d_init_dict); DEF("mutableCopy", d_copy_mutable);
+    DEF("copy", d_copy_imm); DEF("keyEnumerator", d_key_enum); DEF("objectEnumerator", d_obj_enum); DEF("enumerateKeysAndObjectsUsingBlock:", d_enum_block);
+    DEF("objectForKeyedSubscript:", d_object_for_key_safe); DEF("objectsForKeys:notFoundMarker:", d_objects_for_keys);
+    DEF("+dictionary", md_new); DEF("init", md_init);
+    K = native_class("NSMutableDictionary", "NSDictionary", 16);
+    DEF("addEntriesFromDictionary:", d_add_entries); DEF("setObject:forKeyedSubscript:", d_set_subscript);
+    DEF("objectForKeyedSubscript:", d_object_for_key_safe);
+    K = native_class("NSString", "NSObject", 16);
+    DEF("componentsSeparatedByString:", s_components_by_string); DEF("hasPrefix:", s_has_prefix); DEF("hasSuffix:", s_has_suffix);
+    DEF("containsString:", s_contains); DEF("lowercaseString", s_lower); DEF("uppercaseString", s_upper);
+    DEF("stringByReplacingOccurrencesOfString:withString:", s_replace); DEF("stringByTrimmingCharactersInSet:", s_trim);
+    DEF("integerValue", s_integer); DEF("longLongValue", s_longlong); DEF("pathExtension", s_path_ext); DEF("lastPathComponent", s_last_component);
+    DEF("stringByDeletingLastPathComponent", s_delete_last_component); DEF("stringByDeletingPathExtension", s_delete_ext);
+    DEF("stringByAppendingPathExtension:", s_append_ext); DEF("+stringWithString:", s_with_string); DEF("initWithString:", s_init_string);
+    DEF("mutableCopy", s_mutable_copy); DEF("substringWithRange:", s_substring_range); DEF("rangeOfString:", s_range_of);
+    DEF("stringByAddingPercentEscapesUsingEncoding:", s_percent_escape); DEF("stringByReplacingPercentEscapesUsingEncoding:", s_percent_unescape);
+    DEF("stringByRemovingPercentEncoding", s_percent_unescape); DEF("+string", ms_new);
+    K = native_class("NSMutableString", "NSString", 16);
+    DEF("appendString:", ms_append); DEF("appendFormat:", ms_append_format); DEF("setString:", ms_set); DEF("+string", ms_new);
+    DEF("+stringWithCapacity:", ms_new); DEF("initWithCapacity:", s_init);
+    K = native_class("NSCharacterSet", "NSObject", 4 + 256);
+    DEF("+whitespaceCharacterSet", cs_whitespace); DEF("+whitespaceAndNewlineCharacterSet", cs_whitespace_nl);
+    K = native_class("NSURL", "NSObject", 8);
+    DEF("absoluteString", u_absolute); DEF("query", u_query); DEF("scheme", u_scheme); DEF("host", u_host); DEF("path", u_path);
+    DEF("+fileURLWithPath:", u_file_with_path); DEF("isFileURL", u_is_file); DEF("URLByAppendingPathComponent:", u_append_component);
+    DEF("description", u_absolute);
 }
