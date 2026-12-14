@@ -464,10 +464,23 @@ IMP(_mach_absolute_time) {
 }
 IMP(_mach_timebase_info) { ST32(ARG(c, 0), 1); ST32(ARG(c, 0) + 4, 1); RET(c, 0); }
 IMP(_usleep) { usleep(ARG(c, 0)); RET(c, 0); }
+/* the device a game is told it runs on. An ARMv7 game hears an iPhone 5 (the last 32-bit iPhone, with a
+   16:9 screen like today's phones): games pick their settings from tables of known devices (Gangstar
+   Vegas has none for older ones). Older games keep what they always heard. */
+int game_is_armv7(void) {
+    static int v = -1;
+    if (v < 0) {
+        v = 0;
+        for (unsigned i = 0; i < G->segment_count; i++)
+            if (!strcmp(G->segments[i].name, "__TEXT") && LD32(G->segments[i].vmaddr) == 0xfeedfaceu)
+                v = LD32(G->segments[i].vmaddr + 8) >= 9;   /* cpusubtype: 9 is ARMv7 */
+    }
+    return v;
+}
 IMP(_sysctlbyname) {
     const char *name = STR(ARG(c, 0));
     if (!strcmp(name, "hw.machine")) {
-        const char *v = "iPhone1,2";
+        const char *v = game_is_armv7() ? "iPhone5,2" : "iPhone1,2";
         uint32_t lenp = ARG(c, 2);
         if (ARG(c, 1)) store_str(ARG(c, 1), LD32(lenp), v);
         ST32(lenp, (uint32_t)strlen(v) + 1);
@@ -781,7 +794,7 @@ IMP(_sysconf) {   /* Darwin names: _SC_PAGESIZE 29, _SC_NPROCESSORS_CONF 57, _SC
 IMP(_gethostname) { my_strlcpy((char *)PTR(ARG(c, 0)), "iPhone", ARG(c, 1)); RET(c, 0); }
 IMP(_uname) {   /* five 256-byte fields */
     uint32_t g = ARG(c, 0);
-    const char *v[5] = {"Darwin", "iPhone", "11.0.0", "Darwin Kernel Version 11.0.0", "iPhone3,1"};
+    const char *v[5] = {"Darwin", "iPhone", "11.0.0", "Darwin Kernel Version 11.0.0", game_is_armv7() ? "iPhone5,2" : "iPhone3,1"};
     for (int i = 0; i < 5; i++) my_strlcpy((char *)PTR(g + 256 * i), v[i], 256);
     RET(c, 0);
 }
@@ -1014,6 +1027,25 @@ IMP(_sysctl) {   /* (int *mib, namelen, void *old, size_t *oldlen, new, newlen) 
     uint32_t mib = ARG(c, 0), n = ARG(c, 1), old = ARG(c, 2), lenp = ARG(c, 3);
     uint32_t m0 = n > 0 ? LD32(mib) : 0, m1 = n > 1 ? LD32(mib + 4) : 0;
     uint32_t have = lenp ? LD32(lenp) : 0;
+    if (m0 == 4 && m1 == 17 && n >= 6 && LD32(mib + 16) == 3) {   /* CTL_NET, PF_ROUTE, NET_RT_IFLIST: one interface */
+        /* an if_msghdr (112 bytes) and its link address: en0 with the address iOS 7 and later give every app */
+        const uint32_t size = 132;
+        if (old) {
+            if (have < size) { set_errno(ENOMEM); RET(c, (uint32_t)-1); return; }
+            uint8_t *m = (uint8_t *)PTR(old);
+            memset(m, 0, size);
+            m[0] = size; m[2] = 5; m[3] = 0xe;                    /* msglen, RTM_VERSION, RTM_IFINFO */
+            ST32(old + 4, 0x10);                                  /* RTA_IFP */
+            m[12] = (uint8_t)(n >= 6 ? LD32(mib + 20) : 2);       /* ifm_index */
+            uint8_t *d = m + 112;
+            d[0] = 20; d[1] = 18; d[2] = m[12]; d[4] = 6; d[5] = 3; d[6] = 6;   /* AF_LINK, IFT_ETHER, "en0", 6 bytes */
+            memcpy(d + 8, "en0", 3);
+            static const uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0};
+            memcpy(d + 11, mac, 6);
+        }
+        if (lenp) ST32(lenp, size);
+        RET(c, 0); return;
+    }
     if (m0 == 1 && m1 == 14) {           /* CTL_KERN, KERN_PROC: this process, not being traced */
         if (old && have) memset(PTR(old), 0, have);
         if (lenp) ST32(lenp, old ? have : 492);
@@ -1025,8 +1057,8 @@ IMP(_sysctl) {   /* (int *mib, namelen, void *old, size_t *oldlen, new, newlen) 
         case 3: case 25: v = 4; break;                    /* HW_NCPU, HW_AVAILCPU */
         case 5: case 24: v = 0x40000000; break;           /* HW_PHYSMEM / HW_MEMSIZE: 1 GB */
         case 7: v = 4096; break;                          /* HW_PAGESIZE */
-        case 1: str = "iPad4,1"; break;                   /* HW_MACHINE */
-        case 2: str = "J71AP"; break;                     /* HW_MODEL */
+        case 1: str = game_is_armv7() ? "iPhone5,2" : "iPad4,1"; break;   /* HW_MACHINE */
+        case 2: str = game_is_armv7() ? "N42AP" : "J71AP"; break;         /* HW_MODEL */
         default: break;
         }
         if (str) { if (old) store_str(old, have, str); if (lenp) ST32(lenp, (uint32_t)strlen(str) + 1); RET(c, 0); return; }
@@ -1163,7 +1195,10 @@ IMP(_OSSpinLockUnlock) { __atomic_store_n(gword(ARG(c, 0)), 0, __ATOMIC_RELEASE)
 IMP(_getipnodebyname) { if (ARG(c, 3)) ST32(ARG(c, 3), 1); RET(c, 0); }   /* HOST_NOT_FOUND */
 IMP(_freehostent) { }
 IMP(_getservbyname) { RET(c, 0); }
-IMP(_if_nametoindex) { RET(c, 0); }
+IMP(_if_nametoindex) {   /* lo0 and en0 */
+    const char *n = ARG(c, 0) ? STR(ARG(c, 0)) : "";
+    RET(c, !strcmp(n, "lo0") ? 1 : !strcmp(n, "en0") ? 2 : 0);
+}
 IMP(_inet_pton) {
     if (ARG(c, 0) == 2) { struct in_addr a; int r = inet_pton(AF_INET, STR(ARG(c, 1)), &a); if (r == 1) memcpy(PTR(ARG(c, 2)), &a, 4); RET(c, (uint32_t)r); return; }
     RET(c, 0);

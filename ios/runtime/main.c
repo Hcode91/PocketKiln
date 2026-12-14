@@ -166,6 +166,9 @@ int game_start(const char *game_so, const char *exe, const char *bundle, const c
     extern int app_device_family(void); extern int ui_width, ui_height;
     int family = app_device_family();
     if ((family & 4) && !(family & 2)) { ui_width = 768; ui_height = 1024; rt_log("[ui] an iPad game: 768x1024 screen"); }
+    /* an ARMv7 iPhone game is told it runs on an iPhone 5 (libc.c): its 4-inch, 320x568 screen too, which
+       fits today's long phones better */
+    else { extern int game_is_armv7(void); if (game_is_armv7()) { ui_height = 568; rt_log("[ui] an iPhone 5 screen: 320x568"); } }
     int w, h; platform_window_size(&w, &h);
     gl_init();
     extern int app_start_landscape(void); extern void gl_set_orientation(int);

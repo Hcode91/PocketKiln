@@ -178,6 +178,52 @@ static uint32_t bump(uint32_t n) {
     return p;
 }
 
+/* large free blocks that sit next to each other are merged, and a merged run that ends at the top of
+   the heap goes back to fresh memory: a game that grows a buffer a little at a time (allocate a bit more,
+   copy, free the old one) would otherwise leave every old buffer stranded (Gangstar Vegas) */
+static uint32_t large_frees_since_merge;
+static int by_address(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+static void merge_large(void) {
+    uint32_t n = 0;
+    for (uint32_t p = free_large; p; p = LD32(p + LINK)) n++;
+    if (n < 2 && !(n == 1 && free_large + HDR + LD32(free_large) == heap_top)) return;
+    uint32_t *v = malloc(sizeof *v * n), k = 0, out = 0;
+    if (!v) return;
+    for (uint32_t p = free_large; p; p = LD32(p + LINK)) v[k++] = p;
+    qsort(v, n, sizeof *v, by_address);
+    for (uint32_t i = 0; i < n; i++) {
+        if (out && v[out - 1] + HDR + LD32(v[out - 1]) == v[i]) ST32(v[out - 1], LD32(v[out - 1]) + HDR + LD32(v[i]));
+        else v[out++] = v[i];
+    }
+    if (out && v[out - 1] + HDR + LD32(v[out - 1]) == heap_top) heap_top = v[--out];
+    free_large = 0;
+    for (uint32_t i = out; i-- > 0;) { ST32(v[i] + LINK, free_large); free_large = v[i]; }
+    free(v);
+    large_frees_since_merge = 0;
+}
+/* takes a large free block of at least 'need' bytes, splitting off what's left when that's big */
+static uint32_t take_large(uint32_t *need_io, int exact_fit) {
+    uint32_t need = *need_io, *prev = &free_large;
+    for (uint32_t p = free_large; p; p = LD32(p + LINK)) {
+        uint32_t sz = LD32(p);
+        if (sz >= need && (!exact_fit || sz <= need + need / 2)) {
+            *prev = LD32(p + LINK);
+            if (!exact_fit && sz - need >= HDR + 16 * NCLASS + 16) {
+                uint32_t r = p + HDR + need;
+                ST32(r, sz - need - HDR); ST32(r + 4, 0);
+                ST32(r + LINK, free_large); free_large = r;
+            } else need = sz;
+            *need_io = need;
+            return p;
+        }
+        prev = (uint32_t *)(M + p + LINK);
+    }
+    return 0;
+}
+
 uint32_t gmalloc(uint32_t size) {
     uint32_t need = (size + 15) & ~15u;
     if (need == 0) need = 16;
@@ -187,17 +233,8 @@ uint32_t gmalloc(uint32_t size) {
         uint32_t k = need / 16 - 1;
         if (free_small[k]) { b = free_small[k]; free_small[k] = LD32(b + LINK); }
     } else {
-        uint32_t *prev = &free_large;
-        for (uint32_t p = free_large; p; p = LD32(p + LINK)) {
-            uint32_t sz = LD32(p);
-            if (sz >= need && sz <= need + need / 2) {
-                *prev = LD32(p + LINK);
-                if (prev != &free_large) {}     /* written below */
-                b = p; need = sz;
-                break;
-            }
-            prev = (uint32_t *)(M + p + LINK);
-        }
+        b = take_large(&need, 1);
+        if (!b && large_frees_since_merge) { merge_large(); b = take_large(&need, 0); }
     }
     if (!b) b = bump(need + HDR);
     ST32(b, need);
@@ -242,6 +279,7 @@ void gfree(uint32_t p) {
         ST32(b + LINK, free_small[k]); free_small[k] = b;
     } else {
         ST32(b + LINK, free_large); free_large = b;
+        large_frees_since_merge++;
     }
     pthread_mutex_unlock(&heap_lock);
 }

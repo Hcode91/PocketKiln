@@ -197,6 +197,15 @@ NM(w_set_root) {
     if (!vc) return;
     uint32_t view = objc_send(c, vc, S("view"), 0);
     rt_log("[ui] root view controller %s, view %s", class_name(object_class(vc)), view ? class_name(object_class(view)) : "(none)");
+    /* a landscape app's root view controller turns its view, as UIKit does: the view is landscape-sized, so
+       what it draws needs no turning (ARMv7 games; older ones keep what they were tested with) */
+    extern int app_start_landscape(void), game_is_armv7(void);
+    if (view && app_start_landscape() && game_is_armv7()) {
+        extern void gl_set_orientation(int);
+        objc_send(c, view, S("setFrame:"), 4, 0, 0, f2u((float)ui_height), f2u((float)ui_width));
+        gl_set_orientation(0);
+        rt_log("[ui] the root view is turned for landscape: %dx%d", ui_height, ui_width);
+    }
     if (view) objc_send(c, win, S("addSubview:"), 1, view);
     if (responds(vc, S("viewWillAppear:"))) objc_send(c, vc, S("viewWillAppear:"), 1, 1);
     if (responds(vc, S("viewDidAppear:"))) objc_send(c, vc, S("viewDidAppear:"), 1, 1);

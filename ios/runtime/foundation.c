@@ -156,6 +156,14 @@ NM(s_bytes_len) {   /* lengthOfBytesUsingEncoding: / maximumLengthOfBytesUsingEn
     uint32_t enc = c->r[2];
     c->r[0] = (enc == 10 || enc == 0x94000100u || enc == 0x90000100u) ? 2 * str_len(SELF) : (uint32_t)strlen(ns_cstr(SELF));
 }
+NM(s_data_enc) {   /* dataUsingEncoding: (and ...allowLossyConversion:): the bytes, UTF-16 for NSUnicodeStringEncoding */
+    uint32_t enc = c->r[2], cs = 0, n;
+    if (enc == 10 || enc == 0x94000100u || enc == 0x90000100u) {
+        cs = objc_send(c, SELF, objc_sel("cStringUsingEncoding:"), 1, enc);
+        n = 2 * str_len(SELF);
+    } else { cs = LD32(SELF + 8); n = (uint32_t)strlen(ns_cstr(SELF)); }
+    c->r[0] = objc_send(c, objc_class("NSData"), objc_sel("dataWithBytes:length:"), 2, cs, n);
+}
 NM(s_default_cenc) { c->r[0] = 30; }   /* NSMacOSRomanStringEncoding, as on the iPhone */
 NM(s_char_at) { c->r[0] = M[LD32(SELF + 8) + c->r[2]]; }
 NM(s_is_equal) {
@@ -582,6 +590,15 @@ NM(fm_attributes) {   /* attributesOfItemAtPath:error: -- NSFileSize and NSFileT
     ST32(o + 4, 3); ST32(o + 8, ns_array(keys, 3)); ST32(o + 12, ns_array(vals, 3));
     c->r[0] = autorelease(o);
 }
+NM(fm_fs_attributes) {   /* attributesOfFileSystemForPath:error: -- sizes (in a 32-bit number: 2 GB free of 16) */
+    uint32_t keys[4] = {ns_string("NSFileSystemSize"), ns_string("NSFileSystemFreeSize"),
+                        ns_string("NSFileSystemNodes"), ns_string("NSFileSystemFreeNodes")};
+    uint32_t vals[4] = {ns_number_int(0x7fffffff), ns_number_int(0x7fffffff), ns_number_int(1000000), ns_number_int(900000)};
+    uint32_t o = objc_alloc(cls_dict);
+    ST32(o + 4, 4); ST32(o + 8, ns_array(keys, 4)); ST32(o + 12, ns_array(vals, 4));
+    if (c->r[3]) ST32(c->r[3], 0);
+    c->r[0] = autorelease(o);
+}
 NM(fm_create_dir) {   /* createDirectoryAtPath:withIntermediateDirectories:attributes:error: */
     char p[1024]; if (!c->r[2]) { c->r[0] = 0; return; }
     host_path(ns_cstr(c->r[2]), p, sizeof p);
@@ -774,7 +791,7 @@ void foundation_setup(void) {
     DEF("initWithBytes:length:encoding:", s_init_bytes_copy);
     DEF("initWithUTF8String:", s_init_cstring); DEF("initWithCString:encoding:", s_init_cstring); DEF("init", s_init);
     DEF("UTF8String", s_utf8); DEF("lengthOfBytesUsingEncoding:", s_bytes_len); DEF("maximumLengthOfBytesUsingEncoding:", s_bytes_len);
-    DEF("+defaultCStringEncoding", s_default_cenc); DEF("cStringUsingEncoding:", s_cstring_enc); DEF("cString", s_utf8);
+    DEF("+defaultCStringEncoding", s_default_cenc); DEF("dataUsingEncoding:", s_data_enc); DEF("dataUsingEncoding:allowLossyConversion:", s_data_enc); DEF("cStringUsingEncoding:", s_cstring_enc); DEF("cString", s_utf8);
     DEF("fileSystemRepresentation", s_utf8);
     DEF("length", s_length); DEF("characterAtIndex:", s_char_at); DEF("isEqualToString:", s_is_equal);
     DEF("isEqual:", s_is_equal); DEF("hash", s_hash); DEF("compare:", s_compare); DEF("compare:options:", s_compare_opts);
@@ -820,7 +837,7 @@ void foundation_setup(void) {
     DEF("+numberWithBool:", n_with_bool); DEF("+numberWithInt:", n_with_int); DEF("boolValue", n_value);
     DEF("intValue", n_value); DEF("isEqual:", n_is_equal); DEF("integerValue", n_value); DEF("unsignedIntValue", n_value);
     DEF("unsignedIntegerValue", n_value); DEF("floatValue", n_float); DEF("doubleValue", n_double);
-    DEF("longLongValue", n_long_long); DEF("unsignedLongLongValue", n_long_long); DEF("description", n_description);
+    DEF("+numberWithLong:", n_with_int); DEF("+numberWithUnsignedLong:", n_with_int); DEF("longLongValue", n_long_long); DEF("unsignedLongLongValue", n_long_long); DEF("description", n_description);
     DEF("stringValue", n_description); DEF("+numberWithInteger:", n_with_int); DEF("+numberWithUnsignedInt:", n_with_int);
     DEF("+numberWithFloat:", n_with_float);
     K = native_class("NSDate", "NSObject", 16); cls_date = native_class_addr(K);
@@ -840,7 +857,7 @@ void foundation_setup(void) {
     DEF("+defaultManager", fm_default); DEF("changeCurrentDirectoryPath:", fm_chdir);
     DEF("fileExistsAtPath:", fm_exists); DEF("removeFileAtPath:handler:", fm_remove);
     DEF("copyPath:toPath:handler:", fm_copy); DEF("contentsAtPath:", fm_contents);
-    DEF("attributesOfItemAtPath:error:", fm_attributes); DEF("fileAttributesAtPath:traverseLink:", fm_attributes);
+    DEF("attributesOfItemAtPath:error:", fm_attributes); DEF("attributesOfFileSystemForPath:error:", fm_fs_attributes); DEF("fileAttributesAtPath:traverseLink:", fm_attributes);
     DEF("createDirectoryAtPath:withIntermediateDirectories:attributes:error:", fm_create_dir);
     K = native_class("NSURL", "NSObject", 8); cls_url = native_class_addr(K);
     DEF("+URLWithString:", u_with_string); DEF("dealloc", u_dealloc);

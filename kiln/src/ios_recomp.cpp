@@ -605,6 +605,10 @@ Insn decode(uint32_t w, uint32_t a) {
             reg_op(i, bits(w, 3, 0), bits(w, 6, 6) ? 2 : 0, bits(w, 11, 7));
             return i;
         }
+        if ((w & 0x0ff000d0) == 0x075000d0) {   // smmls (ARMv6)
+            Insn i = armop(a, w, "smmls", cond); i.rd = bits(w, 19, 16); i.has_rd = true;
+            i.rn = bits(w, 3, 0); i.rm = bits(w, 11, 8); i.has_rm = true; i.rt = bits(w, 15, 12); i.x = bits(w, 5, 5); return i;
+        }
         if ((w & 0x0ff000d0) == 0x07500010) {   // smmul / smmla (ARMv6): rd = bits 19-16, ra = 15-12, rm = 11-8, rn = 3-0
             uint32_t ra = bits(w, 15, 12);
             Insn i = armop(a, w, ra == 15 ? "smmul" : "smmla", cond); i.rd = bits(w, 19, 16); i.has_rd = true;
@@ -980,6 +984,9 @@ Insn decode_thumb2_impl(uint32_t h, uint32_t h2, uint32_t a) {
         }
         if (o == 5 && q <= 1) {
             Insn i = t2op(a, h, h2, ra == 15 ? "smmul" : "smmla"); i.rd = rd; i.has_rd = true; i.rn = rn; i.rm = rm; i.has_rm = true; i.rt = ra; i.x = q; return i;
+        }
+        if (o == 6 && q <= 1) {   // smmls
+            Insn i = t2op(a, h, h2, "smmls"); i.rd = rd; i.has_rd = true; i.rn = rn; i.rm = rm; i.has_rm = true; i.rt = ra; i.x = q; return i;
         }
         return t2(a, h, h2, K_UNDEF);
     }
@@ -1668,8 +1675,11 @@ public:
         out.push_back("void F_" + hxn(f.entry) + "(CPU *c) {  /* " + utf8(f.name) + " */");
         out.push_back("  TRACE_ENTER(c, " + hx(f.entry) + "u);");
         pc_off = f.thumb ? 4 : 8;
+        // code below the entry (a block this function jumps back to) comes first in the listing: start at the entry
+        bool below = !f.insns.empty() && f.insns.begin()->first != f.entry;
+        if (below) out.push_back("  goto L_" + hxn(f.entry) + ";");
         for (auto& [a, i] : f.insns) {
-            if (f.labels.count(a)) out.push_back("L_" + hxn(a) + ":;");
+            if (f.labels.count(a) || (below && a == f.entry)) out.push_back("L_" + hxn(a) + ":;");
             Lines body = emit(f, i);
             if (i.cond == 14 || i.kind == K_NOP) {
                 for (auto& s : body) out.push_back("  " + s);
@@ -1939,6 +1949,12 @@ public:
         if (v == "rbit") return {"{ uint32_t x = " + R(i.rm) + "; x = ((x >> 1) & 0x55555555u) | ((x & 0x55555555u) << 1); "
                                  "x = ((x >> 2) & 0x33333333u) | ((x & 0x33333333u) << 2); x = ((x >> 4) & 0x0f0f0f0fu) | ((x & 0x0f0f0f0fu) << 4); " +
                                  R(i.rd) + " = __builtin_bswap32(x); }"};
+        if (v == "smmls") {
+            std::string prod = "((((int64_t)" + R(i.rt) + " << 32) - (int64_t)(int32_t)" + R(i.rn) + " * (int32_t)" + R(i.rm) + ")";
+            if (i.x) prod += " + 0x80000000LL";
+            prod += ")";
+            return {R(i.rd) + " = (uint32_t)((uint64_t)" + prod + " >> 32);"};
+        }
         if (v == "smmul" || v == "smmla") {
             std::string prod = "(int64_t)(int32_t)" + R(i.rn) + " * (int32_t)" + R(i.rm);
             if (v == "smmla") prod = "(((int64_t)" + R(i.rt) + " << 32) + " + prod + ")";

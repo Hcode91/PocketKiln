@@ -335,6 +335,33 @@ int is_kind_of(uint32_t o, uint32_t cls) {
 }
 
 /* ------------------------------------------------------------------ the game's classes */
+/* a class's ivars move up when its superclass (native, or one of the game's that has itself moved) is bigger
+   than the compiler thought; a superclass is done before its subclasses, whatever order the list has them in */
+static uint32_t slid_done[8192];
+static unsigned slid_n;
+static void slide_ivars(uint32_t k) {
+    for (unsigned i = 0; i < slid_n; i++) if (slid_done[i] == k) return;
+    if (slid_n < 8192) slid_done[slid_n++] = k;
+    uint32_t sup = class_super(k);
+    if (!sup) return;
+    slide_ivars(sup);   /* (a native class: nothing to do, but it's marked) */
+    uint32_t ro = class_ro(k);
+    uint32_t start = LD32(ro + RO_INSTSTART), ssize = class_instance_size(sup);
+    if (ssize <= start) return;
+    uint32_t delta = ((ssize - start) + 7) & ~7u;
+    uint32_t il = LD32(ro + RO_IVARS);
+    if (il) {
+        uint32_t es = LD32(il), n = LD32(il + 4);
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t off = LD32(il + 8 + es * i);
+            if (off) ST32(off, LD32(off) + delta);
+        }
+    }
+    ST32(ro + RO_INSTSTART, start + delta);
+    ST32(ro + RO_INSTSIZE, LD32(ro + RO_INSTSIZE) + delta);
+    rt_log("[objc] %s ivars slid by %u", class_name(k), delta);
+}
+
 void objc_load_image(void) {
     const ImageSection *s;
     /* selector references: one address per name */
@@ -356,25 +383,8 @@ void objc_load_image(void) {
                     ST32(m, objc_sel(STR(LD32(m))));
                 }
             }
-            /* ivars: slide when the native superclass is bigger than the compiler thought */
-            uint32_t sup = class_super(k);
-            if (!meta && sup) {
-                uint32_t start = LD32(ro + RO_INSTSTART), ssize = class_instance_size(sup);
-                if (ssize > start) {
-                    uint32_t delta = ((ssize - start) + 7) & ~7u;
-                    uint32_t il = LD32(ro + RO_IVARS);
-                    if (il) {
-                        uint32_t es = LD32(il), n = LD32(il + 4);
-                        for (uint32_t i = 0; i < n; i++) {
-                            uint32_t off = LD32(il + 8 + es * i);
-                            if (off) ST32(off, LD32(off) + delta);
-                        }
-                    }
-                    ST32(ro + RO_INSTSTART, start + delta);
-                    ST32(ro + RO_INSTSIZE, LD32(ro + RO_INSTSIZE) + delta);
-                    rt_log("[objc] %s ivars slid by %u", class_name(k), delta);
-                }
-            }
+            /* ivars: slide when the superclass is bigger than the compiler thought (superclasses first) */
+            if (!meta) slide_ivars(k);
             if (!LD32(k + CLS_CACHE)) ST32(k + CLS_CACHE, empty_word);
         }
         register_class(cls);
