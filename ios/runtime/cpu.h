@@ -24,11 +24,11 @@ typedef struct CPU {
     uint32_t n, z, cf, v;   /* flags, each 0 or 1 */
     uint32_t sc;            /* shifter carry-out of a register-shifted operand */
     uint32_t fpscr;
-    union {
-        float s[32];
-        double d[16];
-        uint32_t sw[32];
-        uint64_t dw[16];
+    union {   /* ARMv7: D0-D31 (Q0-Q15); S0-S31 alias D0-D15. ARMv6 games only use the first half */
+        float s[64];
+        double d[32];
+        uint32_t sw[64];
+        uint64_t dw[32];
     } f;
 } CPU;
 
@@ -161,6 +161,8 @@ void trace_enter(CPU *c, uint32_t a);
 #define SP_CHECK(c, at) ((void)0)
 #endif
 void trap(CPU *c, uint32_t at);
+/* an Advanced SIMD (NEON) instruction, by its ARM encoding (neon.c) */
+void neon(CPU *c, uint32_t w);
 
 typedef struct { const char *name; uint32_t vmaddr, vmsize, fileoff, filesize; } ImageSegment;
 typedef struct { uint32_t addr; const char *name; } ImportRef;

@@ -402,13 +402,14 @@ enum Kind {
     K_BX, K_BLX_REG, K_CLZ, K_MRS, K_MSR, K_SMULXY, K_QADD, K_DP, K_LDR, K_STR, K_EXT, K_REV, K_REV16, K_REVSH, K_SAT,
     K_LDM, K_STM, K_BL, K_B, K_VMOV2, K_VLDR, K_VSTR, K_VLDM, K_VSTM, K_SVC, K_VMOV_S, K_VMOV_D32, K_VMRS, K_VMSR,
     K_VFP3, K_VFP2,
-    K_T2   // ARMv7 Thumb-2 operations with no ARMv6 equivalent here (vop names it)
+    K_T2,  // ARMv7 Thumb-2 operations with no ARMv6 equivalent here (vop names it)
+    K_NEON // Advanced SIMD: word is the ARM encoding, run by the runtime's neon()
 };
 const char* const KIND_NAMES[] = {
     "undef", "nop", "blx_imm", "mul", "mull", "swp", "ldrex", "strex", "ldrh", "ldrsb", "ldrsh", "strh", "ldrd", "strd",
     "bx", "blx_reg", "clz", "mrs", "msr", "smulxy", "qadd", "dp", "ldr", "str", "ext", "rev", "rev16", "revsh", "sat",
     "ldm", "stm", "bl", "b", "vmov2", "vldr", "vstr", "vldm", "vstm", "svc", "vmov_s", "vmov_d32", "vmrs", "vmsr",
-    "vfp3", "vfp2", "t2"};
+    "vfp3", "vfp2", "t2", "neon"};
 const char* const DP_OPS[] = {"and", "eor", "sub", "rsb", "add", "adc", "sbc", "rsc", "tst", "teq", "cmp", "cmn", "orr", "mov", "bic", "mvn"};
 enum Op { OP_AND, OP_EOR, OP_SUB, OP_RSB, OP_ADD, OP_ADC, OP_SBC, OP_RSC, OP_TST, OP_TEQ, OP_CMP, OP_CMN, OP_ORR, OP_MOV, OP_BIC, OP_MVN };
 
@@ -462,6 +463,7 @@ Insn decode(uint32_t w, uint32_t a) {
             Insn i = mk(a, w, K_BLX_IMM, 14); i.target = (a + 8 + off) & 0xffffffff; return i;
         }
         if ((w & 0x0d70f000) == 0x0550f000) return mk(a, w, K_NOP, 14);
+        if ((w & 0xfe000000u) == 0xf2000000u || (w & 0xff100000u) == 0xf4000000u) return mk(a, w, K_NEON, 14);   // Advanced SIMD
         return mk(a, w, K_UNDEF, cond);
     }
     if (op == 0b000 || op == 0b001) {
@@ -611,8 +613,9 @@ Insn decode(uint32_t w, uint32_t a) {
         int opc1 = bits(w, 23, 21), l = bits(w, 20, 20);
         int vn = bits(w, 19, 16), rt = bits(w, 15, 12), nbit = bits(w, 7, 7);
         if (opc1 == 0 && !dbl) { Insn i = mk(a, w, K_VMOV_S, cond); i.to_core = l; i.sn = (vn << 1) | nbit; i.rt = rt; return i; }
-        if ((opc1 == 0 || opc1 == 1) && dbl) { Insn i = mk(a, w, K_VMOV_D32, cond); i.to_core = l; i.dn = vn; i.half = opc1; i.rt = rt; return i; }
+        if ((opc1 == 0 || opc1 == 1) && dbl && bits(w, 6, 5) == 0) { Insn i = mk(a, w, K_VMOV_D32, cond); i.to_core = l; i.dn = vn; i.half = opc1; i.rt = rt; return i; }
         if (opc1 == 7) { Insn i = mk(a, w, l ? K_VMRS : K_VMSR, cond); i.reg = vn; i.rt = rt; return i; }
+        if (dbl) return mk(a, w, K_NEON, cond);   // vdup from a core register, vmov to / from 8- and 16-bit lanes
         return mk(a, w, K_UNDEF, cond);
     }
     int p = bits(w, 23, 23), dbit = bits(w, 22, 22), q = bits(w, 21, 21), r = bits(w, 20, 20), s = bits(w, 6, 6);
@@ -624,6 +627,15 @@ Insn decode(uint32_t w, uint32_t a) {
     if (pqrs <= 8) {
         Insn i = mk(a, w, K_VFP3, cond);
         i.vop = ops[pqrs]; i.dbl = dbl; i.d = rd; i.n = rn; i.m = rm;
+        return i;
+    }
+    if (pqrs == 14 && bits(w, 7, 4) == 0) {   // vmov #imm (VFPv3): the constant's bits in imm
+        uint32_t imm8 = (vn << 4) | vm;
+        Insn i = mk(a, w, K_VFP2, cond);
+        i.vop = "vmovi"; i.dbl = dbl; i.d = rd; i.m = 0;
+        uint64_t b6 = (imm8 >> 6) & 1;
+        if (dbl) i.imm = (int64_t)(((uint64_t)(imm8 >> 7) << 63) | ((b6 ^ 1) << 62) | ((b6 ? 0xffull : 0) << 54) | ((uint64_t)(imm8 & 0x3f) << 48));
+        else i.imm = (int64_t)(((uint64_t)(imm8 >> 7) << 31) | ((b6 ^ 1) << 30) | ((b6 ? 0x1full : 0) << 25) | ((uint64_t)(imm8 & 0x3f) << 19));
         return i;
     }
     if (pqrs != 15) return mk(a, w, K_UNDEF, cond);
@@ -795,7 +807,7 @@ Insn decode_thumb2_impl(uint32_t h, uint32_t h2, uint32_t a) {
             return i;
         }
         // coprocessor: VFP is the ARM encoding with an AL condition; Advanced SIMD (0xEF..) isn't translated yet
-        if ((h & 0xff00) == 0xef00) { Insn i = t2(a, h, h2, K_UNDEF); i.vop = "neon"; return i; }
+        if ((h & 0xff00) == 0xef00) { Insn i = t2(a, h, h2, K_NEON); i.word = 0xf2000000u | (((h << 16) | h2) & 0x00ffffffu); return i; }
         uint32_t w = (h << 16) | h2;
         Insn i = decode(w, a);
         i.ilen = 4; i.thumb = true;
@@ -875,7 +887,7 @@ Insn decode_thumb2_impl(uint32_t h, uint32_t h2, uint32_t a) {
     if ((op2 & 0x67) == 0x01) return t2_ldst(a, h, h2, true, 0, bits(h, 8, 8));          // load byte
     if ((op2 & 0x67) == 0x03) return t2_ldst(a, h, h2, true, 1, bits(h, 8, 8));          // load halfword
     if ((op2 & 0x67) == 0x05 && !bits(h, 8, 8)) return t2_ldst(a, h, h2, true, 2, false);  // load word
-    if ((op2 & 0x71) == 0x10) { Insn i = t2(a, h, h2, K_UNDEF); i.vop = "neon"; return i; }   // Advanced SIMD loads / stores
+    if ((op2 & 0x71) == 0x10) { Insn i = t2(a, h, h2, K_NEON); i.word = 0xf4000000u | (((h << 16) | h2) & 0x00ffffffu); return i; }   // Advanced SIMD loads / stores
     int rn = bits(h, 3, 0), rd = bits(h2, 11, 8), rm = bits(h2, 3, 0);
     if ((op2 & 0x70) == 0x20) {   // data processing, register
         uint32_t a1 = bits(h, 7, 4), b1 = bits(h2, 7, 4);
@@ -931,9 +943,8 @@ Insn decode_thumb2_impl(uint32_t h, uint32_t h2, uint32_t a) {
         return t2(a, h, h2, K_UNDEF);
     }
     if (op2 & 0x40) {
-        Insn i = t2(a, h, h2, K_UNDEF);
-        if ((h & 0xff00) == 0xff00) i.vop = "neon";   // Advanced SIMD data processing (U = 1)
-        return i;
+        if ((h & 0xff00) == 0xff00) { Insn i = t2(a, h, h2, K_NEON); i.word = 0xf3000000u | (((h << 16) | h2) & 0x00ffffffu); return i; }   // Advanced SIMD data processing (U = 1)
+        return t2(a, h, h2, K_UNDEF);
     }
     return t2(a, h, h2, K_UNDEF);
 }
@@ -1197,7 +1208,9 @@ public:
         }
         auto w = word(a);
         if (!w) return std::nullopt;
-        return decode(*w, (uint32_t)a);
+        Insn i = decode(*w, (uint32_t)a);
+        if (m.cpusubtype >= 9) t2_vfp_regs(i, *w);   // ARMv7: D16-D31 (the D/N/M bits ARMv6 left zero)
+        return i;
     }
 
     // ---- discovery
@@ -1353,28 +1366,52 @@ public:
 
     // tbb / tbh [pc, rm]: the bound from the cmp rm, #n before it
     std::optional<std::vector<int64_t>> table_branch(const Function& f, const Insn& i) {
-        if (i.rn != 15) { problems["table branch not on pc"]++; return std::nullopt; }
+        // the constant a register was last set to (mov / movw / adr) in the few instructions before 'from'
+        auto constant = [&](int r, int64_t from) -> std::optional<int64_t> {
+            int64_t p = from;
+            for (int back = 0; back < 16; ++back) {
+                auto it = f.insns.find((uint32_t)p);
+                if (it == f.insns.begin() || it == f.insns.end()) break;
+                --it;
+                const Insn& q = it->second;
+                bool writes = q.has_rd && q.rd == r && q.kind != K_STR && q.kind != K_STRH && q.kind != K_STRD && q.kind != K_B;
+                if (writes) {
+                    if (q.kind == K_DP && q.op == OP_MOV && q.has_imm && q.cond == 14) return q.imm;
+                    return std::nullopt;
+                }
+                p = it->first;
+            }
+            return std::nullopt;
+        };
+        int64_t base = (int64_t)i.addr + 4;
+        if (i.rn != 15) {   // tbh [rX, rm]: rX set by adr
+            auto b = constant(i.rn, i.addr);
+            if (!b) { problems["table branch not on pc"]++; return std::nullopt; }
+            base = *b;
+        }
         std::optional<int64_t> n;
         int64_t p = i.addr;
-        for (int back = 0; back < 6 && !n; ++back) {
+        for (int back = 0; back < 12 && !n; ++back) {
             auto it = f.insns.find((uint32_t)p);
             if (it == f.insns.begin() || it == f.insns.end()) break;
             --it;
             const Insn& q = it->second;
-            if (q.kind == K_DP && q.op == OP_CMP && q.rn == i.rm && q.has_imm) n = q.imm + 1;
-            else if (q.has_rd && q.rd == i.rm && q.kind != K_B) break;
+            if (q.kind == K_DP && q.op == OP_CMP && q.rn == i.rm) {
+                if (q.has_imm) n = q.imm + 1;
+                else if (q.has_rm && q.has_sh && q.sh == 0 && q.stype == 0) { auto v = constant(q.rm, it->first); if (v) n = *v + 1; }
+                if (!n) break;
+            } else if (q.has_rd && q.rd == i.rm && q.kind != K_B && q.kind != K_STR && q.kind != K_STRH && q.kind != K_STRD) break;
             p = it->first;
         }
         if (!n || *n > 4096) { problems["table branch without a bound"]++; return std::nullopt; }
         bool half = i.vop == "tbh";
-        int64_t base = (int64_t)i.addr + 4;
         std::vector<int64_t> out;
         for (int64_t k = 0; k < *n; ++k) {
             auto w = word((base + (half ? 2 : 1) * k) & ~3LL);
             if (!w) return std::nullopt;
             int64_t at = base + (half ? 2 : 1) * k;
             uint32_t v = half ? (*w >> (8 * (at & 2))) & 0xffff : (*w >> (8 * (at & 3))) & 0xff;
-            out.push_back(base + 2 * (int64_t)v);
+            out.push_back((int64_t)i.addr + 4 + 2 * (int64_t)v);   // targets are from the pc, wherever the table is
         }
         return out;
     }
@@ -1641,6 +1678,7 @@ public:
             if (i.reg == 1) return {"c->fpscr = c->r[" + dec(i.rt) + "];"};
             return {};
         case K_T2: return emit_t2(f, i);
+        case K_NEON: return {"neon(c, " + hx(i.word) + "u);"};
         default:
             problems[std::string(KIND_NAMES[k]) + " reached"]++;
             return {"trap(c, " + hx(a) + "u);"};
@@ -1991,6 +2029,12 @@ public:
     Lines emit_vfp2(const Insn& i) {
         const std::string& op = i.vop;
         std::string t = i.dbl ? "d" : "s";
+        if (op == "vmovi") {
+            char v[40];
+            if (i.dbl) snprintf(v, sizeof v, "0x%llxull", (unsigned long long)i.imm);
+            else snprintf(v, sizeof v, "0x%xu", (unsigned)(uint32_t)i.imm);
+            return {std::string("c->f.") + (i.dbl ? "dw[" : "sw[") + dec(i.d) + "] = " + v + ";"};
+        }
         if (op == "vcvt_prec") {
             if (i.dbl) return {"c->f.s[" + dec(i.d) + "] = (float)c->f.d[" + dec(i.m) + "];"};
             return {"c->f.d[" + dec(i.d) + "] = (double)c->f.s[" + dec(i.m) + "];"};
