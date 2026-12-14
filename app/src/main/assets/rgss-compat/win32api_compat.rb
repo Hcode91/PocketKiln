@@ -664,7 +664,8 @@ if KILN_RUBY == "1.8"
   # stops the game ("incompatible character encodings"). Loaded text that is valid UTF-8 is marked as UTF-8;
   # anything that isn't stays raw bytes.
   module KilnMarshalText
-    def load(source, prc = nil, **kw)
+    def kiln_wrap_marshal_proc(prc)
+      return prc if prc && prc.instance_variable_defined?(:@kiln_marked)
       mark = lambda do |o|
         if o.is_a?(String) && o.encoding == Encoding::ASCII_8BIT && !o.frozen? && !o.ascii_only?
           o.force_encoding(Encoding::UTF_8)
@@ -672,9 +673,23 @@ if KILN_RUBY == "1.8"
         end
         prc ? prc.call(o) : o
       end
-      super(source, mark, **kw)
+      mark.instance_variable_set(:@kiln_marked, true)
+      mark
     end
-    alias_method :restore, :load
+    private :kiln_wrap_marshal_proc
+
+    def load(source, prc = nil, **kw)
+      mark = kiln_wrap_marshal_proc(prc)
+      kw.empty? ? super(source, mark) : super(source, mark, **kw)
+    end
+
+    # Must be its own method (not alias_method :restore, :load): in Ruby, super inside an alias
+    # looks up the original method name (:load), which recurses infinitely when a game overrides
+    # Marshal.load to call Marshal.restore (as Pokemon Essentials does).
+    def restore(source, prc = nil, **kw)
+      mark = kiln_wrap_marshal_proc(prc)
+      kw.empty? ? super(source, mark) : super(source, mark, **kw)
+    end
   end
   Marshal.singleton_class.prepend(KilnMarshalText)
 end
