@@ -14,6 +14,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   every 3D pixel goes through, into a volume texture with a geometry shader, which wasn't run, so the table stayed
   black. Win64 games now draw such geometry-shader instances one slice at a time (the pixel shader is told the
   slice), and log when they do; compute shader dispatches are logged as skipped
+- Win64: after a resolution change (Unreal then draws from another thread, on a shared GL context) every draw failed
+  (GL error 0x506): framebuffers are now made per GL context, and the GL state cache is reset when drawing moves
+  to another context
 - King of Retail (and any "fps" layout game whose config lists a "keyboard" key): a keyboard button left of Esc
   opens the phone's keyboard for typing names; each character goes to the game as its key, Done presses Enter
 - Unreal Engine 4 games (Win64): the keyboard reaches the game as window messages (WM_KEYDOWN / WM_KEYUP /

@@ -390,7 +390,10 @@ struct VertexState { GLuint vao = 0; uint32_t enabled = 0; };
 static thread_local std::map<EGLContext, VertexState> g_vertex_states;
 // (colour texture serial, depth texture serial) -> framebuffer. Serials, not addresses: a texture created after one
 // was freed can get its address, and would then be handed the old framebuffer, attached to a deleted texture.
-static std::map<std::array<uint64_t, 18>, GLuint> g_fbos;
+// Framebuffers aren't shared between GL contexts, so each context has its own (Unreal moves its drawing to another
+// thread, so a shared context, when the resolution changes; it got the window context's framebuffer names: 0x506).
+using FboMap = std::map<std::array<uint64_t, 18>, GLuint>;
+static std::map<EGLContext, FboMap> g_fbos_by_ctx;
 static uint64_t g_next_serial = 1;
 static std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> g_target_size;   // render target serial -> size
 static std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::unique_ptr<Program>> g_programs;
@@ -639,6 +642,7 @@ static GLuint fbo_for_mrt(Texture* const colors[8], int ncolors, Texture* depth,
     if (views) for (int i = 0; i < 9; ++i)
         if (views[i]) key[9 + i] = uint64_t(views[i]->layer + (i < 8 ? g_layer_add : 0)) << 32 | views[i]->mip;
     if (g_layer_add && !views) key[9] = uint64_t(g_layer_add) << 32;
+    FboMap& g_fbos = g_fbos_by_ctx[eglGetCurrentContext()];
     auto it = g_fbos.find(key);
     if (it != g_fbos.end()) return it->second;
     GLuint f;
@@ -676,12 +680,15 @@ static GLuint fbo_for(Texture* color, Texture* depth) {
 }
 // forget framebuffers using a texture that's going away
 static void drop_fbos(Texture* t) {
-    for (auto it = g_fbos.begin(); it != g_fbos.end();) {
-        bool hit = false;
-        for (int i = 0; i < 9; ++i) if (it->first[i] == t->serial) { hit = true; break; }
-        if (hit) { glDeleteFramebuffers(1, &it->second); it = g_fbos.erase(it); }
-        else ++it;
-    }
+    EGLContext cur = eglGetCurrentContext();
+    for (auto& [ctx, fbos] : g_fbos_by_ctx)
+        for (auto it = fbos.begin(); it != fbos.end();) {
+            bool hit = false;
+            for (int i = 0; i < 9; ++i) if (it->first[i] == t->serial) { hit = true; break; }
+            // another context's framebuffer can't be deleted from here: forgotten (its name stays taken)
+            if (hit) { if (ctx == cur) glDeleteFramebuffers(1, &it->second); it = fbos.erase(it); }
+            else ++it;
+        }
 }
 Texture::Texture() : serial(g_next_serial++) {}
 // its framebuffers go with it
@@ -1013,6 +1020,9 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
         if (n++ < 5) log("draw skipped: shader program not usable");
         return false;
     }
+    // drawing moved to another context (another thread): the state cache describes the old one
+    static EGLContext last_ctx = EGL_NO_CONTEXT;
+    if (EGLContext cx = eglGetCurrentContext(); cx != last_ctx) { last_ctx = cx; kgl_sc::forget(); }
     glUseProgram(pr->gl);
     g_cur_prog = pr;
     if (!g_frame_no) gl_check("program setup or earlier commands");
