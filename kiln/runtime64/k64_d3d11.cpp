@@ -344,7 +344,7 @@ static State g_st;
 static GLuint g_vao = 0, g_default_sampler = 0;
 // (colour texture serial, depth texture serial) -> framebuffer. Serials, not addresses: a texture created after one
 // was freed can get its address, and would then be handed the old framebuffer, attached to a deleted texture.
-static std::map<std::pair<uint64_t, uint64_t>, GLuint> g_fbos;
+static std::map<std::array<uint64_t, 9>, GLuint> g_fbos;
 static uint64_t g_next_serial = 1;
 static std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> g_target_size;   // render target serial -> size
 static std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::unique_ptr<Program>> g_programs;
@@ -549,26 +549,50 @@ static uint64_t new_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t bi
 }
 
 // ================================================================ framebuffers
-static GLuint fbo_for(Texture* color, Texture* depth) {
+static GLuint fbo_for_mrt(Texture* const colors[8], int ncolors, Texture* depth) {
     ensure_gl(true);
-    auto key = std::make_pair(color ? color->serial : 0, depth ? depth->serial : 0);
+    std::array<uint64_t, 9> key{};
+    int max_c = 0;
+    for (int i = 0; i < ncolors && i < 8; ++i) {
+        if (colors[i]) { key[i] = colors[i]->serial; max_c = i + 1; }
+    }
+    key[8] = depth ? depth->serial : 0;
     auto it = g_fbos.find(key);
     if (it != g_fbos.end()) return it->second;
     GLuint f;
     glGenFramebuffers(1, &f);
     glBindFramebuffer(GL_FRAMEBUFFER, f);
-    if (color) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color->gl, 0);
-    else { GLenum none = GL_NONE; glDrawBuffers(1, &none); }
-    if (depth) glFramebufferTexture2D(GL_FRAMEBUFFER, depth->f.stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth->gl, 0);
+    if (max_c > 0) {
+        GLenum bufs[8];
+        for (int i = 0; i < max_c; ++i) {
+            if (colors[i] && colors[i]->gl) {
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, colors[i]->gl, 0);
+                bufs[i] = GL_COLOR_ATTACHMENT0 + i;
+            } else {
+                bufs[i] = GL_NONE;
+            }
+        }
+        glDrawBuffers(max_c, bufs);
+    } else {
+        GLenum none = GL_NONE;
+        glDrawBuffers(1, &none);
+    }
+    if (depth && depth->gl) glFramebufferTexture2D(GL_FRAMEBUFFER, depth->f.stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth->gl, 0);
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (st != GL_FRAMEBUFFER_COMPLETE) log("framebuffer incomplete (%#x)", st);
     g_fbos[key] = f;
     return f;
 }
+static GLuint fbo_for(Texture* color, Texture* depth) {
+    Texture* colors[8] = {color};
+    return fbo_for_mrt(colors, color ? 1 : 0, depth);
+}
 // forget framebuffers using a texture that's going away
 static void drop_fbos(Texture* t) {
     for (auto it = g_fbos.begin(); it != g_fbos.end();) {
-        if (it->first.first == t->serial || it->first.second == t->serial) { glDeleteFramebuffers(1, &it->second); it = g_fbos.erase(it); }
+        bool hit = false;
+        for (uint64_t s : it->first) if (s == t->serial) { hit = true; break; }
+        if (hit) { glDeleteFramebuffers(1, &it->second); it = g_fbos.erase(it); }
         else ++it;
     }
 }
@@ -582,11 +606,16 @@ Texture::~Texture() {
 
 static void bind_targets() {
     ensure_gl(true);
-    RTV* r = host<RTV>(g_st.rtv[0]);
+    Texture* colors[8] = {};
+    int ncolors = 0;
+    for (int i = 0; i < 8; ++i) {
+        RTV* r = host<RTV>(g_st.rtv[i]);
+        colors[i] = r ? r->tex() : nullptr;
+        if (colors[i]) ncolors = i + 1;
+    }
     DSV* d = host<DSV>(g_st.dsv);
-    Texture* ct = r ? r->tex() : nullptr;
     Texture* dt = d ? d->tex() : nullptr;
-    sc_bind_framebuffer(fbo_for(ct, dt));
+    sc_bind_framebuffer(fbo_for_mrt(colors, ncolors, dt));
 }
 
 // ================================================================ shaders and programs
@@ -1317,10 +1346,6 @@ FN(Ctx_OMSetRenderTargets) {
     uint32_t n = (uint32_t)A(1);
     uint64_t arr = A(2);
     for (uint32_t k = 0; k < 8; ++k) g_st.rtv[k] = (arr && k < n) ? m64(arr + 8 * k) : 0;
-    if (n > 1 && g_st.rtv[1]) {
-        static bool once = false;
-        if (!once) { once = true; log("more than one render target bound; only the first is drawn to"); }
-    }
     g_st.dsv = A(3);
 }
 FN(Ctx_OMSetBlendState) {
@@ -1776,7 +1801,9 @@ static uint64_t make_swapchain(uint32_t w, uint32_t h, uint32_t fmt) {
     sc->w = w ? w : (uint32_t)screen_width();
     sc->h = h ? h : (uint32_t)screen_height();
     sc->format = fmt ? fmt : 28;
-    sc->buffer = new_texture(sc->w, sc->h, sc->format, 0x28, 0, 1);   // render target + shader resource
+    // Back RGB10_A2 swap chains with RGBA8 on GLES so glBlitFramebuffer to the RGBA8 screen always succeeds
+    uint32_t tex_fmt = sc->format == 24 ? 28 : sc->format;
+    sc->buffer = new_texture(sc->w, sc->h, tex_fmt, 0x28, 0, 1);   // render target + shader resource
     if (sc->buffer) host<Texture>(sc->buffer)->backbuffer = true;
     log("swap chain %ux%u format %u", sc->w, sc->h, sc->format);
     release_gl_main();

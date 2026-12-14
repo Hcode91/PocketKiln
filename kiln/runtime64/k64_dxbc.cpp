@@ -360,8 +360,8 @@ struct Translator {
         case 55: {   // movc
             Operand d = operand(), c = operand(), a = operand(), b = operand();
             int nn = popcount4(d.mask);
-            // the values move untyped, but a negate or abs modifier on them is a float one (as mov's)
-            Ty vt = (a.mod || b.mod) ? F : I;
+            // the values move untyped, but a negate, abs or saturate modifier makes it a float operation
+            Ty vt = (sat || a.mod || b.mod) ? F : I;
             std::string cc = src(c, d.mask, I), x = src(a, d.mask, vt), y = src(b, d.mask, vt);
             std::string e;
             if (nn == 1) e = "(" + cc + " != 0 ? " + x + " : " + y + ")";
@@ -371,8 +371,7 @@ struct Translator {
                     e += (k ? ", " : "") + comp(cc, nn, k) + " != 0 ? " + comp(x, nn, k) + " : " + comp(y, nn, k);
                 e += ")";
             }
-            write(d, vt, e, false);
-            if (sat) fail("movc_sat");
+            write(d, vt, e, sat);
             break;
         }
         // ---- comparisons
@@ -533,7 +532,18 @@ struct Translator {
             write(d, I, vtype(I, nn) + "(((" + iu + " << " + ou + ") & " + m + ") | (" + bu + " & ~" + m + "))", false);
             break;
         }
+        case 141: {   // bfrev
+            Operand d = operand(), a = operand();
+            write(d, I, src(a, d.mask, I), false);
+            break;
+        }
         case 161: case 162: break;   // dcl_resource_raw / dcl_resource_structured
+        case 167: {   // ld_structured: placeholder zero vector until SSBOs are wired
+            Operand d = operand(); operand(); operand(); operand();
+            int nn = popcount4(d.mask);
+            write(d, F, nn == 1 ? "0.0" : vtype(F, nn) + "(0.0)", false);
+            break;
+        }
         // ---- flow control
         case 13: line("if " + test(nz) + " discard;"); break;
         case 31: line("if " + test(nz) + " {"); ++indent; break;
