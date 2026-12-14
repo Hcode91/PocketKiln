@@ -212,3 +212,50 @@ IMP(___cxa_guard_abort) { if (guards_held && !--guards_held) pthread_mutex_unloc
 /* libstdc++'s std::string: the object holds a pointer to the characters, with the length 12 bytes before */
 IMP(__ZNKSs4sizeEv) { RET(c, LD32(LD32(ARG(c, 0)) - 12)); }
 IMP(__ZNKSsixEm) { RET(c, LD32(ARG(c, 0)) + ARG(c, 1)); }
+
+/* ------------------------------------------------------------------ libc++ threads (newer games call the library) */
+/* std::mutex / std::recursive_mutex hold a Darwin pthread_mutex_t; std::condition_variable a pthread_cond_t */
+IMP(__ZNSt3__15mutex4lockEv) { RET(c, (uint32_t)pthread_mutex_lock(mutex_of(ARG(c, 0), 0))); }
+IMP(__ZNSt3__15mutex6unlockEv) { RET(c, (uint32_t)pthread_mutex_unlock(mutex_of(ARG(c, 0), 0))); }
+IMP(__ZNSt3__15mutex8try_lockEv) { RET(c, pthread_mutex_trylock(mutex_of(ARG(c, 0), 0)) == 0); }
+IMP(__ZNSt3__15mutexD1Ev) { RET(c, ARG(c, 0)); }
+IMP(__ZNSt3__115recursive_mutexC1Ev) {
+    uint32_t m = ARG(c, 0);
+    pthread_mutex_t *h = malloc(sizeof *h);
+    pthread_mutexattr_t at; pthread_mutexattr_init(&at); pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(h, &at);
+    ST32(m, 0x4d555458);
+    pthread_mutex_lock(&map_lock); hmap_put(&mutexes, m, (uint64_t)(uintptr_t)h); pthread_mutex_unlock(&map_lock);
+    RET(c, m);
+}
+IMP(__ZNSt3__115recursive_mutexD1Ev) { RET(c, ARG(c, 0)); }
+IMP(__ZNSt3__115recursive_mutex4lockEv) { pthread_mutex_lock(mutex_of(ARG(c, 0), 1)); }
+IMP(__ZNSt3__115recursive_mutex6unlockEv) { pthread_mutex_unlock(mutex_of(ARG(c, 0), 1)); }
+IMP(__ZNSt3__115recursive_mutex8try_lockEv) { RET(c, pthread_mutex_trylock(mutex_of(ARG(c, 0), 1)) == 0); }
+IMP(__ZNSt3__118condition_variable10notify_allEv) { pthread_cond_broadcast(cond_of(ARG(c, 0))); }
+IMP(__ZNSt3__118condition_variable10notify_oneEv) { pthread_cond_signal(cond_of(ARG(c, 0))); }
+IMP(__ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE) {   /* unique_lock: {mutex *, owns} */
+    pthread_cond_wait(cond_of(ARG(c, 0)), mutex_of(LD32(ARG(c, 1)), 0));
+}
+IMP(__ZNSt3__118condition_variableD1Ev) { RET(c, ARG(c, 0)); }
+/* std::thread holds the guest pthread_t (its CPU's id, as pthread_create gave it) */
+IMP(__ZNSt3__16thread4joinEv) {
+    uint32_t th = ARG(c, 0), id = LD32(th);
+    pthread_t t = 0; int found = 0;
+    pthread_mutex_lock(&join_lock);
+    for (int i = 0; i < 256; i++) if (joinable[i].id == id && id) { t = joinable[i].t; joinable[i].id = 0; found = 1; break; }
+    pthread_mutex_unlock(&join_lock);
+    if (found) pthread_join(t, NULL);
+    ST32(th, 0);
+}
+IMP(__ZNSt3__16thread6detachEv) { ST32(ARG(c, 0), 0); }
+IMP(__ZNSt3__16threadD1Ev) { RET(c, ARG(c, 0)); }
+IMP(__ZNSt3__16thread20hardware_concurrencyEv) { RET(c, 4); }
+IMP(__ZNSt3__115__thread_structC1Ev) { RET(c, ARG(c, 0)); }
+IMP(__ZNSt3__115__thread_structD1Ev) { RET(c, ARG(c, 0)); }
+/* __thread_specific_ptr<__thread_struct>: its first word is a pthread key */
+IMP(__ZNSt3__119__thread_local_dataEv) {
+    static uint32_t obj;
+    if (!obj) { obj = gcalloc(1, 8); ST32(obj, nkeys++); }
+    RET(c, obj);
+}

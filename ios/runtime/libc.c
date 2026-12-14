@@ -997,7 +997,33 @@ IMP(_sigaction) { if (ARG(c, 2)) memset(PTR(ARG(c, 2)), 0, 12); RET(c, 0); }
 IMP(_sigaltstack) { RET(c, 0); }
 IMP(_system) { RET(c, (uint32_t)-1); }
 IMP(_syscall) { set_errno(ENOSYS); RET(c, (uint32_t)-1); }
-IMP(_sysctl) { set_errno(ENOENT); RET(c, (uint32_t)-1); }
+IMP(_sysctl) {   /* (int *mib, namelen, void *old, size_t *oldlen, new, newlen) */
+    uint32_t mib = ARG(c, 0), n = ARG(c, 1), old = ARG(c, 2), lenp = ARG(c, 3);
+    uint32_t m0 = n > 0 ? LD32(mib) : 0, m1 = n > 1 ? LD32(mib + 4) : 0;
+    uint32_t have = lenp ? LD32(lenp) : 0;
+    if (m0 == 1 && m1 == 14) {           /* CTL_KERN, KERN_PROC: this process, not being traced */
+        if (old && have) memset(PTR(old), 0, have);
+        if (lenp) ST32(lenp, old ? have : 492);
+        RET(c, 0); return;
+    }
+    if (m0 == 6) {                        /* CTL_HW */
+        uint32_t v = 0; const char *str = NULL;
+        switch (m1) {
+        case 3: case 25: v = 4; break;                    /* HW_NCPU, HW_AVAILCPU */
+        case 5: case 24: v = 0x40000000; break;           /* HW_PHYSMEM / HW_MEMSIZE: 1 GB */
+        case 7: v = 4096; break;                          /* HW_PAGESIZE */
+        case 1: str = "iPad4,1"; break;                   /* HW_MACHINE */
+        case 2: str = "J71AP"; break;                     /* HW_MODEL */
+        default: break;
+        }
+        if (str) { if (old) store_str(old, have, str); if (lenp) ST32(lenp, (uint32_t)strlen(str) + 1); RET(c, 0); return; }
+        if (m1 == 24 && have >= 8) { if (old) { ST32(old, v); ST32(old + 4, 0); } if (lenp) ST32(lenp, 8); RET(c, 0); return; }
+        if (old && have >= 4) ST32(old, v);
+        if (lenp) ST32(lenp, 4);
+        RET(c, 0); return;
+    }
+    set_errno(ENOENT); RET(c, (uint32_t)-1);
+}
 IMP(_times) { if (ARG(c, 0)) memset(PTR(ARG(c, 0)), 0, 16); struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); RET(c, (uint32_t)(ts.tv_sec * 100 + ts.tv_nsec / 10000000)); }
 IMP(_setlocale) { static uint32_t g; if (!g) { g = gmalloc(4); strcpy((char *)M + g, "C"); } RET(c, g); }
 IMP(___stack_chk_fail) { rt_fatal(c, "stack protector: the game's stack was overwritten (called from %08x)", c->r[14]); }

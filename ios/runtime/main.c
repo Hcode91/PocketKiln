@@ -16,6 +16,49 @@ extern int ui_width, ui_height;
 
 static uint32_t ptr_to(uint32_t v) { uint32_t p = gmalloc(4); ST32(p, v); return p; }
 
+/* A framework constant the runtime doesn't define: the well-known structs and numbers get their real
+ * values; anything else (notification names, dictionary keys, error domains...) is taken to be an
+ * NSString constant, which is what nearly all of them are, holding its own name. */
+uint32_t data_constant(const char *name) {
+    static const struct { const char *name; float f[6]; int n; } structs[] = {
+        {"_CGRectZero", {0}, 4}, {"_CGPointZero", {0}, 2}, {"_CGSizeZero", {0}, 2}, {"_UIEdgeInsetsZero", {0}, 4},
+        {"_CGAffineTransformIdentity", {1, 0, 0, 1, 0, 0}, 6}, {"_CATransform3DIdentity", {0}, 0},
+    };
+    for (unsigned i = 0; i < sizeof structs / sizeof *structs; i++) if (!strcmp(name, structs[i].name)) {
+        uint32_t g = gcalloc(1, 128);
+        for (int k = 0; k < structs[i].n; k++) { uint32_t u; memcpy(&u, &structs[i].f[k], 4); ST32(g + 4 * k, u); }
+        if (!strcmp(name, "_CATransform3DIdentity")) { float one = 1; uint32_t u; memcpy(&u, &one, 4); for (int k = 0; k < 4; k++) ST32(g + 4 * (5 * k), u); }
+        return g;
+    }
+    if (!strcmp(name, "_CGRectNull") || !strcmp(name, "_CGRectInfinite")) {
+        uint32_t g = gcalloc(1, 16); float inf = 1.0f / 0.0f; uint32_t u; memcpy(&u, &inf, 4);
+        if (!strcmp(name, "_CGRectNull")) { ST32(g, u); ST32(g + 4, u); }
+        else { float m = -1e30f, b = 2e30f; memcpy(&u, &m, 4); ST32(g, u); ST32(g + 4, u); memcpy(&u, &b, 4); ST32(g + 8, u); ST32(g + 12, u); }
+        return g;
+    }
+    if (!strcmp(name, "_NSFoundationVersionNumber")) { uint32_t g = gcalloc(1, 8); double v = 1047.25; memcpy(M + g, &v, 8); return g; }   /* iOS 7 */
+    if (!strncmp(name, "_kCMTime", 8) || !strcmp(name, "_NDR_record") || !strcmp(name, "_UIBackgroundTaskInvalid")
+        || !strcmp(name, "_GKTurnTimeoutNone") || !strcmp(name, "_vm_page_size") || !strcmp(name, "_mach_task_self_")) {
+        uint32_t g = gcalloc(1, 32);
+        if (!strcmp(name, "_vm_page_size")) ST32(g, 4096);
+        if (!strcmp(name, "_mach_task_self_")) ST32(g, 0x2001);
+        if (!strcmp(name, "_kCMTimeInvalid")) { /* all zero */ }
+        if (!strcmp(name, "_kCMTimePositiveInfinity")) { ST32(g + 8, 1); ST32(g + 12, 5); }
+        if (!strcmp(name, "_kCMTimeIndefinite")) { ST32(g + 8, 1); ST32(g + 12, 17); }
+        if (!strcmp(name, "_kCMTimeZero")) { ST32(g + 8, 1); ST32(g + 12, 1); }
+        return g;
+    }
+    if (!strcmp(name, "_in6addr_any") || !strcmp(name, "_in6addr_loopback")) { uint32_t g = gcalloc(1, 16); if (name[3] == '6' && name[9] == 'l') M[g + 15] = 1; return g; }
+    if (!strcmp(name, "___stack_chk_guard")) { uint32_t g = gcalloc(1, 4); ST32(g, 0x5ac0ffee); return g; }
+    /* C library globals are lower-case; a constant from a framework starts with a capital or k */
+    const char *n = name[0] == '_' ? name + 1 : name;
+    if (!((n[0] >= 'A' && n[0] <= 'Z') || (n[0] == 'k' && n[1] >= 'A' && n[1] <= 'Z'))) return 0;
+    extern uint32_t ns_string_new(const char *s);
+    uint32_t g = gmalloc(4); ST32(g, ns_string_new(n));
+    static int told; if (told++ < 400) rt_log("[data] %s: an NSString constant", n);
+    return g;
+}
+
 /* objc classes and the data symbols the image binds to; runs before the image's pointers are bound */
 void rt_define_data_symbols(void) {
     objc_runtime_init();
@@ -27,6 +70,7 @@ void rt_define_data_symbols(void) {
     extern void net_setup(void); net_setup();
     extern void foundation2_setup(void); foundation2_setup();
     extern void dispatch_setup(void); dispatch_setup();
+    extern void cxx_setup(void); cxx_setup();
     rt_define_data("__objc_empty_cache", objc_empty_word());
     rt_define_data("__objc_empty_vtable", objc_empty_word());
     libc_setup_stdio();

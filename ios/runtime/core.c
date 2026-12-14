@@ -87,12 +87,22 @@ uint32_t native_address(GuestFn fn, const char *name) {
 }
 
 void missing_import(CPU *c, const char *name) {
+    /* PPN_LENIENT (for testing): carry on with 0, so one run shows every missing import the game reaches */
+    static int lenient = -1;
+    if (lenient < 0) lenient = getenv("PPN_LENIENT") != NULL;
+    if (lenient) {
+        static const char *seen[1024]; static int nseen;
+        int k; for (k = 0; k < nseen; k++) if (seen[k] == name) break;
+        if (k == nseen && nseen < 1024) { seen[nseen++] = name; rt_log("[lenient] import %s is not implemented (called from %08x): returning 0", name, c->r[14]); }
+        c->r[0] = 0; c->r[1] = 0; return;
+    }
     rt_fatal(c, "import %s is not implemented (called from %08x)", name, c->r[14]);
 }
 
 static void missing_data(CPU *c) { rt_fatal(c, "called an imported data symbol"); }
 
 /* ------------------------------------------------------------------ dispatch */
+uint32_t import_address(const char *name);
 void dispatch(CPU *c, uint32_t t) {
     t &= ~1u;
     if (t >= NATIVE_BASE) {
@@ -106,6 +116,12 @@ void dispatch(CPU *c, uint32_t t) {
         if (G->functions[mid].addr < t) lo = mid + 1; else hi = mid;
     }
     if (lo < G->function_count && G->functions[lo].addr == t) { G->functions[lo].fn(c); return; }
+    /* an import stub reached by a jump or a function pointer rather than a direct call */
+    for (unsigned i = 0; i < G->import_count; i++)
+        if (G->imports[i].is_stub && G->imports[i].addr == t) {
+            uint32_t imp = import_address(G->imports[i].name);
+            if ((imp & ~1u) != t) { dispatch(c, imp); return; }
+        }
     rt_fatal(c, "call to %08x, which is not the start of a function (lr=%08x)", t, c->r[14]);
 }
 
@@ -275,6 +291,9 @@ uint32_t import_address(const char *name) {
     if (fn) return native_address(fn, name);
     for (unsigned i = 0; i < G->imp_count; i++)
         if (!strcmp(G->imp_names[i], name)) return native_address(G->imp[i], name);
+    extern uint32_t data_constant(const char *name);
+    uint32_t k = data_constant(name);
+    if (k) return k;
     rt_log("note: import %s has no implementation", name);
     return native_address(missing_data, name);
 }
@@ -312,15 +331,22 @@ void load_image(const char *exe) {
     if (read(fd, file, st.st_size) != st.st_size) rt_fatal(NULL, "cannot read %s", exe);
     close(fd);
     uint32_t base = 0;
-    if (*(uint32_t *)file == 0xbebafecau) {          /* fat: the last slice, as the recompiler did */
+    if (*(uint32_t *)file == 0xbebafecau) {          /* fat: the last 32-bit ARM slice, as the recompiler took */
         uint32_t n = __builtin_bswap32(((uint32_t *)file)[1]);
-        uint32_t *a = (uint32_t *)(file + 8 + 20 * (n - 1));
-        base = __builtin_bswap32(a[2]);
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t *a = (uint32_t *)(file + 8 + 20 * k);
+            if (__builtin_bswap32(a[0]) == 12) base = __builtin_bswap32(a[2]);
+        }
     }
+    uint32_t image_end = 0;
     for (unsigned i = 0; i < G->segment_count; i++) {
         const ImageSegment *s = &G->segments[i];
         memcpy(M + s->vmaddr, file + base + s->fileoff, s->filesize);
+        if (s->vmaddr + s->vmsize > image_end) image_end = s->vmaddr + s->vmsize;
     }
+    /* the heap starts above the image (a big game's image runs past the usual 16 MB start) */
+    uint32_t above = (image_end + 0x100000u + 0xfffffu) & ~0xfffffu;
+    if (heap_top < above) { rt_log("[mem] the image ends at %08x: the heap starts at %08x", image_end, above); heap_top = above; }
     free(file);
     rt_define_data_symbols();
     /* import pointers */

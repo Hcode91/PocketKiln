@@ -384,7 +384,7 @@ IMP(_UIApplicationMain) {
     uint32_t dname = ARG(c, 3);
     ui_app = objc_alloc(objc_class("UIApplication"));
     uint32_t dcls = dname ? objc_class(ns_cstr(dname)) : 0;
-    rt_log("[ui] UIApplicationMain, delegate %s", dcls ? class_name(dcls) : "(none)");
+    rt_log("[ui] UIApplicationMain, delegate %s%s%s", dcls ? class_name(dcls) : "(none)", dname && !dcls ? " - asked for " : "", dname && !dcls ? ns_cstr(dname) : "");
     pool_push();
     if (dcls) {
         app_state.delegate = objc_send(c, objc_alloc(dcls), S("init"), 0);
