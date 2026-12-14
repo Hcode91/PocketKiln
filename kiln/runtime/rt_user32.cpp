@@ -298,6 +298,8 @@ extern "C" int kiln_soft_cursor();
 // game hides the Windows pointer, but it can be shown again by the window being activated (leaving and coming back
 // to the app), which would make gameplay look like a menu to the touch controls.
 static std::atomic<bool> g_drew_own{false};
+// the 64-bit runtime's ShowCursor reports its count here, so the touch controls see a Win64 game's pointer too
+extern "C" void kiln_show_count_set(int n) { g_show_count = n; }
 extern "C" int kiln_cursor_shown() {
     bool soft = kiln_soft_cursor() != 0;
     if (soft) g_drew_own = true;

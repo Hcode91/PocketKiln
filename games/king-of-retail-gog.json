@@ -23,48 +23,151 @@
     "../../../Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015/libvorbisfile_64.dll",
     "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PxPvdSDK_x64.dll"
   ],
-  "touch_layout": "retail",
+  "touch_layout": "fps",
   "notes": "Work in progress: the first Unreal Engine 4 (4.22.3, Win64) game. KingOfRetail-Win64-Shipping.exe, the Visual C++ 2015/UCRT runtime, PhysX3/APEX/NvCloth, and Ogg/Vorbis DLLs are recompiled; the game's .pak archive is read from the game folder. Graphics are Direct3D 11 on OpenGL ES 3.",
   "controls": [
     {
       "do": "Tap",
-      "does": "Left-click to select or confirm"
+      "does": "Click there: pick up, place, buy, press buttons; in menus, click"
     },
     {
-      "do": "Controls / Hide",
-      "does": "Show the movement stick and buttons or hide them for menus"
+      "do": "Press and hold",
+      "does": "Right-click there"
     },
     {
-      "do": "Drag with buttons hidden",
-      "does": "Hold the left mouse button and drag"
+      "do": "Stick (bottom left)",
+      "does": "W A S D: walk in the shop; move the view on the city map"
     },
     {
-      "do": "Drag with buttons shown",
-      "does": "Move the cursor without clicking. Drag to an edge to pan."
+      "do": "Use (E)",
+      "does": "Use / interact; on the city map, rotate right"
     },
     {
-      "do": "Left stick",
-      "does": "Move with WASD, including diagonals"
+      "do": "Edit (Q)",
+      "does": "Edit mode; on the city map, rotate left"
     },
     {
-      "do": "E",
-      "does": "Interact with displays or talk to customers"
+      "do": "Rotate (Space)",
+      "does": "Rotate the item you're holding"
     },
     {
-      "do": "R",
-      "does": "Open the action menu. Hold and use another finger to point."
+      "do": "Cancel (Delete)",
+      "does": "Cancel placing an item"
     },
     {
-      "do": "Shift",
-      "does": "Hold while moving to sprint or modify an action"
+      "do": "More: Turn L / Turn R",
+      "does": "Turn left / right (arrow keys); two-finger lean does the same"
     },
     {
-      "do": "− / +",
-      "does": "Scroll the mouse wheel down or up to rotate items or the camera"
+      "do": "More: Camera (C)",
+      "does": "Change camera; pinch does the same"
     },
     {
-      "do": "RMB / Esc",
-      "does": "Right-click at the cursor or press Escape to cancel or go back"
+      "do": "More: UI (Tab)",
+      "does": "Show or hide the interface; flick does the same"
+    },
+    {
+      "do": "More: Speed 1 / Speed 2",
+      "does": "Normal / fast time"
+    },
+    {
+      "do": "More: Rot ◀ / Rot ▶",
+      "does": "Mouse wheel: rotate the held item left / right"
+    },
+    {
+      "do": "More: Mirror",
+      "does": "Middle mouse button: mirror the held item"
+    },
+    {
+      "do": "Two-finger tap",
+      "does": "Use (E)"
+    },
+    {
+      "do": "Esc",
+      "does": "Pause menu / back"
     }
-  ]
+  ],
+  "fps_buttons": [
+    {
+      "label": "Use",
+      "key": "E"
+    },
+    {
+      "label": "Edit",
+      "key": "Q"
+    },
+    {
+      "label": "Rotate",
+      "key": "space"
+    },
+    {
+      "label": "Cancel",
+      "key": "delete"
+    }
+  ],
+  "fps_more": [
+    {
+      "label": "Turn L",
+      "key": "0x25"
+    },
+    {
+      "label": "Turn R",
+      "key": "0x27"
+    },
+    {
+      "label": "Camera",
+      "key": "C"
+    },
+    {
+      "label": "UI",
+      "key": "tab"
+    },
+    {
+      "label": "Speed 1",
+      "key": "1"
+    },
+    {
+      "label": "Speed 2",
+      "key": "2"
+    },
+    {
+      "label": "Rot ◀",
+      "key": "wheel_up"
+    },
+    {
+      "label": "Rot ▶",
+      "key": "wheel_down"
+    },
+    {
+      "label": "Mirror",
+      "key": "mouse_m"
+    },
+    {
+      "label": "Right click",
+      "key": "mouse_r"
+    },
+    {
+      "label": "Map ↺",
+      "key": "Q"
+    },
+    {
+      "label": "Map ↻",
+      "key": "E"
+    },
+    {
+      "label": "Esc",
+      "key": "esc"
+    }
+  ],
+  "fps_gestures": {
+    "tap": "click_here",
+    "hold": "rclick_here",
+    "two_tap": "E",
+    "two_double_tap": "tab",
+    "lean_left": "0x25",
+    "lean_right": "0x27",
+    "pinch": "C",
+    "flick": "tab",
+    "three_swipe": "Q"
+  }
 }

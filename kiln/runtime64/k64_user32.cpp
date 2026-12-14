@@ -318,6 +318,53 @@ void window_input(int vk, int value, int x, int y) {
     g_queue.push_back({g_main, value ? 0x100u : 0x101u, (uint64_t)vk, lp, true});
 }
 
+// Set 1 scan codes for the keys a touch layout presses (bit 8: an extended key)
+static uint32_t vk_scan(int vk) {
+    static const uint8_t letters[26] = {0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                                        0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c};
+    if (vk >= 'A' && vk <= 'Z') return letters[vk - 'A'];
+    if (vk >= '1' && vk <= '9') return 0x02 + (vk - '1');
+    if (vk == '0') return 0x0b;
+    if (vk >= 0x70 && vk <= 0x79) return 0x3b + (vk - 0x70);   // F1-F10
+    switch (vk) {
+    case 0x7a: return 0x57; case 0x7b: return 0x58;           // F11, F12
+    case 0x08: return 0x0e; case 0x09: return 0x0f; case 0x0d: return 0x1c; case 0x1b: return 0x01; case 0x20: return 0x39;
+    case 0x10: case 0xa0: return 0x2a; case 0xa1: return 0x36; case 0x11: case 0xa2: return 0x1d; case 0x12: case 0xa4: return 0x38;
+    case 0x25: return 0x14b; case 0x26: return 0x148; case 0x27: return 0x14d; case 0x28: return 0x150;   // arrows
+    case 0x2d: return 0x152; case 0x2e: return 0x153; case 0x24: return 0x147; case 0x23: return 0x14f;
+    case 0x21: return 0x149; case 0x22: return 0x151;
+    case 0xbd: return 0x0c; case 0xbb: return 0x0d; case 0xbc: return 0x33; case 0xbe: return 0x34; case 0xbf: return 0x35;
+    }
+    return 0;
+}
+static int vk_char(int vk) {   // MAPVK_VK_TO_CHAR: the unshifted character a key types
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || vk == ' ' || vk == 0x0d || vk == 0x08 || vk == 0x09 || vk == 0x1b) return vk;
+    switch (vk) { case 0xbd: return '-'; case 0xbb: return '='; case 0xbc: return ','; case 0xbe: return '.'; case 0xbf: return '/'; }
+    return 0;
+}
+static bool g_key_msgs = false;
+void set_key_messages(bool on) { g_key_msgs = on; }
+static void key_messages() {   // keys the platform reports pressed or released, as the window messages Windows sends
+    if (!g_key_msgs || !g_main) return;
+    static bool down[256];
+    for (int vk = 8; vk < 0xff; ++vk) {
+        if (vk == 0x10 || vk == 0x11 || vk == 0x12) continue;   // sent as their left-hand keys
+        int ask = vk == 0xa0 ? 0x10 : vk == 0xa2 ? 0x11 : vk == 0xa4 ? 0x12 : vk;
+        bool is = kplat::key_down(ask);
+        if (is == down[vk]) continue;
+        down[vk] = is;
+        uint32_t sc = vk_scan(vk);
+        int send_vk = vk == 0xa0 ? 0x10 : vk == 0xa2 ? 0x11 : vk == 0xa4 ? 0x12 : vk;   // WM_KEYDOWN carries VK_SHIFT etc.
+        uint64_t lp = 1u | ((sc & 0xff) << 16) | (sc & 0x100 ? 1u << 24 : 0) | (is ? 0 : 0xc0000000u);
+        bool sys = vk == 0xa4;   // Alt: WM_SYSKEYDOWN
+        post(g_main, is ? (sys ? 0x104u : 0x100u) : (sys ? 0x105u : 0x101u), (uint64_t)send_vk, lp);
+        if (is) {
+            int ch = vk_char(vk);
+            if (ch >= 'A' && ch <= 'Z' && !kplat::key_down(0x10)) ch += 32;
+            if (ch && vk != 0x1b) post(g_main, 0x102, (uint64_t)ch, lp);   // WM_CHAR
+        }
+    }
+}
 static bool g_quit_posted = false;
 // The mouse as window messages (WM_MOUSEMOVE and the button messages), for games that read it that way (Unity):
 // a touch puts the cursor where it lands and holds the left button
@@ -350,6 +397,7 @@ static void mouse_messages() {
 static void pump_platform() {
     kplat::poll();
     mouse_messages();
+    key_messages();
     if (kplat::quit_requested() && !g_quit_posted && g_main) {
         g_quit_posted = true;
         post(g_main, 0x10, 0, 0);   // WM_CLOSE
@@ -539,12 +587,27 @@ FN(LoadIconW) { ret(c, 0x20003); }
 FN(DestroyCursor) { ret(c, 1); }
 FN(DestroyIcon) { ret(c, 1); }
 static int g_cursor_count = 0;
-FN(ShowCursor) { g_cursor_count += A32(0) ? 1 : -1; ret(c, (uint32_t)g_cursor_count); }
+extern "C" void kiln_show_count_set(int n) __attribute__((weak));   // rt_user32.cpp, when it's linked in (the app)
+FN(ShowCursor) {
+    g_cursor_count += A32(0) ? 1 : -1;
+    if (kiln_show_count_set) kiln_show_count_set(g_cursor_count);
+    ret(c, (uint32_t)g_cursor_count);
+}
 FN(ClipCursor) { ret(c, 1); }
 FN(TrackMouseEvent) { ret(c, 1); }
 FN(GetKeyboardLayout) { ret(c, 0x04090409); }
 FN(GetKeyboardLayoutNameW) { put_wstr(A(0), 9, u"00000409"); ret(c, 1); }
-FN(MapVirtualKeyW) { ret(c, 0); }
+FN(MapVirtualKeyW) {   // (code, type): 0 VK to scan code, 1/3 scan code to VK, 2 VK to character
+    uint32_t code = (uint32_t)A(0), type = (uint32_t)A(1);
+    if (type == 0 || type == 4) { ret(c, vk_scan((int)code) & 0xff); return; }
+    if (type == 2) { ret(c, (uint64_t)vk_char((int)code)); return; }
+    if (type == 1 || type == 3) {
+        for (int vk = 8; vk < 0xff; ++vk) if ((vk_scan(vk) & 0xff) == (code & 0xff) && vk_scan(vk)) { ret(c, (uint64_t)vk); return; }
+        ret(c, 0);
+        return;
+    }
+    ret(c, 0);
+}
 FN(ToUnicode) { ret(c, 0); }
 FN(GetKeyNameTextW) { if (A(1) && A32(2)) w16(A(1), 0); ret(c, 0); }
 FN(SystemParametersInfoW) {

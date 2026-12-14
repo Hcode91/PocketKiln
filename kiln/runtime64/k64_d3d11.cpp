@@ -351,7 +351,7 @@ struct Program {
     uint64_t cb_buf[2][16];
     uint32_t cb_offset[2][16] = {};
     GLuint ubo[2][16] = {};   // only for programs that exceeded ordinary uniform space
-    struct Binding { int slot, sampler, dim; };
+    struct Binding { int slot, sampler, dim, unit; };
     std::vector<Binding> tex[2];   // (texture slot, sampler slot) per texture unit
 };
 
@@ -811,6 +811,10 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
         }
     }
     std::string fsrc = kplat::perf_fs(f.glsl);
+    {
+        static int warned = 0;
+        if ((!v.warning.empty() || !f.warning.empty()) && warned++ < 6) log("shader approximated: %s%s", v.warning.c_str(), f.warning.c_str());
+    }
     bool blocks = false;
     for (;;) {
         GLuint a = compile(GL_VERTEX_SHADER, vsrc), b = compile(GL_FRAGMENT_SHADER, fsrc);
@@ -833,7 +837,7 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
         glDeleteProgram(pr->gl);
         pr->gl = 0;
         if (blocks || !use_uniform_blocks(fsrc, f)) {
-            log("program didn't link: %s", buf);
+            log("program didn't link (%zu vertex and %zu pixel samplers): %s", v.tex_samplers.size(), f.tex_samplers.size(), buf);
             return pr;
         }
         blocks = true;
@@ -859,11 +863,18 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
             }
             pr->cb_loc[s][k] = glGetUniformLocation(pr->gl, name.c_str());
         }
+    }
+    // texture units: the pixel shader's first, from 0, then the vertex shader's after them. Adreno refuses a
+    // fragment sampler on a unit past its 16 (an Unreal material with a vertex texture or two pushed it over)
+    int unit = 0;
+    for (int s : {ST_PS, ST_VS}) {
+        DxbcShader& d = s == ST_VS ? v : f;
+        const char* pre = s == ST_VS ? "v" : "p";
         for (auto& [t, smp] : d.tex_samplers) {
-            int unit = (int)(pr->tex[0].size() + pr->tex[1].size());
-            pr->tex[s].push_back({t, smp, d.tex_dims[pr->tex[s].size()]});
+            pr->tex[s].push_back({t, smp, d.tex_dims[pr->tex[s].size()], unit});
             GLint loc = glGetUniformLocation(pr->gl, (std::string(pre) + "_t" + std::to_string(t) + "_s" + std::to_string(smp)).c_str());
             glUniform1i(loc, unit);
+            ++unit;
         }
     }
     pr->ok = true;
@@ -1025,9 +1036,8 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             pr->cb_offset[s][k] = first;
         }
     // textures
-    int unit = 0;
     for (int s = 0; s < 2; ++s)
-        for (auto& [t, smp, dim] : pr->tex[s]) {
+        for (auto& [t, smp, dim, unit] : pr->tex[s]) {
             glActiveTexture(GL_TEXTURE0 + unit);
             SRV* v = unsigned(t) < 128 ? host<SRV>(g_st.srv[s][t]) : nullptr;
             Texture* tx = v ? v->tex() : nullptr;
@@ -1044,7 +1054,6 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             glBindTexture(target, id);
             SamplerState* sm = unsigned(smp) < 16 ? host<SamplerState>(g_st.sampler[s][smp]) : nullptr;
             glBindSampler(unit, buffer || (tx && tx->f.depth) ? g_nearest_sampler : sm ? sm->gl : g_default_sampler);
-            ++unit;
         }
     glActiveTexture(GL_TEXTURE0);
     if (!g_frame_no) gl_check("constants and textures");

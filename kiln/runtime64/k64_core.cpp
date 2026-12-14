@@ -850,6 +850,12 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
 
     // Unity's player reads the mouse from window messages
     if (mod_by_name("unityplayer.dll")) set_mouse_messages(true);
+    // so does Unreal Engine 4 (FWindowsApplication), and its keyboard too: WM_KEYDOWN / WM_KEYUP / WM_CHAR
+    {
+        std::string low = g_proc.exe_path;
+        for (char& ch : low) ch = (char)tolower((unsigned char)ch);
+        if (low.find("-win64-shipping.exe") != std::string::npos) { set_mouse_messages(true); set_key_messages(true); }
+    }
 
     // imports: each IAT slot gets a thunk address, or the function when another of the game's modules exports it;
     // k64_import uses the same targets by number (numbered across the modules, as the recompiler numbered them)

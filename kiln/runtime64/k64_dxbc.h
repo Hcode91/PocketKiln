@@ -20,6 +20,7 @@ struct DxbcShader {
     bool vertex = false;
     std::string glsl;                       // complete GLSL ES 3.00 source
     std::string error;                      // set when the bytecode uses something not translated
+    std::string warning;                    // translated, but not exactly (more samplers than GLES allows)
     std::vector<DxbcSigElem> inputs, outputs;
     uint32_t cb_size[16] = {};              // vec4 count per constant buffer slot used (0 = unused)
     // texture/sampler pairs sampled: uniform "<stage>_t<T>_s<S>"

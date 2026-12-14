@@ -672,17 +672,41 @@ bool dxbc_translate(const uint8_t* blob, size_t size, DxbcShader& out, uint32_t 
         if (tr.cb_size[k]) s += "uniform vec4 " + std::string(tr.stage) + "_cb" + std::to_string(k) + "[" + std::to_string(tr.cb_size[k]) + "];\n";
     }
     bool typed = false, structured = false, cube_array = false;
+    // GLES gives a shader stage 16 samplers (Adreno) and one is needed per (texture, sampler) pair. Unreal's shaders
+    // can use more: then a texture read through several samplers keeps only the first one's filtering, and if
+    // that still leaves too many, the last ones read another texture of the same kind (wrong, but the object is
+    // drawn rather than the whole draw being dropped).
+    const size_t kMaxSamplers = 16;
+    auto type_of = [&](int ti) {
+        int dim = tr.res_dim.count(ti) ? tr.res_dim[ti] : 3;
+        return std::string(dim == 8 || dim == 10 ? "highp sampler2DArray" :
+                           dim == 12 ? "highp usampler2D" : dim == 5 ? "sampler3D" : dim == 6 ? "samplerCube" : "sampler2D");
+    };
+    std::map<int, std::string> first_of_texture;   // texture -> the GLSL sampler it keeps when merged
+    std::map<std::string, std::string> last_of_type;
+    bool merge = tr.pairs.size() > kMaxSamplers;
+    std::string aliases;
     for (auto& [ti, si] : tr.pairs) {
         int dim = tr.res_dim.count(ti) ? tr.res_dim[ti] : 3;
         cube_array |= dim == 10;
         typed |= dim == 1;
         structured |= dim == 12;
-        const char* st = dim == 8 || dim == 10 ? "highp sampler2DArray" :
-                         dim == 12 ? "highp usampler2D" : dim == 5 ? "sampler3D" : dim == 6 ? "samplerCube" : "sampler2D";
-        s += std::string("uniform ") + st + " " + tr.stage + "_t" + std::to_string(ti) + "_s" + std::to_string(si) + ";\n";
+        std::string st = type_of(ti);
+        std::string name = std::string(tr.stage) + "_t" + std::to_string(ti) + "_s" + std::to_string(si);
+        if (merge && first_of_texture.count(ti)) { aliases += "#define " + name + " " + first_of_texture[ti] + "\n"; continue; }
+        if (out.tex_samplers.size() >= kMaxSamplers && last_of_type.count(st)) {
+            aliases += "#define " + name + " " + last_of_type[st] + "\n";
+            if (!first_of_texture.count(ti)) first_of_texture[ti] = last_of_type[st];
+            out.warning += "texture t" + std::to_string(ti) + " shares a sampler (too many); ";
+            continue;
+        }
+        s += "uniform " + st + " " + name + ";\n";
+        first_of_texture.emplace(ti, name);
+        last_of_type[st] = name;
         out.tex_samplers.push_back({ti, si});
         out.tex_dims.push_back(dim);
     }
+    s += aliases;
     // GLES 3.0 has no samplerCubeArray. Project onto the corresponding D3D face.
     if (cube_array) s += R"(
 vec3 k_cube(vec4 d) {

@@ -123,6 +123,7 @@ void register_winmore();
 HostFn steam_api_function(const std::string& name);   // steam_api64.dll functions made on request (k64_winmore.cpp)
 void register_seh();              // k64_seh.cpp: RaiseException, RtlUnwindEx and stack unwinding
 void seh_enable(bool on);         // exceptions are dispatched (games built with resume points: those split over DLLs)
+void set_key_messages(bool on);     // user32: platform keys as WM_KEYDOWN/WM_KEYUP/WM_CHAR (Unreal Engine 4)
 void set_mouse_messages(bool on);   // user32: the mouse (touch) as window messages, for games that read it so (Unity)   // k64_winmore.cpp: the registry, known folders, COM basics, Steam not running
 // Steam achievements (k64_steam.cpp): the game's API names in list order, set before run_game
 void set_achievement_names(const std::vector<std::string>& names);

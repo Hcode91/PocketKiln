@@ -4,6 +4,16 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- King of Retail: shaders with more textures than GLES allows one stage (16 on Adreno) are kept to 16 instead of
+  failing to link and being skipped (a texture read through two samplers keeps the first one's filtering; past 16,
+  the last few share one). Texture units go to the pixel shader first. This was the likely cause of the black
+  scene with no models
+- King of Retail: the standard touch layout (stick, tap to click there, hold to right-click, buttons for its real
+  keys: Use E, Edit Q, Rotate Space, Cancel Delete, and in More: turn, camera, UI, speed, wheel rotate, mirror)
+- Unreal Engine 4 games (Win64): the keyboard reaches the game as window messages (WM_KEYDOWN / WM_KEYUP /
+  WM_CHAR), MapVirtualKey answers, and the mouse comes as window messages too; a Win64 game's ShowCursor tells the
+  touch controls whether a pointer (menu) is showing
+
 ## 0.17.0
 
 - New: **The Witcher: Enhanced Edition Director's Cut (GOG)** — full D3DX9 effects framework (`ID3DXEffect`, effect
