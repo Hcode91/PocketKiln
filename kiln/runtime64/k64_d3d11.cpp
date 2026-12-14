@@ -351,6 +351,7 @@ struct Program {
     uint64_t cb_buf[2][16];
     uint32_t cb_offset[2][16] = {};
     GLuint ubo[2][16] = {};   // only for programs that exceeded ordinary uniform space
+    GLint layer_loc = -1;     // k_layer: the pixel shader reads SV_RenderTargetArrayIndex
     struct Binding { int slot, sampler, dim, unit; };
     std::vector<Binding> tex[2];   // (texture slot, sampler slot) per texture unit
 };
@@ -377,6 +378,12 @@ struct State {
 };
 
 static State g_st;
+// A geometry shader is bound. They aren't translated; the one kind that matters (Unreal's "write to slice", which
+// sends each instance of a quad to its own slice of a volume texture, e.g. the colour grading table everything 3D is
+// tonemapped through) is done by drawing the instances one at a time into one slice each.
+static bool g_gs_on = false;
+static uint32_t g_layer_add = 0;          // added to colour targets' slice while drawing slice by slice
+static Program* g_cur_prog = nullptr;     // the program prepare() set up
 static GLuint g_default_sampler = 0, g_nearest_sampler = 0;
 // VAOs belong to the drawing context, even when buffers are shared.
 struct VertexState { GLuint vao = 0; uint32_t enabled = 0; };
@@ -612,8 +619,10 @@ static uint64_t new_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t bi
 // ================================================================ framebuffers
 static void attach_texture(GLenum point, Texture* t, View* view) {
     uint32_t layer = view ? view->layer : 0, mip = view ? view->mip : 0;
-    if (t->target == GL_TEXTURE_3D || t->target == GL_TEXTURE_2D_ARRAY)
+    if (t->target == GL_TEXTURE_3D || t->target == GL_TEXTURE_2D_ARRAY) {
+        if (point != GL_DEPTH_ATTACHMENT && point != GL_DEPTH_STENCIL_ATTACHMENT) layer += g_layer_add;
         glFramebufferTextureLayer(GL_FRAMEBUFFER, point, t->gl, mip, layer);
+    }
     else {
         GLenum face = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer : t->target;
         glFramebufferTexture2D(GL_FRAMEBUFFER, point, face, t->gl, mip);
@@ -628,7 +637,8 @@ static GLuint fbo_for_mrt(Texture* const colors[8], int ncolors, Texture* depth,
     }
     key[8] = depth ? depth->serial : 0;
     if (views) for (int i = 0; i < 9; ++i)
-        if (views[i]) key[9 + i] = uint64_t(views[i]->layer) << 32 | views[i]->mip;
+        if (views[i]) key[9 + i] = uint64_t(views[i]->layer + (i < 8 ? g_layer_add : 0)) << 32 | views[i]->mip;
+    if (g_layer_add && !views) key[9] = uint64_t(g_layer_add) << 32;
     auto it = g_fbos.find(key);
     if (it != g_fbos.end()) return it->second;
     GLuint f;
@@ -844,6 +854,7 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
         log("retrying pixel shader with uniform blocks: %s", buf);
     }
     glUseProgram(pr->gl);
+    pr->layer_loc = glGetUniformLocation(pr->gl, "k_layer");
     for (int s = 0; s < 2; ++s) {
         DxbcShader& d = s == 0 ? v : f;
         const char* pre = s == 0 ? "v" : "p";
@@ -1003,6 +1014,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
         return false;
     }
     glUseProgram(pr->gl);
+    g_cur_prog = pr;
     if (!g_frame_no) gl_check("program setup or earlier commands");
     bind_targets();
     apply_state();
@@ -1110,6 +1122,31 @@ template <typename F> static void draw_runs(uint32_t first, uint32_t count, cons
     for (uint32_t q : skip) { if (q > cur) draw(cur, q - cur); cur = q + per; }
     if (cur < first + count) draw(cur, first + count - cur);
 }
+// With a geometry shader bound and a volume (or array) texture as the target: instance k goes to slice k, one draw
+// each, the pixel shader told which slice it is. Returns false if this isn't such a draw.
+template <typename F> static bool draw_slices(uint32_t instances, F draw_one) {
+    if (!g_gs_on) return false;
+    RTV* r = host<RTV>(g_st.rtv[0]);
+    Texture* t = r ? r->tex() : nullptr;
+    if (!t || (t->target != GL_TEXTURE_3D && t->target != GL_TEXTURE_2D_ARRAY)) return false;
+    uint32_t n = std::min(instances, t->array > r->layer ? t->array - r->layer : 0u);
+    static int reports = 0;
+    if (reports++ < 4) log("geometry shader: drawing %u instances into %u slices of a %ux%ux%u target, one at a time",
+                           instances, n, t->w, t->h, t->array);
+    for (uint32_t k = 0; k < n; ++k) {
+        g_layer_add = k;
+        bind_targets();
+        if (g_cur_prog && g_cur_prog->layer_loc >= 0) glUniform1i(g_cur_prog->layer_loc, (GLint)k);
+        draw_one();
+    }
+    g_layer_add = 0;
+    if (g_cur_prog && g_cur_prog->layer_loc >= 0) glUniform1i(g_cur_prog->layer_loc, 0);
+    bind_targets();
+    ++g_draws;
+    gl_check("geometry shader slices");
+    return true;
+}
+
 static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t instances) {
     ensure_gl(true);
     Buffer* ib = host<Buffer>(g_st.ib);
@@ -1133,6 +1170,7 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl);
     if (!g_frame_no) gl_check("vertex and index setup");
     GLenum t = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+    if (draw_slices(instances, [&] { glDrawElements(topology(), (GLsizei)count, t, (const void*)off); })) return;
     if (instances > 1) glDrawElementsInstanced(topology(), (GLsizei)count, t, (const void*)off, (GLsizei)instances);
     else draw_runs(0, count, skip, [&](uint32_t a, uint32_t k) { glDrawElements(topology(), (GLsizei)k, t, (const void*)(off + a * isz)); });
     ++g_draws;
@@ -1508,7 +1546,16 @@ FN(Ctx_DrawIndexed) { draw_indexed((uint32_t)A(1), (uint32_t)A(2), (int32_t)A(3)
 FN(Ctx_DrawInstanced) {
     ensure_gl(true);
     uint32_t n = (uint32_t)A(1), inst = (uint32_t)A(2), s = (uint32_t)A(3);
-    if (n && inst && prepare(s, n, 0, inst)) glDrawArraysInstanced(topology(), (GLint)s, (GLsizei)n, (GLsizei)inst);
+    if (n && inst && prepare(s, n, 0, inst)) {
+        if (draw_slices(inst, [&] { glDrawArrays(topology(), (GLint)s, (GLsizei)n); })) return;
+        glDrawArraysInstanced(topology(), (GLint)s, (GLsizei)n, (GLsizei)inst);
+    }
+}
+FN(Ctx_GSSetShader) { g_gs_on = A(1) != 0; }
+FN(Ctx_Dispatch) {
+    static int reports = 0;
+    if (reports++ < 3) log("compute shader dispatch (%u x %u x %u) isn't supported yet: skipped",
+                           (uint32_t)A(1), (uint32_t)A(2), (uint32_t)A(3));
 }
 FN(Ctx_DrawIndexedInstanced) { draw_indexed((uint32_t)A(1), (uint32_t)A(3), (int32_t)A(4), (uint32_t)A(2)); }
 
@@ -2475,7 +2522,7 @@ static void setup() {
          {"PSSetConstantBuffers", Ctx_PSSetConstantBuffers}, {"IASetInputLayout", Ctx_IASetInputLayout},
          {"IASetVertexBuffers", Ctx_IASetVertexBuffers}, {"IASetIndexBuffer", Ctx_IASetIndexBuffer},
          {"DrawIndexedInstanced", Ctx_DrawIndexedInstanced}, {"DrawInstanced", Ctx_DrawInstanced},
-         {"GSSetConstantBuffers", ReturnZero}, {"GSSetShader", ReturnZero}, {"GSSetShaderResources", ReturnZero}, {"GSSetSamplers", ReturnZero},
+         {"GSSetConstantBuffers", ReturnZero}, {"GSSetShader", Ctx_GSSetShader}, {"GSSetShaderResources", ReturnZero}, {"GSSetSamplers", ReturnZero},
          {"IASetPrimitiveTopology", Ctx_IASetPrimitiveTopology}, {"VSSetShaderResources", Ctx_VSSetShaderResources},
          {"VSSetSamplers", Ctx_VSSetSamplers}, {"Begin", Ctx_Begin}, {"End", Ctx_End}, {"GetData", Ctx_GetData},
          {"OMSetRenderTargets", Ctx_OMSetRenderTargets}, {"OMSetRenderTargetsAndUnorderedAccessViews", Ctx_OMSetRenderTargets},
@@ -2485,7 +2532,7 @@ static void setup() {
          {"CopyResource", Ctx_CopyResource}, {"UpdateSubresource", Ctx_UpdateSubresource},
          {"CopyStructureCount", ReturnZero}, {"ResolveSubresource", ReturnZero},
          {"DrawIndexedInstancedIndirect", ReturnZero}, {"DrawInstancedIndirect", ReturnZero},
-         {"Dispatch", ReturnZero}, {"DispatchIndirect", ReturnZero},
+         {"Dispatch", Ctx_Dispatch}, {"DispatchIndirect", ReturnZero},
          {"ClearRenderTargetView", Ctx_ClearRenderTargetView}, {"ClearDepthStencilView", Ctx_ClearDepthStencilView},
          {"ClearUnorderedAccessViewUint", ReturnZero}, {"ClearUnorderedAccessViewFloat", ReturnZero},
          {"GenerateMips", Ctx_GenerateMips}, {"HSSetShader", ReturnZero}, {"DSSetShader", ReturnZero}, {"CSSetShader", ReturnZero},

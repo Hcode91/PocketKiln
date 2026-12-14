@@ -789,7 +789,13 @@ float k_word(highp usampler2D b, int i) {
         for (auto& e : out.inputs) {
             std::string v = "v" + std::to_string(e.reg);
             if (e.sysval == 1) { pre += "    " + v + " = gl_FragCoord;\n"; continue; }
-            if (e.sysval == 4) { pre += "    " + v + ".x = 0.0;\n"; continue; }
+            // SV_RenderTargetArrayIndex: the slice being drawn, set by the runtime when it draws a geometry shader's
+            // layers one slice at a time (0 otherwise)
+            if (e.sysval == 4) {
+                if (s.find("uniform int k_layer;") == std::string::npos) s += "uniform int k_layer;\n";
+                pre += "    " + v + ".x = intBitsToFloat(k_layer);\n";
+                continue;
+            }
             if (e.sysval == 9) { pre += "    " + v + ".x = intBitsToFloat(gl_FrontFacing ? -1 : 0);\n"; continue; }
             int cnt = popcount4(e.mask);
             if (!cnt) continue;
