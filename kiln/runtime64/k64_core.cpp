@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <mutex>
 #include <cerrno>
@@ -788,6 +789,10 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     g_proc.exe_path = exe;
     g_proc.game_dir = game_dir;
     g_proc.save_dir = save_dir;
+    // the save folder (everything the game writes, under its Windows paths) may not exist yet: without it nothing
+    // could be written (King of Retail's settings and saves all failed)
+    for (size_t k = 1; k <= save_dir.size(); ++k)
+        if (k == save_dir.size() || save_dir[k] == '/') ::mkdir(save_dir.substr(0, k).c_str(), 0755);
     g_proc.exe_name = exe.substr(exe.find_last_of('/') + 1);
     std::string gd = game_dir;
     while (!gd.empty() && gd.back() == '/') gd.pop_back();

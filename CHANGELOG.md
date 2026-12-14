@@ -14,6 +14,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   every 3D pixel goes through, into a volume texture with a geometry shader, which wasn't run, so the table stayed
   black. Win64 games now draw such geometry-shader instances one slice at a time (the pixel shader is told the
   slice), and log when they do; compute shader dispatches are logged as skipped
+- Win64: the game's save folder is created when it starts. It didn't exist, so every folder and file a game made
+  failed (King of Retail: its settings, and the manager save, so "Select manager" stayed empty)
 - Win64 (Direct3D 11): compute shaders run (GLES 3.2 compute): thread groups and their IDs, texture UAVs as images
   (RGBA32F/16F, RGBA8, R32 and their integer forms), raw / structured / typed buffer UAVs as storage buffers,
   shared memory, barriers and atomics; ClearUnorderedAccessView. Buffers a compute shader writes are read back so
