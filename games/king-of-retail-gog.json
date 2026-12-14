@@ -85,6 +85,10 @@
     {
       "do": "Esc",
       "does": "Pause menu / back"
+    },
+    {
+      "do": "Keyboard button (left of Esc)",
+      "does": "Opens the phone's keyboard to type a name; Done (or the button again) closes it"
     }
   ],
   "fps_buttons": [
@@ -106,6 +110,10 @@
     }
   ],
   "fps_more": [
+    {
+      "label": "Keyboard",
+      "key": "keyboard"
+    },
     {
       "label": "Turn L",
       "key": "0x25"

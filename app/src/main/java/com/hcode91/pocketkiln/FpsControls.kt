@@ -5,8 +5,14 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.text.InputType
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
@@ -22,6 +28,8 @@ import kotlin.math.min
  *  - a few buttons for what has to be held or reached quickly (Fire, Crouch, flashlight, map); dragging a finger
  *    that holds Fire also aims
  *  - Esc top centre, and "More" top right: a panel with all of the game's other keys, open until More is tapped again
+ *  - a keyboard button left of Esc, for games whose config lists one ("keyboard"): opens the phone's keyboard to
+ *    type names, each character sent as the key that types it on a US keyboard
  * Which keys all this sends comes from the game's config ("fps_buttons", "fps_more", "fps_gestures"), with SWAT 4's
  * as the default. Menus are told apart from gameplay by whether the game shows its mouse cursor.
  */
@@ -34,11 +42,16 @@ class FpsControls(
     /** key: a Windows virtual-key code, or one of the MOUSE_ / WHEEL_ / MORE codes */
     private class Btn(val label: String, val key: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
 
-    private val buttons: List<Btn> = (buttonSpec.ifEmpty { DEFAULT }).map { (label, key) -> Btn(label, keyCode(key), colourFor(key)) }
+    private val wantsKeyboard = (buttonSpec + moreSpec).any { keyCode(it.second) == KEYBOARD }
+    private val buttons: List<Btn> = (buttonSpec.ifEmpty { DEFAULT }).filter { keyCode(it.second) != KEYBOARD }
+        .map { (label, key) -> Btn(label, keyCode(key), colourFor(key)) }
     private val esc = Btn("Esc", 0x1B, 0x8A8A8A)
-    private val more: List<Btn> = (moreSpec.ifEmpty { DEFAULT_MORE }).map { (label, key) -> Btn(label, keyCode(key), 0x2E3A4A) }
+    private val more: List<Btn> = (moreSpec.ifEmpty { DEFAULT_MORE }).filter { keyCode(it.second) != KEYBOARD }
+        .map { (label, key) -> Btn(label, keyCode(key), 0x2E3A4A) }
     private val moreBtn = Btn("More", MORE, 0x8A8A8A)
-    private val all = buttons + esc + moreBtn
+    private val keyboardBtn = Btn("\u2328", KEYBOARD, 0x8A8A8A)
+    private val all = buttons + esc + moreBtn + (if (wantsKeyboard) listOf(keyboardBtn) else emptyList())
+    private var typing = false   // the phone's keyboard is open
     private var panelOpen = false
     private val panel = RectF()
     private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 10, 12, 16) }
@@ -131,6 +144,7 @@ class FpsControls(
         }
         esc.apply { r = unit * 0.5f; cx = w / 2f; cy = unit * 0.8f }
         moreBtn.apply { r = unit * 0.5f; cx = w - unit * 1.0f; cy = unit * 0.8f }
+        keyboardBtn.apply { r = unit * 0.5f; cx = w / 2f - unit * 1.4f; cy = unit * 0.8f }
         // the panel: rows of small buttons across the top, under Esc and More
         val cols = minOf(more.size, 8).coerceAtLeast(1)
         val rows = (more.size + cols - 1) / cols
@@ -153,7 +167,7 @@ class FpsControls(
         val down = held.values.toSet()
         if (panelOpen) canvas.drawRoundRect(panel, unit * 0.3f, unit * 0.3f, panelPaint)
         for (b in if (panelOpen) all + more else all) {
-            btnFill.color = Color.argb(if (b in down) 200 else 110, (b.rgb shr 16) and 255, (b.rgb shr 8) and 255, b.rgb and 255)
+            btnFill.color = Color.argb(if (b in down || (b === keyboardBtn && typing)) 200 else 110, (b.rgb shr 16) and 255, (b.rgb shr 8) and 255, b.rgb and 255)
             canvas.drawCircle(b.cx, b.cy, b.r, btnFill)
             canvas.drawCircle(b.cx, b.cy, b.r, rim)
             text.textSize = min(b.r * 0.62f, unit * 0.42f)
@@ -176,8 +190,77 @@ class FpsControls(
             WHEEL_UP -> if (down) Kiln.mouseWheel(1)
             WHEEL_DOWN -> if (down) Kiln.mouseWheel(-1)
             MORE -> if (down) panelOpen = !panelOpen
+            KEYBOARD -> if (down) showKeyboard(!typing)
             else -> Kiln.setKey(key, down)
         }
+    }
+
+    // ---- typing: the phone's keyboard, each character pressed as the key that types it on a US keyboard
+    init { isFocusableInTouchMode = true }
+
+    private fun showKeyboard(show: Boolean) {
+        typing = show
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        if (show) { requestFocus(); imm.showSoftInput(this, 0) } else imm.hideSoftInputFromWindow(windowToken, 0)
+        invalidate()
+    }
+
+    override fun onCheckIsTextEditor() = typing
+
+    // the phone's back key closing the keyboard: the button lets go too
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+        if (typing && keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) { typing = false; invalidate() }
+        return super.onKeyPreIme(keyCode, event)
+    }
+
+    override fun onCreateInputConnection(info: EditorInfo): InputConnection {
+        info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        info.imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        return object : BaseInputConnection(this, false) {
+            override fun commitText(t: CharSequence, newCursorPosition: Int): Boolean { for (ch in t) typeChar(ch); return true }
+            override fun deleteSurroundingText(before: Int, after: Int): Boolean { repeat(maxOf(1, before)) { typeKey(VK_BACK, false) }; return true }
+            override fun performEditorAction(action: Int): Boolean { typeKey(VK_RETURN, false); showKeyboard(false); return true }
+            override fun sendKeyEvent(ev: KeyEvent): Boolean {
+                if (ev.action == KeyEvent.ACTION_DOWN) when (ev.keyCode) {
+                    KeyEvent.KEYCODE_DEL -> typeKey(VK_BACK, false)
+                    KeyEvent.KEYCODE_ENTER -> { typeKey(VK_RETURN, false); showKeyboard(false) }
+                    else -> ev.unicodeChar.takeIf { it > 0 }?.let { typeChar(it.toChar()) }
+                }
+                return true
+            }
+        }
+    }
+
+    // keys go out one after another, each held long enough for the game to see it in a frame
+    private val typeQueue = ArrayDeque<Pair<Int, Boolean>>()   // key, with shift
+    private var typeBusy = false
+    private fun typeChar(ch: Char) {
+        val shifted = "~!@#$%^&*()_+{}|:\"<>?"
+        val plain = "`1234567890-=[]\\;',./"
+        when {
+            ch in 'a'..'z' -> typeKey(ch.uppercaseChar().code, false)
+            ch in 'A'..'Z' -> typeKey(ch.code, true)
+            ch in '0'..'9' -> typeKey(ch.code, false)
+            ch == ' ' -> typeKey(0x20, false)
+            ch == '\n' -> typeKey(VK_RETURN, false)
+            ch in shifted -> typeKey(VK_OF[plain[shifted.indexOf(ch)]] ?: return, true)
+            else -> typeKey(VK_OF[ch] ?: return, false)
+        }
+    }
+    private fun typeKey(vk: Int, shift: Boolean) {
+        typeQueue.addLast(vk to shift)
+        if (!typeBusy) typeNext()
+    }
+    private fun typeNext() {
+        val (vk, shift) = typeQueue.removeFirstOrNull() ?: run { typeBusy = false; return }
+        typeBusy = true
+        if (shift) Kiln.setKey(VK_SHIFT, true)
+        Kiln.setKey(vk, true)
+        postDelayed({
+            Kiln.setKey(vk, false)
+            if (shift) Kiln.setKey(VK_SHIFT, false)
+            postDelayed({ typeNext() }, KEY_GAP_MS)
+        }, KEY_HOLD_MS)
     }
 
     private fun isHere(key: Int) = key == CLICK_HERE || key == RCLICK_HERE
@@ -387,6 +470,18 @@ class FpsControls(
         /** Gestures only: click (left or right) where the finger is, for games played by clicking on things. */
         const val CLICK_HERE = -7
         const val RCLICK_HERE = -8
+        /** A button that opens and closes the phone's keyboard, for typing names. */
+        private const val KEYBOARD = -9
+        private const val VK_BACK = 0x08
+        private const val VK_RETURN = 0x0D
+        private const val VK_SHIFT = 0x10
+        private const val KEY_HOLD_MS = 60L
+        private const val KEY_GAP_MS = 40L
+        // a US keyboard's punctuation keys
+        private val VK_OF = mapOf('`' to 0xC0, '-' to 0xBD, '=' to 0xBB, '[' to 0xDB, ']' to 0xDD, '\\' to 0xDC, ';' to 0xBA,
+            '\'' to 0xDE, ',' to 0xBC, '.' to 0xBE, '/' to 0xBF,
+            '1' to '1'.code, '2' to '2'.code, '3' to '3'.code, '4' to '4'.code, '5' to '5'.code, '6' to '6'.code,
+            '7' to '7'.code, '8' to '8'.code, '9' to '9'.code, '0' to '0'.code)
         private const val DEAD = 0.35f
         private const val TAP_MS = 250L
         private const val LONG_MS = 450L
@@ -410,12 +505,13 @@ class FpsControls(
         )
 
         /** "mouse_l", "mouse_r", "mouse_m", "wheel_up", "wheel_down", a letter or digit, a key name or "0x.." (0: none);
-         *  for gestures also "click_here" and "rclick_here". */
+         *  for gestures also "click_here" and "rclick_here"; "keyboard" for the button that opens the phone's keyboard. */
         fun keyCode(k: String): Int = when (val s = k.trim().lowercase()) {
             "" -> 0
             "mouse_l" -> MOUSE_L
             "click_here" -> CLICK_HERE
             "rclick_here" -> RCLICK_HERE
+            "keyboard" -> KEYBOARD
             "mouse_r" -> MOUSE_R
             "mouse_m" -> MOUSE_M
             "wheel_up" -> WHEEL_UP
