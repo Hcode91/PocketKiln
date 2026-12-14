@@ -891,7 +891,8 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- adding a game
 
-    private fun pickFolder() = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_TREE)
+    private fun pickFolder() = startActivityForResult(
+        Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra("android.content.extra.SHOW_ADVANCED", true), REQ_TREE)
 
     private fun pickGame(forIphone: Boolean = iphone) {
         if (!forIphone) { pickFolder(); return }
@@ -1315,14 +1316,37 @@ class MainActivity : Activity() {
     private fun pickInstaller() =
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_GOG)
 
-    /** Filesystem path of a picked file on the phone's storage, which the installer reader opens directly. */
-    private fun documentPath(uri: Uri): String? {
-        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+    /** Resolves a SAF document/tree ID to a direct filesystem path across internal storage, SD cards, and USB drives. */
+    private fun resolveStoragePath(id: String): String? {
         if (id.startsWith("raw:")) return id.removePrefix("raw:")
         val parts = id.split(":", limit = 2)
         if (parts.size != 2) return null
-        val base = if (parts[0] == "primary") Environment.getExternalStorageDirectory().path else "/storage/${parts[0]}"
-        return "$base/${parts[1]}"
+        val volId = parts[0]
+        val rel = parts[1].trimStart('/')
+        val base = when {
+            volId.equals("primary", ignoreCase = true) -> Environment.getExternalStorageDirectory().path
+            volId.equals("home", ignoreCase = true) ->
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS).path
+            else -> {
+                var dir: String? = null
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    val sm = getSystemService(android.os.storage.StorageManager::class.java)
+                    dir = sm?.storageVolumes?.firstOrNull {
+                        it.uuid != null && it.uuid.equals(volId, ignoreCase = true)
+                    }?.directory?.path
+                }
+                dir ?: listOf("/storage/$volId", "/mnt/media_rw/$volId")
+                    .firstOrNull { File(it).isDirectory }
+                    ?: "/storage/$volId"
+            }
+        }
+        return if (rel.isEmpty()) base else "$base/$rel"
+    }
+
+    /** Filesystem path of a picked file on internal or external storage, which the installer reader opens directly. */
+    private fun documentPath(uri: Uri): String? {
+        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+        return resolveStoragePath(id)
     }
 
     /**
@@ -1707,14 +1731,11 @@ class MainActivity : Activity() {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /** Filesystem path for a folder picked through the document tree (primary storage only). */
+    /** Filesystem path for a folder picked through the document tree (internal or external storage). */
     private fun treePath(tree: Uri, dir: DocumentFile): String? {
         val id = runCatching { DocumentsContract.getDocumentId(dir.uri) }.getOrNull()
             ?: runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return null
-        val parts = id.split(":", limit = 2)
-        if (parts.size != 2) return null
-        val base = if (parts[0] == "primary") Environment.getExternalStorageDirectory().path else "/storage/${parts[0]}"
-        return if (parts[1].isEmpty()) base else "$base/${parts[1]}"
+        return resolveStoragePath(id)
     }
 
     /** Recompiled game library: a personal build bundled in the APK, or one compiled on this phone. */
@@ -1756,7 +1777,7 @@ class MainActivity : Activity() {
             return
         }
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        val path = prefs.getString("path_${cfg.id}", "") ?: ""
+        var path = prefs.getString("path_${cfg.id}", "") ?: ""
         if (!Environment.isExternalStorageManager()) {
             AlertDialog.Builder(this).setTitle("File access needed")
                 .setMessage("PocketKiln reads the game's files directly from your storage. Tap \"Allow\" on the banner first.")
@@ -1764,8 +1785,21 @@ class MainActivity : Activity() {
             return
         }
         if (path.isEmpty() || !File(path, cfg.exe).exists()) {
+            val treeStr = prefs.getString("tree_${cfg.id}", null)
+            val resolved = treeStr?.let { s ->
+                val u = Uri.parse(s)
+                val docId = runCatching { DocumentsContract.getDocumentId(u) }.getOrNull()
+                    ?: runCatching { DocumentsContract.getTreeDocumentId(u) }.getOrNull()
+                docId?.let { resolveStoragePath(it) }
+            }
+            if (!resolved.isNullOrEmpty() && File(resolved, cfg.exe).exists()) {
+                path = resolved
+                prefs.edit().putString("path_${cfg.id}", path).apply()
+            }
+        }
+        if (path.isEmpty() || !File(path, cfg.exe).exists()) {
             AlertDialog.Builder(this).setTitle("Game folder not found")
-                .setMessage("Couldn't open the game folder at \"$path\". Add the game folder again (it must be on internal storage).")
+                .setMessage("Couldn't open the game folder at \"$path\". Make sure the storage (or SD card / USB drive) is connected and file access is allowed, or add the game folder again.")
                 .setPositiveButton("OK", null).show()
             return
         }
