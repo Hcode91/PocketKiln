@@ -14,6 +14,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   every 3D pixel goes through, into a volume texture with a geometry shader, which wasn't run, so the table stayed
   black. Win64 games now draw such geometry-shader instances one slice at a time (the pixel shader is told the
   slice), and log when they do; compute shader dispatches are logged as skipped
+- Win64 (Direct3D 11): compute shaders run (GLES 3.2 compute): thread groups and their IDs, texture UAVs as images
+  (RGBA32F/16F, RGBA8, R32 and their integer forms), raw / structured / typed buffer UAVs as storage buffers,
+  shared memory, barriers and atomics; ClearUnorderedAccessView. Buffers a compute shader writes are read back so
+  the rest of the renderer sees the results. King of Retail's automatic exposure (the overbright picture) and
+  other passes that used them were skipped before
+- Win64: the log lists what happens to files in save folders (writes, renames, deletes, folder searches), to find
+  why King of Retail's new manager doesn't appear in "Select manager"
 - Win64: after a resolution change (Unreal then draws from another thread, on a shared GL context) every draw failed
   (GL error 0x506): framebuffers are now made per GL context, and the GL state cache is reset when drawing moves
   to another context

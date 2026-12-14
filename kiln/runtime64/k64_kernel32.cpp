@@ -958,6 +958,17 @@ static uint32_t errno_to_win(int e) {
     }
 }
 
+// What happens to files in a game's save folders (any path with "save" in it): writes, renames, deletes, folder
+// searches, so a log shows whether a save was written and found again. The first 300.
+static void file_trace(const char* what, const std::string& path, const std::string& path2, bool ok, uint64_t extra = 0) {
+    std::string l = path + "|" + path2;
+    for (auto& ch : l) ch = (char)std::tolower((unsigned char)ch);
+    if (l.find("save") == std::string::npos) return;
+    static std::atomic<int> n{0};
+    if (n++ >= 300) return;
+    log("file: %s %s%s%s -> %s%s", what, path.c_str(), path2.empty() ? "" : " to ", path2.c_str(), ok ? "ok" : "failed",
+        extra ? (" (" + std::to_string(extra) + ")").c_str() : "");
+}
 static uint64_t open_file(const std::string& name, uint32_t access, uint32_t disp, uint32_t flags) {
     bool write = access & (0x40000000u | 0x10000000u);   // GENERIC_WRITE / GENERIC_ALL
     bool create = disp == 1 || disp == 2 || disp == 4;   // CREATE_NEW, CREATE_ALWAYS, OPEN_ALWAYS
@@ -1000,7 +1011,13 @@ static uint64_t open_file(const std::string& name, uint32_t access, uint32_t dis
     set_last_error((disp == 2 || disp == 4) && exists ? ERROR_ALREADY_EXISTS : 0);
     return new_file_handle(fd, hp);
 }
-FN(CreateFileW) { ret(c, open_file(gwstr8(A(0)), (uint32_t)A(1), (uint32_t)A(4), (uint32_t)A(5))); }
+FN(CreateFileW) {
+    std::string name = gwstr8(A(0));
+    uint32_t access = (uint32_t)A(1), disp = (uint32_t)A(4);
+    uint64_t h = open_file(name, access, disp, (uint32_t)A(5));
+    if (access & (0x40000000u | 0x10000000u)) file_trace("open for writing", name, "", h != INVALID_HANDLE, disp);
+    ret(c, h);
+}
 static FileObj* fobj(uint64_t h) { return handle_as<FileObj>(h); }
 FN(ReadFile) {
     FileObj* f = fobj(A(0));
@@ -1168,6 +1185,7 @@ FN(GetFinalPathNameByHandleW) {
 FN(DeleteFileW) {
     std::string hp = host_path(gwstr8(A(0)));
     bool ok = !hp.empty() && hp.rfind(g_proc.save_dir, 0) == 0 && ::unlink(hp.c_str()) == 0;
+    file_trace("delete", gwstr8(A(0)), "", ok);
     if (!ok) set_last_error(ERROR_FILE_NOT_FOUND);
     ret(c, ok);
 }
@@ -1179,7 +1197,11 @@ static bool move_file(const std::string& from, const std::string& to, bool repla
     if (::rename(a.c_str(), b.c_str()) != 0) { set_last_error(errno_to_win(errno)); return false; }
     return true;
 }
-FN(MoveFileExW) { ret(c, move_file(gwstr8(A(0)), gwstr8(A(1)), A32(2) & 1)); }
+FN(MoveFileExW) {
+    bool ok = move_file(gwstr8(A(0)), gwstr8(A(1)), A32(2) & 1);
+    file_trace("move", gwstr8(A(0)), gwstr8(A(1)), ok);
+    ret(c, ok);
+}
 FN(MoveFileA) { ret(c, move_file(gstr(A(0)), gstr(A(1)), false)); }
 static bool make_dir(const std::string& name) {
     std::string hp = host_path(name, true);
@@ -1188,7 +1210,7 @@ static bool make_dir(const std::string& name) {
     if (::mkdir(hp.c_str(), 0755) != 0) { set_last_error(errno_to_win(errno)); return false; }
     return true;
 }
-FN(CreateDirectoryW) { ret(c, make_dir(gwstr8(A(0)))); }
+FN(CreateDirectoryW) { bool ok = make_dir(gwstr8(A(0))); file_trace("make folder", gwstr8(A(0)), "", ok); ret(c, ok); }
 FN(CreateDirectoryA) { ret(c, make_dir(gstr(A(0)))); }
 FN(RemoveDirectoryW) {
     std::string hp = host_path(gwstr8(A(0)));
@@ -1273,8 +1295,14 @@ static uint64_t find_first(const std::string& pattern_path, uint64_t fd) {
     fill_find(fd, f);
     return handle_new(f);
 }
-FN(FindFirstFileW) { ret(c, find_first(gwstr8(A(0)), A(1))); }
-FN(FindFirstFileExW) { ret(c, find_first(gwstr8(A(0)), A(2))); }
+static uint64_t find_traced(const std::string& pat, uint64_t fd) {
+    uint64_t h = find_first(pat, fd);
+    auto* f = h == INVALID_HANDLE ? nullptr : handle_as<FindObj>(h);
+    file_trace("search", pat, "", h != INVALID_HANDLE, f ? f->names.size() : 0);
+    return h;
+}
+FN(FindFirstFileW) { ret(c, find_traced(gwstr8(A(0)), A(1))); }
+FN(FindFirstFileExW) { ret(c, find_traced(gwstr8(A(0)), A(2))); }
 FN(FindNextFileW) {
     auto* f = handle_as<FindObj>(A(0));
     if (!f || f->pos + 1 >= f->names.size()) { set_last_error(ERROR_NO_MORE_FILES); ret(c, 0); return; }
@@ -1929,7 +1957,9 @@ FN(CopyFileW) {
 }
 FN(ReplaceFileW) {
     std::string to = host_path(gwstr8(A(0)), true), from = host_path(gwstr8(A(1)));
-    ret(c, !from.empty() && ::rename(from.c_str(), to.c_str()) == 0);
+    bool ok = !from.empty() && ::rename(from.c_str(), to.c_str()) == 0;
+    file_trace("replace", gwstr8(A(1)), gwstr8(A(0)), ok);
+    ret(c, ok);
 }
 
 // ================================================================ registration

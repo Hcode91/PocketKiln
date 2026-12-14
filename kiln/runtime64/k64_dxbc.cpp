@@ -78,6 +78,11 @@ struct Translator {
     bool uses_depth_out = false;
     uint32_t bgra = 0;
     const char* stage = "p";
+    // compute shaders
+    bool cs = false;
+    uint32_t group[3] = {1, 1, 1};
+    std::map<int, DxbcUav> uavs;                            // u# -> declaration and use
+    std::map<int, std::pair<uint32_t, uint32_t>> tgsm;      // g# -> (record words, 1 if raw; total words)
 
     void fail(const std::string& m) { if (err.empty()) err = m; }
     void line(const std::string& s) { body += std::string(indent * 4, ' ') + s + "\n"; }
@@ -144,6 +149,11 @@ struct Translator {
         }
         case 9: nat = I; return "icb[" + index(o, 0) + "]";
         case 12: nat = F; uses_depth_out = true; return "k_depth";
+        // compute shader system values
+        case 32: nat = I; return "ivec4(ivec3(gl_GlobalInvocationID), 0)";
+        case 33: nat = I; return "ivec4(ivec3(gl_WorkGroupID), 0)";
+        case 34: nat = I; return "ivec4(ivec3(gl_LocalInvocationID), 0)";
+        case 35: nat = I; return "ivec4(int(gl_LocalInvocationIndex))";
         default: fail("operand type " + std::to_string(o.type)); nat = F; return "0";
         }
     }
@@ -288,7 +298,8 @@ struct Translator {
                           : ", ivec2(" + std::to_string(aoff[0]) + ", " + std::to_string(aoff[1]) + ")";
         std::string fn_suffix = off.empty() ? "" : "Offset";
         std::string e;
-        if (op == 69) e = "texture" + fn_suffix + "(" + tex + ", " + uv + off + ")";
+        if (op == 69 && cs) e = "textureLod" + fn_suffix + "(" + tex + ", " + uv + ", 0.0" + off + ")";   // no derivatives
+        else if (op == 69) e = "texture" + fn_suffix + "(" + tex + ", " + uv + off + ")";
         else if (op == 72) { Operand l = operand(); e = "textureLod" + fn_suffix + "(" + tex + ", " + uv + ", " + src_n(l, 1, F) + off + ")"; }
         else if (op == 74) { Operand b = operand(); e = "texture" + fn_suffix + "(" + tex + ", " + uv + off + ", " + src_n(b, 1, F) + ")"; }
         else if (op == 73) {
@@ -300,6 +311,109 @@ struct Translator {
         std::string sw = ".";
         for (int k = 0; k < 4; ++k) if (d.mask & (1 << k)) sw += C[res.swz[k]];
         write(d, F, e + sw, sat);
+    }
+
+    // ---- memory: buffers (t#, u#) and thread group shared memory (g#) as arrays of 32-bit words
+    std::string u_name(int slot) { return "k_u" + std::to_string(slot); }
+    // an assignable word of a UAV buffer or of shared memory
+    std::string mem(const Operand& o, const std::string& word) {
+        int i = (int)o.idx[0];
+        if (o.type == 31) return "k_g" + std::to_string(i) + "[" + word + "]";
+        return u_name(i) + "[K_OFF_U" + std::to_string(i) + " + " + word + "]";
+    }
+    // a word as an int, from a buffer SRV, a UAV buffer or shared memory
+    std::string word_of(const Operand& o, const std::string& word) {
+        if (o.type == 7) {
+            int ti = (int)o.idx[0];
+            pairs.insert({ti, 0});
+            return "floatBitsToInt(k_word(" + std::string(stage) + "_t" + std::to_string(ti) + "_s0, " + word + "))";
+        }
+        if (o.type == 30) uavs[(int)o.idx[0]].read = true;
+        return "int(" + mem(o, word) + ")";
+    }
+    // words per record of a structured buffer or structured shared memory
+    uint32_t record_words(const Operand& o) {
+        int i = (int)o.idx[0];
+        if (o.type == 7) return structured_stride.count(i) ? structured_stride[i] : 1;
+        if (o.type == 31) return tgsm.count(i) ? tgsm[i].first : 1;
+        return uavs.count(i) && uavs[i].stride ? uavs[i].stride / 4 : 1;
+    }
+    // the word an instruction addresses: raw (a byte offset) or structured (record index, byte offset in it)
+    std::string word_addr(const Operand& res, const Operand& a, bool structured) {
+        if (!structured) return "(" + src_n(a, 1, I) + " >> 2)";
+        uint8_t y[1] = {a.swz[1]};
+        return "(" + src_n(a, 1, I) + " * " + std::to_string(record_words(res)) + " + (" + read(a, y, 1, I) + " >> 2))";
+    }
+    // the word an atomic addresses
+    std::string atomic_addr(const Operand& dst, const Operand& a) {
+        int i = (int)dst.idx[0];
+        if (dst.type == 31) return word_addr(dst, a, tgsm.count(i) && tgsm[i].first > 1);
+        const DxbcUav& u = uavs[i];
+        if (u.kind == 0) return src_n(a, 1, I);   // typed buffer of 32-bit elements
+        return word_addr(dst, a, u.kind == 2);
+    }
+    std::string image_coord(const DxbcUav& u, const Operand& a) {
+        return u.dim == 5 || u.dim == 8 ? src_n(a, 3, I) : u.dim == 2 ? "ivec2(" + src_n(a, 1, I) + ", 0)" : src_n(a, 2, I);
+    }
+    // an atomic operation on a word: GLSL's atomic functions where they exist (signed min/max on the unsigned words
+    // as a compare-and-swap loop). Returns the expression for the old value (as int), after emitting any loop.
+    std::string atomic_op(uint32_t kind, const Operand& dst, const Operand& addr, const std::string& v, const std::string& v2) {
+        int i = (int)dst.idx[0];
+        bool image = dst.type == 30 && uavs[i].kind == 0 && uavs[i].dim != 1;
+        if (dst.type == 30) { uavs[i].atomic = uavs[i].read = uavs[i].written = true; }
+        std::string target, fnpre;
+        if (image) {
+            const DxbcUav& u = uavs[i];
+            target = u_name(i) + ", " + image_coord(u, addr);
+            fnpre = "imageAtomic";
+        } else {
+            target = mem(dst, atomic_addr(dst, addr));
+            fnpre = "atomic";
+        }
+        std::string cast = image && uavs[i].ret == 2 ? "int" : "uint";
+        std::string uv = cast + "(" + v + ")";
+        const char* f = nullptr;
+        switch (kind) {
+        case 0: f = "And"; break; case 1: f = "Or"; break; case 2: f = "Xor"; break; case 4: f = "Add"; break;
+        case 7: f = "Max"; break; case 8: f = "Min"; break; case 9: f = "Exchange"; break;
+        case 3: case 10: return "int(" + fnpre + "CompSwap(" + target + ", " + cast + "(" + v2 + "), " + uv + "))";
+        case 5: case 6:   // signed max / min
+            if (image && uavs[i].ret == 2) { f = kind == 5 ? "Max" : "Min"; break; }
+            if (image) { fail("signed atomic min/max on an unsigned image"); return "0"; }
+            {
+                static int loops = 0;
+                std::string old = "k_old" + std::to_string(loops++);
+                line("uint " + old + " = " + target + ";");
+                line("for (int k_i = 0; k_i < 1000; ++k_i) {");
+                line("    uint k_nv = uint(" + std::string(kind == 5 ? "max" : "min") + "(int(" + old + "), int(" + v + ")));");
+                line("    uint k_pv = atomicCompSwap(" + target + ", " + old + ", k_nv);");
+                line("    if (k_pv == " + old + ") break;");
+                line("    " + old + " = k_pv;");
+                line("}");
+                return "int(" + old + ")";
+            }
+        }
+        return "int(" + fnpre + f + "(" + target + ", " + uv + "))";
+    }
+
+    // ld_raw / ld_structured from a buffer SRV, a UAV buffer or shared memory
+    void ld_mem(bool structured) {
+        Operand d = operand(), a = operand();
+        Operand off;
+        if (structured) off = operand();
+        Operand res = operand();
+        std::string base;
+        if (structured) {
+            uint8_t z[1] = {off.swz[0]};
+            base = "(" + src_n(a, 1, I) + " * " + std::to_string(record_words(res)) + " + (" + read(off, z, 1, I) + " >> 2))";
+        } else base = "(" + src_n(a, 1, I) + " >> 2)";
+        std::string values;
+        for (int k = 0; k < 4; ++k) if (d.mask & (1 << k)) {
+            if (!values.empty()) values += ", ";
+            values += word_of(res, base + " + " + std::to_string(res.swz[k]));
+        }
+        int count = popcount4(d.mask);
+        write(d, I, count == 1 ? values : vtype(I, count) + "(" + values + ")", false);
     }
 
     void instr(uint32_t op, uint32_t tok, bool sat, bool nz) {
@@ -556,7 +670,12 @@ struct Translator {
             write(d, I, src(a, d.mask, I), false);
             break;
         }
-        case 161: break;
+        case 161: {   // dcl_resource_raw: read as words
+            Operand res = operand();
+            structured_stride[res.idx[0]] = 1;
+            res_dim[res.idx[0]] = 12;
+            break;
+        }
         case 162: {   // dcl_resource_structured
             Operand res = operand();
             if (p >= n || !t[p] || t[p] % 4) { fail("invalid structured buffer stride"); break; }
@@ -564,7 +683,14 @@ struct Translator {
             res_dim[res.idx[0]] = 12;
             break;
         }
-        case 167: {   // ld_structured: byte offset within a record, then resource swizzle
+        case 167: {   // ld_structured: from a UAV or shared memory as words; from a buffer SRV below
+            size_t save = p;
+            operand(); operand(); operand();
+            bool memory = operand().type != 7;
+            p = save;
+            if (memory) { ld_mem(true); break; }
+        }
+        {   // ld_structured from a buffer SRV: byte offset within a record, then resource swizzle
             Operand d = operand(), index = operand(), offset = operand(), res = operand();
             int ti = (int)res.idx[0];
             if (!structured_stride.count(ti)) { fail("missing structured buffer declaration"); break; }
@@ -579,6 +705,135 @@ struct Translator {
             }
             int count = popcount4(d.mask);
             write(d, F, count == 1 ? values : vtype(F, count) + "(" + values + ")", false);
+            break;
+        }
+        // ---- compute shaders
+        case 155: group[0] = t[p]; group[1] = t[p + 1]; group[2] = t[p + 2]; break;   // dcl_thread_group
+        case 156: {   // dcl_uav_typed
+            Operand o = operand();
+            DxbcUav& u = uavs[(int)o.idx[0]];
+            u.slot = (int)o.idx[0];
+            u.kind = 0;
+            u.dim = (tok >> 11) & 0x1F;
+            uint32_t rt = p < n ? t[p] & 0xF : 5;
+            u.ret = rt == 4 ? 1 : rt == 3 ? 2 : 0;
+            break;
+        }
+        case 157: { Operand o = operand(); DxbcUav& u = uavs[(int)o.idx[0]]; u.slot = (int)o.idx[0]; u.kind = 1; break; }
+        case 158: {
+            Operand o = operand();
+            DxbcUav& u = uavs[(int)o.idx[0]];
+            u.slot = (int)o.idx[0];
+            u.kind = 2;
+            u.stride = p < n ? t[p] : 4;
+            if (!u.stride || u.stride % 4) fail("structured UAV stride");
+            break;
+        }
+        case 159: { Operand o = operand(); tgsm[(int)o.idx[0]] = {1, (t[p] + 3) / 4}; break; }
+        case 160: {
+            Operand o = operand();
+            uint32_t stride = t[p], count = t[p + 1];
+            if (!stride || stride % 4) { fail("shared memory stride"); break; }
+            tgsm[(int)o.idx[0]] = {stride / 4, stride / 4 * count};
+            break;
+        }
+        case 165: ld_mem(false); break;   // ld_raw
+        case 166: case 168: {   // store_raw / store_structured: the mask's components go to consecutive words
+            bool structured = op == 168;
+            Operand d = operand(), a = operand();
+            Operand off;
+            if (structured) off = operand();
+            Operand v = operand();
+            if (d.type == 30) uavs[(int)d.idx[0]].written = true;
+            std::string base;
+            if (structured) {
+                uint8_t z[1] = {off.swz[0]};
+                base = "(" + src_n(a, 1, I) + " * " + std::to_string(record_words(d)) + " + (" + read(off, z, 1, I) + " >> 2))";
+            } else base = "(" + src_n(a, 1, I) + " >> 2)";
+            int k = 0;
+            for (int c = 0; c < 4; ++c) if (d.mask & (1 << c)) {
+                uint8_t one[1] = {v.swz[c]};
+                line(mem(d, base + " + " + std::to_string(k)) + " = uint(" + read(v, one, 1, I) + ");");
+                ++k;
+            }
+            break;
+        }
+        case 163: {   // ld_uav_typed
+            Operand d = operand(), a = operand(), u = operand();
+            DxbcUav& uv = uavs[(int)u.idx[0]];
+            uv.read = true;
+            std::string e;
+            if (uv.dim == 1) e = "k_bload_U" + std::to_string(uv.slot) + "(" + src_n(a, 1, I) + ")";
+            else {
+                std::string l = "imageLoad(" + u_name(uv.slot) + ", " + image_coord(uv, a) + ")";
+                e = uv.ret == 0 ? "floatBitsToInt(" + l + ")" : "ivec4(" + l + ")";
+            }
+            std::string sw = ".";
+            for (int k = 0; k < 4; ++k) if (d.mask & (1 << k)) sw += C[u.swz[k]];
+            write(d, I, e + sw, false);
+            break;
+        }
+        case 164: {   // store_uav_typed
+            Operand u = operand(), a = operand(), v = operand();
+            DxbcUav& uv = uavs[(int)u.idx[0]];
+            uv.written = true;
+            if (uv.dim == 1) line("k_bstore_U" + std::to_string(uv.slot) + "(" + src_n(a, 1, I) + ", " + src_n(v, 4, I) + ");");
+            else {
+                std::string val = uv.ret == 0 ? src_n(v, 4, F) : uv.ret == 1 ? "uvec4(" + src_n(v, 4, I) + ")" : src_n(v, 4, I);
+                line("imageStore(" + u_name(uv.slot) + ", " + image_coord(uv, a) + ", " + val + ");");
+            }
+            break;
+        }
+        case 169: case 170: case 171: case 172: case 173: case 174: case 175: case 176: case 177: {   // atomic_*
+            Operand d = operand(), a = operand(), v = operand();
+            static const uint32_t kinds[] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+            uint32_t kind = kinds[op - 169];
+            if (kind == 3) { Operand v2 = operand(); line(atomic_op(10, d, a, src_n(v2, 1, I), src_n(v, 1, I)) + ";"); break; }
+            if (kind == 7 || kind == 8) { line(atomic_op(kind, d, a, src_n(v, 1, I), "") + ";"); break; }   // unsigned
+            line(atomic_op(kind, d, a, src_n(v, 1, I), "") + ";");
+            break;
+        }
+        case 180: case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188: case 189: {   // imm_atomic_*
+            Operand r = operand(), d = operand(), a = operand(), v = operand();
+            static const uint32_t kinds[] = {4, 0, 1, 2, 9, 10, 5, 6, 7, 8};
+            uint32_t kind = kinds[op - 180];
+            std::string e;
+            if (kind == 10) { Operand v2 = operand(); e = atomic_op(10, d, a, src_n(v2, 1, I), src_n(v, 1, I)); }
+            else e = atomic_op(kind, d, a, src_n(v, 1, I), "");
+            write(r, I, e, false);
+            break;
+        }
+        case 190: {   // sync
+            uint32_t f = tok >> 11;
+            if (f & 2) line("memoryBarrierShared();");
+            if (f & 12) { line("memoryBarrierBuffer();"); line("memoryBarrierImage();"); }
+            if (f & 1) line("barrier();");
+            break;
+        }
+        case 134: { Operand d = operand(), a = operand(); write(d, I, "bitCount(" + src(a, d.mask, I) + ")", false); break; }
+        case 135: case 136: case 137: {   // firstbit_hi (from the top) / _lo / _shi
+            Operand d = operand(), a = operand();
+            int nn = popcount4(d.mask);
+            std::string x = src(a, d.mask, I), e;
+            if (op == 136) e = "findLSB(" + x + ")";
+            else {
+                std::string ut = nn == 1 ? "uint" : "uvec" + std::to_string(nn);
+                std::string m = op == 135 ? "findMSB(" + ut + "(" + x + "))" : "findMSB(" + x + ")";
+                std::string m1 = nn == 1 ? "(-1)" : vtype(I, nn) + "(-1)", n31 = nn == 1 ? "31" : vtype(I, nn) + "(31)";
+                // D3D counts from the top bit, and gives -1 for none
+                e = nn == 1 ? "(" + m + " < 0 ? -1 : 31 - " + m + ")"
+                            : "mix(" + n31 + " - " + m + ", " + m1 + ", lessThan(" + m + ", " + vtype(I, nn) + "(0)))";
+            }
+            write(d, I, e, false);
+            break;
+        }
+        case 139: {   // ibfe
+            Operand d = operand(), w = operand(), off = operand(), val = operand();
+            int nn = popcount4(d.mask);
+            std::string wi = "(" + src(w, d.mask, I) + " & " + (nn == 1 ? "31" : vtype(I, nn) + "(31)") + ")";
+            std::string oi = "(" + src(off, d.mask, I) + " & " + (nn == 1 ? "31" : vtype(I, nn) + "(31)") + ")";
+            write(d, I, "bitfieldExtract(" + src(val, d.mask, I) + ", " + (nn == 1 ? oi : "int(" + oi + ".x)") + ", " +
+                  (nn == 1 ? wi : "int(" + wi + ".x)") + ")", false);
             break;
         }
         // ---- flow control
@@ -658,18 +913,62 @@ bool dxbc_translate(const uint8_t* blob, size_t size, DxbcShader& out, uint32_t 
     tr.n = code.size / 4;
     uint32_t ver = tr.t[0];
     out.vertex = (ver >> 16) == 1;
-    if ((ver >> 16) > 1) { out.error = "only vertex and pixel shaders are supported"; return false; }
+    out.compute = (ver >> 16) == 5;
+    if ((ver >> 16) > 1 && !out.compute) { out.error = "only vertex, pixel and compute shaders are supported"; return false; }
     tr.vs = out.vertex;
-    tr.stage = out.vertex ? "v" : "p";
+    tr.cs = out.compute;
+    tr.stage = out.vertex ? "v" : out.compute ? "c" : "p";
     tr.bgra = bgra_inputs;
     tr.n = std::min<size_t>(tr.n, tr.t[1]);
     tr.p = 2;
     if (!tr.translate_body()) { out.error = tr.err; return false; }
 
-    std::string s = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\nprecision highp samplerCube;\n";
+    // compute shaders: GLSL ES 3.20 (barrier() inside loops; the runtime puts its UAV format #defines at //K_DEFS)
+    std::string s = std::string(tr.cs ? "#version 320 es\n//K_DEFS\n" : "#version 300 es\n") +
+                    "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\nprecision highp samplerCube;\n";
     for (int k = 0; k < 16; ++k) {
         out.cb_size[k] = tr.cb_size[k];
-        if (tr.cb_size[k]) s += "uniform vec4 " + std::string(tr.stage) + "_cb" + std::to_string(k) + "[" + std::to_string(tr.cb_size[k]) + "];\n";
+        if (!tr.cb_size[k]) continue;
+        std::string name = std::string(tr.stage) + "_cb" + std::to_string(k), field = "vec4 " + name + "[" + std::to_string(tr.cb_size[k]) + "];";
+        // compute: always a uniform block (binding = slot)
+        if (tr.cs) s += "layout(std140, binding = " + std::to_string(k) + ") uniform B_" + name + " { highp " + field + " };\n";
+        else s += "uniform " + field + "\n";
+    }
+    if (tr.cs) {
+        out.group[0] = tr.group[0]; out.group[1] = tr.group[1]; out.group[2] = tr.group[2];
+        s += "layout(local_size_x = " + std::to_string(tr.group[0]) + ", local_size_y = " + std::to_string(tr.group[1]) +
+             ", local_size_z = " + std::to_string(tr.group[2]) + ") in;\n";
+        for (auto& [g, sz] : tr.tgsm) s += "shared uint k_g" + std::to_string(g) + "[" + std::to_string(std::max(1u, sz.second)) + "];\n";
+        for (auto& [slot, u] : tr.uavs) {
+            std::string U = std::to_string(slot), name = "k_u" + U;
+            out.uavs.push_back(u);
+            if (u.kind == 0 && u.dim != 1) {
+                std::string pre = u.ret == 1 ? "u" : u.ret == 2 ? "i" : "";
+                std::string ty = pre + (u.dim == 5 ? "image3D" : u.dim == 8 ? "image2DArray" : "image2D");
+                // GLES allows read-write images only in 32-bit single-channel formats
+                std::string access = u.atomic || (u.read && u.written) ? "" : u.written ? "writeonly " : "readonly ";
+                s += "layout(K_FMT_U" + U + ", binding = " + U + ") " + access + "uniform highp " + ty + " " + name + ";\n";
+                continue;
+            }
+            s += "layout(std430, binding = " + U + ") buffer KB_u" + U + " { uint " + name + "[]; };\n";
+            if (u.kind != 0) continue;
+            // typed buffer: elements by format, read and written as raw register bits
+            std::string F_ = "K_BFMT_U" + U, at = name + "[K_OFF_U" + U + " + ";
+            s += "ivec4 k_bload_U" + U + "(int i) {\n"
+                 "#if " + F_ + " == 4\n    return ivec4(int(" + at + "i * 4]), int(" + at + "i * 4 + 1]), int(" + at + "i * 4 + 2]), int(" + at + "i * 4 + 3]));\n"
+                 "#elif " + F_ + " == 2\n    return floatBitsToInt(vec4(unpackHalf2x16(" + at + "i * 2]), unpackHalf2x16(" + at + "i * 2 + 1])));\n"
+                 "#elif " + F_ + " == 5\n    return floatBitsToInt(unpackUnorm4x8(" + at + "i]));\n"
+                 "#elif " + F_ + " == 6\n    return floatBitsToInt(vec4(unpackHalf2x16(" + at + "i]), 0.0, 1.0));\n"
+                 "#elif " + F_ + " == 7\n    return ivec4(int((" + at + "i >> 1] >> (16u * uint(i & 1))) & 0xFFFFu), 0, 0, 1);\n"
+                 "#else\n    return ivec4(int(" + at + "i]), 0, 0, 1);\n#endif\n}\n";
+            s += "void k_bstore_U" + U + "(int i, ivec4 v) {\n"
+                 "#if " + F_ + " == 4\n    " + at + "i * 4] = uint(v.x); " + at + "i * 4 + 1] = uint(v.y); " + at + "i * 4 + 2] = uint(v.z); " + at + "i * 4 + 3] = uint(v.w);\n"
+                 "#elif " + F_ + " == 2\n    vec4 f = intBitsToFloat(v); " + at + "i * 2] = packHalf2x16(f.xy); " + at + "i * 2 + 1] = packHalf2x16(f.zw);\n"
+                 "#elif " + F_ + " == 5\n    " + at + "i] = packUnorm4x8(intBitsToFloat(v));\n"
+                 "#elif " + F_ + " == 6\n    " + at + "i] = packHalf2x16(intBitsToFloat(v).xy);\n"
+                 "#elif " + F_ + " == 7\n    uint sh = 16u * uint(i & 1);\n    atomicAnd(" + at + "i >> 1], ~(0xFFFFu << sh));\n    atomicOr(" + at + "i >> 1], (uint(v.x) & 0xFFFFu) << sh);\n"
+                 "#else\n    " + at + "i] = uint(v.x);\n#endif\n}\n";
+        }
     }
     bool typed = false, structured = false, cube_array = false;
     // GLES gives a shader stage 16 samplers (Adreno) and one is needed per (texture, sampler) pair. Unreal's shaders
@@ -781,7 +1080,7 @@ float k_word(highp usampler2D b, int i) {
             s += "out " + vtype(F, cnt) + " " + dxbc_varying(e) + ";\n";
             outfn += "    " + dxbc_varying(e) + " = " + o + tr.mask_str(e.mask) + ";\n";
         }
-    } else {
+    } else if (!out.compute) {
         int max_in = -1;
         for (auto& e : out.inputs) max_in = std::max<int>(max_in, (int)e.reg);
         for (int r : tr.in_regs) max_in = std::max(max_in, r);

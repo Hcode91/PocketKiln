@@ -320,7 +320,10 @@ struct SRV : View {
     uint64_t uploaded = 0;
     ~SRV() override { if (buffer_tex) { ensure_gl(false); glDeleteTextures(1, &buffer_tex); } }
     uint64_t query(uint32_t d1) override { return d1 == 0 || d1 == 0xb0e06fe0 ? com : 0; } };
-struct UAV : View { uint64_t query(uint32_t d1) override { return d1 == 0 || d1 == 0x28acf509 ? com : 0; } };
+struct UAV : View {
+    uint32_t format = 0, vdim = 0, first = 0, count = ~0u;   // buffers: first element, element count
+    uint64_t query(uint32_t d1) override { return d1 == 0 || d1 == 0x28acf509 ? com : 0; }
+};
 struct RTV : View { uint64_t query(uint32_t d1) override { return d1 == 0 || d1 == 0xdfdba067 ? com : 0; } };
 struct DSV : View { uint64_t query(uint32_t d1) override { return d1 == 0 || d1 == 0x9fdac92a ? com : 0; } };
 
@@ -337,6 +340,7 @@ struct Shader : D3DObj {
     std::vector<uint8_t> code;
     std::vector<DxbcSigElem> inputs;   // vertex shaders: the input signature
     DxbcShader ps;                     // pixel shaders: translated once
+    DxbcShader cs;                     // compute shaders: translated once (UAV formats filled in per dispatch)
     std::map<uint32_t, DxbcShader> vs; // vertex shaders: translated per BGRA input mask
     uint64_t id;
 };
@@ -369,6 +373,12 @@ struct State {
     uint64_t srv[2][128] = {};
     uint64_t sampler[2][16] = {};
     uint64_t rtv[8] = {};
+    // compute
+    uint64_t cs = 0;
+    uint64_t cs_cb[16] = {};
+    uint32_t cs_cb_first[16] = {};
+    uint64_t cs_srv[128] = {}, cs_sampler[16] = {};
+    uint64_t uav[8] = {};
     uint64_t dsv = 0;
     uint64_t blend = 0, depth = 0, raster = 0;
     float blend_factor[4] = {1, 1, 1, 1};
@@ -1009,6 +1019,25 @@ static GLuint buffer_texture(SRV* v, Buffer* b, bool structured) {
     return v->buffer_tex;
 }
 
+// a shader resource view (texture, or buffer as a texture) and its sampler on a texture unit
+static void bind_srv_unit(int unit, int t, int dim, uint64_t srv, uint64_t sampler, const char* who) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    SRV* v = host<SRV>(srv);
+    Texture* tx = v ? v->tex() : nullptr;
+    bool buffer = dim == 1 || dim == 12;
+    GLuint id = buffer ? buffer_texture(v, v ? host<Buffer>(v->res) : nullptr, dim == 12) : tx ? tx->gl : 0;
+    GLenum target = dim == 5 ? GL_TEXTURE_3D : dim == 6 ? GL_TEXTURE_CUBE_MAP :
+                    dim == 8 || dim == 10 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+    if (tx && tx->target != target) id = 0;
+    if (!id && (v || buffer)) {
+        static unsigned missing = 0;
+        if (missing++ < 12) log("unbound %s t%d: shader dimension %d, resource target %#x", who, t, dim, tx ? tx->target : 0);
+    }
+    glBindTexture(target, id);
+    SamplerState* sm = host<SamplerState>(sampler);
+    glBindSampler(unit, buffer || (tx && tx->f.depth) ? g_nearest_sampler : sm ? sm->gl : g_default_sampler);
+}
+
 static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_vertex, uint32_t instances) {
     Shader* vs = host<Shader>(g_st.vs);
     Shader* ps = host<Shader>(g_st.ps);
@@ -1059,24 +1088,9 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
         }
     // textures
     for (int s = 0; s < 2; ++s)
-        for (auto& [t, smp, dim, unit] : pr->tex[s]) {
-            glActiveTexture(GL_TEXTURE0 + unit);
-            SRV* v = unsigned(t) < 128 ? host<SRV>(g_st.srv[s][t]) : nullptr;
-            Texture* tx = v ? v->tex() : nullptr;
-            bool buffer = dim == 1 || dim == 12;
-            GLuint id = buffer ? buffer_texture(v, v ? host<Buffer>(v->res) : nullptr, dim == 12) : tx ? tx->gl : 0;
-            GLenum target = dim == 5 ? GL_TEXTURE_3D : dim == 6 ? GL_TEXTURE_CUBE_MAP :
-                            dim == 8 || dim == 10 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
-            if (tx && tx->target != target) id = 0;
-            if (!id && (v || buffer)) {
-                static unsigned missing = 0;
-                if (missing++ < 12) log("unbound %s t%d: shader dimension %d, resource target %#x",
-                                        s == ST_VS ? "VS" : "PS", t, dim, tx ? tx->target : 0);
-            }
-            glBindTexture(target, id);
-            SamplerState* sm = unsigned(smp) < 16 ? host<SamplerState>(g_st.sampler[s][smp]) : nullptr;
-            glBindSampler(unit, buffer || (tx && tx->f.depth) ? g_nearest_sampler : sm ? sm->gl : g_default_sampler);
-        }
+        for (auto& [t, smp, dim, unit] : pr->tex[s])
+            bind_srv_unit(unit, t, dim, unsigned(t) < 128 ? g_st.srv[s][t] : 0, unsigned(smp) < 16 ? g_st.sampler[s][smp] : 0,
+                          s == ST_VS ? "VS" : "PS");
     glActiveTexture(GL_TEXTURE0);
     if (!g_frame_no) gl_check("constants and textures");
     // vertex attributes
@@ -1562,11 +1576,252 @@ FN(Ctx_DrawInstanced) {
     }
 }
 FN(Ctx_GSSetShader) { g_gs_on = A(1) != 0; }
-FN(Ctx_Dispatch) {
-    static int reports = 0;
-    if (reports++ < 3) log("compute shader dispatch (%u x %u x %u) isn't supported yet: skipped",
-                           (uint32_t)A(1), (uint32_t)A(2), (uint32_t)A(3));
+// ================================================================ compute shaders (GLES 3.1)
+#ifndef GL_COMPUTE_SHADER
+#define GL_COMPUTE_SHADER 0x91B9
+#define GL_SHADER_STORAGE_BUFFER 0x90D2
+#define GL_ALL_BARRIER_BITS 0xFFFFFFFF
+#endif
+#ifndef GL_READ_ONLY
+#define GL_READ_ONLY 0x88B8
+#define GL_WRITE_ONLY 0x88B9
+#define GL_READ_WRITE 0x88BA
+#endif
+struct Gl31 {
+    bool ok = false;
+    void (*DispatchCompute)(GLuint, GLuint, GLuint) = nullptr;
+    void (*BindImageTexture)(GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum) = nullptr;
+    void (*MemoryBarrier)(GLbitfield) = nullptr;
+};
+static const Gl31& gl31() {
+    static Gl31 f = [] {
+        Gl31 g;
+        g.DispatchCompute = (decltype(g.DispatchCompute))eglGetProcAddress("glDispatchCompute");
+        g.BindImageTexture = (decltype(g.BindImageTexture))eglGetProcAddress("glBindImageTexture");
+        g.MemoryBarrier = (decltype(g.MemoryBarrier))eglGetProcAddress("glMemoryBarrier");
+        g.ok = g.DispatchCompute && g.BindImageTexture && g.MemoryBarrier;
+        return g;
+    }();
+    return f;
 }
+struct ComputeProgram {
+    GLuint gl = 0;
+    bool ok = false;
+    GLuint ubo[16] = {};
+    std::vector<Program::Binding> tex;
+};
+static std::map<std::pair<uint64_t, std::string>, std::unique_ptr<ComputeProgram>> g_cprograms;
+
+// a texture UAV's GLES image format (qualifier and GL enum), by the view's DXGI format and the shader's element type
+static const char* image_format(uint32_t f, int ret, GLenum& gl) {
+    struct E { uint32_t fl, ui, si, typeless; GLenum glf, glu, gli; const char *qf, *qu, *qi; };
+    static const E table[] = {
+        {2, 3, 4, 1, GL_RGBA32F, GL_RGBA32UI, GL_RGBA32I, "rgba32f", "rgba32ui", "rgba32i"},
+        {10, 12, 14, 9, GL_RGBA16F, GL_RGBA16UI, GL_RGBA16I, "rgba16f", "rgba16ui", "rgba16i"},
+        {28, 30, 32, 27, GL_RGBA8, GL_RGBA8UI, GL_RGBA8I, "rgba8", "rgba8ui", "rgba8i"},
+        {41, 42, 43, 39, GL_R32F, GL_R32UI, GL_R32I, "r32f", "r32ui", "r32i"},
+    };
+    for (auto& e : table)
+        if (f == e.fl || f == e.ui || f == e.si || f == e.typeless) {
+            if (ret == 1) { gl = e.glu; return e.qu; }
+            if (ret == 2) { gl = e.gli; return e.qi; }
+            gl = e.glf;
+            return e.qf;
+        }
+    if (f == 31 && ret == 0) { gl = GL_RGBA8_SNORM; return "rgba8_snorm"; }
+    return nullptr;
+}
+// a typed buffer UAV's layout in words (the translator's K_BFMT codes); 0 if not supported
+static int buffer_format(uint32_t f, uint32_t& words) {
+    words = 1;
+    switch (f) {
+    case 39: case 41: case 42: case 43: return 1;
+    case 1: case 2: case 3: case 4: words = 4; return 4;
+    case 10: words = 2; return 2;
+    case 28: return 5;
+    case 34: return 6;
+    case 57: return 7;
+    default: return 0;
+    }
+}
+static ComputeProgram* compute_program(Shader* sh, const std::string& defs) {
+    auto key = std::make_pair(sh->id, defs);
+    auto it = g_cprograms.find(key);
+    if (it != g_cprograms.end()) return it->second.get();
+    auto p = std::make_unique<ComputeProgram>();
+    ComputeProgram* pr = p.get();
+    g_cprograms[key] = std::move(p);
+    std::string src = sh->cs.glsl;
+    auto at = src.find("//K_DEFS\n");
+    if (at != std::string::npos) src.replace(at, 9, defs);
+    GLuint s = compile(GL_COMPUTE_SHADER, src);
+    if (!s) return pr;
+    pr->gl = glCreateProgram();
+    glAttachShader(pr->gl, s);
+    glLinkProgram(pr->gl);
+    glDeleteShader(s);
+    GLint ok;
+    glGetProgramiv(pr->gl, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char buf[2048] = {};
+        glGetProgramInfoLog(pr->gl, sizeof buf, nullptr, buf);
+        log("compute program didn't link: %s", buf);
+        glDeleteProgram(pr->gl);
+        pr->gl = 0;
+        return pr;
+    }
+    glUseProgram(pr->gl);
+    for (int k = 0; k < 16; ++k) if (sh->cs.cb_size[k]) glGenBuffers(1, &pr->ubo[k]);
+    int unit = 0;
+    for (size_t i = 0; i < sh->cs.tex_samplers.size(); ++i) {
+        auto [t, smp] = sh->cs.tex_samplers[i];
+        pr->tex.push_back({t, smp, sh->cs.tex_dims[i], unit});
+        glUniform1i(glGetUniformLocation(pr->gl, ("c_t" + std::to_string(t) + "_s" + std::to_string(smp)).c_str()), unit);
+        ++unit;
+    }
+    pr->ok = true;
+    return pr;
+}
+
+FN(Ctx_Dispatch) {
+    ensure_gl(true);
+    uint32_t x = (uint32_t)A(1), y = (uint32_t)A(2), z = (uint32_t)A(3);
+    Shader* sh = host<Shader>(g_st.cs);
+    auto skip = [&](const std::string& why) {
+        static int reports = 0;
+        if (reports++ < 16) log("compute dispatch (%u x %u x %u) skipped: %s", x, y, z, why.c_str());
+    };
+    if (!sh || !sh->cs.compute) return skip("no compute shader");
+    if (!sh->cs.error.empty()) return skip(sh->cs.error);
+    if (!gl31().ok) return skip("no GLES 3.1 compute");
+    if (!x || !y || !z) return;
+    struct Bound { const DxbcUav* u; UAV* v; Buffer* b; Texture* t; GLenum fmt; };
+    std::vector<Bound> bound;
+    std::string defs;
+    for (auto& u : sh->cs.uavs) {
+        std::string U = std::to_string(u.slot);
+        UAV* v = u.slot < 8 ? host<UAV>(g_st.uav[u.slot]) : nullptr;
+        if (u.kind == 0 && u.dim != 1) {
+            Texture* t = v ? v->tex() : nullptr;
+            if (!t || !t->gl) return skip("texture UAV u" + U + " not bound");
+            GLenum gf = 0;
+            uint32_t f = v->format ? v->format : t->format;
+            const char* q = image_format(f, u.ret, gf);
+            if (!q) return skip("texture UAV u" + U + ": DXGI format " + std::to_string(f) + " can't be a GLES image");
+            defs += "#define K_FMT_U" + U + " " + q + "\n";
+            bound.push_back({&u, v, nullptr, t, gf});
+            continue;
+        }
+        Buffer* b = v ? host<Buffer>(v->res) : nullptr;
+        if (!b || !b->size) return skip("buffer UAV u" + U + " not bound");
+        uint32_t off = 0;
+        if (u.kind == 0) {
+            uint32_t words;
+            int code = buffer_format(v->format, words);
+            if (!code) return skip("typed buffer UAV u" + U + ": DXGI format " + std::to_string(v->format));
+            defs += "#define K_BFMT_U" + U + " " + std::to_string(code) + "\n";
+            off = code == 7 ? v->first / 2 : v->first * words;
+        } else off = u.kind == 1 ? v->first : v->first * (u.stride / 4);
+        defs += "#define K_OFF_U" + U + " " + std::to_string(off) + "\n";
+        bound.push_back({&u, v, b, nullptr, 0});
+    }
+    ComputeProgram* pr = compute_program(sh, defs);
+    if (!pr->ok) return skip("program not usable");
+    glUseProgram(pr->gl);
+    // constant buffers: uniform blocks, binding = slot
+    for (int k = 0; k < 16; ++k) {
+        if (!pr->ubo[k]) continue;
+        uint32_t size = sh->cs.cb_size[k] * 16, first = g_st.cs_cb_first[k] * 16;
+        std::vector<uint8_t> tmp(size);
+        if (Buffer* b = host<Buffer>(g_st.cs_cb[k]); b && first < b->size)
+            std::memcpy(tmp.data(), b->data.data() + first, std::min<size_t>(size, b->size - first));
+        glBindBuffer(GL_UNIFORM_BUFFER, pr->ubo[k]);
+        glBufferData(GL_UNIFORM_BUFFER, size, tmp.data(), GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_UNIFORM_BUFFER, k, pr->ubo[k]);
+    }
+    for (auto& [t, smp, dim, unit] : pr->tex)
+        bind_srv_unit(unit, t, dim, unsigned(t) < 128 ? g_st.cs_srv[t] : 0, unsigned(smp) < 16 ? g_st.cs_sampler[smp] : 0, "CS");
+    glActiveTexture(GL_TEXTURE0);
+    for (auto& bd : bound) {
+        GLuint slot = (GLuint)bd.u->slot;
+        if (bd.t) {
+            GLenum access = bd.u->atomic || (bd.u->read && bd.u->written) ? GL_READ_WRITE : bd.u->written ? GL_WRITE_ONLY : GL_READ_ONLY;
+            bool layered = bd.t->target != GL_TEXTURE_2D;
+            gl31().BindImageTexture(slot, bd.t->gl, (GLint)bd.v->mip, layered, 0, access, bd.fmt);
+            continue;
+        }
+        Buffer* b = bd.b;
+        if (!b->gl) {
+            glGenBuffers(1, &b->gl);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->gl);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, b->size, b->data.data(), GL_DYNAMIC_COPY);
+            b->valid_lo = 0; b->valid_hi = b->size;
+        } else b->ensure(0, b->size);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot, b->gl);
+    }
+    {
+        static int reports = 0;
+        if (reports++ < 6) log("compute: dispatch %u x %u x %u of %u x %u x %u threads, %zu UAVs%s%s", x, y, z, sh->cs.group[0],
+                               sh->cs.group[1], sh->cs.group[2], bound.size(), defs.empty() ? "" : ": ", defs.c_str());
+    }
+    gl31().DispatchCompute(x, y, z);
+    gl31().MemoryBarrier(GL_ALL_BARRIER_BITS);
+    // buffers it wrote: the CPU copy, which everything else is fed from, brought up to date
+    for (auto& bd : bound) {
+        if (!bd.b || !bd.u->written) continue;
+        Buffer* b = bd.b;
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->gl);
+        if (void* m = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b->size, GL_MAP_READ_BIT)) {
+            std::memcpy(b->data.data(), m, b->size);
+            glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        }
+        ++b->version;
+        b->valid_lo = 0; b->valid_hi = b->size;
+    }
+    gl_check("Dispatch");
+}
+// a UAV cleared to a value: buffers in their CPU copy, textures through a framebuffer (layer by layer)
+template <bool Float> static void clear_uav(K64* c) {
+    ensure_gl(true);
+    UAV* v = host<UAV>(A(1));
+    if (!v) return;
+    uint32_t vals[4];
+    std::memcpy(vals, (void*)(uintptr_t)A(2), 16);
+    if (Buffer* b = host<Buffer>(v->res)) {
+        uint32_t words = 1;
+        if (v->format && !buffer_format(v->format, words)) words = 1;
+        uint32_t w[4];
+        for (int k = 0; k < 4; ++k) {   // the float clear gives float values, the uint one the raw bits
+            if (Float) { float f; std::memcpy(&f, &vals[k], 4); w[k] = words == 1 && v->format == 42 ? (uint32_t)f : vals[k]; }
+            else w[k] = vals[k];
+        }
+        size_t first = (size_t)v->first * 4 * (v->format ? words : 1), n = b->size / 4;
+        auto* d = (uint32_t*)b->data.data();
+        for (size_t i = first / 4, k = 0; i < n; ++i, ++k) d[i] = w[k % words];
+        b->changed(true);
+        return;
+    }
+    Texture* t = v->tex();
+    if (!t || !t->gl) return;
+    uint32_t layers = t->target == GL_TEXTURE_2D ? 1 : t->array;
+    bool integer = t->f.format == GL_RGBA_INTEGER || t->f.format == GL_RED_INTEGER || t->f.format == GL_RG_INTEGER;
+    for (uint32_t k = 0; k < layers; ++k) {
+        g_layer_add = k;
+        Texture* colors[8] = {t};
+        View* views[9] = {v};
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_for_mrt(colors, 1, nullptr, views));
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(1, 1, 1, 1);
+        if (integer) glClearBufferuiv(GL_COLOR, 0, vals);
+        else if (Float) glClearBufferfv(GL_COLOR, 0, (const float*)vals);
+        else { float f[4]; for (int i = 0; i < 4; ++i) f[i] = (float)vals[i]; glClearBufferfv(GL_COLOR, 0, f); }
+    }
+    g_layer_add = 0;
+    kgl_sc::forget();
+    gl_check("ClearUnorderedAccessView");
+}
+FN(Ctx_ClearUnorderedAccessViewUint) { clear_uav<false>(c); }
+FN(Ctx_ClearUnorderedAccessViewFloat) { clear_uav<true>(c); }
 FN(Ctx_DrawIndexedInstanced) { draw_indexed((uint32_t)A(1), (uint32_t)A(3), (int32_t)A(4), (uint32_t)A(2)); }
 
 static void set_shader(uint64_t& slot, uint64_t s) { if (s) addref(s); if (slot) com_release(slot); slot = s; }
@@ -1593,6 +1848,23 @@ FN(Ctx_PSSetShaderResources) { set_list(g_st.srv[ST_PS], c); }
 FN(Ctx_VSSetShaderResources) { set_list(g_st.srv[ST_VS], c); }
 FN(Ctx_PSSetSamplers) { set_list(g_st.sampler[ST_PS], c); }
 FN(Ctx_VSSetSamplers) { set_list(g_st.sampler[ST_VS], c); }
+FN(Ctx_CSSetShader) { set_shader(g_st.cs, A(1)); }
+FN(Ctx_CSSetConstantBuffers) {
+    uint32_t start = (uint32_t)A(1), n = (uint32_t)A(2);
+    uint64_t arr = A(3);
+    for (uint32_t k = 0; k < n && start + k < 16; ++k) { g_st.cs_cb[start + k] = arr ? m64(arr + 8 * k) : 0; g_st.cs_cb_first[start + k] = 0; }
+}
+FN(Ctx_CSSetConstantBuffers1) {
+    uint32_t start = (uint32_t)A(1), n = (uint32_t)A(2);
+    uint64_t arr = A(3);
+    for (uint32_t k = 0; k < n && start + k < 16; ++k) {
+        g_st.cs_cb[start + k] = arr ? m64(arr + 8 * k) : 0;
+        g_st.cs_cb_first[start + k] = A(4) ? m32(A(4) + 4 * k) : 0;
+    }
+}
+FN(Ctx_CSSetShaderResources) { set_list(g_st.cs_srv, c); }
+FN(Ctx_CSSetSamplers) { set_list(g_st.cs_sampler, c); }
+FN(Ctx_CSSetUnorderedAccessViews) { set_list(g_st.uav, c); }
 FN(Ctx_IASetInputLayout) { g_st.layout = A(1); }
 FN(Ctx_IASetVertexBuffers) {
     uint32_t start = (uint32_t)A(1), n = (uint32_t)A(2);
@@ -1931,6 +2203,13 @@ template <typename V> static void make_view(K64* c, uint64_t vt) {
         if (depth ? dim == 4 : dim == 5 || dim == 8)
             v->layer = m32(desc + (depth ? 16 : 12));
     }
+    if constexpr (std::is_same_v<V, UAV>) {
+        if (desc) {
+            v->format = m32(desc);
+            v->vdim = m32(desc + 4);
+            if (v->vdim == 1) { v->first = m32(desc + 8); v->count = m32(desc + 12); v->mip = 0; }
+        }
+    }
     if (out) w64(out, wrap(v, vt));
     ret(c, S_OK);
 }
@@ -1987,6 +2266,19 @@ static void make_shader(K64* c, bool vertex) {
 FN(Dev_CreateVertexShader) { make_shader(c, true); }
 FN(Dev_CreatePixelShader) { make_shader(c, false); }
 FN(Dev_CreateDummyShader) { if (A(4)) w64(A(4), wrap(new D3DObj, vt_ps)); ret(c, S_OK); }
+FN(Dev_CreateComputeShader) {
+    uint64_t code = A(1), len = A(2), out = A(4);
+    auto* s = new Shader;
+    s->id = g_next_shader_id++;
+    s->code.assign((const uint8_t*)(uintptr_t)code, (const uint8_t*)(uintptr_t)code + len);
+    dxbc_translate(s->code.data(), s->code.size(), s->cs);
+    if (!s->cs.error.empty()) {
+        static int reports = 0;
+        if (reports++ < 12) log("compute shader not translated: %s", s->cs.error.c_str());
+    }
+    if (out) w64(out, wrap(s, vt_ps));
+    ret(c, S_OK);
+}
 FN(Dev_CreateGeometryShaderWithSO) { if (A(9)) w64(A(9), wrap(new D3DObj, vt_ps)); ret(c, S_OK); }
 template <typename T, size_t N> static void make_state(K64* c, uint64_t vt) {
     auto* s = new T;
@@ -2544,15 +2836,15 @@ static void setup() {
          {"DrawIndexedInstancedIndirect", ReturnZero}, {"DrawInstancedIndirect", ReturnZero},
          {"Dispatch", Ctx_Dispatch}, {"DispatchIndirect", ReturnZero},
          {"ClearRenderTargetView", Ctx_ClearRenderTargetView}, {"ClearDepthStencilView", Ctx_ClearDepthStencilView},
-         {"ClearUnorderedAccessViewUint", ReturnZero}, {"ClearUnorderedAccessViewFloat", ReturnZero},
-         {"GenerateMips", Ctx_GenerateMips}, {"HSSetShader", ReturnZero}, {"DSSetShader", ReturnZero}, {"CSSetShader", ReturnZero},
-         {"HSSetShaderResources", ReturnZero}, {"DSSetShaderResources", ReturnZero}, {"CSSetShaderResources", ReturnZero},
-         {"HSSetSamplers", ReturnZero}, {"DSSetSamplers", ReturnZero}, {"CSSetSamplers", ReturnZero},
-         {"HSSetConstantBuffers", ReturnZero}, {"DSSetConstantBuffers", ReturnZero}, {"CSSetConstantBuffers", ReturnZero},
-         {"CSSetUnorderedAccessViews", ReturnZero}, {"SOSetTargets", ReturnZero}, {"SetPredication", ReturnZero},
+         {"ClearUnorderedAccessViewUint", Ctx_ClearUnorderedAccessViewUint}, {"ClearUnorderedAccessViewFloat", Ctx_ClearUnorderedAccessViewFloat},
+         {"GenerateMips", Ctx_GenerateMips}, {"HSSetShader", ReturnZero}, {"DSSetShader", ReturnZero}, {"CSSetShader", Ctx_CSSetShader},
+         {"HSSetShaderResources", ReturnZero}, {"DSSetShaderResources", ReturnZero}, {"CSSetShaderResources", Ctx_CSSetShaderResources},
+         {"HSSetSamplers", ReturnZero}, {"DSSetSamplers", ReturnZero}, {"CSSetSamplers", Ctx_CSSetSamplers},
+         {"HSSetConstantBuffers", ReturnZero}, {"DSSetConstantBuffers", ReturnZero}, {"CSSetConstantBuffers", Ctx_CSSetConstantBuffers},
+         {"CSSetUnorderedAccessViews", Ctx_CSSetUnorderedAccessViews}, {"SOSetTargets", ReturnZero}, {"SetPredication", ReturnZero},
          {"OMGetRenderTargets", Ctx_OMGetRenderTargets}, {"ClearState", Ctx_ClearState}, {"Flush", Ctx_Flush},
          {"GetType", Ctx_GetType}, {"GetContextFlags", ReturnZero}, {"VSSetConstantBuffers1", Ctx_VSSetConstantBuffers1},
-         {"PSSetConstantBuffers1", Ctx_PSSetConstantBuffers1}, {"DiscardResource", ReturnZero}, {"DiscardView", ReturnZero}});
+         {"PSSetConstantBuffers1", Ctx_PSSetConstantBuffers1}, {"CSSetConstantBuffers1", Ctx_CSSetConstantBuffers1}, {"DiscardResource", ReturnZero}, {"DiscardView", ReturnZero}});
     uint64_t vt_dev = vtable("ID3D11Device", {"QueryInterface", "AddRef", "Release",
         "CreateBuffer", "CreateTexture1D", "CreateTexture2D", "CreateTexture3D", "CreateShaderResourceView",
         "CreateUnorderedAccessView", "CreateRenderTargetView", "CreateDepthStencilView", "CreateInputLayout", "CreateVertexShader",
@@ -2570,7 +2862,7 @@ static void setup() {
          {"CreateVertexShader", Dev_CreateVertexShader}, {"CreatePixelShader", Dev_CreatePixelShader},
          {"CreateGeometryShader", Dev_CreateDummyShader}, {"CreateGeometryShaderWithStreamOutput", Dev_CreateGeometryShaderWithSO},
          {"CreateHullShader", Dev_CreateDummyShader}, {"CreateDomainShader", Dev_CreateDummyShader},
-         {"CreateComputeShader", Dev_CreateDummyShader},
+         {"CreateComputeShader", Dev_CreateComputeShader},
          {"CreateBlendState", Dev_CreateBlendState}, {"CreateDepthStencilState", Dev_CreateDepthStencilState},
          {"CreateRasterizerState", Dev_CreateRasterizerState}, {"CreateSamplerState", Dev_CreateSamplerState},
          {"CreateQuery", Dev_CreateQuery}, {"CheckFormatSupport", Dev_CheckFormatSupport},
