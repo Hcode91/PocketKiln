@@ -101,8 +101,10 @@ jobs:
       - name: OHRRPGCE player for Android
         run: tools/android/build_ohrrpgce.sh "$ANDROID_HOME/ndk/27.2.12479018" build-ohrrpgce app/toolchain-libs/arm64-v8a
 
-      - name: Check the prebuilt RPG Maker player libraries (third_party/rgss-player)
-        run: (cd third_party/rgss-player/arm64-v8a && sha256sum -c ../SHA256SUMS)
+      - name: Check and stage the prebuilt RPG Maker player libraries (third_party/rgss-player)
+        run: |
+          (cd third_party/rgss-player/arm64-v8a && sha256sum -c ../SHA256SUMS)
+          bash tools/android/stage_rgss_libs.sh third_party/rgss-player/arm64-v8a app/rgss-libs/arm64-v8a
 
       - name: iPhone recompiler self-test
         run: |
@@ -143,22 +145,25 @@ jobs:
         run: |
           unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/libgodot_android.so > "$RUNNER_TEMP/godot.so"
           unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/libc++_shared.so > "$RUNNER_TEMP/libc++_shared.so"
+          unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/librgss_cxx_shared.so > "$RUNNER_TEMP/librgss_cxx_shared.so"
           unzip -p app/build/outputs/apk/release/app-release.apk lib/arm64-v8a/libmkxp-z.so > "$RUNNER_TEMP/libmkxp-z.so"
-          ls -l "$RUNNER_TEMP/godot.so" app/godot-libs/arm64-v8a/libgodot_android.so "$RUNNER_TEMP/libc++_shared.so"
+          ls -l "$RUNNER_TEMP/godot.so" app/godot-libs/arm64-v8a/libgodot_android.so "$RUNNER_TEMP/libc++_shared.so" "$RUNNER_TEMP/librgss_cxx_shared.so"
           if grep -q "compiled without support for path overrides" "$RUNNER_TEMP/godot.so"; then
             echo "::error::The APK has the Maven Godot engine, not the one built with path overrides"
             exit 1
           fi
-          # Make sure an older NDK's libc++_shared.so didn't shadow the one Godot (NDK 29) and mkxp-z both need
+          # Godot (NDK 29) uses libc++_shared.so; mkxp-z uses its own isolated librgss_cxx_shared.so
           readelf -Ws --wide "$RUNNER_TEMP/libc++_shared.so" | awk '$7!="UND" && $7!="Ndx" {sub(/@.*/, "", $8); print $8}' | sort -u > "$RUNNER_TEMP/cxx_defs.txt"
-          for lib in "$RUNNER_TEMP/godot.so" "$RUNNER_TEMP/libmkxp-z.so"; do
-            missing=$(readelf -Ws --wide "$lib" | awk '$7=="UND" && $5!="WEAK" && $8 ~ /__ndk1/ {sub(/@.*/, "", $8); print $8}' | sort -u | comm -23 - "$RUNNER_TEMP/cxx_defs.txt")
-            if [ -n "$missing" ]; then
-              echo "::error::$(basename "$lib") has std::__ndk1 symbols missing from the APK's libc++_shared.so:"
-              echo "$missing" | head -n 10
-              exit 1
-            fi
-          done
+          missing=$(readelf -Ws --wide "$RUNNER_TEMP/godot.so" | awk '$7=="UND" && $5!="WEAK" && $8 ~ /__ndk1/ {sub(/@.*/, "", $8); print $8}' | sort -u | comm -23 - "$RUNNER_TEMP/cxx_defs.txt")
+          if [ -n "$missing" ]; then
+            echo "::error::libgodot_android.so has std::__ndk1 symbols missing from the APK's libc++_shared.so:"
+            echo "$missing" | head -n 10
+            exit 1
+          fi
+          if ! readelf -d "$RUNNER_TEMP/libmkxp-z.so" | grep -q '\[librgss_cxx_shared.so\]'; then
+            echo "::error::libmkxp-z.so is not linked against librgss_cxx_shared.so"
+            exit 1
+          fi
 
       - name: Remove the key file
         if: always()

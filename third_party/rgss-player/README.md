@@ -9,9 +9,8 @@ ships, already run on a Galaxy S23):
   (mkxp-z native sources in `app/jni/mkxp-z`, with its build scripts and dependency recipe in `app/jni`)
 - based on https://github.com/mkxp-z/mkxp-z
 
-PocketKiln uses its own SDL2 (built from source by `tools/android/build_ohrrpgce.sh`), OpenAL Soft
-(`tools/android/build_openal.sh`), and `libc++_shared.so` (from Godot's newer NDK 29 AAR, so `libgodot_android.so`
-isn't shadowed by an older NDK's C++ runtime) in their place; the player needs nothing those don't have.
+PocketKiln uses its own SDL2 (built from source by `tools/android/build_ohrrpgce.sh`) and OpenAL Soft
+(`tools/android/build_openal.sh`) in their place; the player needs nothing those don't have.
 
 | file | SHA-256 |
 |---|---|
@@ -20,6 +19,7 @@ isn't shadowed by an older NDK's C++ runtime) in their place; the player needs n
 | libSDL2_image.so | 8b10427414327dbb4e84844d9bfec9d6aecd664b02a98e597e93dbae559957bc |
 | libSDL2_ttf.so | b3662056e1c97202607721455db032923951dc87aeabfa2866dc835afebc406c |
 | libSDL2_sound.so | ec584af05b29ccd3f377e9553e2cf28e5aafb26489592cbc398f51e5dc9ba5d6 |
+| libc++_shared.so | 41447603146d9d2c88b70a053eca4f47a48d8018c1256ed5ac294ccd13e81396 |
 
 CI checks these hashes before every build (`SHA256SUMS`).
 

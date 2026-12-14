@@ -86,7 +86,10 @@ android {
     val toolchainLibs = file("toolchain-libs")
     if (toolchainLibs.exists()) sourceSets["main"].jniLibs.srcDir(toolchainLibs)
     // mkxp-z, the RPG Maker XP/VX/VX Ace player (GPL), prebuilt for arm64: third_party/rgss-player/README.md
-    sourceSets["main"].jniLibs.srcDir(rootProject.file("third_party/rgss-player"))
+    // Staged into app/rgss-libs/ by tools/android/stage_rgss_libs.sh with its libc++_shared.so renamed to
+    // librgss_cxx_shared.so so it doesn't collide with Godot's NDK 29 libc++_shared.so.
+    val rgssLibs = file("rgss-libs")
+    if (rgssLibs.exists()) sourceSets["main"].jniLibs.srcDir(rgssLibs)
     // Godot's Android engine built from source with path overrides allowed (tools/android/build_godot.sh, run by CI):
     // it takes the place of the Maven package's copy, which only runs games packed inside the APK.
     val godotLibs = file("godot-libs")

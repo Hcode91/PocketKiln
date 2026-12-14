@@ -34,7 +34,7 @@ class RgssGameActivity : SdlPadActivity() {
 
     override val runningFile get() = RUNNING_FILE
 
-    override fun getLibraries() = arrayOf("c++_shared", "SDL2", "SDL2_image", "SDL2_ttf", "SDL2_sound", "openal", "ruby", "mkxp-z")
+    override fun getLibraries() = arrayOf("rgss_cxx_shared", "SDL2", "SDL2_image", "SDL2_ttf", "SDL2_sound", "openal", "ruby", "mkxp-z")
 
     /** Writes mkxp.json for the game (and the compatibility script beside it) before mkxp-z starts. */
     override fun beforeEngine(cfg: GameConfig?) {
