@@ -31,6 +31,9 @@ data class GameConfig(
      *  "native" (touch the game itself), "fps" (stick for W/A/S/D, drag for the mouse, buttons for keys) or "mouse"
      *  (a finger is the mouse: Unity games). */
     val touchLayout: String = "sadx",
+    /** Raised when a fix to this game's config changes what it builds into (e.g. a function the analyser missed):
+     *  builds from before it offer "Rebuild for Improvements". */
+    val buildRev: Int = 0,
     /** Other files the game folder must have (besides the exe), e.g. a GameMaker game's data.win. */
     val requires: List<String> = emptyList(),
     /** How the game is played on the phone, for its page: (what you do, what it does). */
@@ -152,6 +155,7 @@ object GameCatalog {
             } ?: emptyList(),
             bundleId = j.optString("bundle_id"),
             touchLayout = j.optString("touch_layout", "sadx"),
+            buildRev = j.optInt("build_rev", 0),
             requires = j.optJSONArray("requires")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
             controls = j.optJSONArray("controls")?.let { a ->
                 (0 until a.length()).map { k -> a.getJSONObject(k).let { it.getString("do") to it.getString("does") } }

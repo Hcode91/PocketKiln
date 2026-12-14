@@ -58,7 +58,10 @@ object GameBuilder {
         if (builtFor(gameDir, cfg) == null) return false
         // built before game code kept x86's memory order: building again brings that in
         if (cfg.isWin64 && builtRuntime(gameDir) != Kiln.runtime64Id()) return true
-        val recomp = runCatching { JSONObject(File(gameDir, "build.json").readText()).optString("recomp") }.getOrNull() ?: return false
+        val info = runCatching { JSONObject(File(gameDir, "build.json").readText()) }.getOrNull() ?: return false
+        // the game's config has a fix that changes what it builds into
+        if (info.optInt("game_rev", 0) < cfg.buildRev) return true
+        val recomp = info.optString("recomp")
         // "v<n>": the recompiler version it was built with. Builds from before versions were kept (no value, or a
         // fingerprint) count as version 1.
         val built = if (recomp.startsWith("v")) recomp.drop(1).toIntOrNull() ?: 1 else 1
@@ -376,6 +379,7 @@ object GameBuilder {
         File(gameDir, "build.json").writeText(JSONObject()
             .put("runtime", runtime)
             .put("recomp", "v${BuildConfig.RECOMP_VERSION}")
+            .put("game_rev", cfg.buildRev)
             .put("app", runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "")
             .put("files", sources.size)
             .put("kept", kept.get())
