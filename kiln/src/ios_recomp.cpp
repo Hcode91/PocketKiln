@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <optional>
@@ -170,18 +171,26 @@ struct MachO {
     uint32_t symtab[4]{}, dysymtab[18]{}, dyld_info[10]{};
     std::vector<std::tuple<uint32_t, std::string, int64_t>> bind_addends;
     std::vector<Symbol> symbols;
+    uint32_t cpusubtype = 0;
+    std::vector<uint32_t> function_starts;   // LC_FUNCTION_STARTS (stripped iOS 4+ games): every function
+    std::optional<uint32_t> lc_main;         // LC_MAIN (iOS 6+): the entry point, as an address
 
     explicit MachO(std::string d) {
-        if (rd32(d, 0) == 0xbebafecau) {                 // fat: take the last ARM slice
+        if (rd32(d, 0) == 0xbebafecau) {                 // fat: take the last 32-bit ARM slice (not ARM64)
             uint32_t n = rd32be(d, 4);
             size_t e = 8 + 20 * (size_t)(n - 1);
+            for (uint32_t k = 0; k < n; ++k)
+                if (rd32be(d, 8 + 20 * (size_t)k) == 12) e = 8 + 20 * (size_t)k;
             uint32_t off = rd32be(d, e + 8), size = rd32be(d, e + 12);
             d = d.substr(off, size);
         }
         data = std::move(d);
         if (data.size() < 28 || rd32(data, 0) != 0xfeedfaceu) throw std::runtime_error("not a 32-bit Mach-O");
         size_t o = 28;
+        cpusubtype = rd32(data, 8);
         uint32_t ncmds = rd32(data, 16);
+        uint32_t fs_off = 0, fs_size = 0;
+        std::optional<uint64_t> main_off;
         for (uint32_t c = 0; c < ncmds; ++c) {
             uint32_t cmd = rd32(data, o), size = rd32(data, o + 4);
             if (cmd == 1) {
@@ -211,9 +220,29 @@ struct MachO {
             } else if (cmd == 0x22 || cmd == 0x80000022u) {
                 has_dyld_info = true;
                 for (int k = 0; k < 10; ++k) dyld_info[k] = rd32(data, o + 8 + 4 * k);
+            } else if (cmd == 0x26) {
+                fs_off = rd32(data, o + 8); fs_size = rd32(data, o + 12);
+            } else if (cmd == 0x80000028u) {
+                uint64_t v;
+                memcpy(&v, data.data() + o + 8, 8);
+                main_off = v;
             }
             o += size;
         }
+        uint32_t text_va = 0;
+        for (auto& s : segments) if (s.name == "__TEXT") text_va = s.va - s.fo;
+        if (fs_size) {
+            uint64_t at = text_va;
+            size_t p = fs_off, end = (size_t)fs_off + fs_size;
+            while (p < end) {
+                uint64_t v = 0; int sh = 0; uint8_t b;
+                do { b = (uint8_t)data.at(p++); v |= (uint64_t)(b & 0x7f) << sh; sh += 7; } while (b & 0x80);
+                if (!v) break;
+                at += v;
+                function_starts.push_back((uint32_t)at);
+            }
+        }
+        if (main_off) lc_main = (uint32_t)(text_va + *main_off);
         read_symbols();
     }
 
@@ -372,13 +401,14 @@ enum Kind {
     K_UNDEF, K_NOP, K_BLX_IMM, K_MUL, K_MULL, K_SWP, K_LDREX, K_STREX, K_LDRH, K_LDRSB, K_LDRSH, K_STRH, K_LDRD, K_STRD,
     K_BX, K_BLX_REG, K_CLZ, K_MRS, K_MSR, K_SMULXY, K_QADD, K_DP, K_LDR, K_STR, K_EXT, K_REV, K_REV16, K_REVSH, K_SAT,
     K_LDM, K_STM, K_BL, K_B, K_VMOV2, K_VLDR, K_VSTR, K_VLDM, K_VSTM, K_SVC, K_VMOV_S, K_VMOV_D32, K_VMRS, K_VMSR,
-    K_VFP3, K_VFP2
+    K_VFP3, K_VFP2,
+    K_T2   // ARMv7 Thumb-2 operations with no ARMv6 equivalent here (vop names it)
 };
 const char* const KIND_NAMES[] = {
     "undef", "nop", "blx_imm", "mul", "mull", "swp", "ldrex", "strex", "ldrh", "ldrsb", "ldrsh", "strh", "ldrd", "strd",
     "bx", "blx_reg", "clz", "mrs", "msr", "smulxy", "qadd", "dp", "ldr", "str", "ext", "rev", "rev16", "revsh", "sat",
     "ldm", "stm", "bl", "b", "vmov2", "vldr", "vstr", "vldm", "vstm", "svc", "vmov_s", "vmov_d32", "vmrs", "vmsr",
-    "vfp3", "vfp2"};
+    "vfp3", "vfp2", "t2"};
 const char* const DP_OPS[] = {"and", "eor", "sub", "rsb", "add", "adc", "sbc", "rsc", "tst", "teq", "cmp", "cmn", "orr", "mov", "bic", "mvn"};
 enum Op { OP_AND, OP_EOR, OP_SUB, OP_RSB, OP_ADD, OP_ADC, OP_SBC, OP_RSC, OP_TST, OP_TEQ, OP_CMP, OP_CMN, OP_ORR, OP_MOV, OP_BIC, OP_MVN };
 
@@ -620,12 +650,294 @@ Insn decode(uint32_t w, uint32_t a) {
     return i;
 }
 
+
 Insn tI(uint32_t a, uint32_t h, Kind k, int cond = 14) { Insn i = mk(a, h, k, cond); i.ilen = 2; i.thumb = true; return i; }
 Insn tdp(uint32_t a, uint32_t h, int op, int rd, int rn, int s) {
     Insn i = tI(a, h, K_DP); i.op = op; i.rd = rd; i.has_rd = true; i.rn = rn; i.s = s; return i;
 }
 void reg_op(Insn& i, int rm, int stype, int sh) { i.rm = rm; i.has_rm = true; i.stype = stype; i.has_stype = true; i.sh = sh; i.has_sh = true; }
 void imm_op(Insn& i, int64_t imm) { i.imm = imm; i.has_imm = true; i.imm_rot = 0; }
+
+// ------------------------------------------------------------------ ARMv7 Thumb-2 (32-bit encodings)
+// Everything here used to decode as undef (ARMv6 games have none of it), so the older games' code is unchanged.
+// Operations ARMv6 also has use the same Insn kinds; the rest are K_T2 with vop naming them.
+
+uint32_t thumb_expand_imm(uint32_t imm12, bool& rotated) {
+    uint32_t v = imm12 & 0xff;
+    rotated = false;
+    if ((imm12 >> 10) == 0) {
+        switch ((imm12 >> 8) & 3) {
+        case 0: return v;
+        case 1: return v | (v << 16);
+        case 2: return (v << 8) | (v << 24);
+        default: return v | (v << 8) | (v << 16) | (v << 24);
+        }
+    }
+    rotated = true;
+    return ror(0x80 | (imm12 & 0x7f), imm12 >> 7);
+}
+
+Insn t2(uint32_t a, uint32_t h, uint32_t h2, Kind k, int cond = 14) {
+    Insn i = mk(a, (h << 16) | h2, k, cond); i.ilen = 4; i.thumb = true; return i;
+}
+Insn t2op(uint32_t a, uint32_t h, uint32_t h2, const char* vop) { Insn i = t2(a, h, h2, K_T2); i.vop = vop; return i; }
+
+// data processing with an operand already set up: the thumb op numbers (shifted register and modified immediate
+// share them); ORN / MVN-as-ORN become K_T2 "orn"
+bool t2_dp(Insn& i, int opc, int s, int rn, int rd) {
+    static const int map[16] = {OP_AND, OP_BIC, OP_ORR, -2, OP_EOR, -1, -1, -1, OP_ADD, -1, OP_ADC, OP_SBC, -1, OP_SUB, OP_RSB, -1};
+    int op = map[opc];
+    if (op == -1) return false;
+    i.s = s; i.rn = rn; i.rd = rd; i.has_rd = true;
+    if (op == -2) {   // orn (rn 15: mvn)
+        if (rn == 15) { i.kind = K_DP; i.op = OP_MVN; return true; }
+        i.kind = K_T2; i.vop = "orn"; return true;
+    }
+    i.kind = K_DP;
+    i.op = op;
+    if (rd == 15 && s) {
+        if (op == OP_AND) i.op = OP_TST;
+        else if (op == OP_EOR) i.op = OP_TEQ;
+        else if (op == OP_ADD) i.op = OP_CMN;
+        else if (op == OP_SUB) i.op = OP_CMP;
+        else return false;
+    }
+    if (op == OP_ORR && rn == 15) i.op = OP_MOV;
+    return true;
+}
+
+// loads and stores of one register: word and unsigned byte as LDR/STR, halfword and signed as K_T2 "mem"
+Insn t2_ldst(uint32_t a, uint32_t h, uint32_t h2, bool load, int size, bool sign) {
+    int rn = bits(h, 3, 0), rt = bits(h2, 15, 12);
+    if (load && rn == 15) {   // literal
+        int64_t imm = bits(h2, 11, 0);
+        int64_t addr = (((int64_t)a + 4) & ~3LL) + (bits(h, 7, 7) ? imm : -imm);
+        if (size == 2 && !sign) {
+            Insn i = t2(a, h, h2, K_LDR); i.p = 1; i.u = bits(h, 7, 7); i.byte = 0; i.wb = 0; i.rn = 15; i.rd = rt; i.has_rd = true;
+            i.imm = imm; i.has_imm = true; return i;
+        }
+        if (rt == 15) return t2(a, h, h2, K_NOP);   // pli
+        Insn i = t2op(a, h, h2, "ldlit"); i.rd = rt; i.has_rd = true; i.target = addr & 0xffffffff; i.half = size; i.sign_ = sign; return i;
+    }
+    Insn i = t2(a, h, h2, K_UNDEF);
+    i.rn = rn; i.rd = rt; i.has_rd = true;
+    if (bits(h, 7, 7)) { i.p = 1; i.u = 1; i.wb = 0; i.imm = bits(h2, 11, 0); i.has_imm = true; }
+    else if (bits(h2, 11, 11)) { i.p = bits(h2, 10, 10); i.u = bits(h2, 9, 9); i.wb = bits(h2, 8, 8); i.imm = bits(h2, 7, 0); i.has_imm = true; }
+    else if (bits(h2, 11, 6) == 0) { i.p = 1; i.u = 1; i.wb = 0; reg_op(i, bits(h2, 3, 0), 0, bits(h2, 5, 4)); }
+    else return t2(a, h, h2, K_UNDEF);
+    if (load && rt == 15 && size < 2) return t2(a, h, h2, K_NOP);   // pld / pli
+    if (size == 2 || (size == 0 && !sign)) { i.kind = load ? K_LDR : K_STR; i.byte = size == 0; return i; }
+    i.kind = K_T2; i.vop = "mem"; i.l = load; i.half = size; i.sign_ = sign;
+    return i;
+}
+
+// VFP / Advanced SIMD registers numbered with their top bit (D:Vd etc.), which ARMv6's 16 doubles didn't need
+void t2_vfp_regs(Insn& i, uint32_t w) {
+    int D = bits(w, 22, 22), N = bits(w, 7, 7), M = bits(w, 5, 5);
+    switch (i.kind) {
+    case K_VLDR: case K_VSTR: case K_VLDM: case K_VSTM: if (i.dbl) i.vd |= D << 4; break;
+    case K_VMOV2: if (i.dbl) i.vm |= M << 4; break;
+    case K_VMOV_D32: i.dn |= N << 4; break;
+    case K_VFP3: if (i.dbl) { i.d |= D << 4; i.n |= N << 4; i.m |= M << 4; } break;
+    case K_VFP2:
+        if (i.vop == "vcvt_prec") { if (i.dbl) i.m |= M << 4; else i.d |= D << 4; }
+        else if (i.vop == "vcvt_from_u" || i.vop == "vcvt_from_s") { if (i.dbl) i.d |= D << 4; }
+        else if (i.vop.rfind("vcvt_to", 0) == 0) { if (i.dbl) i.m |= M << 4; }
+        else if (i.dbl) { i.d |= D << 4; i.m |= M << 4; }
+        break;
+    default: break;
+    }
+}
+
+Insn decode_thumb2_impl(uint32_t h, uint32_t h2, uint32_t a) {
+    uint32_t op1 = bits(h, 12, 11), op2 = bits(h, 10, 4);
+    if (op1 == 1) {
+        if ((op2 & 0x64) == 0x00) {   // load / store multiple
+            int opm = bits(h, 8, 7);
+            if (opm != 1 && opm != 2) return t2(a, h, h2, K_UNDEF);
+            Insn i = t2(a, h, h2, bits(h, 4, 4) ? K_LDM : K_STM);
+            i.p = opm == 2; i.u = opm == 1; i.user = 0; i.wb = bits(h, 5, 5); i.rn = bits(h, 3, 0); i.regs = h2;
+            return i;
+        }
+        if ((op2 & 0x64) == 0x04) {   // load / store dual or exclusive, table branch
+            int o1 = bits(h, 8, 7), o2 = bits(h, 5, 4), rn = bits(h, 3, 0), rt = bits(h2, 15, 12), r2 = bits(h2, 11, 8);
+            if (o1 == 0 && o2 <= 1) {
+                Insn i = t2op(a, h, h2, o2 ? "ldrex" : "strex");
+                i.rn = rn; i.rt = rt; i.rd = r2; i.has_rd = true; i.imm = bits(h2, 7, 0) * 4; i.half = 2; return i;
+            }
+            if ((o1 & 2) || (o2 & 2)) {
+                Insn i = t2op(a, h, h2, bits(h, 4, 4) ? "ldrd" : "strd");
+                i.p = bits(h, 8, 8); i.u = bits(h, 7, 7); i.wb = bits(h, 5, 5); i.rn = rn; i.rt = rt; i.rt2 = r2;
+                i.imm = bits(h2, 7, 0) * 4; i.has_imm = true;
+                return i;
+            }
+            int op3 = bits(h2, 7, 4);
+            if (o1 == 1 && o2 == 1) {
+                if (op3 <= 1) { Insn i = t2op(a, h, h2, op3 ? "tbh" : "tbb"); i.rn = rn; i.rm = bits(h2, 3, 0); i.has_rm = true; return i; }
+                if (op3 == 4 || op3 == 5 || op3 == 7) {
+                    Insn i = t2op(a, h, h2, "ldrex"); i.rn = rn; i.rt = rt; i.rt2 = r2; i.imm = 0; i.half = op3 == 4 ? 0 : op3 == 5 ? 1 : 3; return i;
+                }
+            }
+            if (o1 == 1 && o2 == 0 && (op3 == 4 || op3 == 5 || op3 == 7)) {
+                Insn i = t2op(a, h, h2, "strex"); i.rn = rn; i.rt = rt; i.rt2 = r2; i.rd = bits(h2, 3, 0); i.has_rd = true; i.imm = 0;
+                i.half = op3 == 4 ? 0 : op3 == 5 ? 1 : 3; return i;
+            }
+            return t2(a, h, h2, K_UNDEF);
+        }
+        if ((op2 & 0x60) == 0x20) {   // data processing, shifted register
+            int opc = bits(h, 8, 5);
+            Insn i = t2(a, h, h2, K_UNDEF);
+            reg_op(i, bits(h2, 3, 0), bits(h2, 5, 4), (bits(h2, 14, 12) << 2) | bits(h2, 7, 6));
+            if (opc == 6) {   // pkhbt / pkhtb
+                i.kind = K_T2; i.vop = bits(h2, 5, 5) ? "pkhtb" : "pkhbt"; i.rn = bits(h, 3, 0); i.rd = bits(h2, 11, 8); i.has_rd = true; return i;
+            }
+            if (!t2_dp(i, opc, bits(h, 4, 4), bits(h, 3, 0), bits(h2, 11, 8))) return t2(a, h, h2, K_UNDEF);
+            return i;
+        }
+        // coprocessor: VFP is the ARM encoding with an AL condition; Advanced SIMD (0xEF..) isn't translated yet
+        if ((h & 0xff00) == 0xef00) { Insn i = t2(a, h, h2, K_UNDEF); i.vop = "neon"; return i; }
+        uint32_t w = (h << 16) | h2;
+        Insn i = decode(w, a);
+        i.ilen = 4; i.thumb = true;
+        t2_vfp_regs(i, w);
+        return i;
+    }
+    if (op1 == 2 && !(h2 & 0x8000)) {
+        int rn = bits(h, 3, 0), rd = bits(h2, 11, 8);
+        uint32_t imm12 = (bits(h, 10, 10) << 11) | (bits(h2, 14, 12) << 8) | bits(h2, 7, 0);
+        if (!bits(h, 9, 9)) {   // modified immediate
+            bool rotated;
+            uint32_t v = thumb_expand_imm(imm12, rotated);
+            Insn i = t2(a, h, h2, K_UNDEF);
+            imm_op(i, v);
+            i.imm_rot = rotated ? 1 : 0;
+            if (!t2_dp(i, bits(h, 8, 5), bits(h, 4, 4), rn, rd)) return t2(a, h, h2, K_UNDEF);
+            return i;
+        }
+        int opc = bits(h, 8, 4);
+        int lsb = (bits(h2, 14, 12) << 2) | bits(h2, 7, 6);
+        switch (opc) {
+        case 0: case 10: {   // addw / subw (and adr)
+            Insn i = t2(a, h, h2, K_DP);
+            i.s = 0; i.rd = rd; i.has_rd = true;
+            if (rn == 15) {
+                int64_t base = ((int64_t)a + 4) & ~3LL;
+                i.op = OP_MOV; i.rn = 0; imm_op(i, (opc ? base - imm12 : base + imm12) & 0xffffffff);
+            } else { i.op = opc ? OP_SUB : OP_ADD; i.rn = rn; imm_op(i, imm12); }
+            return i;
+        }
+        case 4: case 12: {   // movw / movt
+            uint32_t imm16 = (rn << 12) | imm12;
+            if (opc == 4) { Insn i = t2(a, h, h2, K_DP); i.op = OP_MOV; i.s = 0; i.rd = rd; i.has_rd = true; i.rn = 0; imm_op(i, imm16); return i; }
+            Insn i = t2op(a, h, h2, "movt"); i.rd = rd; i.has_rd = true; i.imm = imm16; i.has_imm = true; return i;
+        }
+        case 16: case 18: case 24: case 26: {   // ssat / usat
+            if ((opc == 18 || opc == 26) && lsb == 0) return t2(a, h, h2, K_UNDEF);   // ssat16 / usat16
+            Insn i = t2(a, h, h2, K_SAT);
+            i.unsigned_ = opc >= 24; i.sat = bits(h2, 4, 0); i.rd = rd; i.has_rd = true; i.sh = lsb; i.has_sh = true;
+            i.asr = bits(h, 5, 5); i.rn = rn;
+            return i;
+        }
+        case 20: case 28: {   // sbfx / ubfx
+            Insn i = t2op(a, h, h2, opc == 20 ? "sbfx" : "ubfx"); i.rd = rd; i.has_rd = true; i.rn = rn; i.sh = lsb; i.sat = bits(h2, 4, 0) + 1; return i;
+        }
+        case 22: {   // bfi / bfc
+            Insn i = t2op(a, h, h2, rn == 15 ? "bfc" : "bfi"); i.rd = rd; i.has_rd = true; i.rn = rn; i.sh = lsb; i.sat = bits(h2, 4, 0); return i;
+        }
+        default: return t2(a, h, h2, K_UNDEF);
+        }
+    }
+    if (op1 == 2) {   // branches and miscellaneous control
+        uint32_t o = bits(h2, 14, 12);
+        int S = bits(h, 10, 10), J1 = bits(h2, 13, 13), J2 = bits(h2, 11, 11);
+        if ((o & 5) == 0) {
+            if ((op2 & 0x38) != 0x38) {   // b<cond>.w
+                int64_t imm = ((int64_t)S << 20) | ((int64_t)J2 << 19) | ((int64_t)J1 << 18) | ((int64_t)bits(h, 5, 0) << 12) | (bits(h2, 10, 0) << 1);
+                if (S) imm -= 1LL << 21;
+                Insn i = t2(a, h, h2, K_B, bits(h, 9, 6)); i.target = (a + 4 + imm) & 0xffffffff; return i;
+            }
+            if (op2 == 0x38 || op2 == 0x39) {   // msr
+                Insn i = t2(a, h, h2, K_MSR); i.mask = bits(h2, 11, 11) ? 8 : 0; i.rm = bits(h, 3, 0); i.has_rm = true; i.has_imm = true; i.imm_none = true; return i;
+            }
+            if (op2 == 0x3a || op2 == 0x3b) return t2(a, h, h2, K_NOP);   // hints, barriers, clrex
+            if (op2 == 0x3e || op2 == 0x3f) { Insn i = t2(a, h, h2, K_MRS); i.rd = bits(h2, 11, 8); i.has_rd = true; i.spsr = 0; return i; }
+            return t2(a, h, h2, K_UNDEF);
+        }
+        int I1 = !(J1 ^ S), I2 = !(J2 ^ S);
+        int64_t imm = ((int64_t)S << 24) | ((int64_t)I1 << 23) | ((int64_t)I2 << 22) | ((int64_t)bits(h, 9, 0) << 12) | (bits(h2, 10, 0) << 1);
+        if (S) imm -= 1LL << 25;
+        if ((o & 5) == 1) { Insn i = t2(a, h, h2, K_B); i.target = (a + 4 + imm) & 0xffffffff; return i; }
+        if (o & 1) { Insn i = t2(a, h, h2, K_BL); i.target = (a + 4 + imm) & 0xffffffff; return i; }
+        Insn i = t2(a, h, h2, K_BLX_IMM); i.target = ((((int64_t)a + 4) & ~3LL) + imm) & 0xfffffffc; return i;
+    }
+    // op1 == 3
+    if ((op2 & 0x71) == 0x00) return t2_ldst(a, h, h2, false, bits(h, 6, 5), false);   // store single
+    if ((op2 & 0x67) == 0x01) return t2_ldst(a, h, h2, true, 0, bits(h, 8, 8));          // load byte
+    if ((op2 & 0x67) == 0x03) return t2_ldst(a, h, h2, true, 1, bits(h, 8, 8));          // load halfword
+    if ((op2 & 0x67) == 0x05 && !bits(h, 8, 8)) return t2_ldst(a, h, h2, true, 2, false);  // load word
+    if ((op2 & 0x71) == 0x10) { Insn i = t2(a, h, h2, K_UNDEF); i.vop = "neon"; return i; }   // Advanced SIMD loads / stores
+    int rn = bits(h, 3, 0), rd = bits(h2, 11, 8), rm = bits(h2, 3, 0);
+    if ((op2 & 0x70) == 0x20) {   // data processing, register
+        uint32_t a1 = bits(h, 7, 4), b1 = bits(h2, 7, 4);
+        if (!(a1 & 8) && b1 == 0) {   // shifts by a register
+            Insn i = t2(a, h, h2, K_DP); i.op = OP_MOV; i.s = bits(h, 4, 4); i.rd = rd; i.has_rd = true; i.rn = 0;
+            i.rm = rn; i.has_rm = true; i.stype = bits(h, 6, 5); i.has_stype = true; i.rs = rm; i.has_rs = true;
+            return i;
+        }
+        if ((b1 & 8) && a1 <= 5) {   // extends, with an optional add
+            Insn i = t2(a, h, h2, K_EXT);
+            i.sign_ = !(a1 & 1); i.size = a1 <= 1 ? "h" : a1 <= 3 ? "b16" : "b";
+            i.rn = rn; i.rd = rd; i.has_rd = true; i.rot = bits(h2, 5, 4) * 8; i.rm = rm; i.has_rm = true;
+            return i;
+        }
+        if ((a1 & 0xc) == 0x8 && (b1 & 0xc) == 0x8) {
+            uint32_t o = bits(h, 5, 4), q = bits(h2, 5, 4);
+            if (o == 1) {
+                if (q == 2) { Insn i = t2op(a, h, h2, "rbit"); i.rd = rd; i.has_rd = true; i.rm = rm; i.has_rm = true; return i; }
+                Insn i = t2(a, h, h2, q == 0 ? K_REV : q == 1 ? K_REV16 : K_REVSH); i.rd = rd; i.has_rd = true; i.rm = rm; i.has_rm = true; return i;
+            }
+            if (o == 3 && q == 0) { Insn i = t2(a, h, h2, K_CLZ); i.rd = rd; i.has_rd = true; i.rm = rm; i.has_rm = true; return i; }
+            if (o == 0) { Insn i = t2(a, h, h2, K_QADD); i.op = q; i.rd = rd; i.has_rd = true; i.rn = rn; i.rm = rm; i.has_rm = true; return i; }
+        }
+        return t2(a, h, h2, K_UNDEF);
+    }
+    if ((op2 & 0x78) == 0x30) {   // multiply, multiply-accumulate
+        uint32_t o = bits(h, 6, 4), q = bits(h2, 5, 4);
+        int ra = bits(h2, 15, 12);
+        if (o == 0 && q == 0) {
+            Insn i = t2(a, h, h2, K_MUL); i.acc = ra != 15; i.s = 0; i.rd = rd; i.has_rd = true; i.rn = ra; i.rs = rm; i.has_rs = true; i.rm = rn; i.has_rm = true;
+            return i;
+        }
+        if (o == 0 && q == 1) { Insn i = t2op(a, h, h2, "mls"); i.rd = rd; i.has_rd = true; i.rn = rn; i.rm = rm; i.has_rm = true; i.rt = ra; return i; }
+        if (o == 1) {
+            Insn i = t2(a, h, h2, K_SMULXY); i.op = ra == 15 ? 3 : 0; i.x = bits(h2, 5, 5); i.y = bits(h2, 4, 4);
+            i.rd = rd; i.has_rd = true; i.rn = ra; i.rm = rn; i.has_rm = true; i.rs = rm; i.has_rs = true;
+            return i;
+        }
+        if (o == 5 && q <= 1) {
+            Insn i = t2op(a, h, h2, ra == 15 ? "smmul" : "smmla"); i.rd = rd; i.has_rd = true; i.rn = rn; i.rm = rm; i.has_rm = true; i.rt = ra; i.x = q; return i;
+        }
+        return t2(a, h, h2, K_UNDEF);
+    }
+    if ((op2 & 0x78) == 0x38) {   // long multiply, divide
+        uint32_t o = bits(h, 6, 4), q = bits(h2, 7, 4);
+        if (q == 0 && (o == 0 || o == 2 || o == 4 || o == 6)) {
+            Insn i = t2(a, h, h2, K_MULL); i.signed_ = o == 0 || o == 4; i.acc = o >= 4; i.s = 0;
+            i.rdlo = bits(h2, 15, 12); i.rdhi = rd; i.rm = rn; i.has_rm = true; i.rs = rm; i.has_rs = true;
+            return i;
+        }
+        if (q == 15 && (o == 1 || o == 3)) { Insn i = t2op(a, h, h2, o == 1 ? "sdiv" : "udiv"); i.rd = rd; i.has_rd = true; i.rn = rn; i.rm = rm; i.has_rm = true; return i; }
+        if (o == 6 && q == 6) { Insn i = t2op(a, h, h2, "umaal"); i.rdlo = bits(h2, 15, 12); i.rdhi = rd; i.rn = rn; i.rm = rm; i.has_rm = true; return i; }
+        return t2(a, h, h2, K_UNDEF);
+    }
+    if (op2 & 0x40) {
+        Insn i = t2(a, h, h2, K_UNDEF);
+        if ((h & 0xff00) == 0xff00) i.vop = "neon";   // Advanced SIMD data processing (U = 1)
+        return i;
+    }
+    return t2(a, h, h2, K_UNDEF);
+}
+
 
 Insn decode_thumb(uint32_t h, std::optional<uint16_t> h2, uint32_t a) {
     uint32_t top = h >> 11;
@@ -730,6 +1042,16 @@ Insn decode_thumb(uint32_t h, std::optional<uint16_t> h2, uint32_t a) {
         }
         if ((h >> 5) == 0b10110110011 || (h & 0xfff7) == 0xb650) return tI(a, h, K_NOP);
         if (h == 0xbf00) return tI(a, h, K_NOP);
+        // ARMv7 (Thumb-2) 16-bit forms
+        if ((h & 0xf500) == 0xb100) {   // cbz / cbnz
+            Insn i = tI(a, h, K_T2); i.vop = (h & 0x800) ? "cbnz" : "cbz"; i.rn = bits(h, 2, 0);
+            i.target = (a + 4 + ((bits(h, 9, 9) << 6) | (bits(h, 7, 3) << 1))) & 0xffffffff;
+            return i;
+        }
+        if ((h & 0xff00) == 0xbf00) {
+            if (h & 0xf) { Insn i = tI(a, h, K_T2); i.vop = "it"; i.x = bits(h, 7, 4); i.y = bits(h, 3, 0); return i; }
+            return tI(a, h, K_NOP);   // yield, wfe, wfi, sev
+        }
         return tI(a, h, K_UNDEF);
     }
     if ((h >> 12) == 0b1100) {
@@ -759,6 +1081,7 @@ Insn decode_thumb(uint32_t h, std::optional<uint16_t> h2, uint32_t a) {
         i.target = i.kind == K_BLX_IMM ? (t & ~3LL) : t;
         return i;
     }
+    if (top >= 0b11101 && h2) return decode_thumb2_impl(h, *h2, a);
     return tI(a, h, K_UNDEF);
 }
 
@@ -812,6 +1135,29 @@ public:
         for (auto& [a, n] : funcs) symbol_starts.push_back(a);
         symbol_set.insert(symbol_starts.begin(), symbol_starts.end());
         for (uint32_t t : m.thumb_functions()) thumb.insert(t);
+        // a stripped ARMv7 game: every function from LC_FUNCTION_STARTS, and the entry point from LC_MAIN
+        if (!m.function_starts.empty() && m.cpusubtype >= 9) {
+            bool added = false;
+            for (uint32_t s : m.function_starts) {   // the low bit marks a Thumb function
+                uint32_t a = s & ~1u;
+                if (!(text_lo <= a && a < text_hi)) continue;
+                if (s & 1) thumb.insert(a);   // (the few symbols a stripped game keeps don't say Thumb)
+                if (funcs.count(a)) continue;
+                funcs.emplace(a, "sub_" + hxn(a));
+                added = true;
+            }
+            if (m.lc_main) {
+                uint32_t e = *m.lc_main & ~1u;
+                if (funcs.count(e)) funcs[e] = "_main";
+                else funcs.emplace(e, "_main");
+                if (*m.lc_main & 1) thumb.insert(e);
+            }
+            if (added) {
+                symbol_starts.clear();
+                for (auto& [a, n] : funcs) symbol_starts.push_back(a);
+                symbol_set.insert(symbol_starts.begin(), symbol_starts.end());
+            }
+        }
         for (auto& [a, n] : funcs) {
             std::string k = n;
             size_t isl = k.find(".island");
@@ -823,11 +1169,31 @@ public:
 
     std::optional<uint32_t> word(int64_t a) const { return m.u32(a); }
 
+    // Thumb-2 IT blocks: the condition each following instruction takes (set when the IT is decoded)
+    mutable std::unordered_map<uint32_t, int> it_cond;
+
     std::optional<Insn> insn(int64_t a, bool th = false) const {
         if (th) {
             auto h = m.u16(a);
             if (!h) return std::nullopt;
-            return decode_thumb(*h, m.u16(a + 2), (uint32_t)a);
+            Insn i = decode_thumb(*h, m.u16(a + 2), (uint32_t)a);
+            if (i.kind == K_T2 && i.vop == "it") {
+                int first = i.x, mask = i.y, count = 4 - __builtin_ctz(mask);
+                int64_t p = a + 2;
+                for (int k = 0; k < count; ++k) {
+                    it_cond[(uint32_t)p] = k == 0 ? first : ((first & 0xe) | ((mask >> (4 - k)) & 1));
+                    auto hh = m.u16(p);
+                    if (!hh) break;
+                    p += decode_thumb(*hh, m.u16(p + 2), (uint32_t)p).ilen;
+                }
+            }
+            auto c = it_cond.find((uint32_t)a);
+            if (c != it_cond.end() && i.kind != K_UNDEF) {
+                i.cond = c->second;
+                // 16-bit data processing doesn't set the flags inside an IT block
+                if (i.ilen == 2 && ((i.kind == K_DP && i.op != OP_CMP && i.op != OP_CMN && i.op != OP_TST) || i.kind == K_MUL)) i.s = 0;
+            }
+            return i;
         }
         auto w = word(a);
         if (!w) return std::nullopt;
@@ -915,6 +1281,9 @@ public:
                         work.push_back(nxt);
                     }
                     end = i.cond == 14;
+                } else if (k == K_T2 && (i.vop == "cbz" || i.vop == "cbnz")) {
+                    f.labels.insert(i.target);
+                    work.push_back(i.target);
                 } else if (k == K_BLX_REG) {
                     f.labels.insert(nxt);
                 } else if (k == K_UNDEF || k == K_SVC) {
@@ -945,11 +1314,13 @@ public:
         case K_LDR: return i.rd == 15;
         case K_LDM: return (i.regs & 0x8000) != 0;
         case K_BX: return true;
+        case K_T2: return i.vop == "tbb" || i.vop == "tbh";
         default: return false;
         }
     }
 
     std::optional<std::vector<int64_t>> jump_table(const Function& f, const Insn& i) {
+        if (i.kind == K_T2) return table_branch(f, i);
         if (f.thumb) {
             if (i.kind != K_BX && !(i.kind == K_LDM && i.rn == 13)) problems["Thumb computed jump"]++;
             return std::nullopt;
@@ -976,6 +1347,34 @@ public:
             } else {
                 out.push_back(base + 4 * k);
             }
+        }
+        return out;
+    }
+
+    // tbb / tbh [pc, rm]: the bound from the cmp rm, #n before it
+    std::optional<std::vector<int64_t>> table_branch(const Function& f, const Insn& i) {
+        if (i.rn != 15) { problems["table branch not on pc"]++; return std::nullopt; }
+        std::optional<int64_t> n;
+        int64_t p = i.addr;
+        for (int back = 0; back < 6 && !n; ++back) {
+            auto it = f.insns.find((uint32_t)p);
+            if (it == f.insns.begin() || it == f.insns.end()) break;
+            --it;
+            const Insn& q = it->second;
+            if (q.kind == K_DP && q.op == OP_CMP && q.rn == i.rm && q.has_imm) n = q.imm + 1;
+            else if (q.has_rd && q.rd == i.rm && q.kind != K_B) break;
+            p = it->first;
+        }
+        if (!n || *n > 4096) { problems["table branch without a bound"]++; return std::nullopt; }
+        bool half = i.vop == "tbh";
+        int64_t base = (int64_t)i.addr + 4;
+        std::vector<int64_t> out;
+        for (int64_t k = 0; k < *n; ++k) {
+            auto w = word((base + (half ? 2 : 1) * k) & ~3LL);
+            if (!w) return std::nullopt;
+            int64_t at = base + (half ? 2 : 1) * k;
+            uint32_t v = half ? (*w >> (8 * (at & 2))) & 0xffff : (*w >> (8 * (at & 3))) & 0xff;
+            out.push_back(base + 2 * (int64_t)v);
         }
         return out;
     }
@@ -1241,10 +1640,114 @@ public:
         case K_VMSR:
             if (i.reg == 1) return {"c->fpscr = c->r[" + dec(i.rt) + "];"};
             return {};
+        case K_T2: return emit_t2(f, i);
         default:
             problems[std::string(KIND_NAMES[k]) + " reached"]++;
             return {"trap(c, " + hx(a) + "u);"};
         }
+    }
+
+    // ARMv7 Thumb-2 operations
+    Lines emit_t2(Function& f, const Insn& i) {
+        int64_t a = i.addr;
+        auto R = [&](int r) { return "c->r[" + dec(r) + "]"; };
+        const std::string& v = i.vop;
+        if (v == "it") return {};
+        if (v == "cbz" || v == "cbnz") {
+            Lines g = goto_or_call(f, i.target);
+            Lines out{"if (" + R(i.rn) + (v == "cbz" ? " == 0" : " != 0") + ") {"};
+            for (auto& x : g) out.push_back("  " + x);
+            out.push_back("}");
+            return out;
+        }
+        if (v == "tbb" || v == "tbh") {
+            if (f.tables.count((uint32_t)a)) return emit_switch(f, i);
+            problems["table branch not resolved"]++;
+            return {"trap(c, " + hx(a) + "u);", "return;"};
+        }
+        if (v == "movt") return {R(i.rd) + " = (" + R(i.rd) + " & 0xffffu) | " + hx((int64_t)i.imm << 16) + "u;"};
+        if (v == "orn") {
+            auto [x, carry] = op2(i, i.s != 0);
+            std::string e = reg(i.rn, a) + " | ~(" + x + ")";
+            if (i.s) return {"{ uint32_t res = " + e + "; uint32_t cy = " + carry + "; " + R(i.rd) + " = res; NZ(c, res); c->cf = cy; }"};
+            return {R(i.rd) + " = " + e + ";"};
+        }
+        if (v == "ubfx" || v == "sbfx") {
+            int lsb = i.sh, w = i.sat;
+            if (lsb + w > 32) { problems["bad bitfield"]++; return {"trap(c, " + hx(a) + "u);"}; }
+            if (v == "ubfx") return {R(i.rd) + " = (" + R(i.rn) + " >> " + dec(lsb) + ") & " + hx(w == 32 ? 0xffffffffLL : ((1LL << w) - 1)) + "u;"};
+            return {R(i.rd) + " = (uint32_t)((int32_t)(" + R(i.rn) + " << " + dec(32 - lsb - w) + ") >> " + dec(32 - w) + ");"};
+        }
+        if (v == "bfi" || v == "bfc") {
+            int lsb = i.sh, msb = i.sat;
+            if (msb < lsb) { problems["bad bitfield"]++; return {"trap(c, " + hx(a) + "u);"}; }
+            uint32_t mask = (uint32_t)((((uint64_t)1 << (msb - lsb + 1)) - 1) << lsb);
+            if (v == "bfc") return {R(i.rd) + " &= " + hx(~mask & 0xffffffffu) + "u;"};
+            return {R(i.rd) + " = (" + R(i.rd) + " & " + hx(~mask & 0xffffffffu) + "u) | ((" + R(i.rn) + " << " + dec(lsb) + ") & " + hx(mask) + "u);"};
+        }
+        if (v == "mls") return {R(i.rd) + " = " + R(i.rt) + " - " + R(i.rn) + " * " + R(i.rm) + ";"};
+        if (v == "sdiv") return {"{ int32_t n = (int32_t)" + R(i.rn) + ", m = (int32_t)" + R(i.rm) + "; " + R(i.rd) +
+                                 " = m == 0 ? 0 : (n == INT32_MIN && m == -1) ? (uint32_t)n : (uint32_t)(n / m); }"};
+        if (v == "udiv") return {"{ uint32_t m = " + R(i.rm) + "; " + R(i.rd) + " = m ? " + R(i.rn) + " / m : 0; }"};
+        if (v == "rbit") return {"{ uint32_t x = " + R(i.rm) + "; x = ((x >> 1) & 0x55555555u) | ((x & 0x55555555u) << 1); "
+                                 "x = ((x >> 2) & 0x33333333u) | ((x & 0x33333333u) << 2); x = ((x >> 4) & 0x0f0f0f0fu) | ((x & 0x0f0f0f0fu) << 4); " +
+                                 R(i.rd) + " = __builtin_bswap32(x); }"};
+        if (v == "smmul" || v == "smmla") {
+            std::string prod = "(int64_t)(int32_t)" + R(i.rn) + " * (int32_t)" + R(i.rm);
+            if (v == "smmla") prod = "(((int64_t)" + R(i.rt) + " << 32) + " + prod + ")";
+            if (i.x) prod = "(" + prod + " + 0x80000000LL)";
+            return {R(i.rd) + " = (uint32_t)((uint64_t)(" + prod + ") >> 32);"};
+        }
+        if (v == "umaal") return {"{ uint64_t p = (uint64_t)" + R(i.rn) + " * " + R(i.rm) + " + " + R(i.rdlo) + " + " + R(i.rdhi) + "; " +
+                                  R(i.rdlo) + " = (uint32_t)p; " + R(i.rdhi) + " = (uint32_t)(p >> 32); }"};
+        if (v == "pkhbt" || v == "pkhtb") {
+            auto [x, carry] = op2(i, false);
+            if (v == "pkhbt") return {R(i.rd) + " = (" + R(i.rn) + " & 0xffffu) | ((" + x + ") & 0xffff0000u);"};
+            return {R(i.rd) + " = (" + R(i.rn) + " & 0xffff0000u) | ((" + x + ") & 0xffffu);"};
+        }
+        if (v == "ldrex" || v == "strex") {
+            // one thread runs the game at a time here, so the exclusive pair is a plain load and a store that succeeds
+            std::string ea = "(" + R(i.rn) + " + " + hx(i.imm) + "u)";
+            if (v == "ldrex") {
+                if (i.half == 3) return {"{ uint32_t ea = " + ea + "; " + R(i.rt) + " = LD32(ea); " + R(i.rt2) + " = LD32(ea + 4); }"};
+                return {R(i.rt) + " = " + (i.half == 0 ? "LD8(" : i.half == 1 ? "LD16(" : "LD32(") + ea + ");"};
+            }
+            std::string st;
+            if (i.half == 3) st = "{ uint32_t ea = " + ea + "; ST32(ea, " + R(i.rt) + "); ST32(ea + 4, " + R(i.rt2) + "); }";
+            else st = std::string(i.half == 0 ? "ST8(" : i.half == 1 ? "ST16(" : "ST32(") + ea + ", " + R(i.rt) + ");";
+            return {st, R(i.rd) + " = 0;"};
+        }
+        if (v == "ldrd" || v == "strd") {
+            std::string base = i.rn == 15 ? hx(((a + 4) & ~3LL)) + "u" : R(i.rn), sign = i.u ? "+" : "-";
+            std::string ea = i.p ? "(" + base + " " + sign + " " + hx(i.imm) + "u)" : base;
+            Lines out{"{ uint32_t ea = " + ea + ";"};
+            if (v == "ldrd") out.push_back("  uint32_t v = LD32(ea), v2 = LD32(ea + 4);");
+            else out.push_back("  ST32(ea, " + R(i.rt) + "); ST32(ea + 4, " + R(i.rt2) + ");");
+            if (i.wb || !i.p) out.push_back("  " + R(i.rn) + " = " + base + " " + sign + " " + hx(i.imm) + "u;");
+            if (v == "ldrd") out.push_back("  " + R(i.rt) + " = v; " + R(i.rt2) + " = v2;");
+            out.push_back("}");
+            return out;
+        }
+        if (v == "ldlit") {
+            std::string ld = i.half == 0 ? (i.sign_ ? "(uint32_t)(int32_t)(int8_t)LD8(" : "LD8(") : (i.sign_ ? "(uint32_t)(int32_t)(int16_t)LD16(" : "LD16(");
+            return {R(i.rd) + " = " + ld + hx(i.target) + "u);"};
+        }
+        if (v == "mem") {
+            std::optional<int64_t> imm;
+            if (i.has_imm) imm = i.imm;
+            Ea e = addr_expr(i, imm);
+            Lines out{"{ uint32_t ea = " + e.ea + ";"};
+            if (i.l) {
+                std::string ld = i.half == 0 ? "(uint32_t)(int32_t)(int8_t)LD8(ea)" : i.sign_ ? "(uint32_t)(int32_t)(int16_t)LD16(ea)" : "LD16(ea)";
+                out.push_back("  uint32_t v = " + ld + ";");
+            } else out.push_back(std::string("  ") + (i.half == 0 ? "ST8" : "ST16") + "(ea, " + R(i.rd) + ");");
+            if (!e.wb.empty()) out.push_back("  " + e.wb);
+            if (i.l) out.push_back("  " + R(i.rd) + " = v;");
+            out.push_back("}");
+            return out;
+        }
+        problems["thumb-2 " + v + " reached"]++;
+        return {"trap(c, " + hx(a) + "u);"};
     }
 
     Lines emit_dp(Function& f, const Insn& i) {
@@ -1588,6 +2091,8 @@ public:
         write_image(t);
         const Symbol* main_sym = nullptr;
         for (auto& s : m.symbols) if (s.name == "_main") { main_sym = &s; break; }
+        Symbol lc_main_sym{"_main", m.lc_main ? *m.lc_main & ~1u : 0, 0, 0, 0};
+        if (!main_sym && m.lc_main) main_sym = &lc_main_sym;
         if (!main_sym) throw std::runtime_error("the game has no _main");
         t += "\nconst GameTables ppn_game = {\n  PPN_ABI,\n  functions, sizeof functions / sizeof *functions, function_names,\n"
              "  imports, sizeof imports / sizeof *imports,\n  segments, sizeof segments / sizeof *segments,\n"
