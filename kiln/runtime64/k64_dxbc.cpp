@@ -564,6 +564,10 @@ struct Translator {
         case 31: line("if " + test(nz) + " {"); ++indent; break;
         case 18: --indent; line("} else {"); ++indent; break;
         case 21: --indent; line("}"); break;
+        case 76: line("switch (" + src_n(operand(), 1, I) + ") {"); ++indent; break;
+        case 6: line("case " + src_n(operand(), 1, I) + ":"); break;
+        case 10: line("default:"); break;
+        case 23: --indent; line("}"); break;
         case 48: line("while (true) {"); ++indent; break;
         case 22: --indent; line("}"); break;
         case 2: line("break;"); break;
