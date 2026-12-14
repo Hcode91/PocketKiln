@@ -24,7 +24,7 @@ struct DxbcShader {
     uint32_t cb_size[16] = {};              // vec4 count per constant buffer slot used (0 = unused)
     // texture/sampler pairs sampled: uniform "<stage>_t<T>_s<S>"
     std::vector<std::pair<int, int>> tex_samplers;
-    std::vector<int> tex_dims;   // per tex_samplers entry: the resource dimension (3 2D, 5 3D, 7 cube...)
+    std::vector<int> tex_dims;   // per tex_samplers entry: the resource dimension (3 2D, 5 3D, 6 cube, 12 structured)
 };
 
 // Translates one shader. stage_prefix ("v" or "p") keeps uniform names of the two stages apart. For a vertex shader,

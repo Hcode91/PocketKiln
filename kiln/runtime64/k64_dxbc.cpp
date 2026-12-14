@@ -71,6 +71,7 @@ struct Translator {
     std::map<int, int> indexable;    // x# -> size
     std::vector<uint32_t> icb;
     std::set<int> in_regs;
+    std::map<int, uint32_t> structured_stride;
     std::map<int, int> res_dim;      // t# -> dimension
     std::set<std::pair<int, int>> pairs;
     uint32_t cb_size[16] = {};
@@ -277,12 +278,12 @@ struct Translator {
         pairs.insert({ti, si});
         std::string tex = std::string(stage) + "_t" + std::to_string(ti) + "_s" + std::to_string(si);
         int dim = res_dim.count(ti) ? res_dim[ti] : 3;
-        int cn = dim == 3 ? 2 : dim == 4 || dim == 5 || dim == 7 ? 3 : 2;   // 2D, 3D, cube
-        std::string uv = src_n(coord, cn, F);
+        int cn = dim == 5 || dim == 6 || dim == 8 || dim == 10 ? 3 : 2;   // 2D, 3D, cube
+        std::string uv = dim == 10 ? "k_cube(" + src_n(coord, 4, F) + ")" : src_n(coord, cn, F);
         // an immediate offset (D3D's aoffimmi; DMC4 fetches the rows of its skinning matrices this way): the Offset
         // forms. Cube maps take no offset, in D3D as in GLSL.
         std::string off;
-        if ((aoff[0] || aoff[1] || aoff[2]) && dim != 7)
+        if ((aoff[0] || aoff[1] || aoff[2]) && dim != 6 && dim != 10)
             off = dim == 5 ? ", ivec3(" + std::to_string(aoff[0]) + ", " + std::to_string(aoff[1]) + ", " + std::to_string(aoff[2]) + ")"
                           : ", ivec2(" + std::to_string(aoff[0]) + ", " + std::to_string(aoff[1]) + ")";
         std::string fn_suffix = off.empty() ? "" : "Offset";
@@ -292,6 +293,7 @@ struct Translator {
         else if (op == 74) { Operand b = operand(); e = "texture" + fn_suffix + "(" + tex + ", " + uv + off + ", " + src_n(b, 1, F) + ")"; }
         else if (op == 73) {
             Operand dx = operand(), dy = operand();
+            if (dim == 8 || dim == 10) cn = 2;
             e = "textureGrad" + fn_suffix + "(" + tex + ", " + uv + ", " + src_n(dx, cn, F) + ", " + src_n(dy, cn, F) + off + ")";
         }
         // the resource's swizzle picks the components of the fetched value
@@ -440,7 +442,9 @@ struct Translator {
             pairs.insert({ti, 0});
             std::string tex = std::string(stage) + "_t" + std::to_string(ti) + "_s0";
             int dim = res_dim.count(ti) ? res_dim[ti] : 3;
-            std::string e = dim == 5
+            std::string e = dim == 1
+                ? "k_buffer(" + tex + ", " + src_n(coord, 1, I) + ")"
+                : dim == 5 || dim == 8
                 ? "texelFetch(" + tex + ", " + src_n(coord, 3, I) + ", " + src(coord, 8, I) + ")"
                 : "texelFetch(" + tex + ", " + src_n(coord, 2, I) + ", " + src(coord, 4, I) + ")";
             std::string sw = ".";
@@ -455,8 +459,8 @@ struct Translator {
             pairs.insert({ti, si});
             std::string tex = std::string(stage) + "_t" + std::to_string(ti) + "_s" + std::to_string(si);
             int dim = res_dim.count(ti) ? res_dim[ti] : 3;
-            int cn = dim == 3 ? 2 : dim == 4 || dim == 5 || dim == 7 ? 3 : 2;
-            std::string uv = src_n(coord, cn, F);
+            int cn = dim == 5 || dim == 6 || dim == 8 || dim == 10 ? 3 : 2;
+            std::string uv = dim == 10 ? "k_cube(" + src_n(coord, 4, F) + ")" : src_n(coord, cn, F);
             std::string s = (op == 71 ? "textureLod(" : "texture(") + tex + ", " + uv + (op == 71 ? ", 0.0)" : ")");
             std::string cmp = "float(" + s + ".x <= " + src_n(ref, 1, F) + ")";
             int nn = popcount4(d.mask);
@@ -469,7 +473,7 @@ struct Translator {
             pairs.insert({ti, si});
             std::string tex = std::string(stage) + "_t" + std::to_string(ti) + "_s" + std::to_string(si);
             int dim = res_dim.count(ti) ? res_dim[ti] : 3;
-            int cn = dim == 3 ? 2 : dim == 4 || dim == 5 || dim == 7 ? 3 : 2;
+            int cn = dim == 5 || dim == 6 || dim == 8 || dim == 10 ? 3 : 2;
             std::string s = "texture(" + tex + ", " + src_n(coord, cn, F) + ")";
             std::string sw = ".";
             for (int k = 0; k < 4; ++k) if (d.mask & (1 << k)) sw += C[res.swz[k]];
@@ -552,11 +556,29 @@ struct Translator {
             write(d, I, src(a, d.mask, I), false);
             break;
         }
-        case 161: case 162: break;   // dcl_resource_raw / dcl_resource_structured
-        case 167: {   // ld_structured: placeholder zero vector until SSBOs are wired
-            Operand d = operand(); operand(); operand(); operand();
-            int nn = popcount4(d.mask);
-            write(d, F, nn == 1 ? "0.0" : vtype(F, nn) + "(0.0)", false);
+        case 161: break;
+        case 162: {   // dcl_resource_structured
+            Operand res = operand();
+            if (p >= n || !t[p] || t[p] % 4) { fail("invalid structured buffer stride"); break; }
+            structured_stride[res.idx[0]] = t[p++] / 4;
+            res_dim[res.idx[0]] = 12;
+            break;
+        }
+        case 167: {   // ld_structured: byte offset within a record, then resource swizzle
+            Operand d = operand(), index = operand(), offset = operand(), res = operand();
+            int ti = (int)res.idx[0];
+            if (!structured_stride.count(ti)) { fail("missing structured buffer declaration"); break; }
+            pairs.insert({ti, 0});
+            std::string tex = std::string(stage) + "_t" + std::to_string(ti) + "_s0";
+            std::string base = "(" + src_n(index, 1, I) + " * " + std::to_string(structured_stride[ti])
+                             + " + (" + src_n(offset, 1, I) + " >> 2))";
+            std::string values;
+            for (int k = 0; k < 4; ++k) if (d.mask & (1 << k)) {
+                if (!values.empty()) values += ", ";
+                values += "k_word(" + tex + ", " + base + " + " + std::to_string(res.swz[k]) + ")";
+            }
+            int count = popcount4(d.mask);
+            write(d, F, count == 1 ? values : vtype(F, count) + "(" + values + ")", false);
             break;
         }
         // ---- flow control
@@ -644,18 +666,54 @@ bool dxbc_translate(const uint8_t* blob, size_t size, DxbcShader& out, uint32_t 
     tr.p = 2;
     if (!tr.translate_body()) { out.error = tr.err; return false; }
 
-    std::string s = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler3D;\nprecision highp samplerCube;\n";
+    std::string s = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\nprecision highp samplerCube;\n";
     for (int k = 0; k < 16; ++k) {
         out.cb_size[k] = tr.cb_size[k];
         if (tr.cb_size[k]) s += "uniform vec4 " + std::string(tr.stage) + "_cb" + std::to_string(k) + "[" + std::to_string(tr.cb_size[k]) + "];\n";
     }
+    bool typed = false, structured = false, cube_array = false;
     for (auto& [ti, si] : tr.pairs) {
         int dim = tr.res_dim.count(ti) ? tr.res_dim[ti] : 3;
-        const char* st = dim == 5 ? "sampler3D" : dim == 7 ? "samplerCube" : "sampler2D";
+        cube_array |= dim == 10;
+        typed |= dim == 1;
+        structured |= dim == 12;
+        const char* st = dim == 8 || dim == 10 ? "highp sampler2DArray" :
+                         dim == 12 ? "highp usampler2D" : dim == 5 ? "sampler3D" : dim == 6 ? "samplerCube" : "sampler2D";
         s += std::string("uniform ") + st + " " + tr.stage + "_t" + std::to_string(ti) + "_s" + std::to_string(si) + ";\n";
         out.tex_samplers.push_back({ti, si});
         out.tex_dims.push_back(dim);
     }
+    // GLES 3.0 has no samplerCubeArray. Project onto the corresponding D3D face.
+    if (cube_array) s += R"(
+vec3 k_cube(vec4 d) {
+    vec3 a = abs(d.xyz);
+    float face;
+    vec2 uv;
+    if (a.x >= max(a.y, a.z)) {
+        face = d.x >= 0.0 ? 0.0 : 1.0;
+        uv = vec2(d.x >= 0.0 ? -d.z : d.z, -d.y) / max(a.x, 1e-20);
+    } else if (a.y >= a.z) {
+        face = d.y >= 0.0 ? 2.0 : 3.0;
+        uv = vec2(d.x, d.y >= 0.0 ? d.z : -d.z) / a.y;
+    } else {
+        face = d.z >= 0.0 ? 4.0 : 5.0;
+        uv = vec2(d.z >= 0.0 ? d.x : -d.x, -d.y) / a.z;
+    }
+    return vec3(uv * 0.5 + 0.5, round(d.w) * 6.0 + face);
+}
+)";
+    if (typed) s += R"(
+vec4 k_buffer(highp sampler2D b, int i) {
+    int w = max(1, textureSize(b, 0).x);
+    return texelFetch(b, ivec2(i % w, i / w), 0);
+}
+)";
+    if (structured) s += R"(
+float k_word(highp usampler2D b, int i) {
+    int w = max(1, textureSize(b, 0).x);
+    return uintBitsToFloat(texelFetch(b, ivec2(i % w, i / w), 0).r);
+}
+)";
     if (!tr.icb.empty()) {
         size_t cnt = tr.icb.size() / 4;
         s += "const ivec4 icb[" + std::to_string(cnt) + "] = ivec4[](";
