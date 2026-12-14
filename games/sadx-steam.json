@@ -7,8 +7,8 @@
   "version": "the Steam version (the 2014 release Steam sells today)",
   "image_base": "0x00400000",
   "notes": "2014 Steam build. Direct3D 9, DirectSound, XInput/DirectInput, steam_api. No relocations. Heavy x87 FPU use. Cooperative task system switches guest stacks (0x5A4D70 yield, 0x5A4E00 resume): replaced by host fibers.",
-  "extra_entries": ["0x00688F20"],
-  "extra_entries_note": "0x00688F20: a task the game starts by pointer when Station Square's train station loads (SS_TRAIN); the analyser missed it, so the game stopped entering the station.",
+  "extra_entries": ["0x00688F20", "0x006AB200", "0x007DC5C0", "0x00820C60", "0x0083FFB0", "0x008B4730"],
+  "extra_entries_note": "Functions placed straight after a jump table, reached only through pointers in data (object and task tables). The analyser read the table as code and ran on into them, so they were never made entry points. 0x00688F20 is started when Station Square's train station loads; without it the game closed entering the station.",
   "build_rev": 1,
   "hle": {
     "0x005A4D70": "task_yield",

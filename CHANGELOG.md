@@ -5,7 +5,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 ## Unreleased
 
 - Fixed: **Sonic Adventure DX** closed on entering Station Square's train station (Central Station). The game
-  starts a task there through a pointer the recompiler had missed. Rebuild the game (the card offers **Rebuild for
+  starts a task there through a pointer the recompiler had missed. Five more functions hidden the same way (straight
+  after a jump table, reached only through the game's object tables) are added too, so other areas don't crash the
+  same way. Rebuild the game (the card offers **Rebuild for
   Improvements**) to get the fix
 - Games can now ask for a rebuild when a fix to their own config changes what they build into
 
