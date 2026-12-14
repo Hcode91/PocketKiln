@@ -29,7 +29,7 @@ data class GameConfig(
     val bundleId: String = "",
     /** Touch control layout: "sadx" (floating stick, camera drag, Jump/Action/Whistle), "dpad" (d-pad, Confirm/Back),
      *  "native" (touch the game itself), "fps" (stick for W/A/S/D, drag for the mouse, buttons for keys) or "mouse"
-     *  (a finger is the mouse: Unity games). */
+     *  (a finger is the mouse: Unity games), "retail" (direct clicks and optional keyboard controls). */
     val touchLayout: String = "sadx",
     /** Other files the game folder must have (besides the exe), e.g. a GameMaker game's data.win. */
     val requires: List<String> = emptyList(),

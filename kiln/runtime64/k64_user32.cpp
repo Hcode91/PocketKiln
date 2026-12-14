@@ -47,9 +47,10 @@ static std::recursive_mutex g_wmu;
 static std::vector<WndClass> g_classes;
 static std::unordered_map<uint64_t, Window> g_windows;
 static uint64_t g_next_hwnd = 0x10010, g_focus = 0, g_main = 0;
+static uint64_t g_capture = 0;
 static constexpr uint64_t DESKTOP = 0x10000;
 
-struct Msg { uint64_t hwnd; uint32_t msg; uint64_t wp, lp; };
+struct Msg { uint64_t hwnd; uint32_t msg; uint64_t wp, lp; bool touch = false; };
 static std::mutex g_qmu;
 static std::deque<Msg> g_queue;
 static void post(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
@@ -117,7 +118,10 @@ FN(CreateWindowExW) {
     {
         std::lock_guard<std::recursive_mutex> lk(g_wmu);
         g_windows[h] = w;
-        if (!parent && !g_main) g_main = h;
+        if (!parent && !g_main) {
+            std::lock_guard<std::mutex> qlk(g_qmu);
+            g_main = h;
+        }
     }
     log("CreateWindowExW \"%s\" -> %#llx (%dx%d)", w.title.c_str(), (unsigned long long)h, w.w, w.h);
     // CREATESTRUCTW for WM_NCCREATE / WM_CREATE
@@ -144,6 +148,7 @@ FN(DestroyWindow) {
     send(h, 0x82, 0, 0);    // WM_NCDESTROY
     std::lock_guard<std::recursive_mutex> lk(g_wmu);
     g_windows.erase(h);
+    if (g_capture == h) g_capture = 0;
     ret(c, 1);
 }
 FN(DefWindowProcW) {
@@ -167,8 +172,14 @@ FN(GetForegroundWindow) { ret(c, g_main); }
 FN(GetActiveWindow) { ret(c, g_main); }
 FN(SetFocus) { uint64_t o = g_focus; g_focus = A(0); ret(c, o); }
 FN(SetParent) { ret(c, 0); }
-FN(SetCapture) { ret(c, 0); }
-FN(ReleaseCapture) { ret(c, 1); }
+FN(SetCapture) { uint64_t old = g_capture; g_capture = A(0); ret(c, old); }
+FN(GetCapture) { ret(c, g_capture); }
+FN(ReleaseCapture) { g_capture = 0; ret(c, 1); }
+FN(WindowFromPoint) {
+    // Win64 passes POINT by value in a single register.
+    int x = (int32_t)A(0), y = (int32_t)(A(0) >> 32);
+    ret(c, x >= 0 && y >= 0 && x < g_sw && y < g_sh ? g_main : 0);
+}
 FN(SetWindowTextW) { if (Window* w = win(A(0))) w->title = gwstr8(A(1)); ret(c, 1); }
 static void put_rect(uint64_t p, int l, int t, int r, int b) { w32(p, (uint32_t)l); w32(p + 4, (uint32_t)t); w32(p + 8, (uint32_t)r); w32(p + 12, (uint32_t)b); }
 FN(GetClientRect) {
@@ -266,6 +277,47 @@ FN(UnhookWindowsHookEx) { ret(c, 1); }
 FN(CallNextHookEx) { ret(c, 0); }
 
 // ================================================================ messages
+// Direct touch input for Win64 games using the window procedure. Keep both
+// edges even when Android delivers a complete tap between two game frames.
+static std::atomic<bool> g_touch_down[256]{};
+void window_input(int vk, int value, int x, int y) {
+    std::lock_guard<std::mutex> lk(g_qmu);
+    if (!g_main) return;
+    static uint32_t flags = 0, pos = 0;
+    if (vk == 0) {
+        pos = (uint16_t)x | ((uint32_t)(uint16_t)y << 16);
+        if (!g_queue.empty() && g_queue.back().touch && g_queue.back().msg == 0x200)
+            g_queue.back().lp = pos;
+        else g_queue.push_back({g_main, 0x200, flags, pos, true});
+        return;
+    }
+    if (vk == -1) {
+        g_queue.push_back({g_main, 0x20a, flags | ((uint32_t)(uint16_t)(value * 120) << 16), pos, true});
+        return;
+    }
+    if (vk == 1 || vk == 2) {
+        uint32_t mask = (uint32_t)vk;
+        flags = value ? flags | mask : flags & ~mask;
+        uint32_t msg = vk == 1 ? 0x201 : 0x204;
+        g_queue.push_back({g_main, msg + (value ? 0u : 1u), flags, pos, true});
+        return;
+    }
+    uint32_t scan;
+    switch (vk) {
+    case 'W': scan = 0x11; break;
+    case 'A': scan = 0x1e; break;
+    case 'S': scan = 0x1f; break;
+    case 'D': scan = 0x20; break;
+    case 'E': scan = 0x12; break;
+    case 'R': scan = 0x13; break;
+    case 0x1b: scan = 1; break;
+    case 0x10: scan = 0x2a; flags = value ? flags | 4u : flags & ~4u; break; // left Shift
+    default: return;
+    }
+    uint32_t lp = 1u | (scan << 16) | (value ? 0 : 0xc0000000u);
+    g_queue.push_back({g_main, value ? 0x100u : 0x101u, (uint64_t)vk, lp, true});
+}
+
 static bool g_quit_posted = false;
 // The mouse as window messages (WM_MOUSEMOVE and the button messages), for games that read it that way (Unity):
 // a touch puts the cursor where it lands and holds the left button
@@ -308,6 +360,17 @@ static bool take(uint64_t msg, uint64_t hwnd, uint32_t lo, uint32_t hi, bool rem
     for (auto it = g_queue.begin(); it != g_queue.end(); ++it) {
         if (hwnd && it->hwnd != hwnd) continue;
         if ((lo || hi) && (it->msg < lo || it->msg > hi)) continue;
+        if (it->touch && remove) {
+            if (it->msg == 0x100 || it->msg == 0x101) {
+                g_touch_down[it->wp] = it->msg == 0x100;
+                if (it->wp == 0x10) g_touch_down[0xa0] = it->msg == 0x100;
+            } else {
+                g_mouse_x = (uint16_t)it->lp;
+                g_mouse_y = (uint16_t)(it->lp >> 16);
+                g_touch_down[1] = it->wp & 1;
+                g_touch_down[2] = it->wp & 2;
+            }
+        }
         w64(msg, it->hwnd); w32(msg + 8, it->msg); w64(msg + 16, it->wp); w64(msg + 24, it->lp);
         timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -340,8 +403,11 @@ FN(MsgWaitForMultipleObjectsEx) {
 }
 
 // ================================================================ keyboard and mouse state
-FN(GetAsyncKeyState) { ret(c, kplat::key_down((int)A32(0)) ? 0x8000 : 0); }
-FN(GetKeyState) { ret(c, kplat::key_down((int)A32(0)) ? 0xFF80 : 0); }
+static bool key_pressed(int vk) {
+    return (vk >= 0 && vk < 256 && g_touch_down[vk]) || kplat::key_down(vk);
+}
+FN(GetAsyncKeyState) { ret(c, key_pressed((int)A32(0)) ? 0x8000 : 0); }
+FN(GetKeyState) { ret(c, key_pressed((int)A32(0)) ? 0xFF80 : 0); }
 FN(keybd_event) { ret(c, 0); }
 FN(GetRawInputDeviceList) { if (A(1)) w32(A(1), 0); ret(c, 0); }
 FN(GetRawInputDeviceInfoA) { ret(c, ~0ull); }
@@ -422,7 +488,28 @@ FN(GetDeviceCaps) {
     }
 }
 FN(SelectObject) { ret(c, 0x60002); }
-FN(DeleteObject) { ret(c, 1); }
+struct Region { int left, top, right, bottom; };
+static std::mutex g_region_mu;
+static std::unordered_map<uint64_t, Region> g_regions;
+FN(CreateRectRgn) {
+    std::lock_guard<std::mutex> lk(g_region_mu);
+    static uint64_t next = 0x61000;
+    g_regions[next] = {(int)A(0), (int)A(1), (int)A(2), (int)A(3)};
+    ret(c, next++);
+}
+FN(PtInRegion) {
+    std::lock_guard<std::mutex> lk(g_region_mu);
+    auto it = g_regions.find(A(0));
+    if (it == g_regions.end()) { ret(c, 0); return; }
+    auto& r = it->second;
+    int x = (int)A(1), y = (int)A(2);
+    ret(c, x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+}
+FN(DeleteObject) {
+    std::lock_guard<std::mutex> lk(g_region_mu);
+    g_regions.erase(A(0));
+    ret(c, 1);
+}
 FN(GetStockObject) { ret(c, 0x60003); }
 FN(CreateRectRgnIndirect) { ret(c, 0x60004); }
 FN(CombineRgn) { ret(c, 2); }   // SIMPLEREGION
@@ -549,7 +636,7 @@ void register_user32() {
 #define R(name) reg_import("user32.dll", #name, name)
     R(RegisterClassExW); R(CreateWindowExW); R(DestroyWindow); R(DefWindowProcW); R(ShowWindow); R(UpdateWindow);
     R(IsWindowVisible); R(SetWindowPos); R(MoveWindow); R(BringWindowToTop); R(SetForegroundWindow); R(GetForegroundWindow);
-    R(GetActiveWindow); R(SetFocus); R(SetParent); R(SetCapture); R(ReleaseCapture); R(SetWindowTextW); R(GetClientRect);
+    R(GetActiveWindow); R(SetFocus); R(SetParent); R(WindowFromPoint); R(GetCapture); R(SetCapture); R(ReleaseCapture); R(SetWindowTextW); R(GetClientRect);
     R(GetWindowRect); R(AdjustWindowRectEx); R(ClientToScreen); R(ScreenToClient); R(MapWindowPoints); R(IntersectRect);
     R(GetWindowPlacement); R(SetWindowPlacement); R(GetWindowLongPtrW); R(GetWindowLongW); R(SetWindowLongPtrW);
     R(GetLayeredWindowAttributes); R(FindWindowA); R(FindWindowExA); R(EnumWindows); R(GetDlgItem); R(SetDlgItemTextW);
@@ -577,7 +664,7 @@ void register_user32() {
     reg_import("user32.dll", "MapVirtualKeyExW", MapVirtualKeyW);
 #undef R
 #define G(name) reg_import("gdi32.dll", #name, name)
-    G(SelectObject); G(DeleteObject); G(GetStockObject); G(CreateRectRgnIndirect); G(CombineRgn); G(GetRgnBox); G(GetDeviceCaps);
+    G(SelectObject); G(DeleteObject); G(GetStockObject); G(CreateRectRgn); G(PtInRegion); G(CreateRectRgnIndirect); G(CombineRgn); G(GetRgnBox); G(GetDeviceCaps);
 #undef G
     reg_import("user32.dll", "GetDC", GetDC);
     reg_import("user32.dll", "ReleaseDC", ReleaseDC);

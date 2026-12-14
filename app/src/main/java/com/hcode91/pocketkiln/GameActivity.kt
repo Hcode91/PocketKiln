@@ -78,6 +78,7 @@ class GameActivity : Activity() {
         })
         cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
         controls = if (cfg?.touchLayout == "fps") FpsControls(this, cfg?.fpsButtons ?: emptyList(), cfg?.fpsMore ?: emptyList(), cfg?.fpsGestures ?: emptyMap())
+        else if (cfg?.touchLayout == "retail") RetailControls(this)
         else if (cfg?.touchLayout == "mouse") MouseControls(this)
         else if (cfg?.touchLayout == "action") ActionControls(this) { b, x, y, rx, ry, lt, rt ->
             touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
@@ -252,7 +253,11 @@ class GameActivity : Activity() {
             android.os.Process.killProcess(android.os.Process.myPid())
         }, 3000)
     }
-    override fun onPause() { Kiln.setPaused(true); super.onPause() }
+    override fun onPause() {
+        (controls as? RetailControls)?.reset()
+        Kiln.setPaused(true)
+        super.onPause()
+    }
 
     private fun push() {
         val lx = if (padLx != 0 || padLy != 0) padLx else touchLx
@@ -322,6 +327,7 @@ class GameActivity : Activity() {
             padButtons = (padButtons and 0x000F.inv()) or
                 (if (hy < -0.5f) 0x0001 else 0) or (if (hy > 0.5f) 0x0002 else 0) or
                 (if (hx < -0.5f) 0x0004 else 0) or (if (hx > 0.5f) 0x0008 else 0)
+            if (controls.visibility == View.VISIBLE) (controls as? RetailControls)?.reset()
             controls.visibility = View.GONE // a controller is in use: hide the touch overlay
             push()
             setTouchMode(false)

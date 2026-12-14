@@ -32,6 +32,7 @@ void set_achievement_names(const std::vector<std::string>& names);
 void gm_touch_ui(const std::vector<std::string>& prompts, const std::string& controls_sprite,
                  const std::vector<std::pair<std::string, std::string>>& lines);
 void gm_touch_mode(bool on);
+void window_input(int vk, int value, int x, int y);
 }
 
 // Bumped when the recompiler's output changes in a way that needs games rebuilt, beyond changes to k64_rt.h
@@ -207,6 +208,11 @@ Java_com_hcode91_pocketkiln_Kiln_setTouchUi64(JNIEnv* env, jclass, jobjectArray 
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setTouchMode64(JNIEnv*, jclass, jboolean on) { k64::gm_touch_mode(on); }
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_windowInput64(JNIEnv*, jclass, jint vk, jint value, jint x, jint y) {
+    k64::window_input(vk, value, x, y);
+}
 
 // Loads the recompiled game library and runs the game on a native thread; logs and crash reports go to [logDir].
 extern "C" JNIEXPORT jboolean JNICALL

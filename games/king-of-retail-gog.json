@@ -23,20 +23,48 @@
     "../../../Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015/libvorbisfile_64.dll",
     "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PxPvdSDK_x64.dll"
   ],
-  "touch_layout": "fps",
+  "touch_layout": "retail",
   "notes": "Work in progress: the first Unreal Engine 4 (4.22.3, Win64) game. KingOfRetail-Win64-Shipping.exe, the Visual C++ 2015/UCRT runtime, PhysX3/APEX/NvCloth, and Ogg/Vorbis DLLs are recompiled; the game's .pak archive is read from the game folder. Graphics are Direct3D 11 on OpenGL ES 3.",
   "controls": [
     {
-      "do": "Left stick",
-      "does": "Move (WASD)"
-    },
-    {
-      "do": "Right drag",
-      "does": "Look around / move cursor"
-    },
-    {
       "do": "Tap",
-      "does": "Left click / interact"
+      "does": "Left-click to select or confirm"
+    },
+    {
+      "do": "Controls / Hide",
+      "does": "Show the movement stick and buttons or hide them for menus"
+    },
+    {
+      "do": "Drag with buttons hidden",
+      "does": "Hold the left mouse button and drag"
+    },
+    {
+      "do": "Drag with buttons shown",
+      "does": "Move the cursor without clicking. Drag to an edge to pan."
+    },
+    {
+      "do": "Left stick",
+      "does": "Move with WASD, including diagonals"
+    },
+    {
+      "do": "E",
+      "does": "Interact with displays or talk to customers"
+    },
+    {
+      "do": "R",
+      "does": "Open the action menu. Hold and use another finger to point."
+    },
+    {
+      "do": "Shift",
+      "does": "Hold while moving to sprint or modify an action"
+    },
+    {
+      "do": "− / +",
+      "does": "Scroll the mouse wheel down or up to rotate items or the camera"
+    },
+    {
+      "do": "RMB / Esc",
+      "does": "Right-click at the cursor or press Escape to cancel or go back"
     }
   ]
 }
