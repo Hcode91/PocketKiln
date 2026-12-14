@@ -435,7 +435,105 @@ struct Translator {
             break;
         }
         // ---- textures
+        case 45: {   // ld: texelFetch
+            Operand d = operand(), coord = operand(), res = operand();
+            int ti = (int)res.idx[0];
+            pairs.insert({ti, 0});
+            std::string tex = std::string(stage) + "_t" + std::to_string(ti) + "_s0";
+            int dim = res_dim.count(ti) ? res_dim[ti] : 3;
+            std::string e = dim == 5
+                ? "texelFetch(" + tex + ", " + src_n(coord, 3, I) + ", " + src(coord, 8, I) + ")"
+                : "texelFetch(" + tex + ", " + src_n(coord, 2, I) + ", " + src(coord, 4, I) + ")";
+            std::string sw = ".";
+            for (int k = 0; k < 4; ++k) if (d.mask & (1 << k)) sw += C[res.swz[k]];
+            write(d, F, e + sw, sat);
+            break;
+        }
         case 69: case 72: case 73: case 74: sample(op, sat); break;
+        case 70: case 71: {   // sample_c / sample_c_lz
+            Operand d = operand(), coord = operand(), res = operand(), smp = operand(), ref = operand();
+            int ti = (int)res.idx[0], si = (int)smp.idx[0];
+            pairs.insert({ti, si});
+            std::string tex = std::string(stage) + "_t" + std::to_string(ti) + "_s" + std::to_string(si);
+            int dim = res_dim.count(ti) ? res_dim[ti] : 3;
+            int cn = dim == 3 ? 2 : dim == 4 || dim == 5 || dim == 7 ? 3 : 2;
+            std::string uv = src_n(coord, cn, F);
+            std::string s = (op == 71 ? "textureLod(" : "texture(") + tex + ", " + uv + (op == 71 ? ", 0.0)" : ")");
+            std::string cmp = "float(" + s + ".x <= " + src_n(ref, 1, F) + ")";
+            int nn = popcount4(d.mask);
+            write(d, F, nn == 1 ? cmp : vtype(F, nn) + "(" + cmp + ")", sat);
+            break;
+        }
+        case 109: {   // gather4 (approximated with texture sample on GLES 3.0)
+            Operand d = operand(), coord = operand(), res = operand(), smp = operand();
+            int ti = (int)res.idx[0], si = (int)smp.idx[0];
+            pairs.insert({ti, si});
+            std::string tex = std::string(stage) + "_t" + std::to_string(ti) + "_s" + std::to_string(si);
+            int dim = res_dim.count(ti) ? res_dim[ti] : 3;
+            int cn = dim == 3 ? 2 : dim == 4 || dim == 5 || dim == 7 ? 3 : 2;
+            std::string s = "texture(" + tex + ", " + src_n(coord, cn, F) + ")";
+            std::string sw = ".";
+            for (int k = 0; k < 4; ++k) if (d.mask & (1 << k)) sw += C[res.swz[k]];
+            write(d, F, s + sw, sat);
+            break;
+        }
+        // ---- SM5 extras
+        case 78: {   // udiv
+            Operand dq = operand(), dr = operand(), a = operand(), b = operand();
+            if (dq.type != 13) {
+                int nn = popcount4(dq.mask);
+                std::string ut = nn == 1 ? "uint" : "uvec" + std::to_string(nn);
+                write(dq, I, vtype(I, nn) + "(" + ut + "(" + src(a, dq.mask, I) + ") / max(" + ut + "(" + src(b, dq.mask, I) + "), " + ut + "(1u)))", false);
+            }
+            if (dr.type != 13) {
+                int nn = popcount4(dr.mask);
+                std::string ut = nn == 1 ? "uint" : "uvec" + std::to_string(nn);
+                write(dr, I, vtype(I, nn) + "(" + ut + "(" + src(a, dr.mask, I) + ") % max(" + ut + "(" + src(b, dr.mask, I) + "), " + ut + "(1u)))", false);
+            }
+            break;
+        }
+        case 82: {   // umad
+            Operand d = operand(), a = operand(), b = operand(), c = operand();
+            write(d, I, "(" + src(a, d.mask, I) + " * " + src(b, d.mask, I) + " + " + src(c, d.mask, I) + ")", false);
+            break;
+        }
+        case 83: case 84: {   // umax / umin
+            Operand d = operand(), a = operand(), b = operand();
+            int nn = popcount4(d.mask);
+            std::string ut = nn == 1 ? "uint" : "uvec" + std::to_string(nn);
+            write(d, I, vtype(I, nn) + "(" + (op == 83 ? "max(" : "min(") + ut + "(" + src(a, d.mask, I) + "), " + ut + "(" + src(b, d.mask, I) + ")))", false);
+            break;
+        }
+        case 122: case 123: un(F, "dFdx", sat); break;
+        case 124: case 125: un(F, "-dFdy", sat); break;
+        case 129: {   // rcp
+            Operand d = operand(), a = operand();
+            write(d, F, "(1.0 / " + src(a, d.mask, F) + ")", sat);
+            break;
+        }
+        case 138: {   // ubfe
+            Operand d = operand(), w = operand(), off = operand(), val = operand();
+            int nn = popcount4(d.mask);
+            std::string ut = nn == 1 ? "uint" : "uvec" + std::to_string(nn);
+            std::string wu = "(" + ut + "(" + src(w, d.mask, I) + ") & " + ut + "(31u))";
+            std::string ou = "(" + ut + "(" + src(off, d.mask, I) + ") & " + ut + "(31u))";
+            std::string vu = ut + "(" + src(val, d.mask, I) + ")";
+            write(d, I, vtype(I, nn) + "((" + vu + " >> " + ou + ") & ((" + ut + "(1u) << " + wu + ") - " + ut + "(1u)))", false);
+            break;
+        }
+        case 140: {   // bfi
+            Operand d = operand(), w = operand(), off = operand(), ins = operand(), base = operand();
+            int nn = popcount4(d.mask);
+            std::string ut = nn == 1 ? "uint" : "uvec" + std::to_string(nn);
+            std::string wu = "(" + ut + "(" + src(w, d.mask, I) + ") & " + ut + "(31u))";
+            std::string ou = "(" + ut + "(" + src(off, d.mask, I) + ") & " + ut + "(31u))";
+            std::string m = "(((" + ut + "(1u) << " + wu + ") - " + ut + "(1u)) << " + ou + ")";
+            std::string iu = ut + "(" + src(ins, d.mask, I) + ")";
+            std::string bu = ut + "(" + src(base, d.mask, I) + ")";
+            write(d, I, vtype(I, nn) + "(((" + iu + " << " + ou + ") & " + m + ") | (" + bu + " & ~" + m + "))", false);
+            break;
+        }
+        case 161: case 162: break;   // dcl_resource_raw / dcl_resource_structured
         // ---- flow control
         case 13: line("if " + test(nz) + " discard;"); break;
         case 31: line("if " + test(nz) + " {"); ++indent; break;
@@ -517,7 +615,7 @@ bool dxbc_translate(const uint8_t* blob, size_t size, DxbcShader& out, uint32_t 
     tr.p = 2;
     if (!tr.translate_body()) { out.error = tr.err; return false; }
 
-    std::string s = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+    std::string s = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler3D;\nprecision highp samplerCube;\n";
     for (int k = 0; k < 16; ++k) {
         out.cb_size[k] = tr.cb_size[k];
         if (tr.cb_size[k]) s += "uniform vec4 " + std::string(tr.stage) + "_cb" + std::to_string(k) + "[" + std::to_string(tr.cb_size[k]) + "];\n";
@@ -580,6 +678,7 @@ bool dxbc_translate(const uint8_t* blob, size_t size, DxbcShader& out, uint32_t 
         for (auto& e : out.inputs) {
             std::string v = "v" + std::to_string(e.reg);
             if (e.sysval == 1) { pre += "    " + v + " = gl_FragCoord;\n"; continue; }
+            if (e.sysval == 4) { pre += "    " + v + ".x = 0.0;\n"; continue; }
             if (e.sysval == 9) { pre += "    " + v + ".x = intBitsToFloat(gl_FrontFacing ? -1 : 0);\n"; continue; }
             int cnt = popcount4(e.mask);
             if (!cnt) continue;

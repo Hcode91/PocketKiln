@@ -622,9 +622,13 @@ static bool vertex_format(uint32_t f, GLint& n, GLenum& type, GLboolean& norm, b
     case 32: n = 4; type = GL_BYTE; return true;
     case 31: n = 4; type = GL_BYTE; norm = GL_TRUE; return true;
     case 35: n = 2; type = GL_UNSIGNED_SHORT; norm = GL_TRUE; return true;
+    case 36: n = 2; type = GL_UNSIGNED_SHORT; return true;
     case 37: n = 2; type = GL_SHORT; norm = GL_TRUE; return true;
+    case 38: n = 2; type = GL_SHORT; return true;
     case 11: n = 4; type = GL_UNSIGNED_SHORT; norm = GL_TRUE; return true;
+    case 12: n = 4; type = GL_UNSIGNED_SHORT; return true;
     case 13: n = 4; type = GL_SHORT; norm = GL_TRUE; return true;
+    case 14: n = 4; type = GL_SHORT; return true;
     default: return false;
     }
 }
@@ -1655,6 +1659,8 @@ static void make_shader(K64* c, bool vertex) {
 }
 FN(Dev_CreateVertexShader) { make_shader(c, true); }
 FN(Dev_CreatePixelShader) { make_shader(c, false); }
+FN(Dev_CreateDummyShader) { if (A(4)) w64(A(4), wrap(new D3DObj, vt_ps)); ret(c, S_OK); }
+FN(Dev_CreateGeometryShaderWithSO) { if (A(9)) w64(A(9), wrap(new D3DObj, vt_ps)); ret(c, S_OK); }
 template <typename T, size_t N> static void make_state(K64* c, uint64_t vt) {
     auto* s = new T;
     std::memcpy(s->d, (void*)(uintptr_t)A(1), N);
@@ -2192,11 +2198,16 @@ static void setup() {
          {"GSSetConstantBuffers", ReturnZero}, {"GSSetShader", ReturnZero}, {"GSSetShaderResources", ReturnZero}, {"GSSetSamplers", ReturnZero},
          {"IASetPrimitiveTopology", Ctx_IASetPrimitiveTopology}, {"VSSetShaderResources", Ctx_VSSetShaderResources},
          {"VSSetSamplers", Ctx_VSSetSamplers}, {"Begin", Ctx_Begin}, {"End", Ctx_End}, {"GetData", Ctx_GetData},
-         {"OMSetRenderTargets", Ctx_OMSetRenderTargets}, {"OMSetBlendState", Ctx_OMSetBlendState},
+         {"OMSetRenderTargets", Ctx_OMSetRenderTargets}, {"OMSetRenderTargetsAndUnorderedAccessViews", Ctx_OMSetRenderTargets},
+         {"OMSetBlendState", Ctx_OMSetBlendState},
          {"OMSetDepthStencilState", Ctx_OMSetDepthStencilState}, {"RSSetState", Ctx_RSSetState}, {"RSSetViewports", Ctx_RSSetViewports},
          {"RSSetScissorRects", Ctx_RSSetScissorRects}, {"CopySubresourceRegion", Ctx_CopySubresourceRegion},
          {"CopyResource", Ctx_CopyResource}, {"UpdateSubresource", Ctx_UpdateSubresource},
+         {"CopyStructureCount", ReturnZero}, {"ResolveSubresource", ReturnZero},
+         {"DrawIndexedInstancedIndirect", ReturnZero}, {"DrawInstancedIndirect", ReturnZero},
+         {"Dispatch", ReturnZero}, {"DispatchIndirect", ReturnZero},
          {"ClearRenderTargetView", Ctx_ClearRenderTargetView}, {"ClearDepthStencilView", Ctx_ClearDepthStencilView},
+         {"ClearUnorderedAccessViewUint", ReturnZero}, {"ClearUnorderedAccessViewFloat", ReturnZero},
          {"GenerateMips", Ctx_GenerateMips}, {"HSSetShader", ReturnZero}, {"DSSetShader", ReturnZero}, {"CSSetShader", ReturnZero},
          {"HSSetShaderResources", ReturnZero}, {"DSSetShaderResources", ReturnZero}, {"CSSetShaderResources", ReturnZero},
          {"HSSetSamplers", ReturnZero}, {"DSSetSamplers", ReturnZero}, {"CSSetSamplers", ReturnZero},
@@ -2220,6 +2231,9 @@ static void setup() {
          {"CreateRenderTargetView", Dev_CreateRenderTargetView},
          {"CreateDepthStencilView", Dev_CreateDepthStencilView}, {"CreateInputLayout", Dev_CreateInputLayout},
          {"CreateVertexShader", Dev_CreateVertexShader}, {"CreatePixelShader", Dev_CreatePixelShader},
+         {"CreateGeometryShader", Dev_CreateDummyShader}, {"CreateGeometryShaderWithStreamOutput", Dev_CreateGeometryShaderWithSO},
+         {"CreateHullShader", Dev_CreateDummyShader}, {"CreateDomainShader", Dev_CreateDummyShader},
+         {"CreateComputeShader", Dev_CreateDummyShader},
          {"CreateBlendState", Dev_CreateBlendState}, {"CreateDepthStencilState", Dev_CreateDepthStencilState},
          {"CreateRasterizerState", Dev_CreateRasterizerState}, {"CreateSamplerState", Dev_CreateSamplerState},
          {"CreateQuery", Dev_CreateQuery}, {"CheckFormatSupport", Dev_CheckFormatSupport},
