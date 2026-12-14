@@ -1,0 +1,42 @@
+{
+  "id": "king-of-retail-gog",
+  "title": "King of Retail (GOG)",
+  "platform": "win64-x64",
+  "exe": "KingOfRetail/Binaries/Win64/KingOfRetail-Win64-Shipping.exe",
+  "sha1": "02a48f6d847f6e4b8179e9d41e3d1b24f2999749",
+  "version": "the GOG version (Unreal Engine 4.22.3)",
+  "modules": [
+    "ucrtbase.dll",
+    "vcruntime140.dll",
+    "msvcp140.dll",
+    "concrt140.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PxFoundation_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PhysX3Common_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PhysX3_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PhysX3Cooking_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/ApexFramework_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/APEX_Clothing_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/APEX_Legacy_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/NvCloth_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/Ogg/Win64/VS2015/libogg_64.dll",
+    "../../../Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015/libvorbis_64.dll",
+    "../../../Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015/libvorbisfile_64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PxPvdSDK_x64.dll"
+  ],
+  "touch_layout": "fps",
+  "notes": "Work in progress: the first Unreal Engine 4 (4.22.3, Win64) game. KingOfRetail-Win64-Shipping.exe, the Visual C++ 2015/UCRT runtime, PhysX3/APEX/NvCloth, and Ogg/Vorbis DLLs are recompiled; the game's .pak archive is read from the game folder. Graphics are Direct3D 11 on OpenGL ES 3.",
+  "controls": [
+    {
+      "do": "Left stick",
+      "does": "Move (WASD)"
+    },
+    {
+      "do": "Right drag",
+      "does": "Look around / move cursor"
+    },
+    {
+      "do": "Tap",
+      "does": "Left click / interact"
+    }
+  ]
+}

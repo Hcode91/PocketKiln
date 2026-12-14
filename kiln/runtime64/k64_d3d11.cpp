@@ -48,6 +48,56 @@ static void gl_check(const char* what) {
     }
 }
 
+// Multi-thread GL context handoff: engines like UE4 create the D3D11 device and swap chain on the main thread, then
+// render on a dedicated RenderThread while other threads may still create textures/buffers. After swap chain creation,
+// the main context is detached so the rendering thread claims it permanently (zero per-draw overhead); any other
+// thread that touches GL gets a shared context on first use.
+static std::mutex g_gl_ctx_mu;
+static bool g_main_ctx_bound = false;
+static thread_local bool t_has_gl = false;
+static thread_local bool t_is_main_gl = false;
+
+static void release_gl_main() {
+    std::lock_guard<std::mutex> lk(g_gl_ctx_mu);
+    if (t_is_main_gl) {
+        glFlush();
+        kplat::gl_release();
+        t_has_gl = false;
+        t_is_main_gl = false;
+        g_main_ctx_bound = false;
+    }
+}
+static void ensure_gl(bool want_main = false) {
+    if (t_has_gl && (!want_main || t_is_main_gl)) return;
+    std::lock_guard<std::mutex> lk(g_gl_ctx_mu);
+    if (want_main && !g_main_ctx_bound) {
+        if (t_has_gl && !t_is_main_gl) glFlush();
+        if (kplat::gl_acquire()) {
+            g_main_ctx_bound = true;
+            t_has_gl = true;
+            t_is_main_gl = true;
+            kgl_sc::forget();
+            return;
+        }
+    }
+    if (!t_has_gl) {
+        if (kplat::gl_acquire_shared()) {
+            t_has_gl = true;
+            t_is_main_gl = false;
+            return;
+        }
+        if (!g_main_ctx_bound && kplat::gl_acquire()) {
+            g_main_ctx_bound = true;
+            t_has_gl = true;
+            t_is_main_gl = true;
+            kgl_sc::forget();
+        }
+    }
+}
+static void flush_if_shared() {
+    if (t_has_gl && !t_is_main_gl) glFlush();
+}
+
 
 // ================================================================ objects
 struct D3DObj {
@@ -157,26 +207,29 @@ static bool format_of(uint32_t f, Fmt& o) {
     switch (f) {
     case 27: case 28: case 29: case 30: case 31: case 32: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; return true;
     case 87: case 88: case 90: case 91: case 92: case 93: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, true}; return true;
-    case 10: o = {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8}; return true;
-    case 2: o = {GL_RGBA32F, GL_RGBA, GL_FLOAT, 16}; return true;
-    case 16: o = {GL_RG32F, GL_RG, GL_FLOAT, 8}; return true;
-    case 34: o = {GL_RG16F, GL_RG, GL_HALF_FLOAT, 4}; return true;
-    case 41: o = {GL_R32F, GL_RED, GL_FLOAT, 4}; return true;
-    case 54: o = {GL_R16F, GL_RED, GL_HALF_FLOAT, 2}; return true;
-    case 61: case 60: o = {GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1}; return true;
+    case 9: case 10: case 11: case 12: case 13: case 14: o = {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8}; return true;
+    case 1: case 2: case 3: case 4: o = {GL_RGBA32F, GL_RGBA, GL_FLOAT, 16}; return true;
+    case 15: case 16: case 17: case 18: o = {GL_RG32F, GL_RG, GL_FLOAT, 8}; return true;
+    case 33: case 34: case 35: case 36: case 37: case 38: o = {GL_RG16F, GL_RG, GL_HALF_FLOAT, 4}; return true;
+    case 41: case 42: case 43: o = {GL_R32F, GL_RED, GL_FLOAT, 4}; return true;
+    case 53: case 54: case 56: case 57: case 58: case 59: o = {GL_R16F, GL_RED, GL_HALF_FLOAT, 2}; return true;
+    case 60: case 61: case 62: case 63: case 64: o = {GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1}; return true;
     case 65: o = {GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1, false, false, false, true}; return true;
-    case 49: o = {GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2}; return true;
-    case 24: o = {GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4}; return true;
-    case 44: case 45: case 46: o = {GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, 4, false, true, true}; return true;
+    case 48: case 49: case 50: case 51: case 52: o = {GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2}; return true;
+    case 23: case 24: case 25: o = {GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4}; return true;
+    case 26: o = {GL_R11F_G11F_B10F, GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV, 4}; return true;
+    case 44: case 45: case 46: case 47: o = {GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, 4, false, true, true}; return true;
     case 39: case 40: case 41 + 1000: o = {GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, 4, false, true}; return true;
     case 55: o = {GL_DEPTH_COMPONENT16, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, 2, false, true}; return true;
     // 32-bit float depth with 8-bit stencil (typeless, depth-stencil, and its depth read as a texture)
-    case 19: case 20: case 21: o = {GL_DEPTH32F_STENCIL8, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, 8, false, true, true}; return true;
+    case 19: case 20: case 21: case 22: o = {GL_DEPTH32F_STENCIL8, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, 8, false, true, true}; return true;
     case 70: case 71: case 72: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 1; return true;
     case 73: case 74: case 75: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 2; return true;
     case 76: case 77: case 78: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 3; return true;
     case 79: case 80: case 81: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 4; return true;
     case 82: case 83: case 84: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 5; return true;
+    case 94: case 95: case 96: o = {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8}; return true;   // BC6H placeholder
+    case 97: case 98: case 99: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; return true;  // BC7 placeholder
     default: return false;
     }
 }
@@ -191,7 +244,7 @@ struct Resource : D3DObj {
     bool is_buffer = false;
 };
 struct Buffer : Resource {
-    uint32_t size = 0, usage = 0, bind = 0, cpu = 0;
+    uint32_t size = 0, usage = 0, bind = 0, cpu = 0, misc = 0, stride = 0;
     std::vector<uint8_t> data;   // always current; GPU copy updated on demand
     GLuint gl = 0;
     uint64_t version = 1;
@@ -210,7 +263,7 @@ struct Buffer : Resource {
     void changed(bool all) { ++version; if (all) valid_lo = valid_hi = 0; }
 };
 struct Texture : Resource {
-    uint32_t w = 0, h = 0, mips = 1, array = 1, format = 0, usage = 0, bind = 0, cpu = 0, samples = 1;
+    uint32_t w = 0, h = 0, mips = 1, array = 1, format = 0, usage = 0, bind = 0, cpu = 0, samples = 1, dim = 2;
     Fmt f{};
     GLuint gl = 0;
     bool swizzled_bgra = false;       // BGRA stored as RGBA with a sampler swizzle (textures never rendered to)
@@ -221,7 +274,8 @@ struct Texture : Resource {
     Texture();
     ~Texture() override;
     uint64_t query(uint32_t d1) override {
-        return d1 == IID_IUnknown || d1 == IID_ID3D11Texture2D || d1 == IID_ID3D11Resource || d1 == IID_IDXGISurface ? com : 0;
+        return d1 == IID_IUnknown || d1 == IID_ID3D11Texture2D || d1 == 0x037e866e || d1 == 0xf8fb5c27 ||
+               d1 == IID_ID3D11Resource || d1 == IID_IDXGISurface ? com : 0;
     }
     uint32_t mw(uint32_t m) const { return std::max(1u, w >> m); }
     uint32_t mh(uint32_t m) const { return std::max(1u, h >> m); }
@@ -233,6 +287,7 @@ struct View : D3DObj {
     Texture* tex() const { return host<Texture>(res); }
 };
 struct SRV : View { uint64_t query(uint32_t d1) override { return d1 == 0 || d1 == 0xb0e06fe0 ? com : 0; } };
+struct UAV : View { uint64_t query(uint32_t d1) override { return d1 == 0 || d1 == 0x28acf509 ? com : 0; } };
 struct RTV : View { uint64_t query(uint32_t d1) override { return d1 == 0 || d1 == 0xdfdba067 ? com : 0; } };
 struct DSV : View { uint64_t query(uint32_t d1) override { return d1 == 0 || d1 == 0x9fdac92a ? com : 0; } };
 
@@ -296,7 +351,7 @@ static std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::unique_ptr<Progra
 static uint64_t g_next_shader_id = 1;
 
 static uint64_t g_device = 0, g_context = 0, g_dxgi_device = 0, g_adapter = 0, g_factory = 0, g_output = 0;
-static uint64_t vt_texture, vt_buffer, vt_srv, vt_rtv, vt_dsv, vt_blend, vt_depth, vt_raster, vt_sampler, vt_layout, vt_vs, vt_ps,
+static uint64_t vt_texture, vt_buffer, vt_srv, vt_uav, vt_rtv, vt_dsv, vt_blend, vt_depth, vt_raster, vt_sampler, vt_layout, vt_vs, vt_ps,
     vt_query, vt_swapchain;
 
 struct Device : D3DObj {
@@ -476,6 +531,7 @@ static bool make_texture(Texture* t) {
     if (!t->mips) { uint32_t m = 1, s = std::max(t->w, t->h); while (s > 1) { s >>= 1; ++m; } t->mips = m; }
     t->swizzled_bgra = t->f.bgra && !(t->bind & 0x20);
     if (t->usage == 3) { t->staging.assign((size_t)t->w * t->h * t->f.bpp, 0); return true; }   // staging: CPU only
+    ensure_gl(false);
     glGenTextures(1, &t->gl);
     glBindTexture(GL_TEXTURE_2D, t->gl);
     glTexStorage2D(GL_TEXTURE_2D, (GLsizei)t->mips, t->f.internal, (GLsizei)t->w, (GLsizei)t->h);
@@ -494,6 +550,7 @@ static uint64_t new_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t bi
 
 // ================================================================ framebuffers
 static GLuint fbo_for(Texture* color, Texture* depth) {
+    ensure_gl(true);
     auto key = std::make_pair(color ? color->serial : 0, depth ? depth->serial : 0);
     auto it = g_fbos.find(key);
     if (it != g_fbos.end()) return it->second;
@@ -518,11 +575,13 @@ static void drop_fbos(Texture* t) {
 Texture::Texture() : serial(g_next_serial++) {}
 // its framebuffers go with it
 Texture::~Texture() {
+    ensure_gl(false);
     drop_fbos(this);
     if (gl) glDeleteTextures(1, &gl);
 }
 
 static void bind_targets() {
+    ensure_gl(true);
     RTV* r = host<RTV>(g_st.rtv[0]);
     DSV* d = host<DSV>(g_st.dsv);
     Texture* ct = r ? r->tex() : nullptr;
@@ -814,6 +873,7 @@ template <typename F> static void draw_runs(uint32_t first, uint32_t count, cons
     if (cur < first + count) draw(cur, first + count - cur);
 }
 static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t instances) {
+    ensure_gl(true);
     Buffer* ib = host<Buffer>(g_st.ib);
     if (!ib) return;
     size_t isz = g_st.ib_format == 42 ? 4 : 2;
@@ -1194,6 +1254,7 @@ static void dump_shown(int frame) {
 }
 
 FN(Ctx_Draw) {
+    ensure_gl(true);
     uint32_t n = (uint32_t)A(1), s = (uint32_t)A(2);
     if (n && prepare(s, n, 0, 1)) {
         static std::vector<uint32_t> skip;
@@ -1206,6 +1267,7 @@ FN(Ctx_Draw) {
 }
 FN(Ctx_DrawIndexed) { draw_indexed((uint32_t)A(1), (uint32_t)A(2), (int32_t)A(3), 1); }
 FN(Ctx_DrawInstanced) {
+    ensure_gl(true);
     uint32_t n = (uint32_t)A(1), inst = (uint32_t)A(2), s = (uint32_t)A(3);
     if (n && inst && prepare(s, n, 0, inst)) glDrawArraysInstanced(topology(), (GLint)s, (GLsizei)n, (GLsizei)inst);
 }
@@ -1268,6 +1330,7 @@ FN(Ctx_RSSetViewports) { if (A32(1) && A(2)) std::memcpy(g_st.vp, (void*)(uintpt
 FN(Ctx_RSSetScissorRects) { if (A32(1) && A(2)) std::memcpy(g_st.scissor, (void*)(uintptr_t)A(2), 16); }
 
 static void clear_target(Texture* color, Texture* depth) {
+    ensure_gl(true);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_for(color, depth));
     glDisable(GL_SCISSOR_TEST);
 }
@@ -1332,7 +1395,11 @@ FN(Ctx_Unmap) {
     uint64_t res = A(1);
     if (Buffer* b = host<Buffer>(res)) { b->changed(false); return; }
     Texture* t = host<Texture>(res);
-    if (t && t->gl && !t->staging.empty()) upload(t, 0, 0, 0, (int)t->w, (int)t->h, t->staging.data(), t->w * t->f.bpp);
+    if (t && t->gl && !t->staging.empty()) {
+        ensure_gl(false);
+        upload(t, 0, 0, 0, (int)t->w, (int)t->h, t->staging.data(), t->w * t->f.bpp);
+        flush_if_shared();
+    }
 }
 FN(Ctx_UpdateSubresource) {
     uint64_t res = A(1), box = A(3), src = A(4);
@@ -1350,7 +1417,11 @@ FN(Ctx_UpdateSubresource) {
     int x = 0, y = 0, w = (int)t->mw(mip), h = (int)t->mh(mip);
     if (box) { x = (int)m32(box); y = (int)m32(box + 4); w = (int)m32(box + 12) - x; h = (int)m32(box + 16) - y; }
     if (w <= 0 || h <= 0) return;
-    if (t->gl) upload(t, mip, x, y, w, h, (const uint8_t*)(uintptr_t)src, pitch);
+    if (t->gl) {
+        ensure_gl(false);
+        upload(t, mip, x, y, w, h, (const uint8_t*)(uintptr_t)src, pitch);
+        flush_if_shared();
+    }
     else if (!t->staging.empty() && !mip)
         for (int r = 0; r < h; ++r)
             std::memcpy(&t->staging[((size_t)(y + r) * t->w + x) * t->f.bpp], (const uint8_t*)(uintptr_t)src + (size_t)r * pitch, (size_t)w * t->f.bpp);
@@ -1462,13 +1533,16 @@ FN(Dev_CreateBuffer) {
     auto* b = new Buffer;
     b->is_buffer = true;
     b->size = m32(desc); b->usage = m32(desc + 4); b->bind = m32(desc + 8); b->cpu = m32(desc + 12);
+    b->misc = m32(desc + 16); b->stride = m32(desc + 20);
     b->data.assign(b->size, 0);
     if (init && m64(init)) std::memcpy(b->data.data(), (void*)(uintptr_t)m64(init), b->size);
     if (b->bind & 3) {   // vertex or index data goes to the GPU; constant buffers stay on the CPU side
+        ensure_gl(false);
         glGenBuffers(1, &b->gl);
         glBindBuffer(GL_ARRAY_BUFFER, b->gl);
         glBufferData(GL_ARRAY_BUFFER, b->size, b->data.data(), b->usage == 2 ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
         b->valid_lo = 0; b->valid_hi = b->size;
+        flush_if_shared();
     }
     if (out) w64(out, wrap(b, vt_buffer));
     ret(c, S_OK);
@@ -1491,12 +1565,41 @@ FN(Dev_CreateTexture2D) {
                 std::memcpy(&tx->staging[(size_t)r * tx->w * tx->f.bpp], (const uint8_t*)(uintptr_t)m64(sd) + (size_t)r * m32(sd + 8), (size_t)tx->w * tx->f.bpp);
         }
     }
+    flush_if_shared();
+    if (out) w64(out, t); else com_release(t);
+    ret(c, S_OK);
+}
+FN(Dev_CreateTexture1D) {
+    uint64_t desc = A(1), init = A(2), out = A(3);
+    // D3D11_TEXTURE1D_DESC: Width(+0), MipLevels(+4), ArraySize(+8), Format(+12), Usage(+16), BindFlags(+20), CPU(+24)
+    uint64_t t = new_texture(m32(desc), 1, m32(desc + 12), m32(desc + 20), m32(desc + 16), m32(desc + 4));
+    if (!t) { ret(c, E_INVALIDARG); return; }
+    Texture* tx = host<Texture>(t);
+    tx->dim = 1;
+    tx->array = m32(desc + 8);
+    tx->cpu = m32(desc + 24);
+    if (init && m64(init) && tx->gl) upload(tx, 0, 0, 0, tx->w, 1, (const uint8_t*)(uintptr_t)m64(init), m32(init + 8));
+    flush_if_shared();
+    if (out) w64(out, t); else com_release(t);
+    ret(c, S_OK);
+}
+FN(Dev_CreateTexture3D) {
+    uint64_t desc = A(1), init = A(2), out = A(3);
+    // D3D11_TEXTURE3D_DESC: Width(+0), Height(+4), Depth(+8), MipLevels(+12), Format(+16), Usage(+20), BindFlags(+24), CPU(+28)
+    uint64_t t = new_texture(m32(desc), m32(desc + 4), m32(desc + 16), m32(desc + 24), m32(desc + 20), m32(desc + 12));
+    if (!t) { ret(c, E_INVALIDARG); return; }
+    Texture* tx = host<Texture>(t);
+    tx->dim = 3;
+    tx->array = m32(desc + 8);
+    tx->cpu = m32(desc + 28);
+    if (init && m64(init) && tx->gl) upload(tx, 0, 0, 0, tx->w, tx->h, (const uint8_t*)(uintptr_t)m64(init), m32(init + 8));
+    flush_if_shared();
     if (out) w64(out, t); else com_release(t);
     ret(c, S_OK);
 }
 template <typename V> static void make_view(K64* c, uint64_t vt) {
     uint64_t res = A(1), desc = A(2), out = A(3);
-    if (!host<Texture>(res)) { ret(c, E_INVALIDARG); return; }
+    if (!host<Resource>(res)) { ret(c, E_INVALIDARG); return; }
     auto* v = new V;
     v->res = res;
     addref(res);
@@ -1505,6 +1608,7 @@ template <typename V> static void make_view(K64* c, uint64_t vt) {
     ret(c, S_OK);
 }
 FN(Dev_CreateShaderResourceView) { make_view<SRV>(c, vt_srv); }
+FN(Dev_CreateUnorderedAccessView) { make_view<UAV>(c, vt_uav); }
 FN(Dev_CreateRenderTargetView) { make_view<RTV>(c, vt_rtv); }
 FN(Dev_CreateDepthStencilView) { make_view<DSV>(c, vt_dsv); }
 FN(Dev_CreateInputLayout) {
@@ -1623,8 +1727,8 @@ FN(DxDev_GetMaximumFrameLatency) { if (A(1)) w32(A(1), 1); ret(c, S_OK); }
 static void adapter_desc(uint64_t d, bool one) {
     std::memset((void*)(uintptr_t)d, 0, one ? 312 : 304);
     put_wstr(d, 128, u"PocketKiln OpenGL ES");
-    w32(d + 256, 0x1414);              // vendor id: a software vendor id, so no driver-specific paths are taken
-    w32(d + 260, 0x8c);
+    w32(d + 256, 0x1234);              // neutral vendor id (not 0x1414/0x8c WARP, which UE4 skips; no NVAPI/AGS paths)
+    w32(d + 260, 0x1111);
     w64(d + 272, 2048ull << 20);       // dedicated video memory
     w64(d + 288, 2048ull << 20);
     w32(d + 296, 1);
@@ -1669,6 +1773,7 @@ static uint64_t make_swapchain(uint32_t w, uint32_t h, uint32_t fmt) {
     sc->buffer = new_texture(sc->w, sc->h, sc->format, 0x28, 0, 1);   // render target + shader resource
     if (sc->buffer) host<Texture>(sc->buffer)->backbuffer = true;
     log("swap chain %ux%u format %u", sc->w, sc->h, sc->format);
+    release_gl_main();
     return wrap(sc, vt_swapchain);
 }
 FN(Fac_CreateSwapChain) {
@@ -1881,6 +1986,7 @@ static void draw_touch_overlay(Texture* bb) {
 }
 
 FN(Sc_Present) {
+    ensure_gl(true);
     SwapChain* sc = host<SwapChain>(A(0));
     Texture* bb = sc ? host<Texture>(sc->buffer) : nullptr;
     if (bb) {
@@ -1896,7 +2002,7 @@ FN(Sc_Present) {
         glColorMask(1, 1, 1, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         // what the game drew, for the first frames: a few pixels of the back buffer and the draw count
-        if (g_frame_no == 30 || g_frame_no == 120 || g_frame_no == 300 || g_frame_no == 900) {
+        if (g_frame_no == 0 || g_frame_no == 30 || g_frame_no == 120 || g_frame_no == 300 || g_frame_no == 900) {
             uint8_t px[5][4] = {};
             int xs[5] = {(int)bb->w / 2, (int)bb->w / 4, (int)bb->w * 3 / 4, (int)bb->w / 2, (int)bb->w / 2};
             int ys[5] = {(int)bb->h / 2, (int)bb->h / 2, (int)bb->h / 2, (int)bb->h / 4, (int)bb->h * 3 / 4};
@@ -2013,17 +2119,36 @@ static void setup() {
     (void)IU;
 #define CHILD "QueryInterface", "AddRef", "Release", "GetDevice", "GetPrivateData", "SetPrivateData", "SetPrivateDataInterface"
     std::map<std::string, HostFn> child = {{"GetDevice", Ctx_GetDevice}};
-    vt_buffer = vtable("ID3D11Buffer", {CHILD, "GetType", "SetEvictionPriority", "GetEvictionPriority", "GetDesc"}, child);
+    vt_buffer = vtable("ID3D11Buffer", {CHILD, "GetType", "SetEvictionPriority", "GetEvictionPriority", "GetDesc"},
+        {{"GetDevice", Ctx_GetDevice}, {"GetType", [](K64* c) { w32(A(1), 1); }}, {"GetDesc", [](K64* c) {
+            Buffer* b = host<Buffer>(A(0));
+            uint64_t d = A(1);
+            if (!b || !d) return;
+            w32(d, b->size); w32(d + 4, b->usage); w32(d + 8, b->bind);
+            w32(d + 12, b->cpu); w32(d + 16, b->misc); w32(d + 20, b->stride);
+        }}});
     vt_texture = vtable("ID3D11Texture2D", {CHILD, "GetType", "SetEvictionPriority", "GetEvictionPriority", "GetDesc"},
-        {{"GetDevice", Ctx_GetDevice}, {"GetType", [](K64* c) { w32(A(1), 3); }}, {"GetDesc", [](K64* c) {
+        {{"GetDevice", Ctx_GetDevice}, {"GetType", [](K64* c) { Texture* t = host<Texture>(A(0)); w32(A(1), t ? t->dim + 1 : 3); }}, {"GetDesc", [](K64* c) {
             Texture* t = host<Texture>(A(0));
             uint64_t d = A(1);
-            std::memset((void*)(uintptr_t)d, 0, 44);
-            w32(d, t->w); w32(d + 4, t->h); w32(d + 8, t->mips); w32(d + 12, t->array); w32(d + 16, t->format);
-            w32(d + 20, 1); w32(d + 28, t->usage); w32(d + 32, t->bind); w32(d + 36, t->cpu);
+            if (!t || !d) return;
+            if (t->dim == 1) {
+                std::memset((void*)(uintptr_t)d, 0, 28);
+                w32(d, t->w); w32(d + 4, t->mips); w32(d + 8, t->array); w32(d + 12, t->format);
+                w32(d + 16, t->usage); w32(d + 20, t->bind); w32(d + 24, t->cpu);
+            } else if (t->dim == 3) {
+                std::memset((void*)(uintptr_t)d, 0, 36);
+                w32(d, t->w); w32(d + 4, t->h); w32(d + 8, t->array); w32(d + 12, t->mips);
+                w32(d + 16, t->format); w32(d + 20, t->usage); w32(d + 24, t->bind); w32(d + 28, t->cpu);
+            } else {
+                std::memset((void*)(uintptr_t)d, 0, 44);
+                w32(d, t->w); w32(d + 4, t->h); w32(d + 8, t->mips); w32(d + 12, t->array); w32(d + 16, t->format);
+                w32(d + 20, 1); w32(d + 28, t->usage); w32(d + 32, t->bind); w32(d + 36, t->cpu);
+            }
         }}});
     auto view_get = [](K64* c) { View* v = host<View>(A(0)); addref(v->res); w64(A(1), v->res); };
     vt_srv = vtable("ID3D11ShaderResourceView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}, {"GetDesc", srv_desc}});
+    vt_uav = vtable("ID3D11UnorderedAccessView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}});
     vt_rtv = vtable("ID3D11RenderTargetView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}, {"GetDesc", rtv_desc}});
     vt_dsv = vtable("ID3D11DepthStencilView", {CHILD, "GetResource", "GetDesc"}, {{"GetDevice", Ctx_GetDevice}, {"GetResource", view_get}, {"GetDesc", dsv_desc}});
     vt_blend = vtable("ID3D11BlendState", {CHILD, "GetDesc"}, child);
@@ -2089,8 +2214,10 @@ static void setup() {
         "CheckFormatSupport", "CheckMultisampleQualityLevels", "CheckCounterInfo", "CheckCounter", "CheckFeatureSupport",
         "GetPrivateData", "SetPrivateData", "SetPrivateDataInterface", "GetFeatureLevel", "GetCreationFlags",
         "GetDeviceRemovedReason", "GetImmediateContext", "SetExceptionMode", "GetExceptionMode"},
-        {{"CreateBuffer", Dev_CreateBuffer}, {"CreateTexture2D", Dev_CreateTexture2D},
-         {"CreateShaderResourceView", Dev_CreateShaderResourceView}, {"CreateRenderTargetView", Dev_CreateRenderTargetView},
+        {{"CreateBuffer", Dev_CreateBuffer}, {"CreateTexture1D", Dev_CreateTexture1D},
+         {"CreateTexture2D", Dev_CreateTexture2D}, {"CreateTexture3D", Dev_CreateTexture3D},
+         {"CreateShaderResourceView", Dev_CreateShaderResourceView}, {"CreateUnorderedAccessView", Dev_CreateUnorderedAccessView},
+         {"CreateRenderTargetView", Dev_CreateRenderTargetView},
          {"CreateDepthStencilView", Dev_CreateDepthStencilView}, {"CreateInputLayout", Dev_CreateInputLayout},
          {"CreateVertexShader", Dev_CreateVertexShader}, {"CreatePixelShader", Dev_CreatePixelShader},
          {"CreateBlendState", Dev_CreateBlendState}, {"CreateDepthStencilState", Dev_CreateDepthStencilState},
@@ -2144,6 +2271,14 @@ static void setup() {
 
 FN(D3D11CreateDevice) {
     screen_width();   // the GL context exists once the window does; make sure of it
+    {
+        std::lock_guard<std::mutex> lk(g_gl_ctx_mu);
+        if (!t_has_gl && !g_main_ctx_bound) {
+            g_main_ctx_bound = true;
+            t_has_gl = true;
+            t_is_main_gl = true;
+        }
+    }
     setup();
     uint64_t pdev = A(7), plevel = A(8), pctx = A(9);
     if (pdev) { addref(g_device); w64(pdev, g_device); }
@@ -2158,7 +2293,7 @@ FN(CreateDXGIFactory) {
     screen_width();
     setup();
     uint64_t q = com_host<D3DObj>(g_factory)->query(m32(A(0)));
-    if (!q) { w64(A(1), 0); ret(c, E_NOINTERFACE); return; }
+    if (!q) { log("CreateDXGIFactory: unsupported GUID {%08x-...}", m32(A(0))); w64(A(1), 0); ret(c, E_NOINTERFACE); return; }
     addref(q);
     w64(A(1), q);
     ret(c, S_OK);

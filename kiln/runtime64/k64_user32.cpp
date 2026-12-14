@@ -510,7 +510,7 @@ FN(MsgWaitForMultipleObjects) {
     std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(ms, 2)));
     ret(c, 0x102);
 }
-FN(PostQuitMessage) { post(0, 0x12, A32(0), 0); ret(c, 0); }
+FN(PostQuitMessage) { log("PostQuitMessage(%u) from %#llx", (unsigned)A32(0), (unsigned long long)m64(c->r[4])); post(0, 0x12, A32(0), 0); ret(c, 0); }
 static std::atomic<uint64_t> g_timer_id{1};
 FN(SetTimer) { ret(c, A(1) ? A(1) : g_timer_id++); }
 FN(KillTimer) { ret(c, 1); }

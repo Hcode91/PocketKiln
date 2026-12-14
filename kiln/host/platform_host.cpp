@@ -81,9 +81,12 @@ bool gl_init(int want_w, int want_h) {
     eglBindAPI(EGL_OPENGL_ES_API);
     EGLint cfg_attr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_RED_SIZE, 8,
                          EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8, EGL_NONE};
+    static EGLConfig g_cfg_saved = nullptr;
     EGLConfig cfg;
     EGLint n = 0;
     if (!eglChooseConfig(g_dpy, cfg_attr, &cfg, 1, &n) || n == 0) { fprintf(stderr, "no EGL config\n"); return false; }
+    g_cfg_saved = cfg;
+    (void)g_cfg_saved;
     EGLint pb[] = {EGL_WIDTH, g_w, EGL_HEIGHT, g_h, EGL_NONE};
     g_surf = eglCreatePbufferSurface(g_dpy, cfg, pb);
     EGLint ctx_attr[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
@@ -92,6 +95,28 @@ bool gl_init(int want_w, int want_h) {
     eglMakeCurrent(g_dpy, g_surf, g_surf, g_ctx);
     parse_input();
     return true;
+}
+
+void gl_release() {
+    if (g_dpy != EGL_NO_DISPLAY) eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
+bool gl_acquire() {
+    return g_dpy != EGL_NO_DISPLAY && g_ctx != EGL_NO_CONTEXT && eglMakeCurrent(g_dpy, g_surf, g_surf, g_ctx) == EGL_TRUE;
+}
+bool gl_acquire_shared() {
+    if (g_dpy == EGL_NO_DISPLAY || g_ctx == EGL_NO_CONTEXT) return false;
+    EGLint cfg_attr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_RED_SIZE, 8,
+                         EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+    EGLConfig cfg = nullptr;
+    EGLint n = 0;
+    if (!eglChooseConfig(g_dpy, cfg_attr, &cfg, 1, &n) || n == 0) return false;
+    EGLint ctx_attr[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
+    EGLContext sctx = eglCreateContext(g_dpy, cfg, g_ctx, ctx_attr);
+    if (sctx == EGL_NO_CONTEXT) return false;
+    if (eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, sctx) == EGL_TRUE) return true;
+    EGLint pb[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+    EGLSurface ssurf = eglCreatePbufferSurface(g_dpy, cfg, pb);
+    return ssurf != EGL_NO_SURFACE && eglMakeCurrent(g_dpy, ssurf, ssurf, sctx) == EGL_TRUE;
 }
 
 void gl_swap() { eglSwapBuffers(g_dpy, g_surf); }
