@@ -146,7 +146,15 @@ static void co_transform(CPU *c) {   /* (result, this, lo, hi) */
 }
 static void co_hash(CPU *c) { uint32_t h = 0; for (uint32_t p = c->r[1]; p < c->r[2]; p++) h = h * 31 + M[p]; c->r[0] = h; }
 /* codecvt<char, char>: everything is "no conversion" */
-static void cc_noconv(CPU *c) { c->r[0] = 3; }
+/* do_out / do_in (this, state, from, from_end, &from_next, to, to_end, &to_next): nothing converted,
+   so both "next" pointers stay at the start, as libc++ does */
+static void cc_out(CPU *c) {
+    if (ARG(c, 4)) ST32(ARG(c, 4), ARG(c, 2));
+    if (ARG(c, 7)) ST32(ARG(c, 7), ARG(c, 5));
+    c->r[0] = 3;
+}
+/* do_unshift (this, state, to, to_end, &to_next) */
+static void cc_unshift(CPU *c) { if (ARG(c, 4)) ST32(ARG(c, 4), ARG(c, 2)); c->r[0] = 3; }
 static void cc_true(CPU *c) { c->r[0] = 1; }
 static void cc_zero(CPU *c) { c->r[0] = 0; }
 static void cc_one(CPU *c) { c->r[0] = 1; }
@@ -164,7 +172,7 @@ void streams_setup(void) {
     GuestFn np[] = {f_dtor, f_dtor_delete, f_dtor, np_point, np_sep, np_grouping, np_true, np_false};
     GuestFn co[] = {f_dtor, f_dtor_delete, f_dtor, co_compare, co_transform, co_hash};
     /* codecvt: D1, D0, do_out, do_in, do_unshift, do_encoding, do_always_noconv, do_length, do_max_length */
-    GuestFn cc[] = {f_dtor, f_dtor_delete, f_dtor, cc_noconv, cc_noconv, cc_noconv, cc_one, cc_true, cc_zero, cc_one};
+    GuestFn cc[] = {f_dtor, f_dtor_delete, f_dtor, cc_out, cc_out, cc_unshift, cc_one, cc_true, cc_zero, cc_one};
     GuestFn tp[] = {f_dtor, f_dtor_delete, f_dtor, tp_do_put};
     fac_ctype = make_facet(vtable_of(11, ct, "ctype<char>"), 0);
     extern uint32_t rune_table_addr(void);

@@ -112,7 +112,14 @@ IMP(_alcCreateContext) { RET(c, get_alcCreateContext() ? wrap(get_alcCreateConte
 IMP(_alcDestroyContext) { if (get_alcDestroyContext()) get_alcDestroyContext()(unwrap(ARG(c, 0))); }
 IMP(_alcGetCurrentContext) { RET(c, get_alcGetCurrentContext() ? wrap(get_alcGetCurrentContext()()) : 0x1fe); }
 IMP(_alcMakeContextCurrent) { RET(c, get_alcMakeContextCurrent() ? get_alcMakeContextCurrent()(unwrap(ARG(c, 0))) : 1); }
-IMP(_alcGetProcAddress) { RET(c, 0); }
+/* extension functions by name: alBufferDataStatic (Apple's, data kept by the caller) is the same call as
+   alBufferData here, since the data is copied */
+static uint32_t al_proc(const char *name) {
+    if (name && !strcmp(name, "alBufferDataStatic")) return native_address(IMP__alBufferData, "alBufferDataStatic");
+    return 0;
+}
+IMP(_alcGetProcAddress) { RET(c, ARG(c, 1) ? al_proc(STR(ARG(c, 1))) : 0); }
+IMP(_alGetProcAddress) { RET(c, ARG(c, 0) ? al_proc(STR(ARG(c, 0))) : 0); }
 typedef void (*V_f)(float);
 F(alDopplerFactor, V_f) F(alSpeedOfSound, V_f) F(alcGetContextsDevice, P_p)
 IMP(_alDopplerFactor) { if (get_alDopplerFactor()) get_alDopplerFactor()(ARGF(c, 0)); }

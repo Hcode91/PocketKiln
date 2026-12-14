@@ -158,15 +158,18 @@ CPU *cpu_new(void) {
 }
 
 /* ------------------------------------------------------------------ heap
- * Blocks have an 8-byte header (size, magic). Small sizes come from per-class free lists,
- * large ones from a first-fit list; fresh memory is bump-allocated. */
+ * Blocks have a 16-byte header (size, magic, free-list link). Small sizes come from per-class free
+ * lists, large ones from a first-fit list; fresh memory is bump-allocated. The link lives in the
+ * header so a freed block keeps its contents until it's handed out again, as with the iPhone's
+ * allocator: games that touch an object just after freeing it (Gangstar Vegas) still work. */
 #define NCLASS 256                      /* classes of 16 bytes, up to 4 KB */
 static uint32_t free_small[NCLASS];
-static uint32_t free_large;              /* singly linked by the word after the header */
+static uint32_t free_large;              /* singly linked through the header */
 static uint32_t heap_top = HEAP_BASE;
 static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
 #define HDR 16u                          /* keeps 16-byte alignment */
 #define MAGIC 0x6d656d21u
+#define LINK 8u                          /* the free-list link, in the header */
 
 static uint32_t bump(uint32_t n) {
     uint32_t p = heap_top;
@@ -182,18 +185,18 @@ uint32_t gmalloc(uint32_t size) {
     uint32_t b = 0;
     if (need / 16 <= NCLASS) {
         uint32_t k = need / 16 - 1;
-        if (free_small[k]) { b = free_small[k]; free_small[k] = LD32(b + HDR); }
+        if (free_small[k]) { b = free_small[k]; free_small[k] = LD32(b + LINK); }
     } else {
         uint32_t *prev = &free_large;
-        for (uint32_t p = free_large; p; p = LD32(p + HDR)) {
+        for (uint32_t p = free_large; p; p = LD32(p + LINK)) {
             uint32_t sz = LD32(p);
             if (sz >= need && sz <= need + need / 2) {
-                *prev = LD32(p + HDR);
+                *prev = LD32(p + LINK);
                 if (prev != &free_large) {}     /* written below */
                 b = p; need = sz;
                 break;
             }
-            prev = (uint32_t *)(M + p + HDR);
+            prev = (uint32_t *)(M + p + LINK);
         }
     }
     if (!b) b = bump(need + HDR);
@@ -202,6 +205,24 @@ uint32_t gmalloc(uint32_t size) {
     pthread_mutex_unlock(&heap_lock);
     memset(M + b + HDR, 0, need);     /* games written for iOS lean on fresh memory being zero */
     return b + HDR;
+}
+
+/* aligned blocks (valloc, posix_memalign): fresh memory, placed so the data starts on the boundary; they
+   free like any other block */
+uint32_t gmemalign(uint32_t align, uint32_t size) {
+    if (align <= 16) return gmalloc(size);
+    uint32_t need = (size + 15) & ~15u;
+    if (need == 0) need = 16;
+    pthread_mutex_lock(&heap_lock);
+    uint32_t data = (heap_top + HDR + align - 1) & ~(align - 1);
+    uint32_t b = data - HDR;
+    heap_top = b;
+    bump(need + HDR);
+    ST32(b, need);
+    ST32(b + 4, MAGIC);
+    pthread_mutex_unlock(&heap_lock);
+    memset(M + data, 0, need);
+    return data;
 }
 
 uint32_t gsize(uint32_t p) { return p ? LD32(p - HDR) : 0; }
@@ -218,9 +239,9 @@ void gfree(uint32_t p) {
     pthread_mutex_lock(&heap_lock);
     if (sz / 16 <= NCLASS) {
         uint32_t k = sz / 16 - 1;
-        ST32(b + HDR, free_small[k]); free_small[k] = b;
+        ST32(b + LINK, free_small[k]); free_small[k] = b;
     } else {
-        ST32(b + HDR, free_large); free_large = b;
+        ST32(b + LINK, free_large); free_large = b;
     }
     pthread_mutex_unlock(&heap_lock);
 }

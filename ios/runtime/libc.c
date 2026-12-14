@@ -27,6 +27,16 @@ IMP(___error) { if (!errno_slot) errno_slot = gmalloc(4); RET(c, errno_slot); }
 
 /* ------------------------------------------------------------------ memory and strings */
 IMP(_malloc) { RET(c, gmalloc(ARG(c, 0))); }
+uint32_t gmemalign(uint32_t align, uint32_t size);
+IMP(_valloc) { RET(c, gmemalign(4096, ARG(c, 0))); }
+IMP(_memalign) { RET(c, gmemalign(ARG(c, 0), ARG(c, 1))); }
+IMP(_posix_memalign) {   /* (void **out, alignment, size) */
+    uint32_t align = ARG(c, 1);
+    if (align < 4 || (align & (align - 1))) { RET(c, 22); return; }   /* EINVAL */
+    uint32_t p = gmemalign(align, ARG(c, 2));
+    if (!p) { RET(c, 12); return; }   /* ENOMEM */
+    ST32(ARG(c, 0), p); RET(c, 0);
+}
 IMP(_calloc) { RET(c, gcalloc(ARG(c, 0), ARG(c, 1))); }
 IMP(_realloc) { RET(c, grealloc(ARG(c, 0), ARG(c, 1))); }
 IMP(_free) { gfree(ARG(c, 0)); }

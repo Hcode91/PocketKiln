@@ -174,6 +174,7 @@ struct MachO {
     uint32_t cpusubtype = 0;
     std::vector<uint32_t> function_starts;   // LC_FUNCTION_STARTS (stripped iOS 4+ games): every function
     std::optional<uint32_t> lc_main;         // LC_MAIN (iOS 6+): the entry point, as an address
+    std::optional<uint32_t> unixthread_pc;   // LC_UNIXTHREAD (older games): crt1's start
 
     explicit MachO(std::string d) {
         if (rd32(d, 0) == 0xbebafecau) {                 // fat: take the last 32-bit ARM slice (not ARM64)
@@ -226,6 +227,8 @@ struct MachO {
                 uint64_t v;
                 memcpy(&v, data.data() + o + 8, 8);
                 main_off = v;
+            } else if (cmd == 5 && size >= 16 + 17 * 4 && rd32(data, o + 8) == 1) {   // LC_UNIXTHREAD, ARM state
+                unixthread_pc = rd32(data, o + 16 + 15 * 4);
             }
             o += size;
         }
@@ -243,7 +246,20 @@ struct MachO {
             }
         }
         if (main_off) lc_main = (uint32_t)(text_va + *main_off);
-        read_symbols();
+        // older games (iOS 5 and before) start at crt1's "start" (LC_UNIXTHREAD), which sets up argc/argv
+        // and calls main with the first bl: that bl's target is main
+        if (!lc_main && unixthread_pc && !(*unixthread_pc & 1)) {
+            for (uint32_t k = 0; k < 24; ++k) {
+                uint32_t a = *unixthread_pc + 4 * k, w = 0;
+                bool found = false;
+                for (auto& sg : segments)
+                    if (sg.va <= a && a + 4 <= sg.va + sg.fs) { w = rd32(data, sg.fo + (a - sg.va)); found = true; }
+                if (!found) break;
+                int32_t off = (int32_t)(w << 8) >> 6;
+                if ((w & 0xff000000u) == 0xeb000000u) { lc_main = a + 8 + off; break; }                      // bl
+                if ((w & 0xfe000000u) == 0xfa000000u) { lc_main = (a + 8 + off + ((w >> 23) & 2)) | 1; break; }   // blx
+            }
+        }        read_symbols();
     }
 
     std::string cstr16(size_t o) const {
@@ -453,6 +469,11 @@ void shifter(uint32_t w, Insn& i) {
 
 Insn mk(uint32_t a, uint32_t w, Kind k, int cond) { Insn i; i.addr = a; i.word = w; i.kind = k; i.cond = cond; return i; }
 
+void imm_op(Insn& i, int64_t imm);
+void reg_op(Insn& i, int rm, int stype, int sh);
+// an ARMv7 ARM-mode instruction that's emitted like its Thumb-2 twin (K_T2 with the same vop)
+Insn armop(uint32_t a, uint32_t w, const char* vop, int cond) { Insn i = mk(a, w, K_T2, cond); i.vop = vop; return i; }
+
 Insn decode(uint32_t w, uint32_t a) {
     int cond = w >> 28;
     uint32_t op = bits(w, 27, 25);
@@ -463,11 +484,17 @@ Insn decode(uint32_t w, uint32_t a) {
             Insn i = mk(a, w, K_BLX_IMM, 14); i.target = (a + 8 + off) & 0xffffffff; return i;
         }
         if ((w & 0x0d70f000) == 0x0550f000) return mk(a, w, K_NOP, 14);
+        if ((w & 0xffffffe0u) == 0xf57ff040u || (w & 0xfffffff0u) == 0xf57ff060u || w == 0xf57ff01fu)   // dsb / dmb / isb / clrex
+            return mk(a, w, K_NOP, 14);
         if ((w & 0xfe000000u) == 0xf2000000u || (w & 0xff100000u) == 0xf4000000u) return mk(a, w, K_NEON, 14);   // Advanced SIMD
         return mk(a, w, K_UNDEF, cond);
     }
     if (op == 0b000 || op == 0b001) {
         if (op == 0b000 && (w & 0x90) == 0x90) {
+            if ((w & 0x0ff000f0) == 0x00600090) {   // mls (ARMv7): rd = ra - rn * rm
+                Insn i = armop(a, w, "mls", cond); i.rd = bits(w, 19, 16); i.has_rd = true; i.rt = bits(w, 15, 12);
+                i.rn = bits(w, 3, 0); i.rm = bits(w, 11, 8); i.has_rm = true; return i;
+            }
             if (bits(w, 6, 5) == 0) {
                 if (bits(w, 27, 22) == 0) {
                     Insn i = mk(a, w, K_MUL, cond);
@@ -503,6 +530,11 @@ Insn decode(uint32_t w, uint32_t a) {
             if (im) { i.imm = (bits(w, 11, 8) << 4) | bits(w, 3, 0); i.has_imm = true; }
             else { i.rm = bits(w, 3, 0); i.has_rm = true; }
             return i;
+        }
+        if ((w & 0x0ff00000) == 0x03000000 || (w & 0x0ff00000) == 0x03400000) {   // movw / movt (ARMv7)
+            uint32_t imm16 = (bits(w, 19, 16) << 12) | bits(w, 11, 0);
+            if (!(w & 0x00400000)) { Insn i = mk(a, w, K_DP, cond); i.op = OP_MOV; i.s = 0; i.rd = bits(w, 15, 12); i.has_rd = true; i.rn = 0; imm_op(i, imm16); return i; }
+            Insn i = armop(a, w, "movt", cond); i.rd = bits(w, 15, 12); i.has_rd = true; i.imm = imm16; i.has_imm = true; return i;
         }
         uint32_t opc = bits(w, 24, 21);
         int s = bits(w, 20, 20);
@@ -559,6 +591,26 @@ Insn decode(uint32_t w, uint32_t a) {
             i.rn = bits(w, 19, 16); i.rd = bits(w, 15, 12); i.has_rd = true; i.rot = bits(w, 11, 10) * 8; i.rm = bits(w, 3, 0); i.has_rm = true;
             return i;
         }
+        if ((w & 0x0fa00070) == 0x07a00050) {   // sbfx / ubfx (ARMv7)
+            Insn i = armop(a, w, bits(w, 22, 22) ? "ubfx" : "sbfx", cond); i.rd = bits(w, 15, 12); i.has_rd = true; i.rn = bits(w, 3, 0);
+            i.sh = bits(w, 11, 7); i.sat = bits(w, 20, 16) + 1; return i;
+        }
+        if ((w & 0x0fe00070) == 0x07c00010) {   // bfi / bfc (ARMv7)
+            Insn i = armop(a, w, bits(w, 3, 0) == 15 ? "bfc" : "bfi", cond); i.rd = bits(w, 15, 12); i.has_rd = true; i.rn = bits(w, 3, 0);
+            i.sh = bits(w, 11, 7); i.sat = bits(w, 20, 16); return i;
+        }
+        if ((w & 0x0ff00030) == 0x06800010) {   // pkhbt / pkhtb (ARMv6)
+            Insn i = armop(a, w, bits(w, 6, 6) ? "pkhtb" : "pkhbt", cond);
+            i.rn = bits(w, 19, 16); i.rd = bits(w, 15, 12); i.has_rd = true;
+            reg_op(i, bits(w, 3, 0), bits(w, 6, 6) ? 2 : 0, bits(w, 11, 7));
+            return i;
+        }
+        if ((w & 0x0ff000d0) == 0x07500010) {   // smmul / smmla (ARMv6): rd = bits 19-16, ra = 15-12, rm = 11-8, rn = 3-0
+            uint32_t ra = bits(w, 15, 12);
+            Insn i = armop(a, w, ra == 15 ? "smmul" : "smmla", cond); i.rd = bits(w, 19, 16); i.has_rd = true;
+            i.rn = bits(w, 3, 0); i.rm = bits(w, 11, 8); i.has_rm = true; i.rt = ra; i.x = bits(w, 5, 5); return i;
+        }
+        if ((w & 0x0fff0ff0) == 0x06ff0f30) { Insn i = armop(a, w, "rbit", cond); i.rd = bits(w, 15, 12); i.has_rd = true; i.rm = bits(w, 3, 0); i.has_rm = true; return i; }
         if ((w & 0x0fff0ff0) == 0x06bf0f30) { Insn i = mk(a, w, K_REV, cond); i.rd = bits(w, 15, 12); i.has_rd = true; i.rm = bits(w, 3, 0); i.has_rm = true; return i; }
         if ((w & 0x0fff0ff0) == 0x06bf0fb0) { Insn i = mk(a, w, K_REV16, cond); i.rd = bits(w, 15, 12); i.has_rd = true; i.rm = bits(w, 3, 0); i.has_rm = true; return i; }
         if ((w & 0x0fff0ff0) == 0x06ff0fb0) { Insn i = mk(a, w, K_REVSH, cond); i.rd = bits(w, 15, 12); i.has_rd = true; i.rm = bits(w, 3, 0); i.has_rm = true; return i; }
@@ -1122,8 +1174,17 @@ class Recompiler {
 public:
     MachO m;
     uint32_t text_lo, text_hi;
+    // other code sections in __TEXT, as some games have (Sonic Spinball's hand-written CPU cores in
+    // __M68kText, __Z80Text, ...): their routines are reached through tables in data
+    std::vector<std::pair<uint32_t, uint32_t>> extra_code;
+    bool in_code(int64_t a) const {
+        if (text_lo <= a && a < text_hi) return true;
+        for (auto& [lo, hi] : extra_code) if (lo <= a && a < hi) return true;
+        return false;
+    }
     std::map<uint32_t, ImportInfo> imports;
     std::unordered_map<uint32_t, std::string> stubs;
+    mutable std::set<uint32_t> value_tables;  // ARM ldr pc, [ra, rb] tables: switched on the address loaded
     mutable std::set<uint32_t> addr_tables;   // jump tables switched on the target address (Thumb rows of branches)
     std::unordered_map<std::string, uint32_t> own;
     std::map<uint32_t, std::string> funcs;
@@ -1140,6 +1201,9 @@ public:
     explicit Recompiler(std::string data) : m(std::move(data)) {
         const Section& text = m.sections.at("__text");
         text_lo = text.addr; text_hi = text.addr + text.size;
+        for (auto& sec : m.all_sections)
+            if (sec.seg == "__TEXT" && sec.name != "__text" && sec.name.find("Text") != std::string::npos && sec.size)
+                extra_code.emplace_back(sec.addr, sec.addr + sec.size);
         imports = m.imports();
         for (auto& [a, ii] : imports) if (ii.stub) stubs[a] = ii.name;
         own = m.own_definitions();
@@ -1163,6 +1227,28 @@ public:
                 if (funcs.count(e)) funcs[e] = "_main";
                 else funcs.emplace(e, "_main");
                 if (*m.lc_main & 1) thumb.insert(e);
+            }
+            if (added) {
+                symbol_starts.clear();
+                for (auto& [a, n] : funcs) symbol_starts.push_back(a);
+                symbol_set.insert(symbol_starts.begin(), symbol_starts.end());
+            }
+        }
+        // routines in the other code sections are reached through address tables: every word in the image
+        // that points (4-aligned, ARM) into one of them is taken as a routine
+        if (!extra_code.empty()) {
+            bool added = false;
+            for (auto& sg : m.segments) {
+                if (sg.name == "__PAGEZERO" || sg.name == "__LINKEDIT") continue;
+                for (uint32_t off = 0; off + 4 <= sg.fs; off += 4) {
+                    auto v = m.u32((int64_t)sg.va + off);
+                    if (!v || (*v & 3)) continue;
+                    // (in such a game the address tables also hold places in __text: a memory map of handlers,
+                    // copied from tables in the code)
+                    if (!in_code(*v) || funcs.count(*v)) continue;
+                    funcs.emplace(*v, "sub_" + hxn(*v));
+                    added = true;
+                }
             }
             if (added) {
                 symbol_starts.clear();
@@ -1223,14 +1309,14 @@ public:
         while (!todo.empty()) {
             uint32_t e = todo.back();
             todo.pop_back();
-            if (seen.count(e) || !(text_lo <= e && e < text_hi)) continue;
+            if (seen.count(e) || !in_code(e)) continue;
             seen.insert(e);
             auto fn = funcs.find(e);
             Function f{e, fn != funcs.end() ? fn->second : "sub_" + hxn(e), thumb.count(e) != 0, {}, {}, false, {e}, {}, {}, {}};
             auto [it, _] = functions.emplace(e, std::move(f));
             Function& fr = it->second;
             for (auto [t, th] : walk(fr).items()) {
-                if (!seen.count(t) && text_lo <= t && t < text_hi) {
+                if (!seen.count(t) && in_code(t)) {
                     funcs.emplace(t, "sub_" + hxn(t));
                     if (th && !funcs_seen_arm.count(t)) thumb.insert(t);
                     else if (!th && !thumb.count(t)) funcs_seen_arm.insert(t);
@@ -1257,7 +1343,7 @@ public:
         while (!work.empty()) {
             int64_t a = work.back();
             work.pop_back();
-            while (!f.insns.count((uint32_t)a) && text_lo <= a && a < text_hi) {
+            while (!f.insns.count((uint32_t)a) && in_code(a)) {
                 auto oi = insn(a, th);
                 if (!oi) break;
                 Insn& i = f.insns.emplace((uint32_t)a, *oi).first->second;
@@ -1267,7 +1353,7 @@ public:
                 if (k == K_B || k == K_BL || k == K_BLX_IMM) {
                     int64_t t = i.target;
                     if (k == K_B) {
-                        if ((funcs.count((uint32_t)t) && t != f.entry) || !(text_lo <= t && t < text_hi)) calls.add((uint32_t)t, th);
+                        if ((funcs.count((uint32_t)t) && t != f.entry) || !in_code(t)) calls.add((uint32_t)t, th);
                         else { f.labels.insert(t); work.push_back(t); }
                         end = i.cond == 14;
                     } else if (k == K_BL && th && inside(f.entry, t)) {
@@ -1333,6 +1419,44 @@ public:
         }
     }
 
+    // ARM: lsl rk, rx, #2; add rb, pc, #n; ... ldr pc, [rk, rb] (or [rb, rk]) -- a table of addresses at rb,
+    // with the bound from cmp rx, #m before it
+    std::optional<std::vector<int64_t>> arm_register_table(const Insn& i) {
+        if (!(i.kind == K_LDR && i.rd == 15 && i.rn != 15 && i.has_rm && i.rm != 15 && i.p && i.u && !i.wb && !i.byte &&
+              (!i.has_sh || i.sh == 0) && (!i.has_stype || i.stype == 0))) return std::nullopt;
+        std::optional<int64_t> base; int idx = -1; std::optional<int64_t> n;
+        int ra = i.rn, rb = i.rm;
+        for (int back = 1; back < 10 && (!base || idx < 0 || !n); ++back) {
+            auto p = insn((int64_t)i.addr - 4 * back);
+            if (!p) break;
+            if (p->kind == K_B && p->cond != 14) continue;   // the bound check's branch
+            if (p->cond != 14 || p->kind == K_B || p->kind == K_BL || writes_pc(*p)) break;
+            if (p->kind == K_DP && p->op == OP_ADD && p->rn == 15 && p->has_imm && !p->has_rm && (p->rd == ra || p->rd == rb) && !base) {
+                base = (int64_t)p->addr + 8 + p->imm;
+                if (p->rd == ra) ra = -1; else rb = -1;
+                continue;
+            }
+            if (p->kind == K_DP && p->op == OP_MOV && p->has_rm && p->has_stype && p->stype == 0 && p->has_sh && p->sh == 2 && !p->has_rs &&
+                (p->rd == ra || p->rd == rb) && idx < 0) {
+                idx = p->rm;
+                if (p->rd == ra) ra = -1; else rb = -1;
+                continue;
+            }
+            if (idx >= 0 && p->kind == K_DP && p->op == OP_CMP && p->rn == idx && p->has_imm && !n) { n = p->imm + 1; continue; }
+            if (p->has_rd && p->kind != K_STR && p->kind != K_STRH && p->kind != K_STRD &&
+                (p->rd == ra || p->rd == rb || (idx >= 0 && p->rd == idx))) break;
+        }
+        if (!base || idx < 0 || !n || *n > 4096) return std::nullopt;
+        std::vector<int64_t> out;
+        for (int64_t k = 0; k < *n; ++k) {
+            auto w = word(*base + 4 * k);
+            if (!w) return std::nullopt;
+            out.push_back(*w);
+        }
+        value_tables.insert(i.addr);
+        return out;
+    }
+
     std::optional<std::vector<int64_t>> jump_table(const Function& f, const Insn& i) {
         if (i.kind == K_T2) return table_branch(f, i);
         if (f.thumb) {
@@ -1340,6 +1464,7 @@ public:
             if (i.kind != K_BX && !(i.kind == K_LDM && i.rn == 13)) problems["Thumb computed jump"]++;
             return std::nullopt;
         }
+        if (auto t = arm_register_table(i)) return t;
         bool is_ldr;
         if (i.kind == K_LDR && i.rn == 15 && i.has_rm && i.stype == 0 && i.sh == 2 && i.p && i.u) is_ldr = true;
         else if (i.kind == K_DP && i.op == OP_ADD && i.rn == 15 && i.has_rm && i.has_stype && i.stype == 0 && i.has_sh && i.sh == 2 && !i.has_rs) is_ldr = false;
@@ -1376,8 +1501,14 @@ public:
             if (it == f.insns.begin() || it == f.insns.end()) return nullptr;
             --it; return &it->second;
         };
+        // the add can have a few unrelated instructions between it and the mov pc
         const Insn* add = prev(i.addr);
-        if (!add || !(add->kind == K_DP && add->op == OP_ADD && add->rd == rd && add->has_rm && add->has_stype && add->stype == 0 &&
+        for (int k = 0; k < 3 && add && !(add->kind == K_DP && add->op == OP_ADD && add->rd == rd); ++k) {
+            if (add->has_rd && add->rd == rd) return std::nullopt;
+            if (add->kind == K_B || add->kind == K_BL || writes_pc(*add)) return std::nullopt;
+            add = prev(add->addr);
+        }
+        if (!add ||!(add->kind == K_DP && add->op == OP_ADD && add->rd == rd && add->has_rm && add->has_stype && add->stype == 0 &&
                       add->has_sh && (add->sh == 1 || add->sh == 2) && !add->has_rs)) return std::nullopt;
         int rb = add->rn, rx = add->rm, sh = add->sh;
         std::optional<int64_t> base, n;
@@ -1444,18 +1575,42 @@ public:
             base = *b;
         }
         std::optional<int64_t> n;
-        int64_t p = i.addr;
+        int64_t p = i.addr, block = i.addr;   // block: the first instruction of the straight run before the tbb
+        bool rm_written = false, run_start = false;
         for (int back = 0; back < 12 && !n; ++back) {
             auto it = f.insns.find((uint32_t)p);
             if (it == f.insns.begin() || it == f.insns.end()) break;
             --it;
             const Insn& q = it->second;
+            if (q.kind == K_B && q.cond == 14) run_start = true;   // (the scan carries on, as it always has)
             if (q.kind == K_DP && q.op == OP_CMP && q.rn == i.rm) {
                 if (q.has_imm) n = q.imm + 1;
                 else if (q.has_rm && q.has_sh && q.sh == 0 && q.stype == 0) { auto v = constant(q.rm, it->first); if (v) n = *v + 1; }
                 if (!n) break;
-            } else if (q.has_rd && q.rd == i.rm && q.kind != K_B && q.kind != K_STR && q.kind != K_STRH && q.kind != K_STRD) break;
+            } else if (q.has_rd && q.rd == i.rm && q.kind != K_B && q.kind != K_STR && q.kind != K_STRH && q.kind != K_STRD) { if (!run_start) rm_written = true; break; }
             p = it->first;
+            if (!run_start) block = it->first;
+        }
+        // the run is only reached by branches (cmp rm, #n; bls run): the bound is before those
+        // (a cmp found past an unconditional branch belongs to other code: the branches' bound wins)
+        if (run_start && !rm_written) {
+            std::optional<int64_t> from_branches;
+            for (const auto& [a, q] : f.insns) {
+                if (q.kind != K_B || q.cond == 14 || q.target < block || q.target > (int64_t)i.addr) continue;
+                if (q.cond != 9 && q.cond != 3) continue;   // ls / cc
+                auto it = f.insns.find(a);
+                for (int back = 0; back < 4 && it != f.insns.begin(); ++back) {
+                    --it;
+                    const Insn& c2 = it->second;
+                    if (c2.kind == K_DP && c2.op == OP_CMP && c2.rn == i.rm && c2.has_imm) {
+                        int64_t m = q.cond == 9 ? c2.imm + 1 : c2.imm;
+                        if (!from_branches || m > *from_branches) from_branches = m;
+                        break;
+                    }
+                    if (c2.has_rd && c2.rd == i.rm && c2.kind != K_STR && c2.kind != K_STRH && c2.kind != K_STRD) break;
+                }
+            }
+            if (from_branches) n = from_branches;
         }
         if (!n || *n > 4096) { problems["table branch without a bound"]++; return std::nullopt; }
         bool half = i.vop == "tbh";
@@ -1904,6 +2059,16 @@ public:
 
     Lines emit_switch(const Function& f, const Insn& i) const {
         auto& table = f.tables.at(i.addr);
+        if (value_tables.count(i.addr)) {   // keyed by the address loaded (ldr pc, [ra, rb])
+            std::string v = "LD32(c->r[" + dec(i.rn) + "] + c->r[" + dec(i.rm) + "])";
+            Lines out{"{ uint32_t t = " + v + "; switch (t & ~1u) {"};
+            std::set<int64_t> seen;
+            for (size_t n = 0; n < table.size(); ++n)
+                if (seen.insert(table[n] & ~1LL).second) out.push_back("  case " + hx(table[n] & ~1LL) + "u: goto L_" + hxn(table[n] & ~1LL) + ";");
+            out.push_back("  default: dispatch(c, t); return;");
+            out.push_back("} }");
+            return out;
+        }
         if (addr_tables.count(i.addr)) {   // keyed by the address jumped to
             Lines out{"switch (c->r[" + dec(i.rm) + "] & ~1u) {"};
             for (size_t n = 0; n < table.size(); ++n) out.push_back("  case " + hx(table[n]) + "u: goto L_" + hxn(table[n]) + ";");
