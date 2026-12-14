@@ -663,7 +663,12 @@ if KILN_RUBY == "1.8"
   # data, which hold "Pokemon" with an accent) arrives as raw bytes, and mixing it with the scripts' own UTF-8 text
   # stops the game ("incompatible character encodings"). Loaded text that is valid UTF-8 is marked as UTF-8;
   # anything that isn't stays raw bytes.
-  module KilnMarshalText
+  # Use alias_method directly on Marshal (not prepend): Ruby's prepend + a game's own
+  # `alias old_load load` (as in Pokemon Essentials) copies the prepended method onto Marshal's
+  # singleton class, causing `old_load -> super -> game's load -> old_load` infinite recursion.
+  class << Marshal
+    alias_method :kiln_orig_load, :load
+
     def kiln_wrap_marshal_proc(prc)
       return prc if prc && prc.instance_variable_defined?(:@kiln_marked)
       mark = lambda do |o|
@@ -680,18 +685,10 @@ if KILN_RUBY == "1.8"
 
     def load(source, prc = nil, **kw)
       mark = kiln_wrap_marshal_proc(prc)
-      kw.empty? ? super(source, mark) : super(source, mark, **kw)
+      kw.empty? ? kiln_orig_load(source, mark) : kiln_orig_load(source, mark, **kw)
     end
-
-    # Must be its own method (not alias_method :restore, :load): in Ruby, super inside an alias
-    # looks up the original method name (:load), which recurses infinitely when a game overrides
-    # Marshal.load to call Marshal.restore (as Pokemon Essentials does).
-    def restore(source, prc = nil, **kw)
-      mark = kiln_wrap_marshal_proc(prc)
-      kw.empty? ? super(source, mark) : super(source, mark, **kw)
-    end
+    alias_method :restore, :load
   end
-  Marshal.singleton_class.prepend(KilnMarshalText)
 end
 class << File
   alias_method :exists?, :exist? unless method_defined?(:exists?)
