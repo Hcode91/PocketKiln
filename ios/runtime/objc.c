@@ -380,6 +380,7 @@ void objc_load_image(void) {
         register_class(cls);
     }
     if ((s = image_section("__DATA", "__objc_superrefs"))) { /* already absolute */ }
+    objc_load_categories();
 }
 
 void objc_runtime_init(void) {
@@ -387,3 +388,18 @@ void objc_runtime_init(void) {
 }
 
 uint32_t objc_empty_word(void) { return empty_word; }
+
+/* after methods change (categories, class_addMethod, method_setImplementation) */
+void objc_flush_cache(void) {
+    pthread_mutex_lock(&objc_lock);
+    free(method_cache.keys); free(method_cache.vals); memset(&method_cache, 0, sizeof method_cache);
+    pthread_mutex_unlock(&objc_lock);
+}
+/* every registered class, for objc_getClassList */
+uint32_t objc_all_classes(uint32_t *out, uint32_t max) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < class_by_name.cap; i++) if (class_by_name.keys[i]) { if (n < max && out) out[n] = (uint32_t)class_by_name.vals[i]; n++; }
+    return n;
+}
+void objc_register_class(uint32_t cls) { register_class(cls); }
+

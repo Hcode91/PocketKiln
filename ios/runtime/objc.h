@@ -39,3 +39,11 @@ uint32_t autorelease(uint32_t o);
 
 #define SELF (c->r[0])
 #define NM(n) static void n(CPU *c)
+
+/* objc2.c: categories, ARC, introspection */
+void objc_load_categories(void);
+void objc_flush_cache(void);
+uint32_t objc_all_classes(uint32_t *out, uint32_t max);
+void objc_register_class(uint32_t cls);
+uint32_t class_ro(uint32_t cls);
+int class_is_meta(uint32_t cls);

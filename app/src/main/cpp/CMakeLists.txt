@@ -34,7 +34,7 @@ add_library(kilnios SHARED
     ${IOS_RT}/core.c ${IOS_RT}/libc.c ${IOS_RT}/objc.c ${IOS_RT}/foundation.c ${IOS_RT}/uikit.c ${IOS_RT}/gl.c
     ${CMAKE_BINARY_DIR}/gl_gen.c ${IOS_RT}/pvrtc.c ${IOS_RT}/threads.c ${IOS_RT}/al.c ${IOS_RT}/main.c ${IOS_RT}/text.c
     ${IOS_RT}/nib.c ${IOS_RT}/audio.c ${IOS_RT}/cf.c ${IOS_RT}/net.c ${IOS_RT}/foundation2.c ${IOS_RT}/platform_android.c
-    ${IOS_RT}/neon.c)
+    ${IOS_RT}/neon.c ${IOS_RT}/gl2.c ${IOS_RT}/objc2.c ${IOS_RT}/blocks.c)
 target_include_directories(kilnios PRIVATE ${IOS_RT} ${IOS_RT}/include)
 target_compile_options(kilnios PRIVATE -w -O2)
 target_link_options(kilnios PRIVATE -Wl,-z,max-page-size=16384)

@@ -57,7 +57,14 @@ void gl_to_logical(float x, float y, float *lx, float *ly) {   /* window pixels 
     else { *lx = dx; *ly = dy; }
 }
 /* a box in the game's framebuffer (bottom-left origin) -> the window */
+extern int gl_es2;   /* gl2.c: an OpenGL ES 2 game draws into its own offscreen window, turned at present */
+void gl2_present(void); void gl2_window_storage(int w, int h);
+void gl_present_box(int *t, int *x, int *y, int *w, int *h, int *lw, int *lh) {
+    *t = turn; *x = off_x; *y = off_y; *lw = log_w; *lh = log_h;
+    *w = (int)((turn ? log_h : log_w) * sc + 0.5f); *h = (int)((turn ? log_w : log_h) * sc + 0.5f);
+}
 static void box_to_window(int x, int y, int w, int h, int out[4]) {
+    if (gl_es2) { out[0] = x; out[1] = y; out[2] = w; out[3] = h; return; }
     int bx = x, by = y, bw = w, bh = h;
     if (turn > 0) { bx = log_h - (y + h); by = x; bw = h; bh = w; }
     else if (turn < 0) { bx = y; by = log_w - (x + w); bw = h; bh = w; }
@@ -80,6 +87,7 @@ void IMP__glViewport(CPU *c) {
 
 /* clears fill the whole window, so the bars stay black; the game's clear covers only its area */
 void IMP__glClear(CPU *c) {
+    if (gl_es2) { p_glClear(ARG(c, 0)); return; }
     int had = p_glIsEnabled(GL_SCISSOR_TEST);
     p_glEnable(GL_SCISSOR_TEST);
     int r[4]; box_to_window(0, 0, log_w, log_h, r);
@@ -91,19 +99,27 @@ void IMP__glClear(CPU *c) {
 /* framebuffers: the game makes one with the window's renderbuffer; binding any framebuffer binds the window */
 static uint32_t next_name = 1;
 static void gen_names(CPU *c) { uint32_t n = ARG(c, 0), p = ARG(c, 1); for (uint32_t i = 0; i < n; i++) ST32(p + 4 * i, next_name++); }
-void IMP__glGenFramebuffersOES(CPU *c) { gen_names(c); }
-void IMP__glGenRenderbuffersOES(CPU *c) { gen_names(c); }
-void IMP__glDeleteFramebuffersOES(CPU *c) { (void)c; }
-void IMP__glDeleteRenderbuffersOES(CPU *c) { (void)c; }
-void IMP__glBindFramebufferOES(CPU *c) { (void)c; if (p_glBindFramebufferOES) p_glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0); }
-void IMP__glBindRenderbufferOES(CPU *c) { (void)c; }
-void IMP__glRenderbufferStorageOES(CPU *c) { rt_log("[gl] renderbuffer storage %ux%u", ARG(c, 2), ARG(c, 3)); }
-void IMP__glFramebufferRenderbufferOES(CPU *c) { (void)c; }
-void gl_window_renderbuffer(void) { rt_log("[gl] window renderbuffer %dx%d", log_w, log_h); }
+/* an OpenGL ES 2 game's OES calls are the real thing (gl2.c) */
+void IMP__glGenFramebuffers(CPU *c); void IMP__glGenRenderbuffers(CPU *c); void IMP__glDeleteFramebuffers(CPU *c);
+void IMP__glDeleteRenderbuffers(CPU *c); void IMP__glBindFramebuffer(CPU *c); void IMP__glBindRenderbuffer(CPU *c);
+void IMP__glRenderbufferStorage(CPU *c); void IMP__glFramebufferRenderbuffer(CPU *c);
+void IMP__glGetRenderbufferParameteriv(CPU *c); void IMP__glCheckFramebufferStatus(CPU *c);
+void IMP__glGenFramebuffersOES(CPU *c) { if (gl_es2) { IMP__glGenFramebuffers(c); return; } gen_names(c); }
+void IMP__glGenRenderbuffersOES(CPU *c) { if (gl_es2) { IMP__glGenRenderbuffers(c); return; } gen_names(c); }
+void IMP__glDeleteFramebuffersOES(CPU *c) { if (gl_es2) IMP__glDeleteFramebuffers(c); }
+void IMP__glDeleteRenderbuffersOES(CPU *c) { if (gl_es2) IMP__glDeleteRenderbuffers(c); }
+void IMP__glBindFramebufferOES(CPU *c) { if (gl_es2) { IMP__glBindFramebuffer(c); return; } if (p_glBindFramebufferOES) p_glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0); }
+void IMP__glBindRenderbufferOES(CPU *c) { if (gl_es2) IMP__glBindRenderbuffer(c); }
+void IMP__glRenderbufferStorageOES(CPU *c) { if (gl_es2) { IMP__glRenderbufferStorage(c); return; } rt_log("[gl] renderbuffer storage %ux%u", ARG(c, 2), ARG(c, 3)); }
+void IMP__glFramebufferRenderbufferOES(CPU *c) { if (gl_es2) IMP__glFramebufferRenderbuffer(c); }
+void gl_window_renderbuffer(void) {
+    if (gl_es2) { gl2_window_storage(log_w, log_h); return; }
+    rt_log("[gl] window renderbuffer %dx%d", log_w, log_h);
+}
 
 void IMP__glGetIntegerv(CPU *c) {
     uint32_t pname = ARG(c, 0), out = ARG(c, 1);
-    if (pname == GL_VIEWPORT) { for (int i = 0; i < 4; i++) ST32(out + 4 * i, (uint32_t)vp[i]); return; }
+    if (pname == GL_VIEWPORT && !gl_es2) { for (int i = 0; i < 4; i++) ST32(out + 4 * i, (uint32_t)vp[i]); return; }
     if (pname == GL_RENDERBUFFER_WIDTH_OES) { ST32(out, (uint32_t)log_w); return; }
     if (pname == GL_RENDERBUFFER_HEIGHT_OES) { ST32(out, (uint32_t)log_h); return; }
     GLint tmp[16] = {0};
@@ -117,7 +133,18 @@ void IMP__glGetString(CPU *c) {
     uint32_t name = ARG(c, 0), k = name & 7;
     if (!gl_strings[k]) {
         const char *s = (const char *)p_glGetString(name);
-        if (name == GL_EXTENSIONS) s = "GL_OES_framebuffer_object GL_IMG_texture_compression_pvrtc GL_OES_blend_subtract "
+        if (gl_es2) {   /* what an iPad of the time reported; the shader version and limits are the phone's */
+            if (name == GL_EXTENSIONS) s = "GL_OES_depth24 GL_OES_element_index_uint GL_OES_fbo_render_mipmap GL_OES_mapbuffer "
+                "GL_OES_packed_depth_stencil GL_OES_rgb8_rgba8 GL_OES_standard_derivatives GL_OES_texture_float "
+                "GL_OES_texture_half_float GL_OES_vertex_array_object GL_EXT_blend_minmax GL_EXT_discard_framebuffer "
+                "GL_EXT_map_buffer_range GL_EXT_occlusion_query_boolean GL_EXT_read_format_bgra GL_EXT_texture_filter_anisotropic "
+                "GL_EXT_texture_rg GL_EXT_texture_storage GL_APPLE_framebuffer_multisample GL_APPLE_sync "
+                "GL_APPLE_texture_format_BGRA8888 GL_APPLE_texture_max_level GL_IMG_read_format GL_IMG_texture_compression_pvrtc";
+            if (name == GL_RENDERER) s = "PowerVR SGX 554";
+            if (name == GL_VENDOR) s = "Imagination Technologies";
+            if (name == GL_VERSION) s = "OpenGL ES 2.0 IMGSGX554-97.7";
+            if (name == 0x8B8C) s = "OpenGL ES GLSL ES 1.00";
+        } else if (name == GL_EXTENSIONS) s = "GL_OES_framebuffer_object GL_IMG_texture_compression_pvrtc GL_OES_blend_subtract "
                                     "GL_OES_matrix_palette GL_IMG_read_format GL_IMG_texture_format_BGRA8888";
         if (name == GL_RENDERER) s = "PowerVR MBX";
         gl_strings[k] = gstrdup(s ? s : "");
@@ -132,6 +159,7 @@ void IMP__glGetPointerv(CPU *c) {
 }
 
 void IMP__glReadPixels(CPU *c) {
+    if (gl_es2) { p_glReadPixels((GLint)ARG(c, 0), (GLint)ARG(c, 1), (GLsizei)ARG(c, 2), (GLsizei)ARG(c, 3), ARG(c, 4), ARG(c, 5), PTR(LD32(c->r[13] + 8))); return; }
     p_glReadPixels(off_x + (int)(ARG(c, 0) * sc), off_y + (int)(ARG(c, 1) * sc), (int)ARG(c, 2), (int)ARG(c, 3),
                    ARG(c, 4), ARG(c, 5), PTR(LD32(c->r[13] + 8)));
 }
@@ -211,6 +239,7 @@ int gl_units_used(void);
 int gl_present(void) {
     if (!frames_presented) gl_log_driver();
     gl_check_errors(NULL);
+    if (gl_es2) gl2_present();
     frames_presented++; int r = platform_frame(); gl_flush_deleted(); return r;
 }
 
@@ -224,6 +253,7 @@ void IMP__glBindBuffer(CPU *c) {
     p_glBindBuffer(t, b);
 }
 /* a vertex array / index "pointer" is an offset while a buffer is bound */
+void gl_set_bound_element(uint32_t b) { bound_element = b; }
 void *gl_aptr(uint32_t v) { return bound_array ? (void *)(uintptr_t)v : v ? PTR(v) : NULL; }
 void *gl_eptr(uint32_t v) { return bound_element ? (void *)(uintptr_t)v : v ? PTR(v) : NULL; }
 
@@ -352,7 +382,7 @@ static void tex_procs(void) {
 static int hw_units, real_unit, client_unit_now;
 static int units(void) {
     if (!hw_units) {
-        GLint n = 0; p_glGetIntegerv(0x84E2 /* GL_MAX_TEXTURE_UNITS */, &n);
+        GLint n = 0; p_glGetIntegerv(gl_es2 ? 0x8B4D /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */ : 0x84E2 /* GL_MAX_TEXTURE_UNITS */, &n);
         if (getenv("PPN_TEXTURE_UNITS")) n = atoi(getenv("PPN_TEXTURE_UNITS"));   /* to test a smaller GPU */
         hw_units = n < 1 ? 1 : n > 8 ? 8 : n;
     }

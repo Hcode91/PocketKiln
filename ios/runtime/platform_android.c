@@ -30,8 +30,10 @@ static void *gles;
 
 double platform_time(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 void platform_window_size(int *w, int *h) { *w = W; *h = H; }
+unsigned platform_default_framebuffer(void) { return 0; }
 void *platform_gl_proc(const char *name) {
-    if (!gles) gles = dlopen("libGLESv1_CM.so", RTLD_NOW);
+    extern int gl_es2;
+    if (!gles) gles = dlopen(gl_es2 ? "libGLESv2.so" : "libGLESv1_CM.so", RTLD_NOW);
     void *p = gles ? dlsym(gles, name) : NULL;
     if (!p) p = (void *)eglGetProcAddress(name);
     return p;
@@ -42,7 +44,8 @@ static void make_surface(void) {
     if (!window) return;
     surf = eglCreateWindowSurface(dpy, cfg, window, NULL);
     if (!ctx) {
-        EGLint ca[] = {EGL_CONTEXT_CLIENT_VERSION, 1, EGL_NONE};
+        extern int gl_es2;
+        EGLint ca[] = {EGL_CONTEXT_CLIENT_VERSION, gl_es2 ? 3 : 1, EGL_NONE};
         ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ca);
     }
     eglMakeCurrent(dpy, surf, surf, ctx);
@@ -56,11 +59,12 @@ static void make_surface(void) {
 static void egl_init(void) {
     dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(dpy, NULL, NULL);
-    EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES_BIT,
+    extern int gl_es2;
+    EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, gl_es2 ? 0x40 /* EGL_OPENGL_ES3_BIT */ : EGL_OPENGL_ES_BIT,
                       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8, EGL_NONE};
     EGLint n;
     if (!eglChooseConfig(dpy, attrs, &cfg, 1, &n) || !n) {
-        EGLint a2[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES_BIT, EGL_DEPTH_SIZE, 16, EGL_NONE};
+        EGLint a2[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, gl_es2 ? 0x40 : EGL_OPENGL_ES_BIT, EGL_DEPTH_SIZE, 16, EGL_NONE};
         eglChooseConfig(dpy, a2, &cfg, 1, &n);
     }
     make_surface();
@@ -131,6 +135,8 @@ static char so_path[1024], exe_path[1024], bundle_path[1024], docs_path[1024];
 
 static void *game_thread(void *p) {
     (void)p;
+    extern int gl_es2; extern int game_uses_es2(const char *);
+    gl_es2 = game_uses_es2(so_path);
     egl_init();
     game_start(so_path, exe_path, bundle_path, docs_path);
     return NULL;

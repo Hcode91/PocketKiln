@@ -311,7 +311,12 @@ void text_input_pump(CPU *c);
 extern int gl_present(void);
 extern void gl_drawable_size(int *w, int *h);
 static uint32_t current_context;
-NM(eagl_init_api) { c->r[0] = SELF; rt_log("[eagl] context, API %u", c->r[2]); }
+NM(eagl_init_api) {
+    /* OpenGL ES 3 (iOS 7) isn't offered: such games fall back to ES 2, which is what's set up for them */
+    extern int gl_es2;
+    if (c->r[2] >= 3 || (c->r[2] == 2 && !gl_es2)) { rt_log("[eagl] context for API %u: not offered", c->r[2]); c->r[0] = 0; return; }
+    c->r[0] = SELF; rt_log("[eagl] context, API %u", c->r[2]);
+}
 NM(eagl_set_current) { current_context = c->r[2]; c->r[0] = 1; }
 NM(eagl_current) { c->r[0] = current_context; }
 NM(eagl_storage) {   /* renderbufferStorage:fromDrawable: */
@@ -369,6 +374,7 @@ void run_loop_once(CPU *c, double max_wait) {
     deliver_accel(c);
     text_input_pump(c);
     pool_pop(c);
+    extern void dispatch_drain_main(CPU *c); dispatch_drain_main(c);
     double wait = run_timers(c);
     if (wait > max_wait) wait = max_wait;
     if (wait > 0.0005) usleep((useconds_t)(wait * 1e6));

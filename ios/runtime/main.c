@@ -26,6 +26,7 @@ void rt_define_data_symbols(void) {
     extern void cf_setup(void); cf_setup();
     extern void net_setup(void); net_setup();
     extern void foundation2_setup(void); foundation2_setup();
+    extern void dispatch_setup(void); dispatch_setup();
     rt_define_data("__objc_empty_cache", objc_empty_word());
     rt_define_data("__objc_empty_vtable", objc_empty_word());
     libc_setup_stdio();
@@ -88,8 +89,22 @@ void rt_define_data_symbols(void) {
 GuestFn import_function(const char *name) { (void)name; return NULL; }
 
 #include <dlfcn.h>
+/* whether a compiled game draws with OpenGL ES 2 (it imports glCreateShader): decides the GL context */
+int game_uses_es2(const char *game_so) {
+    void *lib = dlopen(game_so, RTLD_NOW);
+    const GameTables *g = lib ? dlsym(lib, "ppn_game") : NULL;
+    if (!g) return 0;
+    for (unsigned i = 0; i < g->import_count; i++) if (g->imports[i].name && !strcmp(g->imports[i].name, "_glCreateShader")) return 1;
+    for (unsigned i = 0; i < g->imp_count; i++) if (!strcmp(g->imp_names[i], "_glCreateShader")) return 1;
+    return 0;
+}
+
+static pthread_t main_tid;
+int rt_is_main_thread(void) { return pthread_equal(pthread_self(), main_tid); }
+
 /* loads a compiled game (its .so) and starts it */
 int game_start(const char *game_so, const char *exe, const char *bundle, const char *documents) {
+    main_tid = pthread_self();
     void *lib = dlopen(game_so, RTLD_NOW);
     if (!lib) rt_fatal(NULL, "cannot load %s: %s", game_so, dlerror());
     G = dlsym(lib, "ppn_game");
