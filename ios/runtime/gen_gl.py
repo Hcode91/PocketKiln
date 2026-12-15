@@ -158,6 +158,9 @@ def main():
                  'glDisableClientState': 'if (ARG(c, 0) == 0x8078 && gl_client_virtual()) return; '}.get(name, '')
         if name in ('glTexSubImage2D', 'glTexParameterfv'):
             body = f'gl_virtual_begin(); {body} gl_virtual_end();'
+        if name == 'glTexSubImage2D':   # PPN_TEX_LOG: who fills one-pixel textures (placeholders)
+            body = ('if (ARG(c, 4) == 1 && ARG(c, 5) == 1 && getenv("PPN_TEX_LOG")) { const uint8_t *q = ARG(c, 8) ? PTR(ARG(c, 8)) : NULL; '
+                    'rt_log("[tex] 1x1 %x/%x px %02x %02x %02x %02x lr %08x", ARG(c, 6), ARG(c, 7), q ? q[0] : 0, q ? q[1] : 0, q ? q[2] : 0, q ? q[3] : 0, c->r[14]); } ' + body)
         check = '' if name == 'glGetError' else f' if (frames_presented < 18000) gl_check_errors("{name}");'
         out.append(f'void IMP__{name}(CPU *c) {{ gl_last_call = "{name}"; {guard}{hook}{body}{check} }}')
         table.append((name, real))
@@ -172,7 +175,7 @@ def main():
                'gl_check_errors("glTexImage2D"); }')
     # forward declare the before-draw hook before use
     src = '\n'.join(out)
-    src = src.replace('#include "rt.h"\n', '#include "rt.h"\nvoid gl_before_draw(void);\nvoid gl_tex_image(CPU *c);\n'
+    src = src.replace('#include "rt.h"\n', '#include "rt.h"\n#include <stdlib.h>\nvoid gl_before_draw(void);\nvoid gl_tex_image(CPU *c);\n'
                       'void gl_tex_storage(CPU *c);\nvoid *gl_aptr(uint32_t v);\nvoid *gl_eptr(uint32_t v);\nvoid gl_note_level(uint32_t, uint32_t, uint32_t, uint32_t);\n'
                       'extern const char *gl_last_call;\nvoid gl_check_errors(const char *where); int gl_has_lod_bias(void); extern int frames_presented;\n'
                       'int gl_server_virtual(void);\nint gl_client_virtual(void);\nvoid gl_virtual_begin(void);\nvoid gl_virtual_end(void);\n', 1)

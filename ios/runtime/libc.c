@@ -1187,7 +1187,8 @@ IMP(_vm_deallocate) { RET(c, 0); }
 enum { KF_READ = -1, KF_WRITE = -2, KF_TIMER = -7, KF_USER = -10 };
 enum { KV_ADD = 1, KV_DELETE = 2, KV_ENABLE = 4, KV_DISABLE = 8, KV_ONESHOT = 0x10, KV_CLEAR = 0x20,
        KV_RECEIPT = 0x40, KV_DISPATCH = 0x80, KV_ERROR = 0x4000, KV_EOF = 0x8000 };
-typedef struct { uint32_t ident, fflags, udata; int16_t filter; uint16_t flags; int32_t data; int on, fired; double next, period; } Knote;
+typedef struct { uint32_t ident, fflags, udata; int16_t filter; uint16_t flags; int32_t data; int on, fired; double next, period;
+                 int seen, seen_eof, reported; } Knote;   /* seen*: what an EV_CLEAR read/write was last told */
 typedef struct { int fd, wake; pthread_mutex_t m; Knote *n; int nn, cap; } Kq;
 static Kq *kqs[64];
 static pthread_mutex_t kq_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1251,6 +1252,7 @@ IMP(_kevent) {
                 k = &q->n[q->nn++]; memset(k, 0, sizeof *k); k->ident = ident; k->filter = filter; k->on = 1;
             }
             k->udata = udata; k->flags = flags & (KV_ONESHOT | KV_CLEAR | KV_DISPATCH);
+            k->seen = 0; k->seen_eof = 0; k->reported = 0;
             if (filter == KF_TIMER) { k->fflags = fflags; k->period = kq_period(fflags, data); k->next = kq_now() + k->period; k->fired = 0; }
             else if (filter != KF_USER) k->fflags = fflags;
         } else if (!k && (flags & (KV_DELETE | KV_ENABLE | KV_DISABLE))) err = ENOENT;
@@ -1292,8 +1294,20 @@ IMP(_kevent) {
             if (!pf[j].revents) continue;
             Knote *k = &q->n[map[j]];
             uint16_t fl = k->flags; int32_t data = 0;
-            if (pf[j].revents & (POLLHUP | POLLERR)) fl |= KV_EOF;
+            int eof = (pf[j].revents & (POLLHUP | POLLERR)) != 0;
+            if (eof) fl |= KV_EOF;
             if (k->filter == KF_READ) { int avail = 0; ioctl((int)k->ident, FIONREAD, &avail); data = avail; }
+            if (k->flags & KV_CLEAR) {
+                /* EV_CLEAR: told once per change, not again while the same data sits unread (a GCD-style wake-up pipe
+                   holding a byte made the waiting thread spin). Reads: more bytes than last told, or a new EOF.
+                   Writes: the first time, then when the queue has drained since. */
+                int level = data;
+                if (k->filter == KF_WRITE) { int q2 = 0; if (ioctl((int)k->ident, TIOCOUTQ, &q2) < 0) q2 = 0; level = q2; }
+                int fresh = k->filter == KF_READ ? (level > k->seen || (eof && !k->seen_eof)) : (!k->reported || level < k->seen || (eof && !k->seen_eof));
+                if (k->filter == KF_READ && level < k->seen) k->seen = level;   /* read meanwhile */
+                if (!fresh) { pf[j].revents = 0; continue; }
+                k->seen = level; k->seen_eof = eof; k->reported = 1;
+            }
             kq_out(ev + 20 * n++, k, fl, data, 0);
             if (k->flags & KV_DISPATCH) k->on = 0;
             if (k->flags & KV_ONESHOT) k->on = -1;
@@ -1312,6 +1326,11 @@ IMP(_kevent) {
             if (k->flags & KV_DISPATCH) k->on = 0;
             if (k->flags & KV_ONESHOT) k->on = -1;
         }
+        char hold[65] = {0};   /* EV_CLEAR fds told already and still ready: they'd end the wait below at once */
+        for (int j = 0; j < np; j++) {
+            Knote *k = &q->n[map[j]];
+            hold[j] = (k->flags & KV_CLEAR) && k->reported && (k->filter == KF_WRITE || k->seen > 0 || k->seen_eof);
+        }
         for (int i = 0; i < q->nn; ) if (q->n[i].on == -1) q->n[i] = q->n[--q->nn]; else i++;   /* one-shots fired */
         pthread_mutex_unlock(&q->m);
         if (n) { RET(c, (uint32_t)n); return; }
@@ -1320,8 +1339,11 @@ IMP(_kevent) {
         int ms = soonest < 0 ? 100 : (int)((soonest - now) * 1000) + 1;
         if (ms > 100) ms = 100;   /* registrations made meanwhile by other threads are seen within this */
         if (ms < 0) ms = 0;
-        pf[np].fd = q->fd; pf[np].events = POLLIN; pf[np].revents = 0;
-        poll(pf, (nfds_t)np + 1, ms);
+        int nw = 0, held = 0;   /* those are looked at again soon instead */
+        for (int j = 0; j < np; j++) { if (hold[j]) { held = 1; continue; } pf[nw++] = pf[j]; }
+        if (held && ms > 10) ms = 10;
+        pf[nw].fd = q->fd; pf[nw].events = POLLIN; pf[nw].revents = 0;
+        poll(pf, (nfds_t)nw + 1, ms);
         char b[64]; while (read(q->fd, b, sizeof b) > 0) {}
     }
 }
