@@ -62,6 +62,18 @@
   ],
   "first_open_set_note": "A new GTR2 profile drives with the keyboard (A, Z, comma, full stop, Alt, right Alt); the touch pedals and steering are a game controller. Each profile is switched once to what the game's Controls screen sets when JOY1 (the controller) is picked, unless it has been changed already; picking the keyboard there later keeps the keyboard. The brake goes on the right stick (down, RY+) rather than sharing the left stick's Y axis with the throttle, so the touch pedals can both be pressed at once and each by any amount; the second rule moves it there whenever a profile has the game's own controller preset (throttle on Y-, brake on Y+).",
   "touch_layout": "racing",
+  "mod_folders": {
+    "Teams": "GameData",
+    "Locations": "GameData",
+    "Shared": "GameData",
+    "Sounds": "GameData",
+    "Talent": "GameData",
+    "Championships": "GameData",
+    "Animations": "GameData",
+    "Scripts": "GameData",
+    "DrivingSchool": "GameData"
+  },
+  "mod_folders_note": "Car and track mods often come as a Teams or Locations folder (or others from GameData) on their own, to be put in GameData; they go there.",
   "controls": [
     {
       "do": "Steering (the button above the wheel switches it)",

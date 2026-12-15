@@ -71,6 +71,9 @@ data class GameConfig(
     val limit60: Boolean = false,
     /** RPG Maker games: 1 XP, 2 VX, 3 VX Ace (0: the player works it out). */
     val rgssVersion: Int = 0,
+    /** Mods: folders a mod can come as on their own that live inside one of the game's folders, lower-case name ->
+     *  that folder ("teams" -> "GameData": a GTR2 car mod packed as Teams/... goes into GameData/Teams/...). */
+    val modFolders: Map<String, String> = emptyMap(),
 ) {
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
@@ -193,6 +196,9 @@ object GameCatalog {
             pcSaveWhere = j.optJSONObject("pc_saves")?.optString("where") ?: "",
             limit60 = j.optBoolean("limit_60fps"),
             rgssVersion = j.optInt("rgss_version"),
+            modFolders = j.optJSONObject("mod_folders")?.let { o ->
+                o.keys().asSequence().associate { it.lowercase() to o.getString(it) }
+            } ?: emptyMap(),
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
             padButtons = j.optJSONArray("pad_buttons")?.let { a ->
                 (0 until a.length()).map { k -> a.getJSONObject(k).let { GameConfig.PadButton(it.optString("label"), it.optString("button"), it.optString("icon")) } }

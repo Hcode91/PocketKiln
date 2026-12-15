@@ -35,6 +35,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   Texture Mod puts every changed PNG back in its own format (BC1/BC2/BC3/RGBA, swizzled, all mip levels) in a copy
   of its file the same size (`kiln_mods/files`), which the player reads in place of the game's.
   Screens' pictures too (`.kslt` texture lists, the English ones the player shows).
+- GTR 2: car and track mods, added in the Mods section on its page. Mods that come as a Teams or Locations folder
+  (or another of GameData's) on their own are put inside GameData. A .rar has to be unpacked first, then its folder
+  added
 
 ## 0.17.1
 

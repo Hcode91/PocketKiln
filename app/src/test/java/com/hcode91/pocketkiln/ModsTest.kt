@@ -113,4 +113,44 @@ class ModsTest {
     @Test fun nameFromNexusFileName() {
         assertEquals("MRS - Main Game", Mods.nameFrom("MRS_-_Main_Game-8-1-1-0-1761483254.7z"))
     }
+
+    // GTR2-style: GameData in the game folder, and mods that come as Teams or Locations on their own
+    private val gd = GameConfig(id = "r", title = "Racing", platform = "win32-x86", exe = "Racer.exe", sha1 = "", notes = "",
+        modFolders = mapOf("teams" to "GameData", "locations" to "GameData"))
+    private val racer = File(tmp, "racer").apply {
+        File(this, "GameData/Teams/GT").mkdirs()
+        File(this, "GameData/Locations/Old").mkdirs()
+        File(this, "GameData/Locations/Old/Old.gdb").writeText("old track")
+        File(this, "UserData").mkdirs()
+    }
+
+    @Test fun modWithGameDataGoesInAsIs() {
+        val z = zip("track.zip", "Track Pack/GameData/Locations/New/New.gdb" to "new track", "Track Pack/readme.txt" to "hi")
+        val (name, _) = Mods.add(files, gd, racer, z) {}
+        assertNull(Mods.set(files, gd, racer, name, true))
+        assertEquals("new track", File(racer, "GameData/Locations/New/New.gdb").readText())
+        assertEquals("old track", File(racer, "GameData/Locations/Old/Old.gdb").readText())
+    }
+
+    @Test fun teamsOrLocationsOnTheirOwnGoIntoGameData() {
+        val z = zip("car.7z.zip", "My Car v1/Teams/GT/MyCar/MyCar.car" to "car", "My Car v1/Locations/New/New.gdb" to "track",
+            "My Car v1/Read me.txt" to "readme", "My Car v1/Teams/GT/MyCar/setup.exe" to "code")
+        val (name, skipped) = Mods.add(files, gd, racer, z) {}
+        assertEquals(1, skipped)
+        assertNull(Mods.set(files, gd, racer, name, true))
+        assertEquals("car", File(racer, "GameData/Teams/GT/MyCar/MyCar.car").readText())
+        assertEquals("track", File(racer, "GameData/Locations/New/New.gdb").readText())
+        assertFalse(File(racer, "Teams").exists())
+        assertFalse(File(racer, "Read me.txt").exists())
+        assertNull(Mods.set(files, gd, racer, name, false))
+        assertFalse(File(racer, "GameData/Teams/GT/MyCar/MyCar.car").exists())
+        assertTrue(File(racer, "GameData/Locations/Old/Old.gdb").isFile)
+    }
+
+    @Test fun nothingTheGameKnowsSaysSo() {
+        val z = zip("odd.zip", "Stuff/Other/file.txt" to "x")
+        val e = runCatching { Mods.add(files, gd, racer, z) {} }.exceptionOrNull()
+        assertNotNull(e)
+        assertTrue(e!!.message!!.contains("teams"))
+    }
 }
