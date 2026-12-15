@@ -36,6 +36,15 @@ the sources linked below.
 | OHRRPGCE (the player), to run OHRRPGCE games such as Axe Cop; built from source by `tools/android/build_ohrrpgce.sh` | MIT (dual GPL-2.0-or-later / MIT, used under MIT) | https://github.com/ohrrpgce/ohrrpgce |
 | FreeBASIC runtime library (inside the OHRRPGCE player) | LGPL-2.1-or-later with a static-linking exception | https://github.com/freebasic/fbc |
 | SDL 2.30 and SDL_mixer 2.8 (with libxmp-lite), for the OHRRPGCE and RPG Maker players | Zlib (libxmp-lite: MIT) | https://github.com/libsdl-org |
+| PocketRelic's OUYA / 32-bit Android game support (`relic/` and `app/src/main/java/com/hcode91/pocketkiln/relic`): APK conversion and repairs, touch controls, cheat menu, saves, store, GameMaker engine | GPL-3.0-or-later | https://github.com/Hcode91/PocketRelic |
+| apksig (signs converted games) | Apache-2.0 | https://android.googlesource.com/platform/tools/apksig |
+| smali / dexlib2 (reads and rewrites converted games' code) and Guava | BSD-3-Clause, Apache-2.0 | https://github.com/JesusFreke/smali, https://github.com/google/guava |
+| Shizuku API (optional virtual controller and log capture) | Apache-2.0 | https://github.com/RikkaApps/Shizuku-API |
+| dynarmic (32-bit ARM translator in the GameMaker engine) with {fmt}, mcl, oaknut, robin-map and Boost headers | 0BSD, MIT, MIT, MIT, MIT, BSL-1.0 | https://github.com/azahar-emu/dynarmic |
+
+The OUYA / 32-bit Android part's own notices, with each licence text, are in
+[licenses/PocketRelic-third-party-notices.txt](licenses/PocketRelic-third-party-notices.txt) (also in the app: OUYA /
+Android → MANAGE → Licences).
 
 The full licence texts are in [licenses/](licenses/), and the app includes them all (About PocketKiln →
 Licences), together with the exact Termux package versions each build contains.

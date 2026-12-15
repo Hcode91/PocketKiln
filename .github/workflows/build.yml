@@ -118,6 +118,9 @@ jobs:
           cmake --build build-host --target kiln-analyse -j
           ./build-host/kiln-analyse build-host/kiln-analyse || true   # not a PE: must fail cleanly
 
+      - name: OUYA / 32-bit Android conversion tests (from PocketRelic)
+        run: ./gradlew :app:testRelicHost --no-daemon
+
       - name: Use the release signing key if set
         env:
           KEYSTORE_B64: ${{ secrets.POCKETKILN_KEYSTORE_B64 }}

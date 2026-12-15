@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New: **OUYA and other old 32-bit Android games**, brought over from PocketRelic. Pick **OUYA / Android (32-bit)**
+  in the platform list, then **MANAGE → Add game** and choose the game's original `.apk`: PocketKiln converts it
+  (newer target Android version, known compatibility repairs, optional on-screen controls and cheat menu), signs it
+  and Android installs the converted copy, which then shows under **PLAY**. Also included: the **DISCOVER** store
+  (an OUYA community server), save backup and restore, the beta **GameMaker engine**, the APK compatibility doctor,
+  the Shizuku virtual controller and the global game log. There's no **Export APK**. The phone must still run
+  32-bit apps (the Galaxy S23 does). A game already converted by PocketRelic must be uninstalled before PocketKiln
+  converts it (each app signs games with its own key)
+
 ## 0.17.1
 
 - Fixed: **Sonic Adventure DX** closed on entering Station Square's train station (Central Station). The game

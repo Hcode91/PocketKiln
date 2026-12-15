@@ -830,6 +830,22 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
+        // OUYA and other old 32-bit Android games (from PocketRelic): a converted copy of each is installed as its own app,
+        // so they have a library screen of their own
+        p.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8f), dp(14f), dp(8f), dp(14f))
+            addView(Ui.icon(this@MainActivity, R.drawable.ic_console, Ui.ACCENT, 22f))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16f), 0, 0, 0)
+                addView(Ui.text(this@MainActivity, "OUYA / Android (32-bit)", 16f, Ui.TEXT))
+                addView(Ui.text(this@MainActivity, "from your game's original .apk", 12f, Ui.TEXT_DIM))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            isClickable = true
+            setOnClickListener { d.dismiss(); startActivity(Intent(this@MainActivity, com.hcode91.pocketkiln.relic.MainActivity::class.java)) }
+        })
         p.addView(Ui.text(this, "More platforms are on the way.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(8f), dp(6f), 0, 0) })
         d.show()
     }
@@ -913,7 +929,13 @@ class MainActivity : Activity() {
             else -> null
         } ?: return
         val cfg = catalog.firstOrNull { it.id == id }
-        if (cfg == null || state(cfg) != State.READY) {
+        // not one of the built games: an OUYA / Android game is started by its package name (or name) from that library
+        if (cfg == null) {
+            startActivity(Intent(this, com.hcode91.pocketkiln.relic.MainActivity::class.java)
+                .setAction(com.hcode91.pocketkiln.relic.MainActivity.ACTION_LAUNCH_GAME).putExtra("game_id", id))
+            return
+        }
+        if (state(cfg) != State.READY) {
             Toast.makeText(this, "PocketKiln: \"$id\" isn't set up on this phone yet", Toast.LENGTH_LONG).show()
             return
         }

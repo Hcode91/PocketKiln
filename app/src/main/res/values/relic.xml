@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- OUYA / 32-bit Android screens (from PocketRelic), in PocketKiln's colours -->
+    <color name="relic_bg">#FF090E1E</color>
+    <color name="relic_accent">#FF1EC8FF</color>
+    <style name="RelicTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/relic_bg</item>
+        <item name="android:statusBarColor">@color/relic_bg</item>
+        <item name="android:navigationBarColor">@color/relic_bg</item>
+        <item name="android:colorAccent">@color/relic_accent</item>
+    </style>
+</resources>
