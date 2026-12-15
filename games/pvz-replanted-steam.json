@@ -1,0 +1,31 @@
+{
+  "id": "pvz-replanted-steam",
+  "title": "Plants vs. Zombies: Replanted (Steam)",
+  "platform": "win64-x64",
+  "exe": "Replanted.exe",
+  "sha1": "a971b90a6b74cee3f13731f07aa3428ec5b45367",
+  "version": "the Steam version (Unity 6000.0.52f1)",
+  "steam_app": 3654560,
+  "modules": [
+    "UnityPlayer.dll",
+    "GameAssembly.dll",
+    "baselib.dll"
+  ],
+  "requires": [
+    "UnityPlayer.dll",
+    "GameAssembly.dll",
+    "baselib.dll"
+  ],
+  "touch_layout": "mouse",
+  "notes": "Work in progress: a Unity 6 game built with IL2CPP. Replanted.exe, Unity's player (UnityPlayer.dll), the game's code (GameAssembly.dll) and baselib.dll are all recompiled; Replanted_Data is read from the game folder. The game's code is large, so the first build takes a long time. Graphics are Direct3D 11, drawn with OpenGL ES. The game's EA account features are online only: it plays offline without the EA app.",
+  "controls": [
+    {
+      "do": "Tap",
+      "does": "Click: pick a seed packet, plant it, collect sun and coins, press buttons"
+    },
+    {
+      "do": "Drag",
+      "does": "Move the mouse with the button held"
+    }
+  ]
+}
