@@ -50,6 +50,10 @@ uint32_t data_constant(const char *name) {
             return g;
         }
     }
+    /* UIWindowLevel is a CGFloat, not a string */
+    if (!strcmp(name, "_UIWindowLevelNormal") || !strcmp(name, "_UIWindowLevelAlert") || !strcmp(name, "_UIWindowLevelStatusBar")) {
+        uint32_t g = gcalloc(1, 4); float v = name[14] == 'N' ? 0.0f : name[14] == 'A' ? 2000.0f : 1000.0f; memcpy(M + g, &v, 4); return g;
+    }
     if (!strcmp(name, "_NSFoundationVersionNumber")) { uint32_t g = gcalloc(1, 8); double v = 1047.25; memcpy(M + g, &v, 8); return g; }   /* iOS 7 */
     if (!strncmp(name, "_kCMTime", 8) || !strcmp(name, "_NDR_record") || !strcmp(name, "_UIBackgroundTaskInvalid")
         || !strcmp(name, "_GKTurnTimeoutNone") || !strcmp(name, "_vm_page_size") || !strcmp(name, "_mach_task_self_")) {

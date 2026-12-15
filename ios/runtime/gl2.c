@@ -9,6 +9,9 @@
  * - Shader sources, mapped buffers and sync objects, which hand pointers and handles across.
  * - Vertex array objects, which carry the element-array binding (gl.c's index-pointer check uses it). */
 #include "rt.h"
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
 #include <GLES3/gl3.h>   /* the NDK has it; ES 2 games run on an ES 3 context */
 
 int gl_es2;                     /* the game draws with OpenGL ES 2 */
@@ -55,6 +58,9 @@ P(void *, glFenceSync, (GLenum, GLbitfield))
 P(GLenum, glClientWaitSync, (void *, GLbitfield, uint64_t))
 P(void, glDeleteSync, (void *))
 P(GLuint, glCreateShader, (GLenum))
+P(void, glGetShaderSource, (GLuint, GLsizei, GLsizei *, GLchar *))
+P(void, glGetAttachedShaders, (GLuint, GLsizei, GLsizei *, GLuint *))
+P(const GLubyte *, glGetString, (GLenum))
 P(GLuint, glCreateProgram, (void))
 P(void, glAttachShader, (GLuint, GLuint))
 P(GLint, glGetUniformLocation, (GLuint, const GLchar *))
@@ -192,17 +198,89 @@ void IMP__glResolveMultisampleFramebufferAPPLE(CPU *c) {
 }
 
 /* ------------------------------------------------------------------ shaders */
+/* What iOS's GLSL compilers let through and Adreno or Mesa don't (Gangstar Vegas):
+   - "#define NAME #define OTHER" on one line (a typo in the game's effect data): iOS took it as NAME defined (to
+     the rest of the line, which nothing reads); it becomes "#define NAME".
+   - GL_EXT_shadow_samplers in an ESSL 1.00 shader: Adreno's ES 3 driver doesn't offer it. Where the driver
+     lacks it, shadow2DEXT / shadow2DProjEXT become a depth comparison on a plain sampler2D (and depth
+     textures lose their compare mode: gl2_shadow_compare_off). */
+int gl2_shadow_xlate = -1;
+static int shadow_xlate(void);
+int gl2_shadow_translating(void) { return shadow_xlate(); }
+static int shadow_xlate(void) {
+    if (gl2_shadow_xlate < 0) {
+        const char *e = (const char *)get_glGetString()(GL_EXTENSIONS);
+        gl2_shadow_xlate = getenv("PPN_SHADOW_XLATE") ? 1 : !(e && strstr(e, "GL_EXT_shadow_samplers"));
+    }
+    return gl2_shadow_xlate;
+}
+static void replace_all(char **buf, const char *from, const char *to) {
+    size_t fl = strlen(from), tl = strlen(to), n = 0;
+    for (char *p = *buf; (p = strstr(p, from)); p += fl) n++;
+    if (!n) return;
+    char *out = malloc(strlen(*buf) + n * (tl > fl ? tl - fl : 0) + 1), *o = out, *p = *buf, *q;
+    while ((q = strstr(p, from))) { memcpy(o, p, (size_t)(q - p)); o += q - p; memcpy(o, to, tl); o += tl; p = q + fl; }
+    strcpy(o, p); free(*buf); *buf = out;
+}
+static char *fix_shader_source(const char *src) {
+    char *s = strdup(src);
+    /* a second "#define" on a #define line: cut the line there */
+    for (char *p = s; (p = strstr(p, "#define ")); ) {
+        char *eol = strchr(p, '\n'); if (!eol) eol = p + strlen(p);
+        char *second = strstr(p + 8, "#define");
+        if (second && second < eol) { char *t = second; while (t > p && (t[-1] == ' ' || t[-1] == '\t')) t--; memset(t, ' ', (size_t)(eol - t)); }
+        p = eol;
+    }
+    if (strstr(s, "GL_EXT_shadow_samplers") && shadow_xlate()) {
+        for (char *p = s; (p = strstr(p, "#extension")); ) {   /* the directive goes; the line stays (line numbers) */
+            char *eol = strchr(p, '\n'); if (!eol) eol = p + strlen(p);
+            char *x = strstr(p, "GL_EXT_shadow_samplers");
+            if (x && x < eol) memset(p, ' ', (size_t)(eol - p));
+            p = eol;
+        }
+        replace_all(&s, "sampler2DShadow", "sampler2D");
+        replace_all(&s, "shadow2DProjEXT", "ppn_shadow2DProj");
+        replace_all(&s, "shadow2DEXT", "ppn_shadow2D");
+        static const char *helpers =
+            "highp float ppn_shadow2D(highp sampler2D s, highp vec3 c) { return step(c.z, texture2D(s, c.xy).r); }\n"
+            "highp float ppn_shadow2DProj(highp sampler2D s, highp vec4 c) { highp vec3 p = c.xyz / c.w; return step(p.z, texture2D(s, p.xy).r); }\n";
+        char *at = strstr(s, "void main");   /* before main, or before the first function that uses them */
+        if (at) {
+            /* back up to a line start that isn't inside a function: main's own line */
+            while (at > s && at[-1] != '\n') at--;
+            /* if a function before main uses the helpers, put them before that function's line instead */
+            char *first_use = strstr(s, "ppn_shadow2D");
+            if (first_use && first_use < at) {
+                char *q = first_use;
+                while (q > s) { char *ls = q; while (ls > s && ls[-1] != '\n') ls--; if (ls[0] != ' ' && ls[0] != '\t' && ls[0] != '{' && ls[0] != '}' && ls[0] != '\n' && ls[0] != '#') { at = ls; break; } q = ls > s ? ls - 1 : s; if (q == s) { at = s; break; } }
+            }
+            size_t off = (size_t)(at - s), hl = strlen(helpers);
+            char *out = malloc(strlen(s) + hl + 1);
+            memcpy(out, s, off); memcpy(out + off, helpers, hl); strcpy(out + off + hl, s + off);
+            free(s); s = out;
+        }
+    }
+    return s;
+}
 void IMP__glShaderSource(CPU *c) {
     gl_last_call = "glShaderSource";
     uint32_t sh = ARG(c, 0), n = ARG(c, 1), strs = ARG(c, 2), lens = ARG(c, 3);
-    const char **s = calloc(n ? n : 1, sizeof *s);
-    GLint *l = lens ? calloc(n ? n : 1, sizeof *l) : NULL;
+    size_t total = 0;
     for (uint32_t i = 0; i < n; i++) {
-        s[i] = (const char *)PTR(LD32(strs + 4 * i));
-        if (l) l[i] = (GLint)LD32(lens + 4 * i);
+        uint32_t p = LD32(strs + 4 * i); int32_t l = lens ? (int32_t)LD32(lens + 4 * i) : -1;
+        total += l < 0 ? strlen((const char *)PTR(p)) : (size_t)l;
     }
-    get_glShaderSource()(sh, (GLsizei)n, s, l);
-    free(s); free(l);
+    char *all = malloc(total + 1), *o = all;
+    for (uint32_t i = 0; i < n; i++) {   /* one string, so the fixes can see across the game's pieces */
+        uint32_t p = LD32(strs + 4 * i); int32_t l = lens ? (int32_t)LD32(lens + 4 * i) : -1;
+        size_t k = l < 0 ? strlen((const char *)PTR(p)) : (size_t)l;
+        memcpy(o, PTR(p), k); o += k;
+    }
+    *o = 0;
+    char *fixed = fix_shader_source(all);
+    const char *one = fixed;
+    get_glShaderSource()(sh, 1, &one, NULL);
+    free(all); free(fixed);
 }
 void IMP__glCompileShader(CPU *c) {
     gl_last_call = "glCompileShader";
@@ -214,14 +292,87 @@ void IMP__glCompileShader(CPU *c) {
         if (told++ < 20) rt_log("[gl2] shader %u didn't compile: %s", ARG(c, 0), log);
     }
 }
+/* A varying the fragment shader reads and the vertex shader never declares: a link error on Adreno and Mesa,
+   let through by iOS (Gangstar Vegas pairs a vertex shader built without its alpha define with a fragment
+   shader built with one). The vertex shader gets the varying, set to 1.0 (alpha and fade factors read it), and
+   the program is linked again. */
+static char *shader_source(GLuint sh) {
+    GLint n = 0; get_glGetShaderiv()(sh, GL_SHADER_SOURCE_LENGTH, &n);
+    char *b = malloc((size_t)n + 1); b[0] = 0;
+    if (n > 0) get_glGetShaderSource()(sh, n + 1, NULL, b);
+    return b;
+}
+static int missing_varyings(const char *log, char names[][64], int max) {
+    int k = 0;
+    for (const char *p = log; (p = strstr(p, "input")) && k < max; p += 5) {
+        const char *q = p + 5; while (*q == ' ' || *q == '`' || *q == '\'' || *q == '"') q++;
+        int n = 0; while (n < 63 && (isalnum((unsigned char)q[n]) || q[n] == '_')) n++;
+        if (!n || (!strstr(q + n, "no matching output") && !strstr(q + n, "not declared in output"))) continue;
+        memcpy(names[k], q, (size_t)n); names[k][n] = 0;
+        int dup = 0; for (int j = 0; j < k; j++) if (!strcmp(names[j], names[k])) dup = 1;
+        if (!dup) k++;
+    }
+    return k;
+}
+static int add_varyings(GLuint prog, char names[][64], int n) {
+    GLuint sh[8]; GLsizei ns = 0; get_glGetAttachedShaders()(prog, 8, &ns, sh);
+    GLuint vs = 0, fs = 0;
+    for (int i = 0; i < ns; i++) { GLint t = 0; get_glGetShaderiv()(sh[i], GL_SHADER_TYPE, &t); if (t == GL_VERTEX_SHADER) vs = sh[i]; else if (t == GL_FRAGMENT_SHADER) fs = sh[i]; }
+    if (!vs || !fs) return 0;
+    char *v = shader_source(vs), *f = shader_source(fs);
+    char decls[1024] = "", sets[1024] = "";
+    int added = 0;
+    for (int i = 0; i < n; i++) {
+        /* the fragment shader's declaration: "varying <precision> <type> name;" */
+        char type[32] = "float", prec[16] = "";
+        for (const char *p = f; (p = strstr(p, "varying")); p += 7) {
+            const char *e = strchr(p, ';'); if (!e) break;
+            const char *nm = strstr(p, names[i]); if (!nm || nm > e) continue;
+            char words[3][32] = {{0}}; int w = 0; const char *q = p + 7;
+            while (q < nm && w < 3) { while (q < nm && isspace((unsigned char)*q)) q++; int l = 0; while (q < nm && !isspace((unsigned char)*q) && l < 31) words[w][l++] = *q++; if (l) w++; }
+            if (w == 2) { snprintf(prec, sizeof prec, "%s", words[0]); snprintf(type, sizeof type, "%s", words[1]); }
+            else if (w == 1) snprintf(type, sizeof type, "%s", words[0]);
+            break;
+        }
+        char one[160];
+        snprintf(one, sizeof one, "varying %s %s %s;\n", prec, type, names[i]);
+        strncat(decls, one, sizeof decls - strlen(decls) - 1);
+        snprintf(one, sizeof one, " %s = %s(1.0);", names[i], type);
+        strncat(sets, one, sizeof sets - strlen(sets) - 1);
+        added++;
+    }
+    char *mainp = strstr(v, "void main");
+    char *brace = mainp ? strchr(mainp, '{') : NULL;
+    if (!added || !brace) { free(v); free(f); return 0; }
+    char *line = mainp; while (line > v && line[-1] != '\n') line--;
+    size_t a = (size_t)(line - v), b = (size_t)(brace + 1 - v), dl = strlen(decls), sl = strlen(sets);
+    char *out = malloc(strlen(v) + dl + sl + 1);
+    memcpy(out, v, a); memcpy(out + a, decls, dl); memcpy(out + a + dl, v + a, b - a);
+    memcpy(out + dl + b, sets, sl); strcpy(out + dl + b + sl, v + b);
+    const char *one = out;
+    get_glShaderSource()(vs, 1, &one, NULL);
+    get_glCompileShader()(vs);
+    GLint ok = 0; get_glGetShaderiv()(vs, GL_COMPILE_STATUS, &ok);
+    free(v); free(f); free(out);
+    return ok;
+}
 void IMP__glLinkProgram(CPU *c) {
     gl_last_call = "glLinkProgram";
-    get_glLinkProgram()(ARG(c, 0));
-    GLint ok = 0; get_glGetProgramiv()(ARG(c, 0), GL_LINK_STATUS, &ok);
+    GLuint prog = ARG(c, 0);
+    get_glLinkProgram()(prog);
+    GLint ok = 0; get_glGetProgramiv()(prog, GL_LINK_STATUS, &ok);
     if (!ok) {
-        static int told; char log[1024] = "";
-        get_glGetProgramInfoLog()(ARG(c, 0), sizeof log, NULL, log);
-        if (told++ < 20) rt_log("[gl2] program %u didn't link: %s", ARG(c, 0), log);
+        char log[1024] = "", names[8][64];
+        get_glGetProgramInfoLog()(prog, sizeof log, NULL, log);
+        int n = missing_varyings(log, names, 8);
+        if (n && add_varyings(prog, names, n)) {
+            get_glLinkProgram()(prog);
+            get_glGetProgramiv()(prog, GL_LINK_STATUS, &ok);
+            static int told_fixed; if (told_fixed++ < 5) rt_log("[gl2] program %u: the vertex shader lacked %s%s; added (set to 1.0) and linked again: %s", prog, names[0], n > 1 ? " and more" : "", ok ? "linked" : "still failed");
+            if (ok) return;
+            get_glGetProgramInfoLog()(prog, sizeof log, NULL, log);
+        }
+        static int told; if (told++ < 20) rt_log("[gl2] program %u didn't link: %s", prog, log);
     }
 }
 

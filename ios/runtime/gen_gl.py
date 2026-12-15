@@ -149,6 +149,8 @@ def main():
         tex = name in ('glTexImage2D',)
         if tex:
             body = 'gl_tex_image(c);'
+        if name == 'glTexStorage2DEXT':
+            body = 'gl_tex_storage(c);'   # gl.c: formats ES 3's glTexStorage2D refuses
         # texture units the GPU doesn't have (gl.c): their state is kept, not sent
         guard = {'glTexEnvf': 'if (gl_server_virtual()) return; ', 'glTexEnvfv': 'if (gl_server_virtual() || (ARG(c, 0) == 0x8500 && !gl_has_lod_bias())) return; ',
                  'glTexEnvi': 'if (gl_server_virtual()) return; ', 'glTexCoordPointer': 'if (gl_client_virtual()) return; ',
@@ -156,7 +158,15 @@ def main():
                  'glDisableClientState': 'if (ARG(c, 0) == 0x8078 && gl_client_virtual()) return; '}.get(name, '')
         if name in ('glTexSubImage2D', 'glTexParameterfv'):
             body = f'gl_virtual_begin(); {body} gl_virtual_end();'
-        check = '' if name == 'glGetError' else f' if (frames_presented < 18000) gl_check_errors("{name}");'
+        if name == 'glTexSubImage2D':   # PPN_TEX_LOG: who fills one-pixel textures (placeholders)
+            body = ('if (ARG(c, 4) == 1 && ARG(c, 5) == 1 && getenv("PPN_TEX_LOG")) { const uint8_t *q = ARG(c, 8) ? PTR(ARG(c, 8)) : NULL; '
+                    'rt_log("[tex] 1x1 level %u at %u,%u %x/%x px %02x %02x %02x %02x lr %08x", ARG(c, 1), ARG(c, 2), ARG(c, 3), ARG(c, 6), ARG(c, 7), q ? q[0] : 0, q ? q[1] : 0, q ? q[2] : 0, q ? q[3] : 0, c->r[14]); } ' + body)
+        # glGetError after a call says which call failed, but on a driver that runs on its own thread (Adreno) every
+        # glGetError waits for it to catch up: done only after the rare calls whose failures matter (uploads,
+        # framebuffers, storage), not after the state and draw calls a game makes thousands of times while loading
+        # (Gangstar Vegas's render-state reset). The rest are still checked once a frame (gl_present).
+        rare = name.startswith(('glTex', 'glCompressedTex', 'glFramebuffer', 'glRenderbuffer', 'glCheckFramebuffer', 'glGenerateMipmap', 'glBlitFramebuffer', 'glBufferData'))
+        check = f' if (frames_presented < 18000) gl_check_errors("{name}");' if rare and name != 'glGetError' else ''
         out.append(f'void IMP__{name}(CPU *c) {{ gl_last_call = "{name}"; {guard}{hook}{body}{check} }}')
         table.append((name, real))
     out.append('void gl_tex_image(CPU *c);')
@@ -170,8 +180,8 @@ def main():
                'gl_check_errors("glTexImage2D"); }')
     # forward declare the before-draw hook before use
     src = '\n'.join(out)
-    src = src.replace('#include "rt.h"\n', '#include "rt.h"\nvoid gl_before_draw(void);\nvoid gl_tex_image(CPU *c);\n'
-                      'void *gl_aptr(uint32_t v);\nvoid *gl_eptr(uint32_t v);\nvoid gl_note_level(uint32_t, uint32_t, uint32_t, uint32_t);\n'
+    src = src.replace('#include "rt.h"\n', '#include "rt.h"\n#include <stdlib.h>\nvoid gl_before_draw(void);\nvoid gl_tex_image(CPU *c);\n'
+                      'void gl_tex_storage(CPU *c);\nvoid *gl_aptr(uint32_t v);\nvoid *gl_eptr(uint32_t v);\nvoid gl_note_level(uint32_t, uint32_t, uint32_t, uint32_t);\n'
                       'extern const char *gl_last_call;\nvoid gl_check_errors(const char *where); int gl_has_lod_bias(void); extern int frames_presented;\n'
                       'int gl_server_virtual(void);\nint gl_client_virtual(void);\nvoid gl_virtual_begin(void);\nvoid gl_virtual_end(void);\n', 1)
     open('gl_gen.c', 'w').write(src + '\n')
