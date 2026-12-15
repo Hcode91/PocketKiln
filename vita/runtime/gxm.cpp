@@ -31,6 +31,7 @@ extern "C" {
 #include <deque>
 #include <functional>
 #include <map>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <set>
 #include <tuple>
@@ -214,6 +215,8 @@ extern int screen_w, screen_h;
 void vita_frame_shot(int w, int h);
 
 static void perf_frame(double swap_secs);   // performance log, below
+static int perf_shaders, perf_shaders_loaded;   // programs built from the Vita's code / loaded from the cache
+static double perf_shader_secs;
 namespace gl {
 static bool ready;
 static GLuint vao, vbo[16], ibo, ssbo[2], info_ubo[2];
@@ -316,6 +319,85 @@ static GLuint program(GLuint vs, GLuint fs) {
     return p;
 }
 
+/* Programs saved to storage (glProgramBinary), so a shader the game has used before costs nothing the next time:
+   no translation from the Vita's code, no compiling by the driver. Each is named after what it's made from (the
+   Vita programs' code, the vertex formats, the colour and texture formats) and the GL driver it was made by; a
+   driver that won't take one back (after an update) has it built again. Kept beside the save folder. */
+static uint64_t fnv_full(const void *data, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+static std::string cache_dir;
+static uint64_t driver_id;
+static uint64_t gxp_hash(uint32_t gxp) {
+    static std::unordered_map<uint32_t, uint64_t> memo;
+    auto it = memo.find(gxp);
+    if (it != memo.end()) return it->second;
+    uint32_t size = std::min<uint32_t>(LD32(gxp + 8), 1u << 20);   // SceGxmProgram.size
+    return memo[gxp] = fnv_full(M + gxp, size);
+}
+static GLuint cached_program(const VertexProgram *vp, const FragmentProgram *fp, uint32_t color_format, const SceGxmTexture *tex) {
+    uint64_t k = fnv_full("pk-v1", 5, driver_id);
+    uint64_t vh = gxp_hash(vp->gxp), fh = gxp_hash(fp->gxp);
+    k = fnv_full(&vh, 8, k);
+    if (!vp->attributes.empty()) k = fnv_full(vp->attributes.data(), vp->attributes.size() * sizeof(SceGxmVertexAttribute), k);
+    k = fnv_full(&fh, 8, k);
+    k = fnv_full(&color_format, 4, k);
+    for (int i = 0; i < 16; i++) if (fp->textures_used[i]) { uint32_t f = (uint32_t)gxm::get_format(tex[i]); k = fnv_full(&f, 4, k); }
+    static std::unordered_map<uint64_t, GLuint> programs;
+    auto it = programs.find(k);
+    if (it != programs.end()) return it->second;
+
+    char path[1200] = "";
+    if (!cache_dir.empty()) snprintf(path, sizeof path, "%s/%016llx.bin", cache_dir.c_str(), (unsigned long long)k);
+    if (path[0]) if (FILE *f = fopen(path, "rb")) {
+        std::vector<uint8_t> b;
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        if (n > 4 && n < (64 << 20)) { b.resize(n); if (fread(b.data(), 1, n, f) != (size_t)n) b.clear(); }
+        fclose(f);
+        if (b.size() > 4) {
+            GLenum fmt; memcpy(&fmt, b.data(), 4);
+            GLuint p = glCreateProgram();
+            glProgramBinary(p, fmt, b.data() + 4, (GLsizei)(b.size() - 4));
+            GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (ok) { perf_shaders_loaded++; return programs[k] = p; }
+            glDeleteProgram(p);   // the driver won't take it: build it again below
+        }
+    }
+    double t0 = platform_time();
+    GLuint vs = vertex_shader(vp), fs = fragment_shader(fp, color_format, tex);
+    GLuint p = 0;
+    if (vs && fs) {
+        p = glCreateProgram();
+        glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+        glAttachShader(p, vs); glAttachShader(p, fs);
+        glLinkProgram(p);
+        GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[2048]; glGetProgramInfoLog(p, sizeof log, nullptr, log);
+            rt_log("[gxm] program link failed: %.600s", log);
+            glDeleteProgram(p); p = 0;
+        } else if (path[0]) {
+            GLint len = 0; glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &len);
+            if (len > 0) {
+                std::vector<uint8_t> b(len + 4);
+                GLenum fmt = 0; GLsizei got = 0;
+                glGetProgramBinary(p, len, &got, &fmt, b.data() + 4);
+                memcpy(b.data(), &fmt, 4);
+                std::string tmp = std::string(path) + ".tmp";
+                if (got > 0) if (FILE *f = fopen(tmp.c_str(), "wb")) {
+                    bool w = fwrite(b.data(), 1, got + 4, f) == (size_t)got + 4;
+                    if (fclose(f) == 0 && w) rename(tmp.c_str(), path); else remove(tmp.c_str());
+                }
+            }
+        }
+    }
+    perf_shaders++;
+    perf_shader_secs += platform_time() - t0;
+    return programs[k] = p;
+}
+
 static void init() {
     if (ready) return;
     platform_make_current();
@@ -327,8 +409,77 @@ static void init() {
     glGenBuffers(2, info_ubo);
     const char *ext = (const char *)glGetString(GL_EXTENSIONS);
     fetch_ext = ext && strstr(ext, "GL_EXT_shader_framebuffer_fetch");
+
     rt_log("[gxm] GL: %s / %s; framebuffer fetch: %s", glGetString(GL_VERSION), glGetString(GL_RENDERER), fetch_ext ? "yes" : "no");
+    {
+        std::string drv = std::string((const char *)glGetString(GL_VERSION)) + "|" + (const char *)glGetString(GL_RENDERER);
+        driver_id = fnv_full(drv.data(), drv.size());
+        GLint nfmt = 0; glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &nfmt);
+        std::string save = vrt_save_path;
+        size_t slash = save.find_last_of('/');
+        if (nfmt > 0 && slash != std::string::npos && slash > 0) {
+            cache_dir = save.substr(0, slash) + "/shader_cache";
+            mkdir(cache_dir.c_str(), 0755);
+        }
+        rt_log("[gxm] shader cache: %s", cache_dir.empty() ? "off (the driver can't save programs)" : cache_dir.c_str());
+    }
     ready = true;
+}
+
+// --- the stream ring: each scene's per-draw data (render info blocks, uniform buffers, vertex streams, indices)
+// goes up in one piece, to a part of one large buffer the GPU is done with (fences), and the draws point into it.
+// One upload a scene instead of several buffer re-specifications a draw, which make drivers wait for the GPU.
+struct RingFence { GLsync f; size_t begin, end; };
+static GLuint ring;
+static size_t ring_size = 32u << 20, ring_head;
+static std::deque<RingFence> ring_fences;
+static GLint ring_align;
+static std::vector<uint8_t> staging;
+static size_t stage(const void *p, size_t n, size_t min = 0) {   // where it goes in the scene's block
+    if (!ring_align) {   // the buffers' offset alignment
+        GLint a = 16, u = 16;
+        glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &a);
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &u);
+        ring_align = std::max({a, u, (GLint)16});
+    }
+    size_t off = (staging.size() + ring_align - 1) / ring_align * ring_align;
+    size_t m = std::max(n, min);
+    staging.resize(off + m);
+    if (n) memcpy(staging.data() + off, p, n);
+    if (m > n) memset(staging.data() + off + n, 0, m - n);
+    return off;
+}
+static size_t ring_upload() {   // the staged block's offset in the ring
+    size_t n = (staging.size() + ring_align - 1) / ring_align * ring_align;
+    if (!ring || n > ring_size) {   // (bigger than the ring: a bigger one)
+        while (n > ring_size) ring_size *= 2;
+        if (!ring) glGenBuffers(1, &ring);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, ring);
+        glBufferData(GL_COPY_WRITE_BUFFER, ring_size, nullptr, GL_STREAM_DRAW);
+        for (auto &f : ring_fences) glDeleteSync(f.f);
+        ring_fences.clear();
+        ring_head = 0;
+    }
+    if (ring_head + n > ring_size) ring_head = 0;
+    size_t b = ring_head, e = b + n;
+    // the newest part still in use that this overlaps: wait for it (and so everything before it)
+    int last = -1;
+    for (int i = 0; i < (int)ring_fences.size(); i++) if (ring_fences[i].begin < e && b < ring_fences[i].end) last = i;
+    for (int i = 0; i <= last; i++) {
+        if (i == last) glClientWaitSync(ring_fences[i].f, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        glDeleteSync(ring_fences[i].f);
+    }
+    if (last >= 0) ring_fences.erase(ring_fences.begin(), ring_fences.begin() + last + 1);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, ring);
+    if (void *m = glMapBufferRange(GL_COPY_WRITE_BUFFER, b, n, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT)) {
+        memcpy(m, staging.data(), staging.size());
+        glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+    } else glBufferSubData(GL_COPY_WRITE_BUFFER, b, staging.size(), staging.data());
+    ring_head = e;
+    return b;
+}
+static void ring_fence(size_t begin, size_t end) {
+    ring_fences.push_back({glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), begin, end});
 }
 
 // --- color surfaces
@@ -688,22 +839,9 @@ static uint32_t cur_fb_h;
 static int stat_scenes, stat_draws, stat_drawn;   // VITA_GXM_LOG: per-frame counts
 static bool gxm_log = getenv("VITA_GXM_LOG") != nullptr;
 
-static void run_draw(const Draw &d) {
-    VertexProgram *vp = vp_of(d.st.vp);
-    FragmentProgram *fp = fp_of(d.st.fp);
-    stat_draws++;
-    if (!vp || !fp) return;
-    static uint32_t skip_fp = getenv("VITA_GXM_SKIPFP") ? strtoul(getenv("VITA_GXM_SKIPFP"), nullptr, 16) : 0;
-    if (skip_fp && (d.st.fp == skip_fp || fp->gxp == skip_fp)) return;
-    GLuint vs = vertex_shader(vp), fs = fragment_shader(fp, cur_color.colorFormat, d.textures);
-    if (!vs || !fs) return;
-    GLuint p = program(vs, fs);
-    if (!p) return;
-    glUseProgram(p);
-    stat_drawn++;
-
-    // render info blocks (bindings 2 and 3)
-    shader::RenderVertUniformBlock vi{};
+struct DrawOffs { size_t vi, fi, ub[2], ub_size[2], stream[16], idx; };
+static void make_info(const Draw &d, shader::RenderVertUniformBlock &vi, shader::RenderFragUniformBlock &fi) {
+    vi = {};
     vi.viewport_flip = {1.0f, d.st.viewport_enabled ? (d.st.vp_scale[1] < 0 ? -1.0f : 1.0f) : -1.0f, 1.0f, 1.0f};
     vi.viewport_flag = d.st.viewport_enabled ? 1.0f : 0.0f;
     vi.screen_width = (float)cur_color.width;
@@ -711,25 +849,29 @@ static void run_draw(const Draw &d) {
     vi.z_offset = d.st.viewport_enabled ? d.st.vp_off[2] : 0.0f;
     vi.z_scale = d.st.viewport_enabled ? d.st.vp_scale[2] : 1.0f;
     vi.unclamped_depth = 0;
-    glBindBuffer(GL_UNIFORM_BUFFER, info_ubo[0]);
-    glBufferData(GL_UNIFORM_BUFFER, sizeof vi, &vi, GL_STREAM_DRAW);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 2, info_ubo[0]);
-    shader::RenderFragUniformBlock fi{};
+    fi = {};
     fi.front_disabled = d.st.front_fp_mode ? 1.0f : 0.0f;
     fi.back_disabled = d.st.two_sided ? (d.st.back_fp_mode ? 1.0f : 0.0f) : fi.front_disabled;
     fi.res_multiplier = 1.0f;
     fi.surface_mask = 0;
-    glBindBuffer(GL_UNIFORM_BUFFER, info_ubo[1]);
-    glBufferData(GL_UNIFORM_BUFFER, sizeof fi, &fi, GL_STREAM_DRAW);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 3, info_ubo[1]);
+}
+static GLuint last_program;
+static void run_draw(const Draw &d, const DrawOffs &o, size_t base) {
+    VertexProgram *vp = vp_of(d.st.vp);
+    FragmentProgram *fp = fp_of(d.st.fp);
+    stat_draws++;
+    if (!vp || !fp) return;
+    static uint32_t skip_fp = getenv("VITA_GXM_SKIPFP") ? strtoul(getenv("VITA_GXM_SKIPFP"), nullptr, 16) : 0;
+    if (skip_fp && (d.st.fp == skip_fp || fp->gxp == skip_fp)) return;
+    GLuint p = cached_program(vp, fp, cur_color.colorFormat, d.textures);
+    if (!p) return;
+    if (p != last_program) { glUseProgram(p); last_program = p; }
+    stat_drawn++;
 
-    // uniform buffers (bindings 0 and 1)
-    for (int k = 0; k < 2; k++) {
-        const std::vector<uint8_t> &u = k ? d.frag_ub : d.vert_ub;
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo[k]);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, std::max<size_t>(u.size(), 16), u.empty() ? nullptr : u.data(), GL_STREAM_DRAW);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, k, ssbo[k]);
-    }
+    // render info blocks (bindings 2 and 3) and uniform buffers (bindings 0 and 1), from the scene's block
+    glBindBufferRange(GL_UNIFORM_BUFFER, 2, ring, base + o.vi, sizeof(shader::RenderVertUniformBlock));
+    glBindBufferRange(GL_UNIFORM_BUFFER, 3, ring, base + o.fi, sizeof(shader::RenderFragUniformBlock));
+    for (int k = 0; k < 2; k++) glBindBufferRange(GL_SHADER_STORAGE_BUFFER, k, ring, base + o.ub[k], o.ub_size[k]);
 
     // textures: fragment units 0-15, vertex units 16-31
     for (int i = 0; i < 16; i++) {
@@ -766,18 +908,11 @@ static void run_draw(const Draw &d) {
 
     // vertex attributes
     for (int l = 0; l < 16; l++) glDisableVertexAttribArray(l);
-    bool uploaded[16] = {};
+    glBindBuffer(GL_ARRAY_BUFFER, ring);
     for (const SceGxmVertexAttribute &a : vp->attributes) {
         auto info = vp->attr_infos.find(a.regIndex);
         if (info == vp->attr_infos.end() || a.streamIndex >= 16) continue;
         const SceGxmVertexStream &s = vp->streams[a.streamIndex];
-        if (!uploaded[a.streamIndex]) {
-            glBindBuffer(GL_ARRAY_BUFFER, vbo[a.streamIndex]);
-            const auto &data = d.streams[a.streamIndex];
-            glBufferData(GL_ARRAY_BUFFER, std::max<size_t>(data.size(), 16), data.empty() ? nullptr : data.data(), GL_STREAM_DRAW);
-            uploaded[a.streamIndex] = true;
-        }
-        glBindBuffer(GL_ARRAY_BUFFER, vbo[a.streamIndex]);
         bool norm;
         GLenum type = attr_type(a.format, &norm);
         uint32_t comps = a.componentCount;
@@ -810,7 +945,7 @@ static void run_draw(const Draw &d) {
             GLuint loc = ai.location + k;
             if (loc >= 16) continue;
             glEnableVertexAttribArray(loc);
-            const void *off = (const void *)(uintptr_t)(a.offset + k * elem);
+            const void *off = (const void *)(uintptr_t)(base + o.stream[a.streamIndex] + a.offset + k * elem);
             if (integral) glVertexAttribIPointer(loc, comps, type, s.stride, off);
             else glVertexAttribPointer(loc, comps, type, norm, s.stride, off);
             glVertexAttribDivisor(loc, divisor);
@@ -866,11 +1001,10 @@ static void run_draw(const Draw &d) {
     else glDisable(GL_SCISSOR_TEST);
 
     // indices
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, d.indices.size(), d.indices.data(), GL_STREAM_DRAW);
     const GLenum itype = d.index_type == SCE_GXM_INDEX_FORMAT_U32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-    if (d.instances > 1) glDrawElementsInstanced(prim(d.prim), d.index_count, itype, nullptr, d.instances);
-    else glDrawElements(prim(d.prim), d.index_count, itype, nullptr);
+    const void *ioff = (const void *)(uintptr_t)(base + o.idx);
+    if (d.instances > 1) glDrawElementsInstanced(prim(d.prim), d.index_count, itype, ioff, d.instances);
+    else glDrawElements(prim(d.prim), d.index_count, itype, ioff);
 }
 
 static void run_scene(Scene &sc) {
@@ -895,7 +1029,29 @@ static void run_scene(Scene &sc) {
     }
     // (with no depth buffer attached, the depth and stencil tests pass)
     static bool nodraw = getenv("VITA_GXM_NODRAW") != nullptr;
-    if (!nodraw) for (const Draw &d : sc.draws) run_draw(d);
+    if (!nodraw && !sc.draws.empty()) {
+        // every draw's data, staged and sent up in one piece
+        staging.clear();
+        std::vector<DrawOffs> offs(sc.draws.size());
+        for (size_t i = 0; i < sc.draws.size(); i++) {
+            const Draw &d = sc.draws[i];
+            DrawOffs &o = offs[i];
+            shader::RenderVertUniformBlock vi; shader::RenderFragUniformBlock fi;
+            make_info(d, vi, fi);
+            o.vi = stage(&vi, sizeof vi);
+            o.fi = stage(&fi, sizeof fi);
+            o.ub[0] = stage(d.vert_ub.data(), d.vert_ub.size(), 16); o.ub_size[0] = std::max<size_t>(d.vert_ub.size(), 16);
+            o.ub[1] = stage(d.frag_ub.data(), d.frag_ub.size(), 16); o.ub_size[1] = std::max<size_t>(d.frag_ub.size(), 16);
+            for (int k = 0; k < 16; k++) o.stream[k] = d.streams[k].empty() ? 0 : stage(d.streams[k].data(), d.streams[k].size());
+            o.idx = stage(d.indices.data(), d.indices.size(), 4);
+        }
+        size_t base = ring_upload();
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring);
+        last_program = 0;
+        for (size_t i = 0; i < sc.draws.size(); i++) run_draw(sc.draws[i], offs[i], base);
+        ring_fence(base, base + staging.size());
+    }
     surfaces[sc.color.data].used = frame_no;
     surfaces[sc.color.data].version++;
     if (const char *dd = getenv("VITA_SCENE_DUMP")) {
@@ -978,10 +1134,12 @@ static void perf_frame(double swap_secs) {
     perf_swap += swap_secs;
     double now = platform_time(), span = now - since;
     if (span < 5) return;
-    rt_log("[perf] %.1f fps; render thread busy %.0f%% (%.1f ms a frame), waiting for the screen %.1f ms a frame",
+    rt_log("[perf] %.1f fps; render thread busy %.0f%% (%.1f ms a frame), waiting for the screen %.1f ms a frame; "
+           "shaders: %d built (%.0f ms), %d from the cache",
            perf_frames / span, 100 * (perf_busy - perf_swap) / span, 1000 * (perf_busy - perf_swap) / std::max(perf_frames, 1),
-           1000 * perf_swap / std::max(perf_frames, 1));
+           1000 * perf_swap / std::max(perf_frames, 1), perf_shaders, 1000 * perf_shader_secs, perf_shaders_loaded);
     since = now; perf_frames = 0; perf_busy = perf_swap = 0;
+    perf_shaders = perf_shaders_loaded = 0; perf_shader_secs = 0;
 }
 
 static void render_thread_main() {

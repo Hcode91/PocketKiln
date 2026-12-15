@@ -37,6 +37,13 @@ whole game is compiled on the phone.
 - GXM draws are recorded and replayed on a render thread that owns the GL context. Render targets are GL
   textures keyed by their address, so a frame never goes back through guest memory.
 - Movies (AvPlayer) aren't decoded yet: each one "plays" for an instant and sends the usual events.
+- The display queue has a thread of its own (as on the Vita), so the game builds the next frame while the last is
+  drawn; vblanks follow a fixed 59.94 Hz clock, and `WaitVblankStartMulti(n)` counts from the thread's previous
+  Multi wait (DOAX3 waits 2 a frame: 30 fps).
+- Each scene's per-draw data goes up to the GPU in one piece, into a ring buffer guarded by fences.
+- Linked shader programs are saved beside the save folder (`shader_cache`, with `glProgramBinary`), so each is
+  only translated and compiled the first time it's seen. The game log's `[perf]` line, every 5 seconds, shows
+  fps, the render thread's time a frame, and shaders built or loaded.
 
 ## Testing on a desktop
 

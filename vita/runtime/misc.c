@@ -83,18 +83,39 @@ HLE(sceSystemGestureGetTouchEventsCount) { RET(c, 0); }
 HLE(sceSystemGestureGetTouchEventByIndex) { RET(c, 0x80540006); }
 
 /* ------------------------------------------------------------------ display timing (frames are presented by gxm.cpp) */
-static uint64_t last_vblank;
-void vrt_wait_vblank(void) {
-    uint64_t now = vrt_usec(), next = last_vblank + 16667;
-    if (now < next && next - now < 100000) usleep((useconds_t)(next - now));
-    last_vblank = vrt_usec();
+/* vblanks on a fixed 60 Hz clock (59.94, as the Vita's screen), counted from the start */
+#define VBLANK_US 16683ull
+static uint64_t vblank_t0;
+static uint64_t vcount_now(void) {
+    if (!vblank_t0) vblank_t0 = vrt_usec();
+    return (vrt_usec() - vblank_t0) / VBLANK_US;
+}
+static void wait_vcount(uint64_t target) {   /* until vblank number target has begun */
+    for (;;) {
+        uint64_t now = vrt_usec(), at = vblank_t0 + target * VBLANK_US;
+        if (now >= at) return;
+        usleep((useconds_t)(at - now));
+    }
+}
+void vrt_wait_vblank(void) { wait_vcount(vcount_now() + 1); }
+/* the Multi waits: n vblanks after this thread's previous Multi wait (or the next, if that's gone by), so a game
+   that waits 2 a frame runs at 30 fps when its frames take less than two vblanks. A plain wait (and waiting for
+   a frame buffer to be shown) is the next vblank and leaves that count alone: DOAX3's display callback waits
+   Multi(2), sets the frame buffer, then waits for it to be shown, and is 30 fps on a Vita. */
+static __thread uint64_t last_multi;
+static void wait_vblank_multi(uint32_t n) {
+    uint64_t now = vcount_now(), target = last_multi + (n ? n : 1);
+    if (target <= now) target = now + 1;
+    wait_vcount(target);
+    last_multi = target;
 }
 HLE(sceDisplayGetRefreshRate) { ST32(ARG(c, 0), f2u(59.94f)); RET(c, 0); }
+HLE(sceDisplayGetVcount) { RET(c, (uint32_t)vcount_now()); }
 HLE(sceDisplayWaitVblankStart) { vrt_wait_vblank(); RET(c, 0); }
 HLE_ALIAS(sceDisplayWaitVblankStartCB, sceDisplayWaitVblankStart)
 HLE_ALIAS(sceDisplayWaitSetFrameBuf, sceDisplayWaitVblankStart)
 HLE_ALIAS(sceDisplayWaitSetFrameBufCB, sceDisplayWaitVblankStart)
-HLE(sceDisplayWaitVblankStartMulti) { for (uint32_t i = 0; i < ARG(c, 0) && i < 4; i++) vrt_wait_vblank(); RET(c, 0); }
+HLE(sceDisplayWaitVblankStartMulti) { wait_vblank_multi(ARG(c, 0)); RET(c, 0); }
 HLE_ALIAS(sceDisplayWaitVblankStartMultiCB, sceDisplayWaitVblankStartMulti)
 HLE_ALIAS(sceDisplayWaitSetFrameBufMulti, sceDisplayWaitVblankStartMulti)
 HLE_ALIAS(sceDisplayWaitSetFrameBufMultiCB, sceDisplayWaitVblankStartMulti)

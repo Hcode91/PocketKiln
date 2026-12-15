@@ -195,10 +195,10 @@ HLE(printf) { VaReader v = va_regs(c, 1); size_t n; char *s = format_host(ARG(c,
 HLE(sceClibPrintf) { VaReader v = va_regs(c, 1); size_t n; char *s = format_host(ARG(c, 0), 0, &v, &n); guest_print(s, n); free(s); RET(c, (uint32_t)n); }
 HLE(fprintf) { VaReader v = va_regs(c, 2); size_t n; char *s = format_host(ARG(c, 1), 0, &v, &n); guest_print(s, n); free(s); RET(c, (uint32_t)n); }
 HLE(vprintf) { VaReader v = va_mem(ARG(c, 1)); size_t n; char *s = format_host(ARG(c, 0), 0, &v, &n); guest_print(s, n); free(s); RET(c, (uint32_t)n); }
-HLE(sprintf) { VaReader v = va_regs(c, 2); size_t n; char *s = format_host(ARG(c, 1), 0, &v, &n); if (getenv("VITA_FMT_LOG")) rt_log("[fmt] %s", s); put_narrow(ARG(c, 0), (uint32_t)n + 1, s, n); free(s); RET(c, (uint32_t)n); }
+HLE(sprintf) { VaReader v = va_regs(c, 2); size_t n; char *s = format_host(ARG(c, 1), 0, &v, &n); if (getenv("VITA_FMT_LOG")) rt_log("[fmt] %s   <- r1 %08x r2 %08x r3 %08x sp0 %08x lr %08x", s, c->r[1], c->r[2], c->r[3], LD32(c->r[13]), c->r[14]); put_narrow(ARG(c, 0), (uint32_t)n + 1, s, n); free(s); RET(c, (uint32_t)n); }
 HLE(vsprintf) { VaReader v = va_mem(ARG(c, 2)); size_t n; char *s = format_host(ARG(c, 1), 0, &v, &n); put_narrow(ARG(c, 0), (uint32_t)n + 1, s, n); free(s); RET(c, (uint32_t)n); }
-HLE(snprintf) { VaReader v = va_regs(c, 3); size_t n; char *s = format_host(ARG(c, 2), 0, &v, &n); if (getenv("VITA_FMT_LOG")) rt_log("[fmt] %s", s); put_narrow(ARG(c, 0), ARG(c, 1), s, n); free(s); RET(c, (uint32_t)n); }
-HLE(vsnprintf) { VaReader v = va_mem(ARG(c, 3)); size_t n; char *s = format_host(ARG(c, 2), 0, &v, &n); if (getenv("VITA_FMT_LOG")) rt_log("[fmt] %s", s); put_narrow(ARG(c, 0), ARG(c, 1), s, n); free(s); RET(c, (uint32_t)n); }
+HLE(snprintf) { VaReader v = va_regs(c, 3); size_t n; char *s = format_host(ARG(c, 2), 0, &v, &n); if (getenv("VITA_FMT_LOG")) rt_log("[fmt] %s   <- r1 %08x r2 %08x r3 %08x sp0 %08x lr %08x", s, c->r[1], c->r[2], c->r[3], LD32(c->r[13]), c->r[14]); put_narrow(ARG(c, 0), ARG(c, 1), s, n); free(s); RET(c, (uint32_t)n); }
+HLE(vsnprintf) { VaReader v = va_mem(ARG(c, 3)); size_t n; char *s = format_host(ARG(c, 2), 0, &v, &n); if (getenv("VITA_FMT_LOG")) rt_log("[fmt] %s   <- r1 %08x r2 %08x r3 %08x sp0 %08x lr %08x", s, c->r[1], c->r[2], c->r[3], LD32(c->r[13]), c->r[14]); put_narrow(ARG(c, 0), ARG(c, 1), s, n); free(s); RET(c, (uint32_t)n); }
 /* the _s versions: (buffer, size, format, ...); -1 if it didn't fit */
 HLE(sprintf_s) { VaReader v = va_regs(c, 3); size_t n; char *s = format_host(ARG(c, 2), 0, &v, &n); put_narrow(ARG(c, 0), ARG(c, 1), s, n); free(s); RET(c, n < ARG(c, 1) ? (uint32_t)n : 0xffffffffu); }
 HLE(snprintf_s) {   /* (buffer, size, count, format, ...) */
