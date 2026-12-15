@@ -8,6 +8,9 @@ ARM64. No emulator or JIT runs the game's code while you play.
 
 Recompiled games stay in the app's private storage and launch from the app's library.
 
+PocketKiln also plays **OUYA and other old 32-bit Android games** (from PocketRelic, see below). These work differently:
+they aren't recompiled, but converted so they install and run on a modern phone.
+
 > **No game files, game code or anything derived from them is in this repository,
 > and none will ever be accepted.** You must supply your own legally owned copy.
 > Recompiled games are for your personal use only. Don't share them.
@@ -212,3 +215,20 @@ Launchers and frontends can start an installed game directly:
 - the link `pocketkiln://play/<game id>`, for example `pocketkiln://play/sadx-steam`.
 
 If the game hasn't been added on the phone yet, PocketKiln opens its library and says so.
+
+## OUYA / 32-bit Android games
+
+The OUYA ran Android 4.1, so its games are ordinary Android apps, but current Android refuses to install apps built
+for anything that old, and many no longer start on a modern phone. This part of PocketKiln comes from
+[PocketRelic](https://github.com/Hcode91/PocketRelic) and works the same way:
+
+1. Open the platform list and pick **OUYA / Android (32-bit)**.
+2. Tap **+** and pick the game's original, complete `.apk`.
+3. PocketKiln raises the app's target Android version, applies any known compatibility repairs, optionally adds
+   on-screen controls and a cheat menu, and signs it with a key made on your phone.
+4. Android installs the converted copy and it gets a tile in the library. Its page has Play and its options (saves,
+   logs, OBB data, the beta GameMaker engine).
+
+The ☰ menu's **DISCOVER** browses an OUYA community server. The phone must still run 32-bit apps (for example the Snapdragon 8
+Gen 2 in the Galaxy S23); some newer 64-bit-only phones can't, except for games the beta GameMaker engine runs. Games'
+own purchase checks are always left unchanged. This part is GPL-3.0 (see [NOTICES.md](NOTICES.md)).

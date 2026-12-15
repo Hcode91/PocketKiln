@@ -1,0 +1,46 @@
+name: Problem with a game or the app
+description: A game won't build, install, start or play properly, or PocketKiln itself misbehaves.
+labels: [problem]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please attach the log: it usually shows what went wrong.
+
+        - **PC, iPhone and other built games:** the game's page → **Share log**.
+        - **OUYA / 32-bit Android game:** long-press the game → **Save game log**. No Shizuku needed.
+
+        **Reports take logs and screenshots only.** Please don't attach game files (.exe, .ipa, .apk, .obb) or links to them.
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      description: Its name, and for an Android game its package name if you know it.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: PocketKiln version
+      description: Shown in About PocketKiln, or in Android's app info.
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version
+      placeholder: Samsung Galaxy S23, Android 15
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Drag the saved log file here.

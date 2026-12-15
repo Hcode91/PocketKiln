@@ -141,6 +141,236 @@ dependencies {
     implementation("com.github.luben:zstd-jni:1.5.7-6@aar")
     implementation("org.tukaani:xz:1.12")
     implementation("com.google.zxing:core:3.5.3")
+    // OUYA / 32-bit Android games (brought over from PocketRelic): converting a game's APK and signing the converted copy
+    // (apksig, Apache-2.0), reading and rewriting its code (smali's dexlib2, BSD-3-Clause, which needs Guava, Apache-2.0),
+    // and the optional virtual controller and log capture through Shizuku (Apache-2.0)
+    implementation("com.android.tools.build:apksig:8.7.3")
+    implementation("org.smali:dexlib2:2.5.2")
+    implementation("com.google.guava:guava:33.3.1-android")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")   // the real org.json (android.jar only has stubs)
+}
+
+// ---------------------------------------------------------------- OUYA / 32-bit Android games (from PocketRelic)
+// PocketRelic's game support lives in relic/ (GPL-3.0) and app/src/main/java/com/hcode91/pocketkiln/relic. Besides the
+// Java code it needs a few native pieces, all built here from source:
+//  - the GameMaker engine (relic/engine: a 32-bit ARM translator on dynarmic), a CMake project of its own because
+//    dynarmic brings its own Zydis, which would clash with Kiln's in one CMake build;
+//  - small 32-bit helper libraries the converter adds to a game when asked (low addresses, cheat menu, GL limit shim);
+//  - the bridge code put into converted games (touch controls, saves, logs), as a DEX resource.
+val relicDir = rootProject.file("relic")
+fun ndkClang(): File {
+    val ndk = android.ndkDirectory
+    val host = listOf("linux-x86_64", "darwin-x86_64", "windows-x86_64").firstOrNull { File(ndk, "toolchains/llvm/prebuilt/$it/bin").isDirectory }
+        ?: throw GradleException("NDK clang not found under $ndk")
+    return File(ndk, "toolchains/llvm/prebuilt/$host/bin/clang" + if (host.startsWith("windows")) ".exe" else "")
+}
+
+// The bridge: compiled against android.jar and turned into one DEX file, packaged as res/raw/game_bridge.dex.
+val relicBridgeClasses = layout.buildDirectory.dir("relic/game-bridge/classes")
+val relicBridgeDex = layout.buildDirectory.dir("relic/game-bridge/dex")
+val relicRes = layout.buildDirectory.dir("generated/relic/res")
+val compileRelicBridge by tasks.registering(JavaCompile::class) {
+    source(fileTree("$relicDir/game-bridge/src") { include("**/*.java") })
+    classpath = files(android.bootClasspath)
+    destinationDirectory.set(relicBridgeClasses)
+    sourceCompatibility = "1.8"
+    targetCompatibility = "1.8"
+    options.compilerArgs.add("-Xlint:-options")
+}
+val dexRelicBridge by tasks.registering(JavaExec::class) {
+    dependsOn(compileRelicBridge)
+    // the newest build-tools' D8: the one AGP picks by default (34) fails on some of these classes
+    classpath = files(provider {
+        File(android.sdkDirectory, "build-tools").listFiles().orEmpty().filter { File(it, "lib/d8.jar").isFile }
+            .maxByOrNull { dir -> dir.name.split('.', '-').map { it.toIntOrNull() ?: 0 }.fold(0L) { a, n -> a * 1000 + n } }
+            ?.let { File(it, "lib/d8.jar") } ?: File(android.sdkDirectory, "build-tools/${android.buildToolsVersion}/lib/d8.jar")
+    })
+    mainClass.set("com.android.tools.r8.D8")
+    inputs.dir(relicBridgeClasses)
+    outputs.file(relicRes.map { it.file("raw/game_bridge.dex") })
+    doFirst {
+        val out = relicBridgeDex.get().asFile
+        out.mkdirs()
+        args = listOf("--release", "--min-api", "23", "--lib", android.bootClasspath[0].path, "--output", out.path) +
+            fileTree(relicBridgeClasses.get().asFile).matching { include("**/*.class") }.files.map { it.path }
+    }
+    doLast {
+        copy { from(File(relicBridgeDex.get().asFile, "classes.dex")); into(relicRes.get().dir("raw").asFile); rename { "game_bridge.dex" } }
+    }
+}
+
+// The helper libraries, straight from the NDK's clang into res/raw.
+fun relicHelper(name: String, src: String, target: String, extra: List<String>) = tasks.register<Exec>(name) {
+    val source = File(relicDir, src)
+    inputs.files(source.parentFile)
+    val out = relicRes.map { it.file("raw/" + extra.first()) }
+    outputs.file(out)
+    doFirst {
+        val file = out.get().asFile
+        file.parentFile.mkdirs()
+        commandLine(listOf(ndkClang().path, "--target=$target", "-shared", "-fPIC", "-O2", "-Wall", "-Werror", "-fvisibility=hidden",
+            "-Wl,--build-id=sha1", "-Wl,-z,noexecstack", "-s", "-I", source.parentFile.path, "-o", file.path, source.path) + extra.drop(1))
+    }
+}
+val relicHelpers = listOf(
+    relicHelper("buildRelicLowAddress", "lowaddr/pocketouya_lowaddr.c", "armv7a-linux-androideabi21", listOf("pocketouya_lowaddr.so", "-llog")),
+    relicHelper("buildRelicCheatMem32", "cheatmem/pocketouya_cheatmem.c", "armv7a-linux-androideabi21",
+        listOf("pocketouya_cheatmem_v7a.so", "-Wl,-soname,libpocketouya_cheatmem.so", "-Wl,-z,max-page-size=16384")),
+    relicHelper("buildRelicCheatMem64", "cheatmem/pocketouya_cheatmem.c", "aarch64-linux-android21",
+        listOf("pocketouya_cheatmem_arm64.so", "-Wl,-soname,libpocketouya_cheatmem.so", "-Wl,-z,max-page-size=16384")),
+    relicHelper("buildRelicGles", "glcaps/pocketouya_gles.c", "armv7a-linux-androideabi21",
+        listOf("pocketouya_gles.so", "-Wl,-soname,libpogles.so", "-Wl,--no-as-needed", "-lGLESv2", "-ldl")),
+)
+android.sourceSets["main"].res.srcDir(relicRes)
+
+// The engine: its own CMake build (with the SDK's CMake and Ninja and the app's NDK) into a jniLibs folder.
+val relicEngineBuild = layout.buildDirectory.dir("relic/engine")
+val relicEngineLibs = layout.buildDirectory.dir("generated/relic/jniLibs")
+val buildRelicEngine by tasks.registering {
+    inputs.dir("$relicDir/engine")
+    outputs.file(relicEngineLibs.map { it.file("arm64-v8a/libpocketouya_engine.so") })
+    doLast {
+        val cmakeBin = File(android.sdkDirectory, "cmake/3.22.1/bin")
+        val dir = relicEngineBuild.get().asFile
+        dir.mkdirs()
+        project.exec {
+            commandLine(File(cmakeBin, "cmake").path, "-S", "$relicDir/engine", "-B", dir.path, "-G", "Ninja",
+                "-DCMAKE_MAKE_PROGRAM=" + File(cmakeBin, "ninja").path,
+                "-DCMAKE_TOOLCHAIN_FILE=" + File(android.ndkDirectory, "build/cmake/android.toolchain.cmake").path,
+                "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-29", "-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release")
+        }
+        project.exec { commandLine(File(cmakeBin, "cmake").path, "--build", dir.path, "--target", "pocketouya_engine") }
+        copy { from(File(dir, "libpocketouya_engine.so")); into(relicEngineLibs.get().dir("arm64-v8a").asFile) }
+    }
+}
+android.sourceSets["main"].jniLibs.srcDir(relicEngineLibs)
+tasks.named("preBuild") { dependsOn(dexRelicBridge, buildRelicEngine); relicHelpers.forEach { dependsOn(it) } }
+
+// PocketRelic's host tests for the conversion rules (pure JVM, with test-only stand-ins for the Android, Unity and
+// game classes in relic/tests/bridge-stubs): gradlew :app:testRelicHost
+val relicHostTestDeps by configurations.creating
+dependencies {
+    relicHostTestDeps("org.smali:dexlib2:2.5.2")
+    relicHostTestDeps("com.google.guava:guava:33.3.1-android")
+    relicHostTestDeps("org.json:json:20240303")
+}
+val relicHostTestClasses = layout.buildDirectory.dir("relic/host-tests/classes")
+val relicJava = "src/main/java/com/hcode91/pocketkiln/relic"
+val compileRelicHostTests by tasks.registering(JavaCompile::class) {
+    source(files(listOf(
+        "GameCompatibilityPatcher.java",
+        "GameMakerPadPatcher.java",
+        "ModernApkDoctor.java",
+        "ApkRepairAssessment.java",
+        "CompatibilityEvidence.java",
+        "WritableRelocationRule.java",
+        "OuyaServiceCleanupRule.java",
+        "AirLoaderDiagnosticsRule.java",
+        "NdkDependencyPathRule.java",
+        "LegacySdkCrashRules.java",
+        "DeviceIdRule.java",
+        "CallGuardRules.java",
+        "StubLibraryWriter.java",
+        "PrivateLibraryStubs.java",
+        "UnityEmbeddedRuntimePromotion.java",
+        "OuyaStoreOfflineRule.java",
+        "OuyaGameDataLocalRule.java",
+        "GlUniformCountRule.java",
+        "TvLayoutRule.java",
+        "TvLandscapeRule.java",
+        "TvScreenSizeRule.java",
+        "WideScreenRule.java",
+        "InputConfigRule.java",
+        "ObbImport.java",
+        "LowAddressRule.java",
+        "LaunchHook.java",
+        "SurfaceDetachRule.java",
+        "ScaleformGlesRule.java",
+        "JetpackJoyrideOfflineRule.java",
+        "UhidGamepad.java",
+        "StoreClient.java",
+        "OuyaControllerPlayersRule.java",
+        "OuyaAccountRule.java",
+        "AndEngineBase64Rule.java",
+        "ClickteamSurfaceLayoutRule.java",
+        "JavascriptInterfaceRule.java",
+        "WebViewThreadRule.java",
+        "DetectedFinalizerRule.java",
+        "SharedCompatibilityRepairs.java",
+        "ExperimentalUnityRuntimeRepair.java",
+        "UnityCpuStringRule.java",
+        "ArmFinalizerDetector.java",
+        "NativeStartupChecks.java",
+        "ArmRuntimePicRepair.java",
+        "NativeRuntimeRepair.java",
+        "MarmaladeRuntimeRepair.java",
+        "ArmLiteralPicRepair.java",
+        "EngineInput.java",
+        "ApkRebuilder.java",
+        "ConversionRecord.java",
+        "ManifestPatcher.java",
+        "GameLogProviderRule.java",
+        "TombstoneText.java"
+    ).map { "$relicJava/$it" }))
+    source(fileTree("$relicDir/game-bridge/src") {
+        include("**/*.java")
+        exclude("**/TouchControls.java", "**/CheatMenu.java", "**/AndroidPadSink.java", "**/AirPadSink.java",
+            "**/VirtualDeviceSink.java", "**/GameLog.java", "**/SaveStore.java")
+    })
+    source(fileTree("$relicDir/tests/bridge-stubs") { include("**/*.java") })
+    source(files(listOf(
+        "PlatformCrashRulesTest.java",
+        "LegacyServiceStartTest.java",
+        "DeviceIdRuleTest.java",
+        "OuyaGameDataLocalRuleTest.java",
+        "GlUniformCountRuleTest.java",
+        "OuyaAccountAndEngineRulesTest.java",
+        "OuyaStoreOfflineRuleTest.java",
+        "OuyaControllerPlayersRuleTest.java",
+        "TvLayoutRuleTest.java",
+        "TvLandscapeRuleTest.java",
+        "TvScreenSizeRuleTest.java",
+        "ObbImportTest.java",
+        "LowAddressRuleTest.java",
+        "SurfaceDetachRuleTest.java",
+        "ScaleformGlesRuleTest.java",
+        "JetpackJoyrideOfflineRuleTest.java",
+        "UhidGamepadTest.java",
+        "VirtualPadStateTest.java",
+        "MemoryScannerTest.java",
+        "StoreClientTest.java",
+        "TombstoneTextTest.java",
+        "ClickteamSurfaceLayoutRuleTest.java",
+        "JavascriptInterfaceRuleTest.java",
+        "WebViewThreadRuleTest.java",
+        "CallGuardRulesTest.java",
+        "GameMakerPadTest.java",
+        "PrivateLibraryStubsTest.java",
+        "UnityEmbeddedRuntimePromotionTest.java",
+        "GeneralCompatibilityTest.java",
+        "LegacyOuyaInputTest.java",
+        "AirLoaderDiagnosticsTest.java",
+        "SharedCompatibilityRulesTest.java",
+        "ModernApkDoctorTest.java",
+        "NativeRuntimeRepairTest.java",
+        "MarmaladeRuntimeRepairTest.java",
+        "ArmLiteralPicRepairTest.java",
+        "EngineInputTest.java",
+        "VirtualPadTest.java",
+        "OuyaPadSinkTest.java",
+        "MarmaladePadSinkTest.java",
+        "HostTests.java"
+    ).map { "$relicDir/tests/$it" }))
+    classpath = relicHostTestDeps
+    destinationDirectory.set(relicHostTestClasses)
+    sourceCompatibility = "17"
+    targetCompatibility = "17"
+}
+tasks.register<JavaExec>("testRelicHost") {
+    dependsOn(compileRelicHostTests)
+    classpath = files(relicHostTestClasses) + relicHostTestDeps
+    mainClass.set("HostTests")
 }
