@@ -572,6 +572,58 @@ class MainActivity : Activity() {
             })
         }
 
+        // Vita games: texture mods (VitaTextures.kt): textures out as PNGs, changed ones back in, in the player in place of the game's
+        val vitaFolder = if (cfg.isVita) gameFolder(cfg) else null
+        if (s == State.READY && vitaFolder != null) {
+            p.addView(Ui.text(this, "TEXTURE MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            p.addView(Ui.text(this, "Extract saves the game's textures as PNGs in ${vitaFolder.name}/${VitaTextures.MODS}/textures. Edit any of them " +
+                "(keep the same size), then Build Texture Mod. The game uses the changed ones the next time it starts.", 12f, Ui.TEXT_DIM).apply {
+                setPadding(dp(4f), 0, dp(4f), dp(6f))
+            })
+            p.addView(Ui.button(this, "Extract Textures", R.drawable.ic_download, false) {
+                val input = android.widget.EditText(this).apply { hint = "e.g. MAR, HTM_MAR, stage (blank: everything)"; setSingleLine() }
+                AlertDialog.Builder(this).setTitle("Extract which textures?")
+                    .setMessage("Only models whose path has this in it. Everything is around 13,800 textures and several GB.")
+                    .setView(input)
+                    .setPositiveButton("Extract") { _, _ ->
+                        val filter = input.text.toString()
+                        d.dismiss()
+                        setBusy("Extracting textures…")
+                        io.execute {
+                            val r = runCatching { VitaTextures.extract(vitaFolder, filter) { n, t -> ui.post { setBusy("Extracting textures… $n of $t models") } } }
+                            ui.post {
+                                setIdle()
+                                AlertDialog.Builder(this).setTitle("Textures")
+                                    .setMessage(r.fold({ "${it.done} textures saved in ${vitaFolder.name}/${VitaTextures.MODS}/textures" +
+                                        (if (it.skipped > 0) " (${it.skipped} in formats it can't do yet were left out)." else ".") },
+                                        { "Couldn't extract: ${it.message}" }))
+                                    .setPositiveButton("OK", null).show()
+                            }
+                        }
+                    }.setNegativeButton("Cancel", null).show()
+            }, gap())
+            p.addView(Ui.button(this, "Build Texture Mod", R.drawable.ic_build, false) {
+                d.dismiss()
+                setBusy("Building the texture mod…")
+                io.execute {
+                    val r = runCatching { VitaTextures.build(vitaFolder) { n, t -> ui.post { setBusy("Building the texture mod… $n of $t files") } } }
+                    ui.post {
+                        setIdle()
+                        AlertDialog.Builder(this).setTitle("Texture mod")
+                            .setMessage(r.fold({ (if (it.done == 0 && it.note.isEmpty()) "No changed textures found." else "${it.done} changed textures are in the mod.") +
+                                (if (it.skipped > 0) "\n\n${it.skipped} left out:\n${it.note}" else if (it.note.isNotEmpty() && it.done == 0) "\n\n${it.note}" else "") },
+                                { "Couldn't build it: ${it.message}" }))
+                            .setPositiveButton("OK", null).show()
+                    }
+                }
+            }, gap())
+            if (VitaTextures.active(vitaFolder)) p.addView(Ui.button(this, "Remove Texture Mod", R.drawable.ic_close, false) {
+                AlertDialog.Builder(this).setTitle("Remove the texture mod?")
+                    .setMessage("The game goes back to its own textures. Your edited PNGs are kept.")
+                    .setPositiveButton("Remove") { _, _ -> VitaTextures.remove(vitaFolder); d.dismiss(); showSheet(cfg) }
+                    .setNegativeButton("Cancel", null).show()
+            }, gap())
+        }
         // Vita games: which of the two renderers draws them
         if (s == State.READY && cfg.isVita) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)

@@ -275,9 +275,36 @@ static const char *english_index(const char *host, char *out, size_t n) {
     return out;
 }
 
+/* texture mods (the game page's Texture Mods, app VitaTextures.kt): a file in <game folder>/kiln_mods/files/ at a
+   file's path in the game ("01/character/..."; the same for a loose file and one in an archive) is read in its
+   place. They're the originals' sizes (the game reads at the sizes in its index). -1 if there's none. */
+static int mod_open(const char *rel) {
+    static int have = -1;
+    char p[1400];
+    if (have < 0) { struct stat st; snprintf(p, sizeof p, "%s/kiln_mods/files", vrt_game_path); have = stat(p, &st) == 0 && S_ISDIR(st.st_mode); }
+    if (!have || !rel || !*rel) return -1;
+    while (*rel == '/') rel++;
+    snprintf(p, sizeof p, "%s/kiln_mods/files/%s", vrt_game_path, rel);
+    char fx[1400];
+    int fd = open(fix_case(p, fx, sizeof fx), O_RDONLY);
+    if (fd >= 0) rt_log("[io] mod: %s", rel);
+    return fd;
+}
+
 static int vopen(const char *gpath, uint32_t flags) {
     if (!gpath) return (int)0x80010002;
     Psarc *a; PsarcFile *af = psarc_find(gpath, &a);
+    if (af && getenv("VITA_IO_LOG")) rt_log("[io] open %s (archived %s)", gpath, af->name);
+    if (af && (flags & 3) == 1) {   // (read only) a mod in its place?
+        int mfd = mod_open(af->name);
+        if (mfd >= 0) {
+            int h = file_new();
+            if (h < 0) { close(mfd); return (int)0x80010018; }
+            files[h].fd = mfd;
+            snprintf(files[h].path, sizeof files[h].path, "%s", gpath);
+            return h;
+        }
+    }
     if (af) {
         int h = file_new();
         if (h < 0) return (int)0x80010018;
@@ -296,7 +323,10 @@ static int vopen(const char *gpath, uint32_t flags) {
     if (flags & 0x200) of |= O_CREAT;
     if (flags & 0x400) of |= O_TRUNC;
     if (flags & 0x800) of |= O_EXCL;
-    int fd = open(p, of, 0644);
+    int fd = -1;
+    size_t gl = strlen(vrt_game_path);
+    if ((flags & 3) == 1 && !strncmp(p, vrt_game_path, gl) && p[gl] == '/') fd = mod_open(p + gl + 1);   // a mod in its place?
+    if (fd < 0) fd = open(p, of, 0644);
     if (fd < 0) {
         if (vrt_trace) rt_log("[io] open %s (%s): %s", gpath, p, strerror(errno));
         return (int)0x80010002;   /* SCE_ERROR_ERRNO_ENOENT */

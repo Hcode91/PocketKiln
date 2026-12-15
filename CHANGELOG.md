@@ -16,6 +16,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - New: **shaders built before a Vita game draws** — every shader combination used is written to a list beside the
   shader cache, and the catalogue can ship one (`games/<id>.shaders.txt`: hashes and draw settings only). At start
   the list is built first, behind a progress bar; the programs come from the game's own eboot, files and archives.
+- New: **texture mods for Vita games** (the game page's Texture Mods) — Extract saves a game's textures as PNGs
+  (`<game folder>/kiln_mods/textures`, read from its .tmc / _TMCL.tmcl models, loose or in its archives); Build
+  Texture Mod puts every changed PNG back in its own format (BC1/BC2/BC3/RGBA, swizzled, all mip levels) in a copy
+  of its file the same size (`kiln_mods/files`), which the player reads in place of the game's.
 
 ## 0.17.0
 
