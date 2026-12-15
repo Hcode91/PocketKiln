@@ -145,6 +145,38 @@ object VitaTextures {
         return -1
     }
 
+    // ---------------------------------------------------------------- screens' pictures (.kslt)
+    /** a picture in a screen layout's texture list: data at offset (from the file's start) */
+    class Pic(val name: String, val index: Int, val format: Int, val type: Int, val w: Int, val h: Int, val mips: Int, val offset: Int, val size: Int)
+
+    /** the pictures of a .kslt ("TLSK1100": count, then a (name length, offset) pair each, then the names; each picture
+       a 0x48-byte header (format, width, height; its data's size at 0x1c) and its data). BC3 ones are swizzled, as
+       the models' are; 8-bit RGBA ones are in rows, bytes B, G, R, A. The kind is told by the data's size. */
+    fun pictures(d: ByteArray): List<Pic> {
+        if (d.size < 0x48 || String(d, 0, 8, Charsets.ISO_8859_1) != "TLSK1100") return emptyList()
+        val n = le32(d, 8)
+        if (n <= 0 || n > 4096 || 0x40 + 8 * n > d.size) return emptyList()
+        val names = ArrayList<String>()
+        var p = 0x40 + 8 * n
+        repeat(n) { val e = (p until d.size).firstOrNull { d[it] == 0.toByte() } ?: d.size; names += String(d, p, e - p, Charsets.ISO_8859_1); p = e + 1 }
+        val out = ArrayList<Pic>()
+        for (i in 0 until n) {
+            val o = le32(d, 0x44 + 8 * i)
+            if (o < 0 || o + 0x48 > d.size) continue
+            val w = le16(d, o + 4); val h = le16(d, o + 6); val field = le32(d, o + 12); val size = le32(d, o + 0x1c)
+            if (w <= 0 || h <= 0 || size <= 0 || o + 0x48 + size > d.size) continue
+            var fmt = 0; var type = 0; var mips = 0
+            if (size == w * h * 4) { fmt = GxtCodec.U8U8U8U8 or 0x1000; type = 0x60000000; mips = 1 }   // (ARGB: bytes B, G, R, A; in rows)
+            else for (f in intArrayOf(GxtCodec.UBC3, GxtCodec.UBC1)) {
+                for (m in maxOf(1, minOf(field, 16)) downTo 1) if (GxtCodec.chainSize(f, w, h, m) == size) { fmt = f; mips = m; break }
+                if (fmt != 0) break
+            }
+            if (fmt == 0) continue
+            out += Pic(names.getOrElse(i) { "$i" }, i, fmt, type, w, h, mips, o + 0x48, size)
+        }
+        return out
+    }
+
     // ---------------------------------------------------------------- extracting
     class Result(val done: Int, val skipped: Int, val note: String = "")
 
@@ -180,7 +212,33 @@ object VitaTextures {
                     done++
                 }
             }
-            progress(tmcs.size, tmcs.size)
+            // the screens' pictures: in English (the player's text patch points the game at the _ENG_ lists), so
+            // the Chinese and Korean lists, and a list that has an English one, are left out
+            val all = files.paths(".kslt")
+            val lower = all.map { it.lowercase() }.toHashSet()
+            val ksl = all.filter { k ->
+                val l = k.lowercase()
+                (filter.isBlank() || k.contains(filter.trim(), ignoreCase = true)) && !l.contains("_chn_") && !l.contains("_kor_") &&
+                    !(l.endsWith("_kslt.kslt") && !l.contains("_eng_") && l.replace(Regex("_kslt\\.kslt$"), "_eng_kslt.kslt") in lower)
+            }
+            ksl.forEachIndexed { n, path ->
+                progress(tmcs.size + n, tmcs.size + ksl.size)
+                val d = files.read(path) ?: return@forEachIndexed
+                for (pic in pictures(d)) {
+                    val px = GxtCodec.decode(d, pic.offset, pic.format, pic.type, pic.w, pic.h)
+                    val bmp = Bitmap.createBitmap(pic.w, pic.h, Bitmap.Config.ARGB_8888)
+                    bmp.setPixels(px, 0, pic.w, 0, 0, pic.w, pic.h)
+                    val safe = pic.name.replace(Regex("[^A-Za-z0-9_.-]"), "_")
+                    val rel = path.substringBeforeLast('.') + "/${pic.index}_${safe}_${pic.w}x${pic.h}.png"
+                    val png = File(outDir, rel).apply { parentFile?.mkdirs() }
+                    png.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                    bmp.recycle()
+                    rows[rel] = listOf(rel, path, pic.index, Integer.toHexString(pic.format), Integer.toHexString(pic.type), pic.w, pic.h, pic.mips,
+                                       pic.offset, pic.size, crc(png), 0).joinToString("\t")
+                    done++
+                }
+            }
+            progress(tmcs.size + ksl.size, tmcs.size + ksl.size)
         }
         manifest.writeText(rows.values.joinToString("\n", postfix = "\n"))
         return Result(done, skipped)

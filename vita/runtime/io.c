@@ -327,6 +327,7 @@ static int vopen(const char *gpath, uint32_t flags) {
     size_t gl = strlen(vrt_game_path);
     if ((flags & 3) == 1 && !strncmp(p, vrt_game_path, gl) && p[gl] == '/') fd = mod_open(p + gl + 1);   // a mod in its place?
     if (fd < 0) fd = open(p, of, 0644);
+    if (fd >= 0 && getenv("VITA_IO_LOG")) rt_log("[io] open %s (loose %s)", gpath, p);
     if (fd < 0) {
         if (vrt_trace) rt_log("[io] open %s (%s): %s", gpath, p, strerror(errno));
         return (int)0x80010002;   /* SCE_ERROR_ERRNO_ENOENT */

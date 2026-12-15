@@ -581,9 +581,9 @@ class MainActivity : Activity() {
                 setPadding(dp(4f), 0, dp(4f), dp(6f))
             })
             p.addView(Ui.button(this, "Extract Textures", R.drawable.ic_download, false) {
-                val input = android.widget.EditText(this).apply { hint = "e.g. MAR, HTM_MAR, stage (blank: everything)"; setSingleLine() }
+                val input = android.widget.EditText(this).apply { hint = "e.g. character_select, MAR_SK_02_B, VNK2 (blank: everything)"; setSingleLine() }
                 AlertDialog.Builder(this).setTitle("Extract which textures?")
-                    .setMessage("Only models whose path has this in it. Everything is around 13,800 textures and several GB.")
+                    .setMessage("Only models and screens whose path has this in it (character_select is the character select screen). Everything is around 16,000 pictures and several GB.")
                     .setView(input)
                     .setPositiveButton("Extract") { _, _ ->
                         val filter = input.text.toString()
