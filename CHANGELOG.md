@@ -65,6 +65,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - Unreal Engine 4 games (Win64): the keyboard reaches the game as window messages (WM_KEYDOWN / WM_KEYUP /
   WM_CHAR), MapVirtualKey answers, and the mouse comes as window messages too; a Win64 game's ShowCursor tells the
   touch controls whether a pointer (menu) is showing
+- New, a first test: Plants vs. Zombies: Replanted (Steam), a Unity 6 game recompiled from its own IL2CPP DLLs, with
+  the mouse touch layout (tap to click). Add the game folder or download it from your Steam account on its page. Its
+  code is large (about 230,000 functions), so the first build takes a long time
 
 ## 0.17.1
 
