@@ -180,6 +180,12 @@ object VitaTextures {
     // ---------------------------------------------------------------- extracting
     class Result(val done: Int, val skipped: Int, val note: String = "")
 
+    /** does a path match what was typed: any case, and a space the same as an underscore ("character select") */
+    private fun matches(path: String, filter: String): Boolean {
+        val f = filter.trim().lowercase().replace(' ', '_')
+        return f.isEmpty() || path.lowercase().contains(f)
+    }
+
     /** every texture of the models whose path contains filter (all if blank) to PNGs; progress(done, total) */
     fun extract(gameDir: File, filter: String, progress: (Int, Int) -> Unit): Result {
         val outDir = File(gameDir, "$MODS/textures").apply { mkdirs() }
@@ -187,8 +193,10 @@ object VitaTextures {
         val rows = LinkedHashMap<String, String>()   // png -> its line
         if (manifest.exists()) manifest.readLines().filter { it.isNotBlank() }.forEach { rows[it.substringBefore('\t')] = it }
         var done = 0; var skipped = 0
+        var note = ""
         GameFiles(gameDir).use { files ->
-            val tmcs = files.paths(".tmc").filter { filter.isBlank() || it.contains(filter.trim(), ignoreCase = true) }
+            val allTmcs = files.paths(".tmc")
+            val tmcs = allTmcs.filter { matches(it, filter) }
             tmcs.forEachIndexed { n, path ->
                 progress(n, tmcs.size)
                 val tmc = files.read(path) ?: return@forEachIndexed
@@ -218,7 +226,7 @@ object VitaTextures {
             val lower = all.map { it.lowercase() }.toHashSet()
             val ksl = all.filter { k ->
                 val l = k.lowercase()
-                (filter.isBlank() || k.contains(filter.trim(), ignoreCase = true)) && !l.contains("_chn_") && !l.contains("_kor_") &&
+                matches(k, filter) && !l.contains("_chn_") && !l.contains("_kor_") &&
                     !(l.endsWith("_kslt.kslt") && !l.contains("_eng_") && l.replace(Regex("_kslt\\.kslt$"), "_eng_kslt.kslt") in lower)
             }
             ksl.forEachIndexed { n, path ->
@@ -239,9 +247,11 @@ object VitaTextures {
                 }
             }
             progress(tmcs.size + ksl.size, tmcs.size + ksl.size)
+            if (done == 0) note = "Looked in ${gameDir.path}: ${allTmcs.size} models and ${all.size} screens there" +
+                (if (filter.isNotBlank()) ", ${tmcs.size} and ${ksl.size} of them with \"${filter.trim()}\" in their path." else ".")
         }
         manifest.writeText(rows.values.joinToString("\n", postfix = "\n"))
-        return Result(done, skipped)
+        return Result(done, skipped, note)
     }
 
     // ---------------------------------------------------------------- building the mod

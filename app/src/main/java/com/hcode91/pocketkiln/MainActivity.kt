@@ -595,7 +595,8 @@ class MainActivity : Activity() {
                                 setIdle()
                                 AlertDialog.Builder(this).setTitle("Textures")
                                     .setMessage(r.fold({ "${it.done} textures saved in ${vitaFolder.name}/${VitaTextures.MODS}/textures" +
-                                        (if (it.skipped > 0) " (${it.skipped} in formats it can't do yet were left out)." else ".") },
+                                        (if (it.skipped > 0) " (${it.skipped} in formats it can't do yet were left out)." else ".") +
+                                        (if (it.note.isNotEmpty()) "\n\n${it.note}" else "") },
                                         { "Couldn't extract: ${it.message}" }))
                                     .setPositiveButton("OK", null).show()
                             }
