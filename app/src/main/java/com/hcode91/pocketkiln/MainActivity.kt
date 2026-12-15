@@ -919,7 +919,6 @@ class MainActivity : Activity() {
         if (androidGames) {
             p.addView(menuItem(R.drawable.ic_add, "Add game (.apk)") { d.dismiss(); relic.pickApk() })
             p.addView(menuItem(R.drawable.ic_download, "DISCOVER: the OUYA store") { d.dismiss(); relic.openStore() })
-            p.addView(menuItem(R.drawable.ic_build, "APK compatibility doctor") { d.dismiss(); relic.openApkDoctor() })
             p.addView(menuItem(R.drawable.ic_console, "Virtual controller test") { d.dismiss(); relic.openVirtualPadTest() })
             p.addView(menuItem(R.drawable.ic_report, "Global game log") { d.dismiss(); relic.openGlobalLog() })
             p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })

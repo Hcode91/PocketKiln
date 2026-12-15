@@ -34,8 +34,10 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 
+    <!-- usesCleartextTraffic: the OUYA community store servers (DISCOVER) are plain http, as PocketRelic allowed -->
     <application
         android:allowBackup="false"
+        android:usesCleartextTraffic="true"
         android:extractNativeLibs="true"
         android:allowNativeHeapPointerTagging="false"
         android:icon="@mipmap/ic_launcher"
@@ -152,8 +154,6 @@
         <activity android:name=".relic.StoreActivity" android:exported="false" android:theme="@style/RelicTheme"
             android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity android:name=".relic.StoreGameActivity" android:exported="false" android:theme="@style/RelicTheme"
-            android:configChanges="orientation|screenSize|keyboardHidden" />
-        <activity android:name=".relic.ApkDoctorActivity" android:exported="false" android:theme="@style/RelicTheme"
             android:configChanges="orientation|screenSize|keyboardHidden" />
         <receiver android:name=".relic.InstallReceiver" android:exported="false" />
         <activity android:name=".relic.CrashCaptureActivity" android:exported="false" android:theme="@style/RelicTheme"

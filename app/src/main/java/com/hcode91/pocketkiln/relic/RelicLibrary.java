@@ -179,7 +179,6 @@ public final class RelicLibrary extends ContextWrapper {
     // ------------------------------------------------------------ tools (the library's menu)
 
     public void openStore() { activity.startActivity(new Intent(this, StoreActivity.class)); }
-    public void openApkDoctor() { activity.startActivity(new Intent(this, ApkDoctorActivity.class)); }
     public void openVirtualPadTest() { activity.startActivity(new Intent(this, VirtualPadTestActivity.class)); }
     public void openGlobalLog() { activity.startActivity(new Intent(this, GlobalLogActivity.class)); }
 
