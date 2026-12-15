@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <sys/stat.h>
 
 int game_start(const char *game_so, const char *exe, const char *bundle, const char *documents);
@@ -22,6 +23,7 @@ static jobject activity;
 static ANativeWindow *window, *pending_window;
 static EGLDisplay dpy = EGL_NO_DISPLAY; static EGLSurface surf = EGL_NO_SURFACE; static EGLContext ctx = EGL_NO_CONTEXT;
 static EGLConfig cfg;
+static pthread_t gl_thread; static int gl_thread_set;
 static int W, H;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
@@ -39,6 +41,32 @@ void *platform_gl_proc(const char *name) {
     return p;
 }
 
+/* Another thread making GL calls (an EAGLContext from the same sharegroup made current there, as games that
+   load textures in the background do): it gets its own context sharing textures and buffers with the game's, made
+   current without a surface. */
+static __thread EGLContext thread_ctx = EGL_NO_CONTEXT; static __thread EGLSurface thread_surf = EGL_NO_SURFACE;
+int platform_gl_is_main_thread(void) { return !gl_thread_set || pthread_equal(pthread_self(), gl_thread); }
+int platform_gl_thread_attach(void) {
+    if (platform_gl_is_main_thread() || ctx == EGL_NO_CONTEXT) return 1;
+    if (thread_ctx == EGL_NO_CONTEXT) {
+        extern int gl_es2;
+        EGLint ca[] = {EGL_CONTEXT_CLIENT_VERSION, gl_es2 ? 3 : 1, EGL_NONE};
+        thread_ctx = eglCreateContext(dpy, cfg, ctx, ca);
+        if (thread_ctx == EGL_NO_CONTEXT) { rt_log("[gl] a context for another thread: eglCreateContext %#x", eglGetError()); return 0; }
+    }
+    if (eglMakeCurrent(dpy, thread_surf, thread_surf, thread_ctx)) return 1;
+    if (thread_surf == EGL_NO_SURFACE) {   /* no surfaceless contexts here: a 1x1 pbuffer */
+        EGLint pa[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+        thread_surf = eglCreatePbufferSurface(dpy, cfg, pa);
+        if (thread_surf != EGL_NO_SURFACE && eglMakeCurrent(dpy, thread_surf, thread_surf, thread_ctx)) return 1;
+    }
+    rt_log("[gl] a context for another thread: eglMakeCurrent %#x", eglGetError());
+    return 0;
+}
+void platform_gl_thread_detach(void) {
+    if (platform_gl_is_main_thread() || thread_ctx == EGL_NO_CONTEXT) return;
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
 static void make_surface(void) {
     if (surf != EGL_NO_SURFACE) { eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroySurface(dpy, surf); surf = EGL_NO_SURFACE; }
     if (!window) return;
@@ -47,6 +75,7 @@ static void make_surface(void) {
         extern int gl_es2;
         EGLint ca[] = {EGL_CONTEXT_CLIENT_VERSION, gl_es2 ? 3 : 1, EGL_NONE};
         ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ca);
+        gl_thread = pthread_self(); gl_thread_set = 1;
     }
     eglMakeCurrent(dpy, surf, surf, ctx);
     eglQuerySurface(dpy, surf, EGL_WIDTH, &W);
@@ -60,7 +89,7 @@ static void egl_init(void) {
     dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(dpy, NULL, NULL);
     extern int gl_es2;
-    EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, gl_es2 ? 0x40 /* EGL_OPENGL_ES3_BIT */ : EGL_OPENGL_ES_BIT,
+    EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, gl_es2 ? 0x40 /* EGL_OPENGL_ES3_BIT */ : EGL_OPENGL_ES_BIT,
                       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8, EGL_NONE};
     EGLint n;
     if (!eglChooseConfig(dpy, attrs, &cfg, 1, &n) || !n) {

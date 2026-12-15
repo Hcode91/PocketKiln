@@ -160,7 +160,7 @@ def main():
             body = f'gl_virtual_begin(); {body} gl_virtual_end();'
         if name == 'glTexSubImage2D':   # PPN_TEX_LOG: who fills one-pixel textures (placeholders)
             body = ('if (ARG(c, 4) == 1 && ARG(c, 5) == 1 && getenv("PPN_TEX_LOG")) { const uint8_t *q = ARG(c, 8) ? PTR(ARG(c, 8)) : NULL; '
-                    'rt_log("[tex] 1x1 %x/%x px %02x %02x %02x %02x lr %08x", ARG(c, 6), ARG(c, 7), q ? q[0] : 0, q ? q[1] : 0, q ? q[2] : 0, q ? q[3] : 0, c->r[14]); } ' + body)
+                    'rt_log("[tex] 1x1 level %u at %u,%u %x/%x px %02x %02x %02x %02x lr %08x", ARG(c, 1), ARG(c, 2), ARG(c, 3), ARG(c, 6), ARG(c, 7), q ? q[0] : 0, q ? q[1] : 0, q ? q[2] : 0, q ? q[3] : 0, c->r[14]); } ' + body)
         check = '' if name == 'glGetError' else f' if (frames_presented < 18000) gl_check_errors("{name}");'
         out.append(f'void IMP__{name}(CPU *c) {{ gl_last_call = "{name}"; {guard}{hook}{body}{check} }}')
         table.append((name, real))

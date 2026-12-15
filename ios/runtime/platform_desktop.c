@@ -12,6 +12,7 @@
 #include <GLES/gl.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <pthread.h>
 
 int game_start(const char *game_so, const char *exe, const char *bundle, const char *documents);
 void ui_touch(int id, int action, float x, float y);
@@ -261,6 +262,27 @@ int platform_pump(void) {
     return platform_time() < quit_at;
 }
 
+/* Another thread making GL calls (an EAGLContext from the same sharegroup made current there, as games that
+   load textures in the background do): it gets its own context sharing textures and buffers with the game's, made
+   current without a surface. */
+static EGLConfig ctx_cfg; static EGLint ctx_attrs[3]; static int ctx_attrs_plain;
+static pthread_t gl_thread; static int gl_thread_set;
+static __thread EGLContext thread_ctx = EGL_NO_CONTEXT;
+int platform_gl_is_main_thread(void) { return !gl_thread_set || pthread_equal(pthread_self(), gl_thread); }
+int platform_gl_thread_attach(void) {
+    if (platform_gl_is_main_thread() || !ctx) return 1;
+    if (thread_ctx == EGL_NO_CONTEXT) {
+        thread_ctx = eglCreateContext(dpy, ctx_cfg, ctx, ctx_attrs_plain ? ctx_attrs + 2 : ctx_attrs);
+        if (thread_ctx == EGL_NO_CONTEXT) { rt_log("[gl] a context for another thread: eglCreateContext %#x", eglGetError()); return 0; }
+    }
+    if (eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, thread_ctx)) return 1;
+    rt_log("[gl] a context for another thread: eglMakeCurrent %#x", eglGetError());
+    return 0;
+}
+void platform_gl_thread_detach(void) {
+    if (platform_gl_is_main_thread() || thread_ctx == EGL_NO_CONTEXT) return;
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
 void platform_init(int w, int h) {
     W = w; H = h;
     setenv("EGL_PLATFORM", "surfaceless", 0);
@@ -278,6 +300,8 @@ void platform_init(int w, int h) {
         if (!eglChooseConfig(dpy, want, &cfg, 1, &n) || !n) cfg = EGL_NO_CONFIG_KHR;
     }
     ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, es1 || gl_es2 ? cattrs : cattrs + 2);
+    ctx_cfg = cfg; ctx_attrs[0] = cattrs[0]; ctx_attrs[1] = cattrs[1]; ctx_attrs[2] = EGL_NONE; ctx_attrs_plain = !(es1 || gl_es2);
+    gl_thread = pthread_self(); gl_thread_set = 1;
     if (!ctx) rt_log("[desktop] eglCreateContext: %#x", eglGetError());
     if (!ctx) rt_fatal(NULL, "no GL context");
     surf = EGL_NO_SURFACE;

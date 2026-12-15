@@ -383,7 +383,7 @@ void text_input_pump(CPU *c);
 /* ------------------------------------------------------------------ EAGL */
 extern int gl_present(void);
 extern void gl_drawable_size(int *w, int *h);
-static uint32_t current_context;
+static __thread uint32_t current_context;   /* per thread, as on iOS */
 NM(eagl_init_api) {
     /* OpenGL ES 3 (iOS 7) isn't offered: such games fall back to ES 2, which is what's set up for them */
     extern int gl_es2;
@@ -395,7 +395,13 @@ NM(eagl_init_api) {
 NM(eagl_api) { c->r[0] = LD32(SELF + 4) ? LD32(SELF + 4) : 1; }
 /* one GL context underneath: a second context sharing the first is the same one here */
 NM(eagl_sharegroup) { static uint32_t g; if (!g) g = objc_alloc(objc_class("NSObject")); c->r[0] = g; }
-NM(eagl_set_current) { current_context = c->r[2]; c->r[0] = 1; }
+NM(eagl_set_current) {
+    /* the game's thread draws in the one real context; another thread (loading textures in the background, in a
+       context of the same sharegroup) gets one of its own that shares the game's textures and buffers */
+    current_context = c->r[2];
+    if (!platform_gl_is_main_thread()) { if (current_context) c->r[0] = (uint32_t)platform_gl_thread_attach(); else { platform_gl_thread_detach(); c->r[0] = 1; } return; }
+    c->r[0] = 1;
+}
 NM(eagl_current) { c->r[0] = current_context; }
 NM(eagl_storage) {   /* renderbufferStorage:fromDrawable: */
     uint32_t layer = c->r[3];

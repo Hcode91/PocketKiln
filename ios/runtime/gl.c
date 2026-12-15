@@ -1,6 +1,7 @@
 /* The GL calls that need more than a pointer translation: the window framebuffer, the viewport
  * (the game draws for a 480x320 screen), queries, and PVRTC textures. */
 #include "rt.h"
+#include <pthread.h>
 const char *gl_last_call = "(none)";
 void gl_check_errors(const char *where);
 int gl_server_virtual(void);
@@ -286,7 +287,7 @@ int gl_present(void) {
 
 /* ------------------------------------------------------------------ buffer objects */
 static void (*p_glBindBuffer)(GLenum, GLuint);
-static uint32_t bound_array, bound_element;
+static __thread uint32_t bound_array, bound_element;   /* per context: a loading thread has its own */
 void IMP__glBindBuffer(CPU *c) {
     uint32_t t = ARG(c, 0), b = ARG(c, 1);
     if (t == GL_ARRAY_BUFFER) bound_array = b; else if (t == GL_ELEMENT_ARRAY_BUFFER) bound_element = b;
@@ -380,14 +381,18 @@ void IMP__glCheckFramebufferStatusOES(CPU *c) { RET(c, GL_FRAMEBUFFER_COMPLETE_O
  * text on Battlefield). So the textures are tracked, and such a unit is switched off for the draw. */
 typedef struct { uint32_t levels; int w, h; int min_filter; int auto_mip; } TexInfo;
 static TexInfo *texinfo; static uint32_t ntexinfo;
-static int active_unit, unit_enabled[8]; static uint32_t unit_bound[8];
+static __thread int active_unit, unit_enabled[8]; static __thread uint32_t unit_bound[8];   /* per context */
 static TexInfo *tex_info(uint32_t name) {
     if (name >= 65536) return NULL;
-    if (name >= ntexinfo) {
-        uint32_t n = ntexinfo ? ntexinfo : 256; while (n <= name) n *= 2;
-        texinfo = realloc(texinfo, n * sizeof *texinfo);
-        for (uint32_t k = ntexinfo; k < n; k++) texinfo[k] = (TexInfo){0, 0, 0, 0x2702 /* NEAREST_MIPMAP_LINEAR, the default */, 0};
-        ntexinfo = n;
+    if (!ntexinfo) {   /* all of it at once: a loading thread may look a texture up while the game's thread does */
+        static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&m);
+        if (!ntexinfo) {
+            TexInfo *t = malloc(65536 * sizeof *t);
+            for (uint32_t k = 0; k < 65536; k++) t[k] = (TexInfo){0, 0, 0, 0x2702 /* NEAREST_MIPMAP_LINEAR, the default */, 0};
+            texinfo = t; __atomic_store_n(&ntexinfo, 65536, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&m);
     }
     return &texinfo[name];
 }
@@ -420,7 +425,7 @@ static void tex_procs(void) {
  * them; on a GPU with 2 (Adreno under OpenGL ES 1) selecting unit 2 fails, and the commands meant for
  * it land on unit 1, wiping its texture (Battlefield's HUD icons and foliage went black). So units
  * above the GPU's count are virtual: their bindings and switches are kept here and not sent. */
-static int hw_units, real_unit, client_unit_now;
+static int hw_units; static __thread int real_unit, client_unit_now;
 static int units(void) {
     if (!hw_units) {
         GLint n = 0; p_glGetIntegerv(gl_es2 ? 0x8B4D /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */ : 0x84E2 /* GL_MAX_TEXTURE_UNITS */, &n);
@@ -458,6 +463,7 @@ void IMP__glBindTexture(CPU *c) { gl_last_call = "glBindTexture";
  * for a new texture while draws made with the old one are still queued (Battlefield deletes and
  * rebuilds its HUD icons that way, and a phone driver showed the new one as a black box). */
 static GLuint *dead_tex; static uint32_t ndead, capdead;
+static pthread_mutex_t dead_lock = PTHREAD_MUTEX_INITIALIZER;   /* a loading thread deletes textures too */
 void IMP__glDeleteTextures(CPU *c) { gl_last_call = "glDeleteTextures";
     tex_procs();
     uint32_t n = ARG(c, 0), p = ARG(c, 1);
@@ -469,8 +475,10 @@ void IMP__glDeleteTextures(CPU *c) { gl_last_call = "glDeleteTextures";
             unit_bound[u] = 0;
             if (u < units()) { q_active(GL_TEXTURE0 + (GLenum)u); q_bind(GL_TEXTURE_2D, 0); q_active(GL_TEXTURE0 + (GLenum)real_unit); }
         }
+        pthread_mutex_lock(&dead_lock);
         if (ndead == capdead) { capdead = capdead ? capdead * 2 : 64; dead_tex = realloc(dead_tex, capdead * sizeof *dead_tex); }
         dead_tex[ndead++] = name;
+        pthread_mutex_unlock(&dead_lock);
     }
 }
 /* glTexEnv(GL_TEXTURE_FILTER_CONTROL_EXT, GL_TEXTURE_LOD_BIAS_EXT) needs an extension that ES 1.1
@@ -478,20 +486,23 @@ void IMP__glDeleteTextures(CPU *c) { gl_last_call = "glDeleteTextures";
 int gl_has_lod_bias(void) { static int k = -1; if (k < 0) { const GLubyte *(*gs)(GLenum) = platform_gl_proc("glGetString");
     const char *e = (const char *)gs(GL_EXTENSIONS); k = e && strstr(e, "texture_lod_bias") != NULL; } return k; }
 int gl_units_used(void) { return units(); }
-void gl_flush_deleted(void) { if (ndead) { tex_procs(); q_delete((GLsizei)ndead, dead_tex); ndead = 0; } }
+void gl_flush_deleted(void) { pthread_mutex_lock(&dead_lock); if (ndead) { tex_procs(); q_delete((GLsizei)ndead, dead_tex); ndead = 0; } pthread_mutex_unlock(&dead_lock); }
 static void tex_param(uint32_t target, uint32_t pname, int v) {
     if (target != GL_TEXTURE_2D) return;
     TexInfo *t = tex_info(unit_bound[active_unit]); if (!t) return;
     if (pname == GL_TEXTURE_MIN_FILTER) t->min_filter = v;
     if (pname == 0x8191 /* GL_GENERATE_MIPMAP */) t->auto_mip = v != 0;
 }
+/* where shadow samplers are read as plain samplers (gl2.c), depth textures can't compare by themselves */
+int gl2_shadow_translating(void);
+static int compare_off(uint32_t pname) { return pname == 0x884C /* TEXTURE_COMPARE_MODE */ && gl_es2 && gl2_shadow_translating(); }
 void IMP__glTexParameteri(CPU *c) { gl_last_call = "glTexParameteri";
     tex_procs(); tex_param(ARG(c, 0), ARG(c, 1), (int)ARG(c, 2));
-    gl_virtual_begin(); q_texparami(ARG(c, 0), ARG(c, 1), (GLint)ARG(c, 2)); gl_virtual_end();
+    gl_virtual_begin(); q_texparami(ARG(c, 0), ARG(c, 1), compare_off(ARG(c, 1)) ? 0 : (GLint)ARG(c, 2)); gl_virtual_end();
 }
 void IMP__glTexParameterf(CPU *c) { gl_last_call = "glTexParameterf";
     tex_procs(); tex_param(ARG(c, 0), ARG(c, 1), (int)ARGF(c, 2));
-    gl_virtual_begin(); q_texparamf(ARG(c, 0), ARG(c, 1), ARGF(c, 2)); gl_virtual_end();
+    gl_virtual_begin(); q_texparamf(ARG(c, 0), ARG(c, 1), compare_off(ARG(c, 1)) ? 0.0f : ARGF(c, 2)); gl_virtual_end();
 }
 void IMP__glEnable(CPU *c) { gl_last_call = "glEnable";
     if (ARG(c, 0) == GL_TEXTURE_2D) { unit_enabled[active_unit] = 1; if (gl_server_virtual()) return; }
