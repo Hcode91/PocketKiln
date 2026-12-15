@@ -312,6 +312,44 @@ static FeatureState features() {
     return f;
 }
 
+/* The translator gives each shader its uniforms as a storage buffer (std430). On Adreno, storage buffers are read
+   through the slow memory path, while uniform buffers come from fast constant memory, and the Vita's shaders read
+   their uniforms often (one sea shader, dozens of times a pixel). Each block is only vec4 arrays, laid out the same
+   either way, so it becomes a uniform buffer (bindings 4 and 5) when it fits one. */
+static GLint max_ubo_size() {
+    static GLint v = 0;
+    if (!v) { glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &v); v = std::min<GLint>(std::max<GLint>(v, 16384), 65536); }
+    return v;
+}
+static std::string ssbo_to_ubo(const std::string &glsl) {
+    std::string out = glsl;
+    for (int b = 0; b < 2; b++) {
+        const std::string head = "layout(binding = " + std::to_string(b) + ", std430) restrict readonly buffer ";
+        size_t at = out.find(head);
+        if (at == std::string::npos) continue;
+        size_t open = out.find('{', at), close = out.find('}', at);
+        if (open == std::string::npos || close == std::string::npos || close < open) continue;
+        // every member must be "vec4 name[N];"
+        size_t bytes = 0; bool ok = true;
+        std::string body = out.substr(open + 1, close - open - 1);
+        size_t pos = 0;
+        while (ok) {
+            size_t e = body.find(';', pos);
+            if (e == std::string::npos) { ok = body.find_first_not_of(" \t\r\n", pos) == std::string::npos; break; }
+            std::string m = body.substr(pos, e - pos);
+            size_t v = m.find("vec4 "), lb = m.find('['), rb = m.find(']');
+            if (v == std::string::npos || m.find_first_not_of(" \t\r\n") != v || lb == std::string::npos || rb == std::string::npos || rb < lb) { ok = false; break; }
+            long n = strtol(m.c_str() + lb + 1, nullptr, 10);
+            if (n <= 0) { ok = false; break; }
+            bytes += (size_t)n * 16;
+            pos = e + 1;
+        }
+        if (!ok || bytes == 0 || bytes > (size_t)max_ubo_size()) continue;
+        out.replace(at, head.size(), "layout(binding = " + std::to_string(4 + b) + ", std140) uniform ");
+    }
+    return out;
+}
+
 static GLuint vertex_shader(const VertexProgram *vp) {
     std::string key = "v" + std::to_string(vp->gxp) + "_" + std::to_string((uintptr_t)vp);
     auto it = shader_cache.find(key);
@@ -325,6 +363,7 @@ static GLuint vertex_shader(const VertexProgram *vp) {
     std::string glsl;
     try { glsl = shader::convert_gxp(*G_<SceGxmProgram>(vp->gxp), name, features(), shader::Target::GLSLOpenGL, hints).glsl; }
     catch (...) { rt_log("[gxm] %s: translation failed", name); }
+    glsl = ssbo_to_ubo(glsl);
     if (getenv("VITA_DUMP_GLSL")) { std::string p = std::string(getenv("VITA_DUMP_GLSL")) + "/" + name + ".vert"; if (FILE *f = fopen(p.c_str(), "w")) { fputs(glsl.c_str(), f); fclose(f); } }
     GLuint s = glsl.empty() ? 0 : compile(GL_VERTEX_SHADER, glsl, name);
     shader_cache[key] = s;
@@ -346,6 +385,7 @@ static GLuint fragment_shader(const FragmentProgram *fp, uint32_t color_format, 
     std::string glsl;
     try { glsl = shader::convert_gxp(*G_<SceGxmProgram>(fp->gxp), name, features(), shader::Target::GLSLOpenGL, hints).glsl; }
     catch (...) { rt_log("[gxm] %s: translation failed", name); }
+    glsl = ssbo_to_ubo(glsl);
     if (getenv("VITA_DUMP_GLSL")) { std::string p = std::string(getenv("VITA_DUMP_GLSL")) + "/frag_" + std::to_string(fp->gxp) + "_" + std::to_string(color_format) + ".frag"; if (FILE *f = fopen(p.c_str(), "w")) { fputs(glsl.c_str(), f); fclose(f); } }
     GLuint s = glsl.empty() ? 0 : compile(GL_FRAGMENT_SHADER, glsl, name);
     shader_cache[key] = s;
@@ -435,7 +475,7 @@ static GLuint build_program(const VertexProgram *vp, const FragmentProgram *fp, 
 }
 
 static uint64_t program_key(const VertexProgram *vp, const FragmentProgram *fp, uint32_t color_format, const SceGxmTexture *tex) {
-    uint64_t k = fnv_full("pk-v1", 5, driver_id);
+    uint64_t k = fnv_full("pk-v2", 5, driver_id);   // (v2: uniforms in uniform buffers)
     uint64_t vh = gxp_hash(vp->gxp), fh = gxp_hash(fp->gxp);
     k = fnv_full(&vh, 8, k);
     if (!vp->attributes.empty()) k = fnv_full(vp->attributes.data(), vp->attributes.size() * sizeof(SceGxmVertexAttribute), k);
@@ -583,7 +623,7 @@ static size_t ring_upload() {   // the staged block's offset in the ring
         while (n > ring_size) ring_size *= 2;
         if (!ring) glGenBuffers(1, &ring);
         glBindBuffer(GL_COPY_WRITE_BUFFER, ring);
-        glBufferData(GL_COPY_WRITE_BUFFER, ring_size, nullptr, GL_STREAM_DRAW);
+        glBufferData(GL_COPY_WRITE_BUFFER, ring_size + 65536, nullptr, GL_STREAM_DRAW);   // (+ room for a uniform block read past the end)
         for (auto &f : ring_fences) glDeleteSync(f.f);
         ring_fences.clear();
         ring_head = 0;
@@ -999,7 +1039,11 @@ static void run_draw(const Draw &d, const DrawOffs &o, size_t base) {
     // render info blocks (bindings 2 and 3) and uniform buffers (bindings 0 and 1), from the scene's block
     glBindBufferRange(GL_UNIFORM_BUFFER, 2, ring, base + o.vi, sizeof(shader::RenderVertUniformBlock));
     glBindBufferRange(GL_UNIFORM_BUFFER, 3, ring, base + o.fi, sizeof(shader::RenderFragUniformBlock));
-    for (int k = 0; k < 2; k++) glBindBufferRange(GL_SHADER_STORAGE_BUFFER, k, ring, base + o.ub[k], o.ub_size[k]);
+    for (int k = 0; k < 2; k++) {
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, k, ring, base + o.ub[k], o.ub_size[k]);
+        // as a uniform buffer: the block's full declared size from there (the ring has room past its end for it)
+        glBindBufferRange(GL_UNIFORM_BUFFER, 4 + k, ring, base + o.ub[k], max_ubo_size());
+    }
 
     // textures: fragment units 0-15, vertex units 16-31
     for (int i = 0; i < 16; i++) {
