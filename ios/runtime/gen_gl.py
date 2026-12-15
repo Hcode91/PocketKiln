@@ -161,7 +161,12 @@ def main():
         if name == 'glTexSubImage2D':   # PPN_TEX_LOG: who fills one-pixel textures (placeholders)
             body = ('if (ARG(c, 4) == 1 && ARG(c, 5) == 1 && getenv("PPN_TEX_LOG")) { const uint8_t *q = ARG(c, 8) ? PTR(ARG(c, 8)) : NULL; '
                     'rt_log("[tex] 1x1 level %u at %u,%u %x/%x px %02x %02x %02x %02x lr %08x", ARG(c, 1), ARG(c, 2), ARG(c, 3), ARG(c, 6), ARG(c, 7), q ? q[0] : 0, q ? q[1] : 0, q ? q[2] : 0, q ? q[3] : 0, c->r[14]); } ' + body)
-        check = '' if name == 'glGetError' else f' if (frames_presented < 18000) gl_check_errors("{name}");'
+        # glGetError after a call says which call failed, but on a driver that runs on its own thread (Adreno) every
+        # glGetError waits for it to catch up: done only after the rare calls whose failures matter (uploads,
+        # framebuffers, storage), not after the state and draw calls a game makes thousands of times while loading
+        # (Gangstar Vegas's render-state reset). The rest are still checked once a frame (gl_present).
+        rare = name.startswith(('glTex', 'glCompressedTex', 'glFramebuffer', 'glRenderbuffer', 'glCheckFramebuffer', 'glGenerateMipmap', 'glBlitFramebuffer', 'glBufferData'))
+        check = f' if (frames_presented < 18000) gl_check_errors("{name}");' if rare and name != 'glGetError' else ''
         out.append(f'void IMP__{name}(CPU *c) {{ gl_last_call = "{name}"; {guard}{hook}{body}{check} }}')
         table.append((name, real))
     out.append('void gl_tex_image(CPU *c);')
