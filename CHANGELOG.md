@@ -10,6 +10,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   shader recompiler and SPIRV-Cross; FIOS2 and PSARC archives; threads with the Vita's wake-up order; on-screen
   Vita controls (with the PlayStation symbols), controllers, and the touch screen on the picture. Movies are skipped
   and there's no sound yet. See `vita/README.md`
+- New: **Vulkan for PS Vita games** — a second renderer beside OpenGL ES (`vita/runtime/gxm_vk.inc`), switched on
+  per game with "Use Vulkan" on the game page. Each GXM scene is one render pass, the draw data goes in one ring per
+  frame, uniforms in uniform buffers, pipelines built on a worker thread and kept in a pipeline cache file.
 
 ## 0.17.0
 

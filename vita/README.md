@@ -16,6 +16,7 @@ on the phone, and run on the PS Vita player in `vita/runtime` (`libkilnvita.so`)
 | Files: `app0:` and save folders, PSARC archives, FIOS2 (with op callbacks) | `vita/runtime/io.c` |
 | Pad, touch, motion, display, save data, dialogs, NP and trophies (logged), fibers, ULT, audio ports, NGS, AvPlayer | `vita/runtime/misc.c` |
 | GXM on OpenGL ES 3.2 (shaders through Vita3K's recompiler, GPL-2.0-or-later) | `vita/runtime/gxm.cpp` |
+| GXM on Vulkan 1.1 (the game page's "Use Vulkan"; `VITA_RENDERER=vulkan`, lavapipe on a desktop) | `vita/runtime/gxm_vk.inc` |
 | Phone: EGL on the activity's window, input, JNI | `vita/runtime/platform_android.c`, `VitaGameActivity.kt` |
 | Desktop test build (Linux, Mesa) | `vita/runtime/platform_desktop.c`, `vita/host/vita_run.c` |
 

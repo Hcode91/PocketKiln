@@ -20,7 +20,7 @@ import kotlin.math.roundToInt
  * the screen. Controls: the game's buttons on screen (PadControls, with the Vita's symbols) and any controller;
  * a touch on the picture away from the buttons is the Vita's touch screen. */
 class VitaGameActivity : Activity(), SurfaceHolder.Callback {
-    private external fun nativeStart(library: String, eboot: String, game: String, save: String, log: String)
+    private external fun nativeStart(library: String, eboot: String, game: String, save: String, log: String, renderer: String)
     private external fun nativeSurface(surface: Surface?)
     private external fun nativePause(paused: Boolean)
     private external fun nativePad(buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int)
@@ -75,7 +75,7 @@ class VitaGameActivity : Activity(), SurfaceHolder.Callback {
             started = true
             val logDir = File(intent.getStringExtra("logDir") ?: filesDir.path).apply { mkdirs() }
             nativeStart(intent.getStringExtra("library")!!, intent.getStringExtra("eboot")!!, intent.getStringExtra("game")!!,
-                intent.getStringExtra("save")!!, File(logDir, "game.log").path)
+                intent.getStringExtra("save")!!, File(logDir, "game.log").path, intent.getStringExtra("renderer") ?: "opengl")
         }
     }
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = nativeSurface(holder.surface)

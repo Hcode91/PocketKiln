@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the PS Vita player for a Linux desktop (vita-run), for testing games without a phone.
-# Needs: gcc/g++ (C++23), EGL and GLES 3 (Mesa: libegl1-mesa-dev libgles2-mesa-dev), zlib.
+# Needs: gcc/g++ (C++23), EGL and GLES 3 (Mesa: libegl1-mesa-dev libgles2-mesa-dev), Vulkan (libvulkan-dev; mesa-vulkan-drivers
+# has lavapipe for VITA_RENDERER=vulkan), zlib.
 # usage: vita/host/build_desktop.sh <build folder>
 # A game: kiln-ios-recomp --vita eboot.elf <gen>, then build <gen>/*.c into game.so with -I vita/runtime -fPIC -shared.
 set -e
@@ -21,5 +22,5 @@ echo "$SRCS" | tr ' ' '\n' | grep . | xargs -P "$JOBS" -I{} sh -c \
 for f in core kernel libc io misc nids platform_desktop; do gcc -std=gnu11 -O1 -g -fPIC -w -I$RT -c $RT/$f.c -o "$OUT/obj/$f.o"; done
 gcc -std=gnu11 -O1 -g -fPIC -w -I$RT -c $ROOT/ios/runtime/neon.c -o "$OUT/obj/neon.o"
 gcc -std=gnu11 -O1 -g -c $ROOT/vita/host/vita_run.c -o "$OUT/obj/vita_run.o"
-g++ -rdynamic -o "$OUT/vita-run" "$OUT"/obj/*.o -lEGL -lGLESv2 -lz -lm -ldl -lpthread
+g++ -rdynamic -o "$OUT/vita-run" "$OUT"/obj/*.o -lEGL -lGLESv2 -lvulkan -lz -lm -ldl -lpthread
 echo "built $OUT/vita-run"

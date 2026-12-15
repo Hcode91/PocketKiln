@@ -114,6 +114,8 @@ void platform_init(int width, int height);
 int platform_frame(void);                   /* presents a frame; returns 0 to quit */
 void *platform_gl_proc(const char *name);
 int platform_shared_context(void);         /* a GL context sharing the render thread's, current here; 0 if none */
+void *platform_window(void);                /* Vulkan: the window to show on (an ANativeWindow), NULL off screen */
+void platform_window_size(int *w, int *h);  /* its size in pixels (0 if none) */
 double platform_time(void);
 void platform_buttons(uint32_t *buttons, uint8_t sticks[4]);   /* Vita pad state (SCE_CTRL_*) */
 int platform_touch(int port, int *x, int *y, int max);        /* touches in Vita panel units */

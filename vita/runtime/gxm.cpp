@@ -24,6 +24,11 @@ extern "C" {
 
 #include <GLES3/gl32.h>
 #include <GLES2/gl2ext.h>
+#ifdef __ANDROID__
+#define VK_USE_PLATFORM_ANDROID_KHR
+#include <android/native_window.h>
+#endif
+#include <vulkan/vulkan.h>
 
 #include <algorithm>
 #include <array>
@@ -1379,6 +1384,10 @@ static void present(uint32_t base, uint32_t pitch, uint32_t fmt, uint32_t w, uin
 
 int screen_w = 960, screen_h = 544;
 
+/* the renderer: OpenGL ES (gl, above), or Vulkan (the game page's setting: VITA_RENDERER=vulkan) */
+static bool use_vulkan() { static int v = getenv("VITA_RENDERER") && !strcmp(getenv("VITA_RENDERER"), "vulkan"); return v; }
+#include "gxm_vk.inc"
+
 /* performance, logged every few seconds: frames shown, and how busy the render thread was (its time in the
    swap, which waits for the screen, counted apart) */
 static double perf_busy, perf_swap;
@@ -2166,7 +2175,7 @@ HLE(sceGxmEndScene) {
     if (gxm_log_on()) rt_log("[gxm] end scene: notifications {%08x, %08x} {%08x, %08x}", sc->vnotif.address, sc->vnotif.value, sc->fnotif.address, sc->fnotif.value);
     write_notification(sc->vnotif);
     submit([sc] {
-        gl::run_scene(*sc);
+        if (use_vulkan()) vkr::run_scene(*sc); else gl::run_scene(*sc);
         write_notification(sc->fnotif);
         std::lock_guard<std::mutex> l(notif_lock);
         notif_cv.notify_all();
@@ -2276,6 +2285,6 @@ HLE(sceDisplaySetFrameBuf) {
     if (!p) { RET(c, 0); return; }
     uint32_t base = LD32(p + 4), pitch = LD32(p + 8), fmt = LD32(p + 12), w = LD32(p + 16), h = LD32(p + 20);
     // shown at the next vblank (the render thread's swap waits for the screen); the caller doesn't wait for it
-    submit([=] { gl::present(base, pitch, fmt, w, h); });
+    submit([=] { if (use_vulkan()) vkr::present(base, pitch, fmt, w, h); else gl::present(base, pitch, fmt, w, h); });
     RET(c, 0);
 }

@@ -572,6 +572,17 @@ class MainActivity : Activity() {
             })
         }
 
+        // Vita games: which of the two renderers draws them
+        if (s == State.READY && cfg.isVita) {
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            p.addView(Ui.text(this, "GRAPHICS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            p.addView(toggle("Use Vulkan (instead of OpenGL)", prefs.getBoolean("vulkan_${cfg.id}", false)) {
+                prefs.edit().putBoolean("vulkan_${cfg.id}", it).apply()
+            })
+            p.addView(Ui.text(this, "A second renderer, newer than OpenGL. It takes effect the next time the game starts, and builds its shaders again the first time.", 12f, Ui.TEXT_DIM).apply {
+                setPadding(dp(4f), 0, dp(4f), dp(6f))
+            })
+        }
         if (s == State.READY && !cfg.isIphone && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
@@ -1814,7 +1825,8 @@ class MainActivity : Activity() {
                 .putExtra("eboot", File(path, cfg.exe).path)
                 .putExtra("game", path)
                 .putExtra("save", saveDir(cfg).apply { mkdirs() }.path)
-                .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
+                .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path)
+                .putExtra("renderer", if (prefs.getBoolean("vulkan_${cfg.id}", false)) "vulkan" else "opengl"))
             return
         }
         val running = runningPcGame()

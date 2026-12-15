@@ -28,6 +28,8 @@ static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t win_cv = PTHREAD_COND_INITIALIZER;
 static volatile int paused;
 static int frames;
+/* Vulkan (VITA_RENDERER=vulkan): no EGL; gxm_vk.inc makes its own surface on the window */
+static int use_vk(void) { static int v = -1; if (v < 0) { const char *r = getenv("VITA_RENDERER"); v = r && !strcmp(r, "vulkan"); } return v; }
 
 /* input from the activity */
 static volatile uint32_t pad_buttons;
@@ -50,6 +52,11 @@ static void take_window(void) {
     ANativeWindow_acquire(window);
     window_changed = 0;
     pthread_mutex_unlock(&win_lock);
+    if (use_vk()) {
+        screen_w = ANativeWindow_getWidth(window); screen_h = ANativeWindow_getHeight(window);
+        rt_log("[phone] drawing to the screen at %dx%d (Vulkan)", screen_w, screen_h);
+        return;
+    }
     surf = eglCreateWindowSurface(dpy, cfg, window, NULL);
     if (surf == EGL_NO_SURFACE) rt_fatal(NULL, "[phone] eglCreateWindowSurface: %#x", eglGetError());
     eglMakeCurrent(dpy, surf, surf, ctx);
@@ -63,6 +70,7 @@ static void take_window(void) {
 
 void platform_init(int width, int height) {
     (void)width; (void)height;
+    if (use_vk()) { take_window(); return; }
     dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (!eglInitialize(dpy, NULL, NULL)) rt_fatal(NULL, "[phone] no EGL display");
     eglBindAPI(EGL_OPENGL_ES_API);
@@ -94,14 +102,21 @@ int platform_shared_context(void) {
     return 0;
 }
 
+/* shows the frame (GL; Vulkan presents it itself); returns 2 when there's a new window (Vulkan makes a new
+   surface for it) */
 int platform_frame(void) {
-    eglSwapBuffers(dpy, surf);
+    if (!use_vk()) eglSwapBuffers(dpy, surf);
     frames++;
     pthread_mutex_lock(&win_lock);
     int again = window_changed || paused;
     pthread_mutex_unlock(&win_lock);
-    if (again) take_window();   /* a new window, or back from the background */
+    if (again) { take_window(); return 2; }   /* a new window, or back from the background */
     return 1;
+}
+void *platform_window(void) { return window; }
+void platform_window_size(int *w, int *h) {
+    *w = window ? ANativeWindow_getWidth(window) : 0;
+    *h = window ? ANativeWindow_getHeight(window) : 0;
 }
 int platform_frame_number(void) { return frames; }
 
@@ -135,11 +150,15 @@ static char *jdup(JNIEnv *env, jstring s) {
     if (c) (*env)->ReleaseStringUTFChars(env, s, c);
     return d;
 }
-JNIEXPORT void JNICALL JNIFN(nativeStart)(JNIEnv *env, jobject self, jstring so, jstring elf, jstring game, jstring save, jstring log) {
+JNIEXPORT void JNICALL JNIFN(nativeStart)(JNIEnv *env, jobject self, jstring so, jstring elf, jstring game, jstring save, jstring log,
+                                          jstring renderer) {
     (void)self;
     static int started;
     if (started) return;
     started = 1;
+    char *rend = jdup(env, renderer);
+    if (!strcmp(rend, "vulkan")) setenv("VITA_RENDERER", "vulkan", 1);   /* (before anything reads it) */
+    free(rend);
     char *logp = jdup(env, log);
     rt_log_file = fopen(logp, "w");
     free(logp);

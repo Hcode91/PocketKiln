@@ -47,7 +47,7 @@ target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/ios_header.cpp jni_ios.cpp
 
 # ---------------------------------------------------------------- PS Vita games
 # libkilnvita.so: the player recompiled PS Vita games run on (vita/runtime): the Vita's system libraries, and
-# GXM drawn with GLES 3.2 through Vita3K's shader recompiler (GPL-2.0, third_party/vita3k) and SPIRV-Cross.
+# GXM drawn with GLES 3.2 or Vulkan (gxm_vk.inc) through Vita3K's shader recompiler (GPL-2.0, third_party/vita3k) and SPIRV-Cross.
 # A game's library links against it.
 set(VITA_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../vita/runtime)
 set(TP ${CMAKE_CURRENT_LIST_DIR}/../../../../third_party)
@@ -68,7 +68,7 @@ target_include_directories(kilnvita PRIVATE ${VITA_RT} ${TP}/vita3k/include ${TP
 target_compile_definitions(kilnvita PRIVATE NDEBUG)
 target_compile_options(kilnvita PRIVATE -w -O2 $<$<COMPILE_LANGUAGE:CXX>:-std=c++23> $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 target_link_options(kilnvita PRIVATE -Wl,-z,max-page-size=16384)
-target_link_libraries(kilnvita PRIVATE EGL GLESv3 android log dl m z)
+target_link_libraries(kilnvita PRIVATE EGL GLESv3 vulkan android log dl m z)
 
 # vita/runtime/cpu.h as one string (with the iPhone CPU it builds on put in its place) and vita_abi.h: the
 # headers a Vita game's C is compiled against on the phone

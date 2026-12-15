@@ -4,6 +4,8 @@
 #include "vrt.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -15,9 +17,14 @@ static int frames;
 static double quit_at = -1;
 
 double platform_time(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+/* VITA_RENDERER=vulkan: no EGL (gxm_vk.inc draws off screen) */
+static int use_vk(void) { const char *r = getenv("VITA_RENDERER"); return r && !strcmp(r, "vulkan"); }
+void *platform_window(void) { return NULL; }
+void platform_window_size(int *w, int *h) { *w = *h = 0; }
 
 void platform_init(int width, int height) {
     if (getenv("VITA_SECONDS")) quit_at = platform_time() + atof(getenv("VITA_SECONDS"));
+    if (use_vk()) { rt_log("[desktop] Vulkan, off screen %dx%d", width, height); return; }
     dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (!eglInitialize(dpy, NULL, NULL)) {
         PFNEGLGETPLATFORMDISPLAYEXTPROC gpd = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
@@ -57,7 +64,7 @@ int platform_shared_context(void) {
 void *platform_gl_proc(const char *name) { return (void *)eglGetProcAddress(name); }
 
 int platform_frame(void) {
-    eglSwapBuffers(dpy, surf);
+    if (!use_vk()) eglSwapBuffers(dpy, surf);
     frames++;
     if (quit_at > 0 && platform_time() > quit_at) { rt_log("[desktop] time limit: %d frames", frames); fflush(NULL); _exit(0); }
     return 1;
