@@ -1819,6 +1819,12 @@ class MainActivity : Activity() {
             return
         }
         if (cfg.isVita) {
+            // the shaders the game is known to use, built before it draws (vita/runtime: the shader list)
+            runCatching {
+                assets.open("${cfg.id}.shaders.txt").use { inp ->
+                    File(saveDir(cfg).parentFile, "shader_cache").apply { mkdirs() }.resolve("shipped_list.txt").outputStream().use { inp.copyTo(it) }
+                }
+            }
             // the Vita player has a process of its own (VitaGameActivity)
             startActivity(Intent(this, VitaGameActivity::class.java)
                 .putExtra("library", lib.path)

@@ -38,6 +38,7 @@ extern "C" {
 #include <functional>
 #include <map>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <set>
 #include <tuple>
@@ -130,6 +131,105 @@ static FragmentProgram *fp_of(uint32_t g) {
     uint32_t k = LD32(g + 8);
     return k < fprogs.size() ? fprogs[k].get() : nullptr;
 }
+
+/* a vertex / fragment program for a GXP (the patcher's work, without the guest object) */
+static std::unique_ptr<VertexProgram> make_vertex_program(uint32_t gxp, const std::vector<SceGxmVertexAttribute> &attrs,
+                                                          const std::vector<SceGxmVertexStream> &streams) {
+    auto vp = std::make_unique<VertexProgram>();
+    vp->gxp = gxp;
+    vp->attributes = attrs;
+    vp->streams = streams;
+    vp->streams.resize(16);
+    const SceGxmProgram &g = *reinterpret_cast<const SceGxmProgram *>(M + gxp);
+    shader::usse::get_uniform_buffer_sizes(g, vp->ub_sizes);
+    layout_ub(vp->ub_sizes, vp->ub_offsets, vp->ub_total);
+    shader::usse::get_attribute_informations(g, vp->attr_infos);
+    vp->textures_used = gxp::get_textures_used(g);
+    if (vp->attr_infos.empty() && g.primary_reg_count)
+        for (size_t i = 0; i < vp->attributes.size(); i++)
+            vp->attr_infos.emplace(vp->attributes[i].regIndex, shader::usse::AttributeInformation((uint16_t)i, SCE_GXM_PARAMETER_TYPE_F32, 1, false, false, false));
+    return vp;
+}
+static std::unique_ptr<FragmentProgram> make_fragment_program(uint32_t gxp) {
+    auto fp = std::make_unique<FragmentProgram>();
+    fp->gxp = gxp;
+    const SceGxmProgram &g = *reinterpret_cast<const SceGxmProgram *>(M + gxp);
+    shader::usse::get_uniform_buffer_sizes(g, fp->ub_sizes);
+    layout_ub(fp->ub_sizes, fp->ub_offsets, fp->ub_total);
+    fp->textures_used = gxp::get_textures_used(g);
+    return fp;
+}
+
+/* ------------------------------------------------------------------ the shader list
+   Every shader combination a renderer builds is written down (shader_cache/shader_list.txt, one line each), with
+   the GXP programs it needs kept beside it (shader_cache/gxp/). At the next start, and on the first start with the
+   list the catalogue ships (shipped_list.txt: only hashes and draw settings, no game code), the warm-up below
+   builds them all before the game draws, so the shaders are ready the first time they're needed.
+   A line: kind (gl / vk), vertex and fragment program hashes, colour format, then hex: the vertex attributes, the
+   streams, the used fragment textures' formats (16), and for Vulkan the pipeline's fixed state. */
+namespace slist {
+static std::mutex lock;
+static std::unordered_set<std::string> seen;
+static std::string dir;   // the shader cache folder ("": none)
+static FILE *out;
+static uint64_t hash_of(uint32_t gxp) {   // (as gl::gxp_hash: the program's bytes)
+    uint32_t size = std::min<uint32_t>(LD32(gxp + 8), 1u << 20);
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < size; i++) h = (h ^ M[gxp + i]) * 1099511628211ull;
+    return h;
+}
+static std::string hex(const void *p, size_t n) {
+    static const char d[] = "0123456789abcdef";
+    std::string s; s.reserve(n * 2);
+    for (size_t i = 0; i < n; i++) { uint8_t b = ((const uint8_t *)p)[i]; s += d[b >> 4]; s += d[b & 15]; }
+    return n ? s : "-";
+}
+static std::vector<uint8_t> unhex(const std::string &s) {
+    std::vector<uint8_t> v;
+    if (s == "-") return v;
+    for (size_t i = 0; i + 1 < s.size(); i += 2) v.push_back((uint8_t)strtoul(s.substr(i, 2).c_str(), nullptr, 16));
+    return v;
+}
+static void open_dir(const std::string &d) {
+    std::lock_guard<std::mutex> l(lock);
+    if (!dir.empty() || d.empty()) return;
+    dir = d;
+    mkdir(dir.c_str(), 0755);
+    mkdir((dir + "/gxp").c_str(), 0755);
+    if (FILE *f = fopen((dir + "/shader_list.txt").c_str(), "r")) {
+        char line[8192];
+        while (fgets(line, sizeof line, f)) { size_t n = strlen(line); while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0; if (n) seen.insert(line); }
+        fclose(f);
+    }
+    out = fopen((dir + "/shader_list.txt").c_str(), "a");
+}
+static void keep_gxp(uint32_t gxp, uint64_t h) {
+    char path[1200]; snprintf(path, sizeof path, "%s/gxp/%016llx.gxp", dir.c_str(), (unsigned long long)h);
+    struct stat st;
+    if (stat(path, &st) == 0) return;
+    uint32_t size = std::min<uint32_t>(LD32(gxp + 8), 1u << 20);
+    std::string tmp = std::string(path) + ".tmp";
+    if (FILE *f = fopen(tmp.c_str(), "wb")) { fwrite(M + gxp, 1, size, f); fclose(f); rename(tmp.c_str(), path); }
+}
+static void texture_formats(const FragmentProgram *fp, const SceGxmTexture *tex, uint32_t f[16]) {
+    for (int i = 0; i < 16; i++) f[i] = fp->textures_used[i] ? (uint32_t)gxm::get_format(tex[i]) : 0;
+}
+/* a combination a renderer is building (kind "gl" or "vk"; state: Vulkan's fixed state, or none) */
+static void add(const char *kind, const VertexProgram *vp, const FragmentProgram *fp, uint32_t color_format, const SceGxmTexture *tex,
+                const void *state, size_t state_size) {
+    if (dir.empty()) return;
+    uint64_t vh = hash_of(vp->gxp), fh = hash_of(fp->gxp);
+    uint32_t tf[16]; texture_formats(fp, tex, tf);
+    std::vector<SceGxmVertexStream> streams(vp->streams.begin(), vp->streams.begin() + std::min<size_t>(vp->streams.size(), 16));
+    char head[96]; snprintf(head, sizeof head, "%s %016llx %016llx %08x ", kind, (unsigned long long)vh, (unsigned long long)fh, color_format);
+    std::string line = head + hex(vp->attributes.data(), vp->attributes.size() * sizeof(SceGxmVertexAttribute)) + " " +
+                       hex(streams.data(), streams.size() * sizeof(SceGxmVertexStream)) + " " + hex(tf, sizeof tf) + " " + hex(state, state_size);
+    std::lock_guard<std::mutex> l(lock);
+    if (!seen.insert(line).second) return;
+    keep_gxp(vp->gxp, vh); keep_gxp(fp->gxp, fh);
+    if (out) { fprintf(out, "%s\n", line.c_str()); fflush(out); }
+}
+} // namespace slist
 
 // ------------------------------------------------------------------ recorded work for the render thread
 struct StencilSide { uint32_t func = 0x0E000000u, sfail = 0, zfail = 0, zpass = 0; uint8_t cmask = 0xff, wmask = 0xff, ref = 0; };
@@ -535,6 +635,7 @@ static GLuint cached_program(const VertexProgram *vp, const FragmentProgram *fp,
         auto it = programs.find(k);
         if (it != programs.end()) return it->second;
     }
+    slist::add("gl", vp, fp, color_format, tex, nullptr, 0);
     char path[1200] = "";
     if (!cache_dir.empty()) snprintf(path, sizeof path, "%s/%016llx.bin", cache_dir.c_str(), (unsigned long long)k);
     if (path[0]) if (FILE *f = fopen(path, "rb")) {
@@ -601,6 +702,7 @@ static void init() {
             mkdir(cache_dir.c_str(), 0755);
         }
         rt_log("[gxm] shader cache: %s", cache_dir.empty() ? "off (the driver can't save programs)" : cache_dir.c_str());
+        slist::open_dir(slash != std::string::npos && slash > 0 ? save.substr(0, slash) + "/shader_cache" : "shader_cache");
     }
     ready = true;
 }
@@ -1450,6 +1552,20 @@ static void present(uint32_t base, uint32_t pitch, uint32_t fmt, uint32_t w, uin
     else gpu_timer(true);
     frame_no++;
 }
+/* the warm-up's progress: a bar across the middle of the screen */
+static void progress(float frac) {
+    init();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST); glColorMask(1, 1, 1, 1);
+    glViewport(0, 0, screen_w, screen_h);
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    int bw = screen_w * 6 / 10, bh = std::max(8, screen_h / 60), x = (screen_w - bw) / 2, y = screen_h / 2 - bh / 2;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x, y, bw, bh); glClearColor(0.22f, 0.22f, 0.22f, 1); glClear(GL_COLOR_BUFFER_BIT);
+    glScissor(x, y, (int)(bw * std::clamp(frac, 0.0f, 1.0f)), bh); glClearColor(0.9f, 0.9f, 0.9f, 1); glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    platform_frame();
+}
 } // namespace gl
 
 int screen_w = 960, screen_h = 544;
@@ -1478,8 +1594,158 @@ static void perf_frame(double swap_secs) {
     perf_shaders = perf_shaders_loaded = 0; perf_shader_secs = 0; perf_gpu = 0; perf_gpu_frames = 0;
 }
 
+/* ------------------------------------------------------------------ the warm-up: the shader list built first
+   (see slist). The programs come from the GXPs kept beside the list, else from the game itself: its eboot (loaded
+   already) and its files, searched once for GXP programs. */
+namespace warm {
+struct Rec { uint64_t vh, fh; uint32_t cf; std::vector<uint8_t> attrs, streams, tf, state; };
+static void read_list(const std::string &path, const char *kind, std::set<std::string> &lines) {
+    FILE *f = fopen(path.c_str(), "r");
+    if (!f) return;
+    char line[8192];
+    size_t klen = strlen(kind);
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line); while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (n > klen && !strncmp(line, kind, klen) && line[klen] == ' ') lines.insert(line);
+    }
+    fclose(f);
+}
+static bool parse(const std::string &line, Rec &r) {
+    char kind[8], vh[24], fh[24], cf[16];
+    std::vector<std::string> w;
+    size_t p = 0;
+    while (p < line.size()) { size_t q = line.find(' ', p); if (q == std::string::npos) q = line.size(); w.push_back(line.substr(p, q - p)); p = q + 1; }
+    if (w.size() != 8) return false;
+    (void)kind; (void)vh; (void)fh; (void)cf;
+    r.vh = strtoull(w[1].c_str(), nullptr, 16); r.fh = strtoull(w[2].c_str(), nullptr, 16); r.cf = (uint32_t)strtoul(w[3].c_str(), nullptr, 16);
+    r.attrs = slist::unhex(w[4]); r.streams = slist::unhex(w[5]); r.tf = slist::unhex(w[6]); r.state = slist::unhex(w[7]);
+    return r.attrs.size() % sizeof(SceGxmVertexAttribute) == 0 && r.streams.size() % sizeof(SceGxmVertexStream) == 0 && r.tf.size() == 64;
+}
+static std::unordered_map<uint64_t, uint32_t> programs;   // hash -> the program in guest memory
+static void take(const uint8_t *p, uint32_t size, uint64_t h) {
+    uint32_t g = gmalloc(size + 16);
+    memcpy(M + g, p, size);
+    programs[h] = g;
+}
+static uint64_t hash_bytes(const uint8_t *p, uint32_t n) { uint64_t h = 1469598103934665603ull; for (uint32_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull; return h; }
+/* GXP programs in a block of bytes: the wanted ones taken (and kept beside the list) */
+static void search(const uint8_t *d, size_t n, std::unordered_set<uint64_t> &wanted) {
+    for (size_t o = 0; o + 16 <= n && !wanted.empty();) {
+        const uint8_t *hit = (const uint8_t *)memmem(d + o, n - o, "GXP\0", 4);
+        if (!hit) break;
+        size_t at = hit - d;
+        uint32_t size; memcpy(&size, d + at + 8, 4);
+        if (size >= 0x20 && size <= (1u << 20) && at + size <= n) {
+            uint64_t h = hash_bytes(d + at, size);
+            if (wanted.erase(h)) {
+                take(d + at, size, h);
+                char path[1200]; snprintf(path, sizeof path, "%s/gxp/%016llx.gxp", slist::dir.c_str(), (unsigned long long)h);
+                if (FILE *f = fopen(path, "wb")) { fwrite(d + at, 1, size, f); fclose(f); }
+            }
+        }
+        o = at + 4;
+    }
+}
+static void search_folder(const std::string &dir, std::unordered_set<uint64_t> &wanted, int depth = 0) {
+    if (depth > 8 || wanted.empty()) return;
+    DIR *dp = opendir(dir.c_str());
+    if (!dp) return;
+    while (struct dirent *e = readdir(dp)) {
+        if (e->d_name[0] == '.') continue;
+        std::string p = dir + "/" + e->d_name;
+        struct stat st;
+        if (stat(p.c_str(), &st)) continue;
+        if (S_ISDIR(st.st_mode)) { search_folder(p, wanted, depth + 1); continue; }
+        if (!S_ISREG(st.st_mode) || st.st_size < 32) continue;
+        size_t nl = strlen(e->d_name);
+        if (nl > 6 && !strcasecmp(e->d_name + nl - 6, ".psarc")) {   // an archive: each file in it
+            vrt_psarc_each(p.c_str(), 64u << 20, [](const uint8_t *d, uint64_t n, void *u) {
+                search(d, n, *(std::unordered_set<uint64_t> *)u);
+            }, &wanted);
+            if (wanted.empty()) break;
+            continue;
+        }
+        if (st.st_size > (64 << 20)) continue;   // (shaders aren't in the big files)
+        std::vector<uint8_t> d(st.st_size);
+        if (FILE *f = fopen(p.c_str(), "rb")) { size_t got = fread(d.data(), 1, d.size(), f); fclose(f); d.resize(got); }
+        search(d.data(), d.size(), wanted);
+        if (wanted.empty()) break;
+    }
+    closedir(dp);
+}
+static void run() {
+    const bool vk = use_vulkan();
+    if (vk) { if (!vkr::init()) return; } else gl::init();
+    if (slist::dir.empty()) return;
+    std::set<std::string> lines;
+    read_list(slist::dir + "/shader_list.txt", vk ? "vk" : "gl", lines);
+    read_list(slist::dir + "/shipped_list.txt", vk ? "vk" : "gl", lines);
+    if (lines.empty()) return;
+    double t0 = platform_time();
+    std::vector<Rec> recs;
+    std::unordered_set<uint64_t> wanted;
+    for (const std::string &l : lines) { Rec r; if (parse(l, r)) { recs.push_back(std::move(r)); wanted.insert(recs.back().vh); wanted.insert(recs.back().fh); } }
+    // the programs: kept ones first, then searched for
+    for (auto it = wanted.begin(); it != wanted.end();) {
+        char path[1200]; snprintf(path, sizeof path, "%s/gxp/%016llx.gxp", slist::dir.c_str(), (unsigned long long)*it);
+        std::vector<uint8_t> d;
+        if (FILE *f = fopen(path, "rb")) { fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); if (n > 0) { d.resize(n); if (fread(d.data(), 1, n, f) != (size_t)n) d.clear(); } fclose(f); }
+        if (!d.empty() && hash_bytes(d.data(), (uint32_t)d.size()) == *it) { take(d.data(), (uint32_t)d.size(), *it); it = wanted.erase(it); }
+        else ++it;
+    }
+    size_t searched_for = wanted.size();
+    if (!wanted.empty() && vrt_image_end > IMAGE_BASE) search(M + IMAGE_BASE, vrt_image_end - IMAGE_BASE, wanted);
+    if (!wanted.empty()) search_folder(vrt_game_path, wanted);
+    rt_log("[shaders] %zu on the list for %s; %zu programs looked for in the game (%zu not found) in %.1f s", recs.size(), vk ? "Vulkan" : "OpenGL",
+           searched_for, wanted.size(), platform_time() - t0);
+    // built, with the bar showing
+    static std::vector<std::unique_ptr<VertexProgram>> vps;     // (kept: the renderers' caches point at them)
+    static std::vector<std::unique_ptr<FragmentProgram>> fps;
+    int built = 0, had = 0, skipped = 0;
+    double last_bar = 0;
+    for (size_t i = 0; i < recs.size(); i++) {
+        const Rec &r = recs[i];
+        if (platform_time() - last_bar > 0.1) { if (vk) vkr::progress((float)i / recs.size()); else gl::progress((float)i / recs.size()); last_bar = platform_time(); }
+        auto vg = programs.find(r.vh), fg = programs.find(r.fh);
+        if (vg == programs.end() || fg == programs.end()) { skipped++; continue; }
+        std::vector<SceGxmVertexAttribute> attrs(r.attrs.size() / sizeof(SceGxmVertexAttribute));
+        memcpy(attrs.data(), r.attrs.data(), r.attrs.size());
+        std::vector<SceGxmVertexStream> streams(r.streams.size() / sizeof(SceGxmVertexStream));
+        memcpy(streams.data(), r.streams.data(), r.streams.size());
+        vps.push_back(make_vertex_program(vg->second, attrs, streams));
+        fps.push_back(make_fragment_program(fg->second));
+        VertexProgram *vp = vps.back().get(); FragmentProgram *fp = fps.back().get();
+        SceGxmTexture tex[16]; memset(tex, 0, sizeof tex);
+        for (int k = 0; k < 16; k++) {
+            uint32_t f; memcpy(&f, r.tf.data() + 4 * k, 4);
+            tex[k].base_format = (f >> 24) & 0x1f; tex[k].format0 = f >> 31; tex[k].swizzle_format = (f >> 12) & 7;
+        }
+        if (vk) {
+            if (r.state.size() != sizeof(vkr::PipeState)) { skipped++; continue; }
+            vkr::PipeState st; memcpy(&st, r.state.data(), sizeof st);
+            if (vkr::warm(st, vp, fp, r.cf, tex)) built++; else had++;
+        } else {
+            uint64_t k = gl::program_key(vp, fp, r.cf, tex);
+            char path[1200] = "";
+            if (!gl::cache_dir.empty()) snprintf(path, sizeof path, "%s/%016llx.bin", gl::cache_dir.c_str(), (unsigned long long)k);
+            struct stat st;
+            bool cached = false;
+            { std::lock_guard<std::mutex> l(gl::prog_lock); cached = gl::programs.count(k) != 0; }
+            if (cached || (path[0] && stat(path, &st) == 0)) { had++; continue; }
+            GLuint p = gl::build_program(vp, fp, r.cf, tex, path);
+            std::lock_guard<std::mutex> l(gl::prog_lock);
+            gl::programs[k] = p;
+            built++;
+        }
+    }
+    if (vk) vkr::save_pipeline_cache();
+    rt_log("[shaders] ready: %d built now, %d were built already, %d left out, in %.1f s", built, had, skipped, platform_time() - t0);
+}
+} // namespace warm
+
 static void render_thread_main() {
     platform_init(screen_w, screen_h);
+    warm::run();
     for (;;) {
         std::function<void()> fn;
         {
@@ -1561,19 +1827,11 @@ HLE(sceGxmShaderPatcherGetProgramFromId) { RET(c, ARG(c, 0) ? LD32(ARG(c, 0)) : 
 HLE(sceGxmShaderPatcherCreateVertexProgram) {
     uint32_t id = ARG(c, 1), attrs = ARG(c, 2), nattr = ARG(c, 3), streams = ARG(c, 4), nstream = ARG(c, 5), out = ARG(c, 6);
     if (!id || !out) { RET(c, GXM_ERR_INVALID_POINTER); return; }
-    auto vp = std::make_unique<VertexProgram>();
-    vp->gxp = LD32(id);
-    for (uint32_t i = 0; i < nattr; i++) vp->attributes.push_back(*G_<SceGxmVertexAttribute>(attrs + 8 * i));
-    vp->streams.resize(16);
-    for (uint32_t i = 0; i < nstream && i < 16; i++) vp->streams[i] = *G_<SceGxmVertexStream>(streams + 4 * i);
-    const SceGxmProgram &g = *G_<SceGxmProgram>(vp->gxp);
-    shader::usse::get_uniform_buffer_sizes(g, vp->ub_sizes);
-    layout_ub(vp->ub_sizes, vp->ub_offsets, vp->ub_total);
-    shader::usse::get_attribute_informations(g, vp->attr_infos);
-    vp->textures_used = gxp::get_textures_used(g);
-    if (vp->attr_infos.empty() && g.primary_reg_count)
-        for (size_t i = 0; i < vp->attributes.size(); i++)
-            vp->attr_infos.emplace(vp->attributes[i].regIndex, shader::usse::AttributeInformation((uint16_t)i, SCE_GXM_PARAMETER_TYPE_F32, 1, false, false, false));
+    std::vector<SceGxmVertexAttribute> av;
+    for (uint32_t i = 0; i < nattr; i++) av.push_back(*G_<SceGxmVertexAttribute>(attrs + 8 * i));
+    std::vector<SceGxmVertexStream> sv(16);
+    for (uint32_t i = 0; i < nstream && i < 16; i++) sv[i] = *G_<SceGxmVertexStream>(streams + 4 * i);
+    auto vp = make_vertex_program(LD32(id), av, sv);
     uint32_t g_obj = gmalloc(32);
     vp->guest = g_obj;
     std::lock_guard<std::mutex> l(prog_lock);
@@ -1586,14 +1844,9 @@ HLE(sceGxmShaderPatcherCreateVertexProgram) {
 HLE(sceGxmShaderPatcherCreateFragmentProgram) {
     uint32_t id = ARG(c, 1), blend = ARG(c, 4), out = ARG(c, 6);
     if (!id || !out) { RET(c, GXM_ERR_INVALID_POINTER); return; }
-    auto fp = std::make_unique<FragmentProgram>();
-    fp->gxp = LD32(id);
+    auto fp = make_fragment_program(LD32(id));
     fp->output_format = ARG(c, 2);
     if (blend) { memcpy(&fp->blend, M + blend, 4); fp->has_blend = true; }
-    const SceGxmProgram &g = *G_<SceGxmProgram>(fp->gxp);
-    shader::usse::get_uniform_buffer_sizes(g, fp->ub_sizes);
-    layout_ub(fp->ub_sizes, fp->ub_offsets, fp->ub_total);
-    fp->textures_used = gxp::get_textures_used(g);
     uint32_t g_obj = gmalloc(32);
     fp->guest = g_obj;
     std::lock_guard<std::mutex> l(prog_lock);

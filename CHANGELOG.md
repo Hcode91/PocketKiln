@@ -13,6 +13,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - New: **Vulkan for PS Vita games** — a second renderer beside OpenGL ES (`vita/runtime/gxm_vk.inc`), switched on
   per game with "Use Vulkan" on the game page. Each GXM scene is one render pass, the draw data goes in one ring per
   frame, uniforms in uniform buffers, pipelines built on a worker thread and kept in a pipeline cache file.
+- New: **shaders built before a Vita game draws** — every shader combination used is written to a list beside the
+  shader cache, and the catalogue can ship one (`games/<id>.shaders.txt`: hashes and draw settings only). At start
+  the list is built first, behind a progress bar; the programs come from the game's own eboot, files and archives.
 
 ## 0.17.0
 

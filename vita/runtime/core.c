@@ -550,6 +550,7 @@ static void load_image(const char *elf) {
         memcpy(M + ph[2], d + ph[1], ph[4]);
         memset(M + ph[2] + ph[4], 0, ph[5] - ph[4]);
         rt_log("segment %08x-%08x (%u bytes from the file)", ph[2], ph[2] + ph[5], ph[4]);
+        if (ph[2] + ph[5] > vrt_image_end) vrt_image_end = ph[2] + ph[5];
     }
     free(d);
     for (unsigned i = 0; i < G->segment_count; i++) {   /* the recompiler's segments must match */
@@ -568,6 +569,7 @@ static void reserve_memory(void) {
 void vrt_libc_setup(void);
 void vrt_vars_setup(void);
 char vrt_game_path[1024], vrt_save_path[1024];
+uint32_t vrt_image_end;   /* the end of the loaded eboot */
 
 #include <dlfcn.h>
 /* loads a compiled game (its .so), its eboot.elf, and starts its main thread; returns when the game ends */

@@ -165,6 +165,24 @@ static Psarc *psarc_open(const char *host, const char *mount) {
     return a;
 }
 
+/* every file in an archive (not mounted: for the shader warm-up's search), up to max_size bytes each */
+void vrt_psarc_each(const char *host, uint64_t max_size, void (*fn)(const uint8_t *data, uint64_t size, void *u), void *u) {
+    Psarc *a = psarc_open(host, "");
+    if (!a) return;
+    for (uint32_t i = 1; i < a->nfiles; i++) {
+        if (!a->files[i].size || a->files[i].size > max_size) continue;
+        uint8_t *d = malloc(a->files[i].size);
+        if (!d) continue;
+        uint64_t got = psarc_read(a, &a->files[i], 0, d, a->files[i].size);
+        fn(d, got, u);
+        free(d);
+    }
+    for (uint32_t i = 0; i < a->nfiles; i++) free(a->files[i].name);
+    free(a->files); free(a->blocks); free(a->block_off);
+    close(a->fd);
+    free(a);
+}
+
 /* finds a file in a mounted archive by the game's path */
 static PsarcFile *psarc_find(const char *gpath, Psarc **out) {
     pthread_mutex_lock(&archive_lock);

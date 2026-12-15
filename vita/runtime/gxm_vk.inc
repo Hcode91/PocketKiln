@@ -457,6 +457,7 @@ static bool init() {
         ci.initialDataSize = d.size(); ci.pInitialData = d.empty() ? nullptr : d.data();
         if (vkCreatePipelineCache(dev, &ci, nullptr, &pcache) != VK_SUCCESS) { ci.initialDataSize = 0; ci.pInitialData = nullptr; VKR(vkCreatePipelineCache(dev, &ci, nullptr, &pcache)); }
         rt_log("[vk] pipeline cache: %s (%zu KB)", pcache_path.c_str(), d.size() / 1024);
+        slist::open_dir(dir);
     }
     make_blit_pipeline();
     init_frames();
@@ -1351,6 +1352,7 @@ static const Pipe *pipeline(const Draw &d, VertexProgram *vp, FragmentProgram *f
     auto it = pipes.find(key);
     if (it != pipes.end()) return it->second.p ? &it->second : nullptr;
     pipes[key] = Pipe{};
+    { PipeState rs = s; rs.vkey = rs.fkey = 0; slist::add("vk", vp, fp, color_format, d.textures, &rs, sizeof rs); }   // (the keys are made again from the programs)
     if (!worker_started) { worker_started = true; std::thread(worker_main).detach(); }
     BuildJob j;
     j.key = key; j.st = s; j.vp = *vp; j.fp = *fp; j.color_format = color_format;
@@ -1358,6 +1360,71 @@ static const Pipe *pipeline(const Draw &d, VertexProgram *vp, FragmentProgram *f
     jobs.push_back(std::move(j));
     pipe_cv.notify_one();
     return nullptr;
+}
+
+/* the warm-up (gxm.cpp): a pipeline from the shader list built now; false if it was there already */
+static bool warm(PipeState st, VertexProgram *vp, FragmentProgram *fp, uint32_t color_format, const SceGxmTexture *tex) {
+    st.vkey = vertex_key(vp);
+    st.fkey = fragment_key(fp, color_format, tex);
+    uint64_t key = gl::fnv_full(&st, sizeof st);
+    { std::lock_guard<std::mutex> l(pipe_lock); if (pipes.count(key)) return false; }
+    BuildJob j;
+    j.key = key; j.st = st; j.vp = *vp; j.fp = *fp; j.color_format = color_format;
+    memcpy(j.tex, tex, sizeof j.tex);
+    int layout = 0;
+    VkPipeline p = build_pipeline(j, &layout);
+    std::lock_guard<std::mutex> l(pipe_lock);
+    Pipe &e = pipes[key];
+    e.p = p; e.layout = layout; e.failed = !p;
+    return true;
+}
+/* the warm-up's progress: a bar across the middle of the screen */
+static void progress(float frac) {
+    if (!init()) return;
+    begin();
+    Frame &f = cur();
+    uint32_t idx = 0;
+    VkFramebuffer fb = off_fb;
+    bool shown = false;
+    if (!headless && swapchain && !swapchain_bad) {
+        VkResult r = p_vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &idx);
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) { fb = sc_fbs[idx]; shown = true; } else swapchain_bad = true;
+    }
+    if (shown || headless) {
+        VkClearValue cv{}; cv.color.float32[3] = 1;
+        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        bi.renderPass = present_pass; bi.framebuffer = fb; bi.renderArea = {{0, 0}, sc_extent}; bi.clearValueCount = 1; bi.pClearValues = &cv;
+        vkCmdBeginRenderPass(f.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        int sw_ = (int)sc_extent.width, sh_ = (int)sc_extent.height;
+        int bw = sw_ * 6 / 10, bh = std::max(8, sh_ / 60), x = (sw_ - bw) / 2, y = sh_ / 2 - bh / 2;
+        VkClearAttachment ca{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+        ca.clearValue.color = {{0.22f, 0.22f, 0.22f, 1}};
+        VkClearRect rect{{{x, y}, {(uint32_t)bw, (uint32_t)bh}}, 0, 1};
+        vkCmdClearAttachments(f.cb, 1, &ca, 1, &rect);
+        uint32_t fw = (uint32_t)(bw * std::clamp(frac, 0.0f, 1.0f));
+        if (fw) {
+            ca.clearValue.color = {{0.9f, 0.9f, 0.9f, 1}};
+            rect.rect.extent.width = fw;
+            vkCmdClearAttachments(f.cb, 1, &ca, 1, &rect);
+        }
+        vkCmdEndRenderPass(f.cb);
+    }
+    if (f.qp) vkCmdWriteTimestamp(f.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.qp, 1);
+    vkEndCommandBuffer(f.cb);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    si.commandBufferCount = 1; si.pCommandBuffers = &f.cb;
+    if (shown) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &f.acquired; si.pWaitDstStageMask = &ws; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &f.rendered; }
+    VKR(vkQueueSubmit(queue, 1, &si, f.fence));
+    f.submitted = true;
+    recording = false;
+    if (shown) {
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &f.rendered; pi.swapchainCount = 1; pi.pSwapchains = &swapchain; pi.pImageIndices = &idx;
+        if (p_vkQueuePresentKHR(queue, &pi) == VK_ERROR_OUT_OF_DATE_KHR) swapchain_bad = true;
+    }
+    if (platform_frame() == 2 || (swapchain_bad && !headless)) new_window();
+    fi = (fi + 1) % FRAMES;
 }
 
 // ------------------------------------------------------------------ scenes

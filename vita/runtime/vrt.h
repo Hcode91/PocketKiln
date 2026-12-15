@@ -84,6 +84,8 @@ void block_free(uint32_t addr);
 /* paths: app0: is the game's folder; ux0:/savedata0: go under the save folder */
 extern char vrt_game_path[1024];
 extern char vrt_save_path[1024];
+extern uint32_t vrt_image_end;
+void vrt_psarc_each(const char *host, uint64_t max_size, void (*fn)(const uint8_t *data, uint64_t size, void *u), void *u);   /* the end of the loaded eboot (its first segment is at IMAGE_BASE) */
 const char *host_path(const char *guest, char *buf, size_t n);
 
 /* kernel objects (UIDs) */
