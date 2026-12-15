@@ -128,9 +128,18 @@ NM(v_add_subview) {
     ns_array_add(s->subviews, sub);
     view_of(sub)->superview = self;
     rt_log("[ui] %s addSubview: %s", class_name(object_class(self)), class_name(object_class(sub)));
-    if (!ui_touch_view || responds(sub, S("touchesBegan:withEvent:"))) {
-        if (responds(sub, S("touchesBegan:withEvent:"))) ui_touch_view = sub;
+    /* touches go to the newest view that handles them: one with the game's own touchesBegan: wins over
+       a plain one (a hidden UITextField a game adds for its keyboard must not take the touches) */
+    {
+        uint32_t imp = lookup_imp(object_class(sub), S("touchesBegan:withEvent:"));
+        uint32_t cur = ui_touch_view ? lookup_imp(object_class(ui_touch_view), S("touchesBegan:withEvent:")) : 0;
+        if (imp && (!ui_touch_view || imp < NATIVE_BASE || cur >= NATIVE_BASE)) ui_touch_view = sub;
     }
+    /* as UIKit does when a view joins the hierarchy: it hears about it, then is laid out (GL views
+     * often make their framebuffers in layoutSubviews) */
+    if (responds(sub, S("didMoveToSuperview"))) objc_send(c, sub, S("didMoveToSuperview"), 0);
+    if (responds(sub, S("didMoveToWindow"))) objc_send(c, sub, S("didMoveToWindow"), 0);
+    if (responds(sub, S("layoutSubviews"))) objc_send(c, sub, S("layoutSubviews"), 0);
 }
 NM(v_remove) {
     uint32_t self = SELF; View *s = view_of(self);
@@ -165,9 +174,47 @@ static VC *vc_of(uint32_t o) { VC *v = native_state(o); if (!v) { v = calloc(1, 
 NM(vc_init_nib) { uint32_t self = SELF; vc_of(self)->nib = c->r[2]; if (c->r[2]) obj_retain(c->r[2]); c->r[0] = self; }
 NM(vc_view) {
     uint32_t self = SELF; VC *v = vc_of(self);
-    if (!v->view) { objc_send(c, self, S("loadView"), 0); }
+    if (!v->view) {   /* as UIKit: load it, then tell the controller */
+        objc_send(c, self, S("loadView"), 0);
+        if (responds(self, S("viewDidLoad"))) objc_send(c, self, S("viewDidLoad"), 0);
+    }
     c->r[0] = v->view;
 }
+NM(vc_is_loaded) { c->r[0] = vc_of(SELF)->view != 0; }
+NM(vc_view_if_loaded) { c->r[0] = vc_of(SELF)->view; }
+NM(vc_nil) { c->r[0] = 0; }
+NM(vc_yes) { c->r[0] = 1; }
+NM(vc_all_orientations) { c->r[0] = 30; }   /* UIInterfaceOrientationMaskAll */
+NM(vc_landscape) { c->r[0] = 4; }           /* UIInterfaceOrientationLandscapeRight */
+NM(vc_present) {   /* presentViewController:animated:completion: -- shown at once (nothing animates) */
+    uint32_t done = LD32(c->r[13]);
+    if (c->r[2]) { uint32_t vc = c->r[2]; objc_send(c, vc, S("view"), 0); }
+    if (done) call_guest4(c, LD32(done + 12), done, 0, 0, 0);
+}
+NM(vc_dismiss) { uint32_t done = c->r[3]; if (done) call_guest4(c, LD32(done + 12), done, 0, 0, 0); }
+static uint32_t ui_root_vc;
+NM(w_set_root) {
+    uint32_t win = SELF, vc = c->r[2];
+    if (vc == ui_root_vc) return;
+    if (vc) obj_retain(vc);
+    ui_root_vc = vc;
+    if (!vc) return;
+    uint32_t view = objc_send(c, vc, S("view"), 0);
+    rt_log("[ui] root view controller %s, view %s", class_name(object_class(vc)), view ? class_name(object_class(view)) : "(none)");
+    /* a landscape app's root view controller turns its view, as UIKit does: the view is landscape-sized, so
+       what it draws needs no turning (ARMv7 games; older ones keep what they were tested with) */
+    extern int app_start_landscape(void), game_is_armv7(void);
+    if (view && app_start_landscape() && game_is_armv7()) {
+        extern void gl_set_orientation(int);
+        objc_send(c, view, S("setFrame:"), 4, 0, 0, f2u((float)ui_height), f2u((float)ui_width));
+        gl_set_orientation(0);
+        rt_log("[ui] the root view is turned for landscape: %dx%d", ui_height, ui_width);
+    }
+    if (view) objc_send(c, win, S("addSubview:"), 1, view);
+    if (responds(vc, S("viewWillAppear:"))) objc_send(c, vc, S("viewWillAppear:"), 1, 1);
+    if (responds(vc, S("viewDidAppear:"))) objc_send(c, vc, S("viewDidAppear:"), 1, 1);
+}
+NM(w_root) { c->r[0] = ui_root_vc; }
 NM(vc_init_coder) {
     uint32_t self = SELF, view = nib_view_of_controller(c);
     if (view) { obj_retain(view); vc_of(self)->view = view; }
@@ -311,7 +358,16 @@ void text_input_pump(CPU *c);
 extern int gl_present(void);
 extern void gl_drawable_size(int *w, int *h);
 static uint32_t current_context;
-NM(eagl_init_api) { c->r[0] = SELF; rt_log("[eagl] context, API %u", c->r[2]); }
+NM(eagl_init_api) {
+    /* OpenGL ES 3 (iOS 7) isn't offered: such games fall back to ES 2, which is what's set up for them */
+    extern int gl_es2;
+    if (c->r[2] >= 3 || (c->r[2] == 2 && !gl_es2)) { rt_log("[eagl] context for API %u: not offered", c->r[2]); c->r[0] = 0; return; }
+    ST32(SELF + 4, c->r[2]);
+    c->r[0] = SELF; rt_log("[eagl] context, API %u", c->r[2]);
+}
+NM(eagl_api) { c->r[0] = LD32(SELF + 4) ? LD32(SELF + 4) : 1; }
+/* one GL context underneath: a second context sharing the first is the same one here */
+NM(eagl_sharegroup) { static uint32_t g; if (!g) g = objc_alloc(objc_class("NSObject")); c->r[0] = g; }
 NM(eagl_set_current) { current_context = c->r[2]; c->r[0] = 1; }
 NM(eagl_current) { c->r[0] = current_context; }
 NM(eagl_storage) {   /* renderbufferStorage:fromDrawable: */
@@ -362,6 +418,21 @@ NM(anim_begin) { (void)c; }
 /* ------------------------------------------------------------------ the run loop */
 int platform_pump(void);   /* events; returns 0 when the app should quit */
 
+/* CFRunLoopRunInMode (mode, seconds, returnAfterSourceHandled): a game that runs its own frame loop inside
+   a timer callback (Gangstar Vegas's event pump) calls this for its input: the events are handled here
+   (touches, accelerometer, text, the main queue), not the timers, which would call back into the game's
+   loop. It returns "timed out" (3), which ends such a loop's wait for more input. */
+IMP(_CFRunLoopRunInMode) {
+    if (!platform_pump()) exit(0);
+    pool_push();
+    deliver_touches(c);
+    deliver_accel(c);
+    text_input_pump(c);
+    pool_pop(c);
+    extern void dispatch_drain_main(CPU *c); dispatch_drain_main(c);
+    RET(c, 3);
+}
+
 void run_loop_once(CPU *c, double max_wait) {
     if (!platform_pump()) exit(0);
     pool_push();
@@ -369,6 +440,7 @@ void run_loop_once(CPU *c, double max_wait) {
     deliver_accel(c);
     text_input_pump(c);
     pool_pop(c);
+    extern void dispatch_drain_main(CPU *c); dispatch_drain_main(c);
     double wait = run_timers(c);
     if (wait > max_wait) wait = max_wait;
     if (wait > 0.0005) usleep((useconds_t)(wait * 1e6));
@@ -378,10 +450,11 @@ IMP(_UIApplicationMain) {
     uint32_t dname = ARG(c, 3);
     ui_app = objc_alloc(objc_class("UIApplication"));
     uint32_t dcls = dname ? objc_class(ns_cstr(dname)) : 0;
-    rt_log("[ui] UIApplicationMain, delegate %s", dcls ? class_name(dcls) : "(none)");
+    rt_log("[ui] UIApplicationMain, delegate %s%s%s", dcls ? class_name(dcls) : "(none)", dname && !dcls ? " - asked for " : "", dname && !dcls ? ns_cstr(dname) : "");
     pool_push();
     if (dcls) {
-        app_state.delegate = objc_send(c, objc_alloc(dcls), S("init"), 0);
+        /* a real +alloc message: some delegates override it to set up their fields */
+        app_state.delegate = objc_send(c, objc_send(c, dcls, S("alloc"), 0), S("init"), 0);
     } else {
         /* the delegate comes from the main window file (NSMainNibFile), as UIKit does */
         extern int nib_load_main(CPU *c, uint32_t app);
@@ -422,9 +495,15 @@ void uikit_setup(void) {
     DEF("+setAnimationDuration:", anim_begin); DEF("+setAnimationDelegate:", anim_begin);
     K = native_class("UIWindow", "UIView", 8); cls_window = native_class_addr(K);
     DEF("makeKeyAndVisible", w_make_key); DEF("makeKeyWindow", w_make_key);
+    DEF("setRootViewController:", w_set_root); DEF("rootViewController", w_root);
     K = native_class("UIViewController", "UIResponder", 8);
     DEF("initWithNibName:bundle:", vc_init_nib); DEF("initWithCoder:", vc_init_coder); DEF("view", vc_view); DEF("setView:", vc_set_view);
-    DEF("loadView", vc_load_view);
+    DEF("loadView", vc_load_view); DEF("isViewLoaded", vc_is_loaded); DEF("viewIfLoaded", vc_view_if_loaded);
+    DEF("navigationController", vc_nil); DEF("parentViewController", vc_nil); DEF("presentingViewController", vc_nil);
+    DEF("presentedViewController", vc_nil); DEF("shouldAutorotate", vc_yes); DEF("supportedInterfaceOrientations", vc_all_orientations);
+    DEF("interfaceOrientation", vc_landscape); DEF("presentViewController:animated:completion:", vc_present);
+    DEF("dismissViewControllerAnimated:completion:", vc_dismiss); DEF("setNeedsStatusBarAppearanceUpdate", vc_nil);
+    DEF("prefersStatusBarHidden", vc_yes);
     K = native_class("UIApplication", "UIResponder", 8);
     DEF("setApplicationIconBadgeNumber:", ui_nothing); DEF("registerForRemoteNotificationTypes:", ui_nothing);
     DEF("+sharedApplication", a_shared); DEF("delegate", a_delegate); DEF("setDelegate:", a_set_delegate);
@@ -458,5 +537,6 @@ void uikit_setup(void) {
     DEF("initWithAPI:", eagl_init_api); DEF("+setCurrentContext:", eagl_set_current);
     DEF("+currentContext", eagl_current); DEF("renderbufferStorage:fromDrawable:", eagl_storage);
     DEF("presentRenderbuffer:", eagl_present);
+    DEF("initWithAPI:sharegroup:", eagl_init_api); DEF("API", eagl_api); DEF("sharegroup", eagl_sharegroup);
     (void)cls_window; (void)cls_eagl_layer;
 }

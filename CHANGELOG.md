@@ -13,6 +13,22 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   works over HTTPS only (its plain-http links are upgraded); PocketKiln allows no plain-http connections at all. There's no **Export APK**. The phone must still run 32-bit apps (the Galaxy S23 does). A game
   already converted by PocketRelic must be uninstalled before PocketKiln converts it (each app signs games with its
   own key)
+- New (work in progress): **PS Vita games** — a PS Vita player (`vita/runtime`, `libkilnvita.so`) and the Vita's
+  ARM code recompiled to native code on the phone (`kiln-ios-recomp --vita`). First game: **Dead or Alive Xtreme 3:
+  Venus** (PCSG00771), which reaches its title screen and main menu. GXM graphics on OpenGL ES 3.2 through Vita3K's
+  shader recompiler and SPIRV-Cross; FIOS2 and PSARC archives; threads with the Vita's wake-up order; on-screen
+  Vita controls (with the PlayStation symbols), controllers, and the touch screen on the picture. Movies are skipped
+  and there's no sound yet. See `vita/README.md`
+- New: **Vulkan for PS Vita games** — a second renderer beside OpenGL ES (`vita/runtime/gxm_vk.inc`), switched on
+  per game with "Use Vulkan" on the game page. Each GXM scene is one render pass, the draw data goes in one ring per
+  frame, uniforms in uniform buffers, pipelines built on a worker thread and kept in a pipeline cache file.
+- New: **shaders built before a Vita game draws** — every shader combination used is written to a list beside the
+  shader cache, and the catalogue can ship one (`games/<id>.shaders.txt`: hashes and draw settings only). At start
+  the list is built first, behind a progress bar; the programs come from the game's own eboot, files and archives.
+- New: **texture mods for Vita games** (the game page's Texture Mods) — Extract saves a game's textures as PNGs
+  (`<game folder>/kiln_mods/textures`, read from its .tmc / _TMCL.tmcl models, loose or in its archives); Build
+  Texture Mod puts every changed PNG back in its own format (BC1/BC2/BC3/RGBA, swizzled, all mip levels) in a copy
+  of its file the same size (`kiln_mods/files`), which the player reads in place of the game's.
 
 ## 0.17.1
 

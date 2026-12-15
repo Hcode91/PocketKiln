@@ -156,7 +156,14 @@ static void load_wrapped(void) {      /* all of them, since a draw may convert w
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) platform_gl_proc(names[i]);
 }
 
+extern int gl_es2;
+static void *es2_lib;
+unsigned platform_default_framebuffer(void) { return fbo; }
 void *platform_gl_proc(const char *name) {
+    if (gl_es2) {   /* an OpenGL ES 3 context from Mesa, no wrappers */
+        void *p = es2_lib ? dlsym(es2_lib, name) : NULL;
+        return p ? p : (void *)eglGetProcAddress(name);
+    }
     if (!es1) {
         WRAP("glVertexPointer", w_vp, r_vp) WRAP("glTexCoordPointer", w_tp, r_tp) WRAP("glColorPointer", w_cp, r_cp)
         WRAP("glNormalPointer", w_np, r_np) WRAP("glBindBuffer", w_bind, r_bind) WRAP("glBufferData", w_bdata, r_bdata)
@@ -198,6 +205,12 @@ static int wanted(int n) {
 }
 
 int platform_frame(void) {
+    if (gl_es2) {   /* gl2.c has drawn the game's picture into the window framebuffer */
+        if (wanted(frames_presented)) { GLint was = 0; void (*gi)(GLenum, GLint *) = platform_gl_proc("glGetIntegerv");
+            gi(0x8CA6 /* FRAMEBUFFER_BINDING */, &was); d_bindfb(0x8D40, fbo); save_frame(frames_presented); d_bindfb(0x8D40, (GLuint)was); }
+        if (frames_presented % 120 == 0) rt_log("[desktop] frame %d at %.1fs", frames_presented, platform_time());
+        return 1;
+    }
     if (wanted(frames_presented)) save_frame(frames_presented);
     /* black bars: the game clears only its own area */
     void (*cc)(float, float, float, float) = (void *)eglGetProcAddress("glClearColor");
@@ -255,15 +268,16 @@ void platform_init(int w, int h) {
     if (!eglInitialize(dpy, NULL, NULL)) rt_fatal(NULL, "eglInitialize");
     es1 = getenv("PPN_GLES1") != NULL;          /* needs a Mesa built with GLES 1 */
     if (es1) es1_lib = dlopen("libGLESv1_CM.so.1", RTLD_NOW);
-    eglBindAPI(es1 ? EGL_OPENGL_ES_API : EGL_OPENGL_API);
-    EGLint cattrs[] = {EGL_CONTEXT_CLIENT_VERSION, 1, EGL_NONE};
+    if (gl_es2) es2_lib = dlopen("libGLESv2.so.2", RTLD_NOW);
+    eglBindAPI(es1 || gl_es2 ? EGL_OPENGL_ES_API : EGL_OPENGL_API);
+    EGLint cattrs[] = {EGL_CONTEXT_CLIENT_VERSION, gl_es2 ? 3 : 1, EGL_NONE};
     EGLConfig cfg = EGL_NO_CONFIG_KHR;
     if (es1) {          /* Mesa wants a config for a GLES 1 context */
         EGLint want[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
         EGLint n = 0;
         if (!eglChooseConfig(dpy, want, &cfg, 1, &n) || !n) cfg = EGL_NO_CONFIG_KHR;
     }
-    ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, es1 ? cattrs : cattrs + 2);
+    ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, es1 || gl_es2 ? cattrs : cattrs + 2);
     if (!ctx) rt_log("[desktop] eglCreateContext: %#x", eglGetError());
     if (!ctx) rt_fatal(NULL, "no GL context");
     surf = EGL_NO_SURFACE;
@@ -272,7 +286,7 @@ void platform_init(int w, int h) {
     d_depthrange = (void *)eglGetProcAddress("glDepthRange"); d_clipplane = (void *)eglGetProcAddress("glClipPlane");
     const char *x = es1 ? "OES" : "";
     char n[64];
-#define GP(name) (snprintf(n, sizeof n, "%s%s", name, x), (void *)eglGetProcAddress(n))
+#define GP(name) (snprintf(n, sizeof n, "%s%s", name, x), platform_gl_proc(n))
     d_bindfb = GP("glBindFramebuffer");
     void (*genfb)(GLsizei, GLuint *) = GP("glGenFramebuffers");
     void (*genrb)(GLsizei, GLuint *) = GP("glGenRenderbuffers");
@@ -287,7 +301,7 @@ void platform_init(int w, int h) {
     bindrb(0x8D41, rb[1]); rbstore(0x8D41, 0x88F0, W, H);
     if (es1) { fbrb(0x8D40, 0x8D00, 0x8D41, rb[1]); fbrb(0x8D40, 0x8D20, 0x8D41, rb[1]); }
     else fbrb(0x8D40, 0x821A, 0x8D41, rb[1]);
-    if (!es1) load_wrapped();
+    if (!es1 && !gl_es2) load_wrapped();
     const GLubyte *(*gs)(GLenum) = (void *)eglGetProcAddress("glGetString");
     rt_log("[desktop] GL: %s / %s", gs(GL_VERSION), gs(GL_RENDERER));
 }
@@ -301,6 +315,7 @@ int main(int argc, char **argv) {
     if (getenv("NATIVE_TOUCH")) snprintf(touch_spec, sizeof touch_spec, "%s", getenv("NATIVE_TOUCH"));
     if (getenv("NATIVE_TILT")) snprintf(tilt_spec, sizeof tilt_spec, "%s", getenv("NATIVE_TILT"));
     touch_p = touch_spec;
+    extern int game_uses_es2(const char *); gl_es2 = game_uses_es2(argv[1]);
     platform_init(W, H);
     mkdir(argv[4], 0755);
     return game_start(argv[1], argv[2], argv[3], argv[4]);

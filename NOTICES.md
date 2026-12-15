@@ -41,10 +41,14 @@ the sources linked below.
 | smali / dexlib2 (reads and rewrites converted games' code) and Guava | BSD-3-Clause, Apache-2.0 | https://github.com/JesusFreke/smali, https://github.com/google/guava |
 | Shizuku API (optional virtual controller and log capture) | Apache-2.0 | https://github.com/RikkaApps/Shizuku-API |
 | dynarmic (32-bit ARM translator in the GameMaker engine) with {fmt}, mcl, oaknut, robin-map and Boost headers | 0BSD, MIT, MIT, MIT, MIT, BSL-1.0 | https://github.com/azahar-emu/dynarmic |
+| Vita3K's shader recompiler, GXM helpers and texture decoders (`third_party/vita3k`, from Vita3K commit a674ce6, trimmed and adapted to build without the rest of Vita3K), for the PS Vita player's graphics; `vita/runtime/gxm.cpp`, which builds on it, is under the same licence | GPL-2.0-or-later | https://github.com/Vita3K/Vita3K |
+| glslang's SPIR-V builder (`third_party/glslang-spirv`, used by Vita3K's shader recompiler) | BSD-3-Clause and others (see its LICENSE.txt) | https://github.com/KhronosGroup/glslang |
+| SPIRV-Cross (`third_party/spirv-cross`), turns the Vita's shaders into OpenGL ES 3.2 GLSL | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Cross |
+| {fmt} (`third_party/fmt`, used by Vita3K's code) | MIT | https://github.com/fmtlib/fmt |
 
 The OUYA / 32-bit Android part's own notices, with each licence text, are in
 [licenses/PocketRelic-third-party-notices.txt](licenses/PocketRelic-third-party-notices.txt) (also in the app: OUYA /
-Android → MANAGE → Licences).
+Android → ☰ → OUYA / Android licences).
 
 The full licence texts are in [licenses/](licenses/), and the app includes them all (About PocketKiln →
 Licences), together with the exact Termux package versions each build contains.

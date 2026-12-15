@@ -64,6 +64,57 @@ v glShadeModel i
 v glMaterialf i i f
 v glClearDepthf f
 v glFramebufferTexture2DOES i i i i i
+v glAttachShader i i
+v glBlendColor f f f f
+v glBlendEquation i
+v glCompressedTexSubImage2D i i i i i i i i p
+v glCopyTexSubImage2D i i i i i i i i
+i glCreateProgram
+i glCreateShader i
+v glDeleteProgram i
+v glDeleteShader i
+v glDisableVertexAttribArray i
+v glEnableVertexAttribArray i
+v glFlush
+v glGenerateMipmap i
+v glGetActiveAttrib i i i p p p p
+v glGetActiveUniform i i i p p p p
+i glGetAttribLocation i p
+v glGetProgramInfoLog i i p p
+v glGetProgramiv i i p
+v glGetShaderInfoLog i i p p
+v glGetShaderSource i i p p
+v glGetShaderiv i i p
+i glGetUniformLocation i p
+v glSampleCoverage f i
+v glUniform1f i f
+v glUniform1fv i i p
+v glUniform1i i i
+v glUniform1iv i i p
+v glUniform2fv i i p
+v glUniform2iv i i p
+v glUniform3fv i i p
+v glUniform3iv i i p
+v glUniform4fv i i p
+v glUniform4iv i i p
+v glUniformMatrix2fv i i i p
+v glUniformMatrix3fv i i i p
+v glUniformMatrix4fv i i i p
+v glUseProgram i
+v glVertexAttrib4f i f f f f
+v glVertexAttribPointer i i i i i a
+v glBlitFramebuffer i i i i i i i i i i
+i glCheckFramebufferStatus i
+v glFramebufferTexture2D i i i i i
+v glGenFramebuffers i p
+v glGenRenderbuffers i p
+v glGenVertexArraysOES=glGenVertexArrays i p
+v glTexStorage2DEXT=glTexStorage2D i i i i i
+v glGenQueriesEXT=glGenQueries i p
+v glDeleteQueriesEXT=glDeleteQueries i p
+v glBeginQueryEXT=glBeginQuery i i
+v glEndQueryEXT=glEndQuery i
+v glGetQueryObjectuivEXT=glGetQueryObjectuiv i i p
 '''
 # a / e: a pointer, or an offset into the bound array / element buffer (gl.c's gl_aptr / gl_eptr)
 CT = {'i': 'uint32_t', 'f': 'float', 'p': 'void *', 'a': 'void *', 'e': 'void *'}
@@ -74,6 +125,9 @@ def main():
     table = []
     for line in FUNCS.strip().splitlines():
         ret, name, *args = line.split()
+        real = name   # name=real: an iOS extension name for a core ES 3 function
+        if '=' in name:
+            name, real = name.split('=')
         proto = ', '.join(CT[a] for a in args) or 'void'
         rt = 'uint32_t' if ret == 'i' else 'void'
         out.append(f'static {rt} (*p_{name})({proto});')
@@ -104,12 +158,12 @@ def main():
             body = f'gl_virtual_begin(); {body} gl_virtual_end();'
         check = '' if name == 'glGetError' else f' if (frames_presented < 18000) gl_check_errors("{name}");'
         out.append(f'void IMP__{name}(CPU *c) {{ gl_last_call = "{name}"; {guard}{hook}{body}{check} }}')
-        table.append(name)
+        table.append((name, real))
     out.append('void gl_tex_image(CPU *c);')
     out.append('void gl_before_draw(void);')
     out.append('void gl_load_generated(void) {')
-    for n in table:
-        out.append(f'  p_{n} = platform_gl_proc("{n}");')
+    for n, real in table:
+        out.append(f'  p_{n} = platform_gl_proc("{real}");')
     out.append('}')
     out.append('void gl_call_tex_image(uint32_t t, uint32_t l, uint32_t f, uint32_t w, uint32_t h, uint32_t b, '
                'uint32_t ff, uint32_t ty, const void *px) { gl_note_level(t, l, w, h); p_glTexImage2D(t, l, f, w, h, b, ff, ty, (void *)px); '

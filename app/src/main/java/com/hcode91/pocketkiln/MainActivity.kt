@@ -90,7 +90,7 @@ class MainActivity : Activity() {
         val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
         return variants(cfg).firstOrNull { it.id == id } ?: cfg
     }
-    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "android" -> "OUYA / Android"; else -> "Windows PC" }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "vita" -> "PS Vita"; "android" -> "OUYA / Android"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -249,7 +249,7 @@ class MainActivity : Activity() {
     }
 
     private fun name(cfg: GameConfig) = cfg.title.substringBefore(" (").trim()
-    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else "PC" }
+    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else "PC" }
     private fun platformName(cfg: GameConfig) = sectionName(cfg.section)
 
     private fun stateText(s: State) = when (s) {
@@ -263,7 +263,7 @@ class MainActivity : Activity() {
 
     private fun refreshLibrary() {
         grid.removeAllViews()
-        platformIcon.setImageResource(when (section) { "iphone" -> R.drawable.ic_phone; "wiiu", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
+        platformIcon.setImageResource(when (section) { "iphone" -> R.drawable.ic_phone; "wiiu", "vita", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
         platformLabel.text = sectionName(section)
         if (androidGames) { refreshAndroidLibrary(); return }
         val list = shown
@@ -689,7 +689,7 @@ class MainActivity : Activity() {
 
         // mods: each switched on and off here; off puts the game's original files back
         val folder = gameFolder(cfg)
-        if (!cfg.isIphone && !cfg.isPlayerGame && s != State.NOT_ADDED && folder != null) {
+        if (!cfg.isIphone && !cfg.isVita && !cfg.isPlayerGame && s != State.NOT_ADDED && folder != null) {
             p.addView(Ui.text(this, "MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             val mods = Mods.list(filesDir, cfg, folder)
             if (mods.isEmpty()) p.addView(Ui.text(this, "No mods yet. Add one from its .zip, .7z or folder.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(4f), dp(4f), dp(4f)) })
@@ -730,7 +730,70 @@ class MainActivity : Activity() {
             })
         }
 
-        if (s == State.READY && !cfg.isIphone && !cfg.isWin64 && !cfg.isPlayerGame) {
+        // Vita games: texture mods (VitaTextures.kt): textures out as PNGs, changed ones back in, in the player in place of the game's
+        val vitaFolder = if (cfg.isVita) gameFolder(cfg) else null
+        if (s == State.READY && vitaFolder != null) {
+            p.addView(Ui.text(this, "TEXTURE MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            p.addView(Ui.text(this, "Extract saves the game's textures as PNGs in ${vitaFolder.name}/${VitaTextures.MODS}/textures. Edit any of them " +
+                "(keep the same size), then Build Texture Mod. The game uses the changed ones the next time it starts.", 12f, Ui.TEXT_DIM).apply {
+                setPadding(dp(4f), 0, dp(4f), dp(6f))
+            })
+            p.addView(Ui.button(this, "Extract Textures", R.drawable.ic_download, false) {
+                val input = android.widget.EditText(this).apply { hint = "e.g. MAR, HTM_MAR, stage (blank: everything)"; setSingleLine() }
+                AlertDialog.Builder(this).setTitle("Extract which textures?")
+                    .setMessage("Only models whose path has this in it. Everything is around 13,800 textures and several GB.")
+                    .setView(input)
+                    .setPositiveButton("Extract") { _, _ ->
+                        val filter = input.text.toString()
+                        d.dismiss()
+                        setBusy("Extracting textures…")
+                        io.execute {
+                            val r = runCatching { VitaTextures.extract(vitaFolder, filter) { n, t -> ui.post { setBusy("Extracting textures… $n of $t models") } } }
+                            ui.post {
+                                setIdle()
+                                AlertDialog.Builder(this).setTitle("Textures")
+                                    .setMessage(r.fold({ "${it.done} textures saved in ${vitaFolder.name}/${VitaTextures.MODS}/textures" +
+                                        (if (it.skipped > 0) " (${it.skipped} in formats it can't do yet were left out)." else ".") },
+                                        { "Couldn't extract: ${it.message}" }))
+                                    .setPositiveButton("OK", null).show()
+                            }
+                        }
+                    }.setNegativeButton("Cancel", null).show()
+            }, gap())
+            p.addView(Ui.button(this, "Build Texture Mod", R.drawable.ic_build, false) {
+                d.dismiss()
+                setBusy("Building the texture mod…")
+                io.execute {
+                    val r = runCatching { VitaTextures.build(vitaFolder) { n, t -> ui.post { setBusy("Building the texture mod… $n of $t files") } } }
+                    ui.post {
+                        setIdle()
+                        AlertDialog.Builder(this).setTitle("Texture mod")
+                            .setMessage(r.fold({ (if (it.done == 0 && it.note.isEmpty()) "No changed textures found." else "${it.done} changed textures are in the mod.") +
+                                (if (it.skipped > 0) "\n\n${it.skipped} left out:\n${it.note}" else if (it.note.isNotEmpty() && it.done == 0) "\n\n${it.note}" else "") },
+                                { "Couldn't build it: ${it.message}" }))
+                            .setPositiveButton("OK", null).show()
+                    }
+                }
+            }, gap())
+            if (VitaTextures.active(vitaFolder)) p.addView(Ui.button(this, "Remove Texture Mod", R.drawable.ic_close, false) {
+                AlertDialog.Builder(this).setTitle("Remove the texture mod?")
+                    .setMessage("The game goes back to its own textures. Your edited PNGs are kept.")
+                    .setPositiveButton("Remove") { _, _ -> VitaTextures.remove(vitaFolder); d.dismiss(); showSheet(cfg) }
+                    .setNegativeButton("Cancel", null).show()
+            }, gap())
+        }
+        // Vita games: which of the two renderers draws them
+        if (s == State.READY && cfg.isVita) {
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            p.addView(Ui.text(this, "GRAPHICS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            p.addView(toggle("Use Vulkan (instead of OpenGL)", prefs.getBoolean("vulkan_${cfg.id}", false)) {
+                prefs.edit().putBoolean("vulkan_${cfg.id}", it).apply()
+            })
+            p.addView(Ui.text(this, "A second renderer, newer than OpenGL. It takes effect the next time the game starts, and builds its shaders again the first time.", 12f, Ui.TEXT_DIM).apply {
+                setPadding(dp(4f), 0, dp(4f), dp(6f))
+            })
+        }
+        if (s == State.READY && !cfg.isIphone && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
@@ -795,7 +858,7 @@ class MainActivity : Activity() {
             })
         }
         // switches to try one at a time if a game runs slowly or won't draw properly; all off unless turned on
-        if (s == State.READY && !cfg.isIphone && !cfg.isPlayerGame) {
+        if (s == State.READY && !cfg.isIphone && !cfg.isVita && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "PERFORMANCE (TESTING)", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(Ui.text(this, "Try these one at a time and restart the game after each. Turn one off again if it makes no difference or something looks wrong. The Mali ones are only worth trying if the game doesn't run properly as it is.", 12f, Ui.TEXT_DIM).apply {
@@ -999,6 +1062,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
+        p.addView(row(R.drawable.ic_console, "PS Vita", "${count("vita")} · from your game's folder (decrypted eboot.elf)", "vita"))
         // OUYA and other old 32-bit Android games (from PocketRelic): converted, not recompiled
         val androidCount = relic.games().size.let { n -> "$n ${if (n == 1) "game" else "games"}" }
         p.addView(row(R.drawable.ic_console, "OUYA / Android (32-bit)", "$androidCount · from your game's original .apk", "android"))
@@ -1019,6 +1083,8 @@ class MainActivity : Activity() {
         val dir = gameDir(cfg.id)
         val task: ((String, Int) -> Unit) -> String = when {
             cfg.isIphone -> { val exe = iosExe(cfg); { progress -> GameBuilder.buildIos(app, cfg, dir, exe, progress) } }
+            // a PS Vita game: its decrypted eboot.elf, read from its folder
+            cfg.isVita -> { val eboot = gameFolderExe(cfg); { progress -> GameBuilder.buildVita(app, cfg, dir, eboot, progress) } }
             // a game split over an exe and DLLs (Unity) is read from its folder, where the DLLs are
             cfg.isWin64 -> { val exe = if (cfg.hasModules) gameFolderExe(cfg) else File(dir, cfg.exe); val data = gameMakerData(cfg); { progress -> GameBuilder.build64(app, cfg, dir, exe, data, progress) } }
             cfg.hasModules -> { val c = configFile(cfg); val exe = gameFolderExe(cfg); { progress -> GameBuilder.build(app, cfg, dir, c, progress, exe) } }
@@ -1404,7 +1470,7 @@ class MainActivity : Activity() {
                 offerTry(dirs, "No supported game found in that folder.")
             } else if (m == null) {
                 ui.post { setIdle(); showWrongVersion(wrong) }
-            } else if (m.isWin64 || m.hasModules || m.isPlayerGame) {
+            } else if (m.isWin64 || m.hasModules || m.isPlayerGame || m.isVita) {
                 // these recompilers read the game when it's built; nothing to analyse first
                 ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
             } else {
@@ -1454,7 +1520,7 @@ class MainActivity : Activity() {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("tree_${cfg.id}", uri)
                 .putString("path_${cfg.id}", dir.path).apply()
-            if (cfg.isWin64 || cfg.hasModules || cfg.isPlayerGame) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
+            if (cfg.isWin64 || cfg.hasModules || cfg.isPlayerGame || cfg.isVita) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
             else { ui.post { section = cfg.section }; runAnalysis(cfg) }
         }
     }
@@ -1637,7 +1703,7 @@ class MainActivity : Activity() {
                     showSheet(m)
                 }
             }
-            if (m != null && !m.isWin64 && !m.hasModules) runAnalysis(m)
+            if (m != null && !m.isWin64 && !m.hasModules && !m.isVita) runAnalysis(m)
         }
     }
 
@@ -1936,6 +2002,7 @@ class MainActivity : Activity() {
     /** Recompiled game library: a personal build bundled in the APK, or one compiled on this phone. */
     private fun gameLibrary(cfg: GameConfig): File? {
         if (cfg.isIphone) return GameBuilder.builtIosLibrary(gameDir(cfg.id))
+        if (cfg.isVita) return GameBuilder.builtVitaLibrary(gameDir(cfg.id))
         val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
         if (bundled.exists()) return bundled
         return GameBuilder.builtFor(gameDir(cfg.id), cfg)
@@ -1996,6 +2063,23 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this).setTitle("Game folder not found")
                 .setMessage("Couldn't open the game folder at \"$path\". Make sure the storage (or SD card / USB drive) is connected and file access is allowed, or add the game folder again.")
                 .setPositiveButton("OK", null).show()
+            return
+        }
+        if (cfg.isVita) {
+            // the shaders the game is known to use, built before it draws (vita/runtime: the shader list)
+            runCatching {
+                assets.open("${cfg.id}.shaders.txt").use { inp ->
+                    File(saveDir(cfg).parentFile, "shader_cache").apply { mkdirs() }.resolve("shipped_list.txt").outputStream().use { inp.copyTo(it) }
+                }
+            }
+            // the Vita player has a process of its own (VitaGameActivity)
+            startActivity(Intent(this, VitaGameActivity::class.java)
+                .putExtra("library", lib.path)
+                .putExtra("eboot", File(path, cfg.exe).path)
+                .putExtra("game", path)
+                .putExtra("save", saveDir(cfg).apply { mkdirs() }.path)
+                .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path)
+                .putExtra("renderer", if (prefs.getBoolean("vulkan_${cfg.id}", false)) "vulkan" else "opengl"))
             return
         }
         val running = runningPcGame()

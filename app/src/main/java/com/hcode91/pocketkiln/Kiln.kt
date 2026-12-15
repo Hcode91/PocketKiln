@@ -44,6 +44,14 @@ object Kiln {
     @JvmStatic
     external fun iosRuntimeId(): String
 
+    /** Recompiles a PS Vita game's decrypted executable (eboot.elf) to C in [outDir]. "" on success, else the error. */
+    @JvmStatic
+    external fun vitaRecompile(elfPath: String, outDir: String, listener: ProgressListener?): String
+
+    /** Like [runtimeId], for the PS Vita player. */
+    @JvmStatic
+    external fun vitaRuntimeId(): String
+
     /**
      * Recompiles a 64-bit Windows game's executable to C in [outDir]; with [dataWin] (a GameMaker game's data.win, or "")
      * its bytecode too. "" on success, else the error.

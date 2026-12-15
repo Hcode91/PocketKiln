@@ -24,12 +24,15 @@ typedef struct CPU {
     uint32_t n, z, cf, v;   /* flags, each 0 or 1 */
     uint32_t sc;            /* shifter carry-out of a register-shifted operand */
     uint32_t fpscr;
-    union {
-        float s[32];
-        double d[16];
-        uint32_t sw[32];
-        uint64_t dw[16];
+    union {   /* ARMv7: D0-D31 (Q0-Q15); S0-S31 alias D0-D15. ARMv6 games only use the first half */
+        float s[64];
+        double d[32];
+        uint32_t sw[64];
+        uint64_t dw[32];
     } f;
+#ifdef CPU_EXTRA_FIELDS
+    CPU_EXTRA_FIELDS    /* a runtime's own per-thread fields (the PS Vita runtime's exclusive monitor) */
+#endif
 } CPU;
 
 typedef void (*GuestFn)(CPU *);
@@ -132,6 +135,33 @@ static inline uint32_t f2u_trunc(double v) {
 static inline uint32_t f2s_round(double v) { return f2s_trunc(nearbyint(v)); }
 static inline uint32_t f2u_round(double v) { return f2u_trunc(nearbyint(v)); }
 
+/* half precision <-> single (vcvtb / vcvtt), IEEE round to nearest even */
+static inline float h2f(uint32_t h) {
+    uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, x;
+    if (e == 0x1f) x = s | 0x7f800000u | (m << 13);
+    else if (e) x = s | ((e + 112) << 23) | (m << 13);
+    else if (!m) x = s;
+    else { e = 113; while (!(m & 0x400)) { m <<= 1; e--; } x = s | (e << 23) | ((m & 0x3ff) << 13); }
+    float f; memcpy(&f, &x, 4); return f;
+}
+static inline uint32_t f2h(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t s = (x >> 16) & 0x8000u, e = (x >> 23) & 0xff, m = x & 0x7fffffu;
+    if (e == 0xff) return s | 0x7c00u | (m ? 0x200u | (m >> 13) : 0);
+    int ee = (int)e - 112;
+    if (ee >= 31) return s | 0x7c00u;
+    if (ee <= 0) {
+        if (ee < -10) return s;
+        m |= 0x800000u;
+        uint32_t sh = (uint32_t)(14 - ee), r = m >> sh, rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (r & 1))) r++;
+        return s | r;
+    }
+    uint32_t r = ((uint32_t)ee << 10) | (m >> 13), rem = m & 0x1fff;
+    if (rem > 0x1000 || (rem == 0x1000 && (r & 1))) r++;
+    return s | r;
+}
+
 static inline uint32_t usat(CPU *c, int32_t v, int bits) {
     (void)c; int32_t hi = (int32_t)((1u << bits) - 1);
     return v < 0 ? 0 : v > hi ? (uint32_t)hi : (uint32_t)v;
@@ -161,6 +191,8 @@ void trace_enter(CPU *c, uint32_t a);
 #define SP_CHECK(c, at) ((void)0)
 #endif
 void trap(CPU *c, uint32_t at);
+/* an Advanced SIMD (NEON) instruction, by its ARM encoding (neon.c) */
+void neon(CPU *c, uint32_t w);
 
 typedef struct { const char *name; uint32_t vmaddr, vmsize, fileoff, filesize; } ImageSegment;
 typedef struct { uint32_t addr; const char *name; } ImportRef;

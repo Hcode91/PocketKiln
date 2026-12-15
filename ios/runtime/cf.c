@@ -38,6 +38,23 @@ IMP(_CFArrayAppendValue) { objc_send(c, ARG(c, 0), S("addObject:"), 1, ARG(c, 1)
 IMP(_CFStringCreateWithCString) { RET(c, ARG(c, 1) ? ns_string_new(STR(ARG(c, 1))) : 0); }
 IMP(_CFStringGetCStringPtr) { RET(c, ARG(c, 0) ? LD32(ARG(c, 0) + 8) : 0); }
 IMP(_CFStringGetLength) { RET(c, ARG(c, 0) ? LD32(ARG(c, 0) + 12) : 0); }
+/* CFUUID: kept as its text (an NSString), which is all games read from it */
+IMP(_CFUUIDCreate) {
+    uint8_t b[16]; char t[40];
+    FILE *r = fopen("/dev/urandom", "rb");
+    if (!r || fread(b, 1, 16, r) != 16) for (int k = 0; k < 16; k++) b[k] = (uint8_t)rand();
+    if (r) fclose(r);
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    snprintf(t, sizeof t, "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    RET(c, ns_string_new(t));
+}
+IMP(_CFUUIDCreateString) { RET(c, ARG(c, 1) ? ns_string_new(ns_cstr(ARG(c, 1))) : 0); }
+/* the keychain: empty (errSecItemNotFound), so games make and keep their own values */
+IMP(_SecItemCopyMatching) { if (ARG(c, 1)) ST32(ARG(c, 1), 0); RET(c, (uint32_t)-25300); }
+IMP(_SecItemAdd) { if (ARG(c, 1)) ST32(ARG(c, 1), 0); RET(c, 0); }
+IMP(_SecItemUpdate) { RET(c, 0); }
+IMP(_SecItemDelete) { RET(c, 0); }
 IMP(_CFURLCreateFromFileSystemRepresentation) {
     uint32_t n = ARG(c, 2); char p[1024];
     if (n >= sizeof p) n = sizeof p - 1;

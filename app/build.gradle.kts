@@ -7,7 +7,8 @@ plugins {
 // so games built before it are offered an optional rebuild. Changes that don't alter the written code, or that
 // are in the runtime (which every game picks up without a rebuild), leave it alone.
 // 1: direct calls between a game's DLLs (Dec 2026)
-val recompilerVersion = 1
+// 2: the iPhone recompiler's ARMv7 / Thumb-2 and NEON support (Dec 2026)
+val recompilerVersion = 2
 
 android {
     namespace = "com.hcode91.pocketkiln"
@@ -18,7 +19,7 @@ android {
         applicationId = "com.hcode91.pocketkiln"
         minSdk = 29
         targetSdk = 35
-        versionCode = 51
+        versionCode = 55
         versionName = "0.17.1-alpha"
         // A game built by an older recompiler can be rebuilt for the improvements (optional; the runtime decides
         // whether an old build still runs at all).

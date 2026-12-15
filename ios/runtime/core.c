@@ -87,12 +87,22 @@ uint32_t native_address(GuestFn fn, const char *name) {
 }
 
 void missing_import(CPU *c, const char *name) {
+    /* PPN_LENIENT (for testing): carry on with 0, so one run shows every missing import the game reaches */
+    static int lenient = -1;
+    if (lenient < 0) lenient = getenv("PPN_LENIENT") != NULL;
+    if (lenient) {
+        static const char *seen[1024]; static int nseen;
+        int k; for (k = 0; k < nseen; k++) if (seen[k] == name) break;
+        if (k == nseen && nseen < 1024) { seen[nseen++] = name; rt_log("[lenient] import %s is not implemented (called from %08x): returning 0", name, c->r[14]); }
+        c->r[0] = 0; c->r[1] = 0; return;
+    }
     rt_fatal(c, "import %s is not implemented (called from %08x)", name, c->r[14]);
 }
 
 static void missing_data(CPU *c) { rt_fatal(c, "called an imported data symbol"); }
 
 /* ------------------------------------------------------------------ dispatch */
+uint32_t import_address(const char *name);
 void dispatch(CPU *c, uint32_t t) {
     t &= ~1u;
     if (t >= NATIVE_BASE) {
@@ -106,6 +116,12 @@ void dispatch(CPU *c, uint32_t t) {
         if (G->functions[mid].addr < t) lo = mid + 1; else hi = mid;
     }
     if (lo < G->function_count && G->functions[lo].addr == t) { G->functions[lo].fn(c); return; }
+    /* an import stub reached by a jump or a function pointer rather than a direct call */
+    for (unsigned i = 0; i < G->import_count; i++)
+        if (G->imports[i].is_stub && G->imports[i].addr == t) {
+            uint32_t imp = import_address(G->imports[i].name);
+            if ((imp & ~1u) != t) { dispatch(c, imp); return; }
+        }
     rt_fatal(c, "call to %08x, which is not the start of a function (lr=%08x)", t, c->r[14]);
 }
 
@@ -142,21 +158,70 @@ CPU *cpu_new(void) {
 }
 
 /* ------------------------------------------------------------------ heap
- * Blocks have an 8-byte header (size, magic). Small sizes come from per-class free lists,
- * large ones from a first-fit list; fresh memory is bump-allocated. */
+ * Blocks have a 16-byte header (size, magic, free-list link). Small sizes come from per-class free
+ * lists, large ones from a first-fit list; fresh memory is bump-allocated. The link lives in the
+ * header so a freed block keeps its contents until it's handed out again, as with the iPhone's
+ * allocator: games that touch an object just after freeing it (Gangstar Vegas) still work. */
 #define NCLASS 256                      /* classes of 16 bytes, up to 4 KB */
 static uint32_t free_small[NCLASS];
-static uint32_t free_large;              /* singly linked by the word after the header */
+static uint32_t free_large;              /* singly linked through the header */
 static uint32_t heap_top = HEAP_BASE;
 static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
 #define HDR 16u                          /* keeps 16-byte alignment */
 #define MAGIC 0x6d656d21u
+#define LINK 8u                          /* the free-list link, in the header */
 
 static uint32_t bump(uint32_t n) {
     uint32_t p = heap_top;
     heap_top += n;
     if (heap_top > HEAP_LIMIT) rt_fatal(NULL, "guest heap exhausted");
     return p;
+}
+
+/* large free blocks that sit next to each other are merged, and a merged run that ends at the top of
+   the heap goes back to fresh memory: a game that grows a buffer a little at a time (allocate a bit more,
+   copy, free the old one) would otherwise leave every old buffer stranded (Gangstar Vegas) */
+static uint32_t large_frees_since_merge;
+static int by_address(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+static void merge_large(void) {
+    uint32_t n = 0;
+    for (uint32_t p = free_large; p; p = LD32(p + LINK)) n++;
+    if (n < 2 && !(n == 1 && free_large + HDR + LD32(free_large) == heap_top)) return;
+    uint32_t *v = malloc(sizeof *v * n), k = 0, out = 0;
+    if (!v) return;
+    for (uint32_t p = free_large; p; p = LD32(p + LINK)) v[k++] = p;
+    qsort(v, n, sizeof *v, by_address);
+    for (uint32_t i = 0; i < n; i++) {
+        if (out && v[out - 1] + HDR + LD32(v[out - 1]) == v[i]) ST32(v[out - 1], LD32(v[out - 1]) + HDR + LD32(v[i]));
+        else v[out++] = v[i];
+    }
+    if (out && v[out - 1] + HDR + LD32(v[out - 1]) == heap_top) heap_top = v[--out];
+    free_large = 0;
+    for (uint32_t i = out; i-- > 0;) { ST32(v[i] + LINK, free_large); free_large = v[i]; }
+    free(v);
+    large_frees_since_merge = 0;
+}
+/* takes a large free block of at least 'need' bytes, splitting off what's left when that's big */
+static uint32_t take_large(uint32_t *need_io, int exact_fit) {
+    uint32_t need = *need_io, *prev = &free_large;
+    for (uint32_t p = free_large; p; p = LD32(p + LINK)) {
+        uint32_t sz = LD32(p);
+        if (sz >= need && (!exact_fit || sz <= need + need / 2)) {
+            *prev = LD32(p + LINK);
+            if (!exact_fit && sz - need >= HDR + 16 * NCLASS + 16) {
+                uint32_t r = p + HDR + need;
+                ST32(r, sz - need - HDR); ST32(r + 4, 0);
+                ST32(r + LINK, free_large); free_large = r;
+            } else need = sz;
+            *need_io = need;
+            return p;
+        }
+        prev = (uint32_t *)(M + p + LINK);
+    }
+    return 0;
 }
 
 uint32_t gmalloc(uint32_t size) {
@@ -166,19 +231,10 @@ uint32_t gmalloc(uint32_t size) {
     uint32_t b = 0;
     if (need / 16 <= NCLASS) {
         uint32_t k = need / 16 - 1;
-        if (free_small[k]) { b = free_small[k]; free_small[k] = LD32(b + HDR); }
+        if (free_small[k]) { b = free_small[k]; free_small[k] = LD32(b + LINK); }
     } else {
-        uint32_t *prev = &free_large;
-        for (uint32_t p = free_large; p; p = LD32(p + HDR)) {
-            uint32_t sz = LD32(p);
-            if (sz >= need && sz <= need + need / 2) {
-                *prev = LD32(p + HDR);
-                if (prev != &free_large) {}     /* written below */
-                b = p; need = sz;
-                break;
-            }
-            prev = (uint32_t *)(M + p + HDR);
-        }
+        b = take_large(&need, 1);
+        if (!b && large_frees_since_merge) { merge_large(); b = take_large(&need, 0); }
     }
     if (!b) b = bump(need + HDR);
     ST32(b, need);
@@ -186,6 +242,24 @@ uint32_t gmalloc(uint32_t size) {
     pthread_mutex_unlock(&heap_lock);
     memset(M + b + HDR, 0, need);     /* games written for iOS lean on fresh memory being zero */
     return b + HDR;
+}
+
+/* aligned blocks (valloc, posix_memalign): fresh memory, placed so the data starts on the boundary; they
+   free like any other block */
+uint32_t gmemalign(uint32_t align, uint32_t size) {
+    if (align <= 16) return gmalloc(size);
+    uint32_t need = (size + 15) & ~15u;
+    if (need == 0) need = 16;
+    pthread_mutex_lock(&heap_lock);
+    uint32_t data = (heap_top + HDR + align - 1) & ~(align - 1);
+    uint32_t b = data - HDR;
+    heap_top = b;
+    bump(need + HDR);
+    ST32(b, need);
+    ST32(b + 4, MAGIC);
+    pthread_mutex_unlock(&heap_lock);
+    memset(M + data, 0, need);
+    return data;
 }
 
 uint32_t gsize(uint32_t p) { return p ? LD32(p - HDR) : 0; }
@@ -202,9 +276,10 @@ void gfree(uint32_t p) {
     pthread_mutex_lock(&heap_lock);
     if (sz / 16 <= NCLASS) {
         uint32_t k = sz / 16 - 1;
-        ST32(b + HDR, free_small[k]); free_small[k] = b;
+        ST32(b + LINK, free_small[k]); free_small[k] = b;
     } else {
-        ST32(b + HDR, free_large); free_large = b;
+        ST32(b + LINK, free_large); free_large = b;
+        large_frees_since_merge++;
     }
     pthread_mutex_unlock(&heap_lock);
 }
@@ -275,6 +350,9 @@ uint32_t import_address(const char *name) {
     if (fn) return native_address(fn, name);
     for (unsigned i = 0; i < G->imp_count; i++)
         if (!strcmp(G->imp_names[i], name)) return native_address(G->imp[i], name);
+    extern uint32_t data_constant(const char *name);
+    uint32_t k = data_constant(name);
+    if (k) return k;
     rt_log("note: import %s has no implementation", name);
     return native_address(missing_data, name);
 }
@@ -312,15 +390,22 @@ void load_image(const char *exe) {
     if (read(fd, file, st.st_size) != st.st_size) rt_fatal(NULL, "cannot read %s", exe);
     close(fd);
     uint32_t base = 0;
-    if (*(uint32_t *)file == 0xbebafecau) {          /* fat: the last slice, as the recompiler did */
+    if (*(uint32_t *)file == 0xbebafecau) {          /* fat: the last 32-bit ARM slice, as the recompiler took */
         uint32_t n = __builtin_bswap32(((uint32_t *)file)[1]);
-        uint32_t *a = (uint32_t *)(file + 8 + 20 * (n - 1));
-        base = __builtin_bswap32(a[2]);
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t *a = (uint32_t *)(file + 8 + 20 * k);
+            if (__builtin_bswap32(a[0]) == 12) base = __builtin_bswap32(a[2]);
+        }
     }
+    uint32_t image_end = 0;
     for (unsigned i = 0; i < G->segment_count; i++) {
         const ImageSegment *s = &G->segments[i];
         memcpy(M + s->vmaddr, file + base + s->fileoff, s->filesize);
+        if (s->vmaddr + s->vmsize > image_end) image_end = s->vmaddr + s->vmsize;
     }
+    /* the heap starts above the image (a big game's image runs past the usual 16 MB start) */
+    uint32_t above = (image_end + 0x100000u + 0xfffffu) & ~0xfffffu;
+    if (heap_top < above) { rt_log("[mem] the image ends at %08x: the heap starts at %08x", image_end, above); heap_top = above; }
     free(file);
     rt_define_data_symbols();
     /* import pointers */

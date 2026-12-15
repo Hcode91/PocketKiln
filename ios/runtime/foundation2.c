@@ -181,6 +181,45 @@ NM(fm2_copy) {
 /* ------------------------------------------------------------------ UIDevice identifier */
 NM(dev_unique) { c->r[0] = ns_string("0123456789abcdef0123456789abcdef01234567"); }
 
+/* ------------------------------------------------------------------ NSUUID {isa, text NSString}, the advertising id */
+static uint32_t uuid_new(const char *text) {
+    uint32_t o = objc_alloc(objc_class("NSUUID")), t = ns_string_new(text);
+    ST32(o + 4, t);
+    return o;
+}
+static void uuid_random(char out[37]) {
+    uint8_t b[16];
+    FILE *r = fopen("/dev/urandom", "rb");
+    if (!r || fread(b, 1, 16, r) != 16) for (int k = 0; k < 16; k++) b[k] = (uint8_t)rand();
+    if (r) fclose(r);
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    snprintf(out, 37, "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+NM(uu_new) { char t[37]; uuid_random(t); c->r[0] = autorelease(uuid_new(t)); }
+NM(uu_init) { char t[37]; uuid_random(t); ST32(SELF + 4, ns_string_new(t)); c->r[0] = SELF; }
+NM(uu_init_string) { ST32(SELF + 4, ns_string_new(c->r[2] ? ns_cstr(c->r[2]) : "")); c->r[0] = SELF; }
+NM(uu_string) { c->r[0] = LD32(SELF + 4) ? ns_string(ns_cstr(LD32(SELF + 4))) : ns_string(""); }
+/* advertising: tracking is off, so the id is all zeros, as the iPhone gives then */
+NM(ad_shared) { static uint32_t m; if (!m) m = objc_alloc(objc_class("ASIdentifierManager")); c->r[0] = m; }
+NM(ad_identifier) { static uint32_t u; if (!u) u = uuid_new("00000000-0000-0000-0000-000000000000"); c->r[0] = u; }
+NM(ad_enabled) { c->r[0] = 0; }
+NM(dev_idiom) { c->r[0] = 0; }   /* UIUserInterfaceIdiomPhone */
+NM(dev_model) { c->r[0] = ns_string("iPhone"); }
+/* identifierForVendor: one id kept for the app, in its documents */
+NM(dev_vendor) {
+    static uint32_t u;
+    if (!u) {
+        char path[1100], t[37] = {0};
+        snprintf(path, sizeof path, "%s/.vendor_id", rt_documents_path);
+        FILE *f = fopen(path, "rb");
+        if (!f || fread(t, 1, 36, f) != 36) { uuid_random(t); FILE *w = fopen(path, "wb"); if (w) { fwrite(t, 1, 36, w); fclose(w); } }
+        if (f) fclose(f);
+        t[36] = 0; u = uuid_new(t);
+    }
+    c->r[0] = u;
+}
+
 /* ------------------------------------------------------------------ more NSString */
 NM(st_with_string) { c->r[0] = c->r[2] ? ns_string(ns_cstr(c->r[2])) : ns_string(""); }
 NM(st_replace) {   /* stringByReplacingOccurrencesOfString:withString: */
@@ -305,6 +344,11 @@ void foundation2_setup(void) {
     DEF("+iPodMusicPlayer", mp_player); DEF("+applicationMusicPlayer", mp_player); DEF("playbackState", mp_zero);
     DEF("nowPlayingItem", mp_zero); DEF("beginGeneratingPlaybackNotifications", mp_nothing);
     DEF("endGeneratingPlaybackNotifications", mp_nothing); DEF("stop", mp_nothing); DEF("pause", mp_nothing);
+    K = native_class("NSUUID", "NSObject", 8);
+    DEF("+UUID", uu_new); DEF("init", uu_init); DEF("initWithUUIDString:", uu_init_string); DEF("UUIDString", uu_string);
+    K = native_class("ASIdentifierManager", "NSObject", 8);
+    DEF("+sharedManager", ad_shared); DEF("advertisingIdentifier", ad_identifier); DEF("isAdvertisingTrackingEnabled", ad_enabled);
     K = native_class("UIDevice", "NSObject", 8);
-    DEF("uniqueIdentifier", dev_unique);
+    DEF("uniqueIdentifier", dev_unique); DEF("identifierForVendor", dev_vendor);
+    DEF("userInterfaceIdiom", dev_idiom); DEF("localizedModel", dev_model);
 }

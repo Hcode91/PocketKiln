@@ -218,6 +218,12 @@ object Covers {
     /** Makes the icon cover from a PC game's .exe if it doesn't exist yet; [done] runs on the main thread if it made one. */
     fun fromExe(c: Context, cfg: GameConfig, exe: File, done: () -> Unit) {
         if (cfg.isIphone || !exe.exists() || iconFile(c, cfg.id).exists()) return
+        if (cfg.isVita) {   // a Vita game has its own icon (sce_sys/icon0.png, 128x128) beside its eboot
+            val png = File(exe.parentFile, "sce_sys/icon0.png")
+            if (png.exists() && runCatching { png.copyTo(iconFile(c, cfg.id), overwrite = true) }.isSuccess)
+                android.os.Handler(android.os.Looper.getMainLooper()).post(done)
+            return
+        }
         synchronized(busy) { if (!busy.add(cfg.id + "#icon")) return }
         val app = c.applicationContext
         Thread {

@@ -51,7 +51,8 @@ object GameBuilder {
 
     /** The library for [cfg] built on this phone for this version of the app, if there is one. */
     fun builtFor(gameDir: File, cfg: GameConfig): File? =
-        if (cfg.isIphone) builtIosLibrary(gameDir) else builtLibrary(gameDir, cfg.isWin64, mayKeepBeforeMemoryOrder(cfg))
+        if (cfg.isIphone) builtIosLibrary(gameDir) else if (cfg.isVita) builtVitaLibrary(gameDir)
+        else builtLibrary(gameDir, cfg.isWin64, mayKeepBeforeMemoryOrder(cfg))
 
     /** The game runs, but was built by an older recompiler: building it again would bring in the improvements. */
     fun canImprove(gameDir: File, cfg: GameConfig): Boolean {
@@ -219,6 +220,32 @@ object GameBuilder {
             hidden = { false },
             linkWith = listOf("libkilnios.so"), system = false,
             runtime = Kiln.iosRuntimeId())
+    }
+
+    /** Builds a PS Vita game: the same steps, with the Vita recompiler and player (libkilnvita.so). [eboot] is the
+     *  game's decrypted executable (eboot.elf) in its folder. */
+    fun buildVita(ctx: Context, cfg: GameConfig, gameDir: File, eboot: File, progress: (String, Int) -> Unit): String {
+        if (!eboot.exists()) throw Failed("The game's ${eboot.name} is missing. Put the decrypted eboot.elf in the game folder.")
+        return buildWith(ctx, cfg, gameDir, progress,
+            recompile = { gen ->
+                Kiln.vitaRecompile(eboot.path, gen.path) { phase, done, total ->
+                    progress(if (phase == "writing") "Writing it as C" else "Reading the game's code",
+                        if (phase == "writing" && total > 0) 4 + (done * 6 / total).toInt() else 2)
+                }
+            },
+            flags = listOf("-mno-outline-atomics", "-nostdinc", "-DPPN_FREESTANDING"),
+            hidden = { false },
+            linkWith = listOf("libkilnvita.so"), system = false,
+            runtime = Kiln.vitaRuntimeId())
+    }
+
+    /** The game's library, if it was built on this phone for the PS Vita player in this version of the app. */
+    fun builtVitaLibrary(gameDir: File): File? {
+        val lib = File(gameDir, LIB_NAME)
+        val info = File(gameDir, "build.json")
+        if (!lib.exists() || !info.exists()) return null
+        val runtime = runCatching { JSONObject(info.readText()).getString("runtime") }.getOrNull()
+        return if (runtime == Kiln.vitaRuntimeId()) lib else null
     }
 
     /** The game's library, if it was built on this phone for the iPhone player in this version of the app. */

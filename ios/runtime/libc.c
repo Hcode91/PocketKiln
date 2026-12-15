@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <utime.h>
+#include <sched.h>
+#include <arpa/inet.h>
 
 #define IMP(n) void IMP_##n(CPU *c)
 
@@ -25,6 +27,16 @@ IMP(___error) { if (!errno_slot) errno_slot = gmalloc(4); RET(c, errno_slot); }
 
 /* ------------------------------------------------------------------ memory and strings */
 IMP(_malloc) { RET(c, gmalloc(ARG(c, 0))); }
+uint32_t gmemalign(uint32_t align, uint32_t size);
+IMP(_valloc) { RET(c, gmemalign(4096, ARG(c, 0))); }
+IMP(_memalign) { RET(c, gmemalign(ARG(c, 0), ARG(c, 1))); }
+IMP(_posix_memalign) {   /* (void **out, alignment, size) */
+    uint32_t align = ARG(c, 1);
+    if (align < 4 || (align & (align - 1))) { RET(c, 22); return; }   /* EINVAL */
+    uint32_t p = gmemalign(align, ARG(c, 2));
+    if (!p) { RET(c, 12); return; }   /* ENOMEM */
+    ST32(ARG(c, 0), p); RET(c, 0);
+}
 IMP(_calloc) { RET(c, gcalloc(ARG(c, 0), ARG(c, 1))); }
 IMP(_realloc) { RET(c, grealloc(ARG(c, 0), ARG(c, 1))); }
 IMP(_free) { gfree(ARG(c, 0)); }
@@ -107,8 +119,11 @@ static uint32_t rune_flags(int ch) {
 IMP(___maskrune) { RET(c, rune_flags((int)ARG(c, 0)) & ARG(c, 1)); }
 
 /* _DefaultRuneLocale: the game indexes __runetype[ch] directly (offset 52) for ch < 256 */
+static uint32_t rune_locale;
+uint32_t rune_table_addr(void) { return rune_locale ? rune_locale + 52 : 0; }
 uint32_t make_rune_locale(void) {
     uint32_t loc = gcalloc(1, 52 + 4 * 256 + 4 * 256 * 2 + 64);
+    rune_locale = loc;
     memcpy(M + loc, "RuneMagA", 8);
     for (int ch = 0; ch < 256; ch++) {
         ST32(loc + 52 + 4 * ch, rune_flags(ch));
@@ -214,9 +229,9 @@ char *guest_format(const char *fmt, ArgCursor *a) {
 
 #ifdef __ANDROID__
 #include <android/log.h>
-static void out_console(const char *s) { __android_log_write(ANDROID_LOG_INFO, "PocketKiln.iPhone.game", s); }
+void out_console(const char *s) { __android_log_write(ANDROID_LOG_INFO, "PocketKiln.iPhone.game", s); }
 #else
-static void out_console(const char *s) { fputs(s, stdout); fflush(stdout); }
+void out_console(const char *s) { fputs(s, stdout); fflush(stdout); }
 #endif
 
 IMP(_printf) { ArgCursor a = regs_from(c, 1); char *s = guest_format(STR(ARG(c, 0)), &a); out_console(s); RET(c, (uint32_t)strlen(s)); free(s); }
@@ -449,10 +464,23 @@ IMP(_mach_absolute_time) {
 }
 IMP(_mach_timebase_info) { ST32(ARG(c, 0), 1); ST32(ARG(c, 0) + 4, 1); RET(c, 0); }
 IMP(_usleep) { usleep(ARG(c, 0)); RET(c, 0); }
+/* the device a game is told it runs on. An ARMv7 game hears an iPhone 5 (the last 32-bit iPhone, with a
+   16:9 screen like today's phones): games pick their settings from tables of known devices (Gangstar
+   Vegas has none for older ones). Older games keep what they always heard. */
+int game_is_armv7(void) {
+    static int v = -1;
+    if (v < 0) {
+        v = 0;
+        for (unsigned i = 0; i < G->segment_count; i++)
+            if (!strcmp(G->segments[i].name, "__TEXT") && LD32(G->segments[i].vmaddr) == 0xfeedfaceu)
+                v = LD32(G->segments[i].vmaddr + 8) >= 9;   /* cpusubtype: 9 is ARMv7 */
+    }
+    return v;
+}
 IMP(_sysctlbyname) {
     const char *name = STR(ARG(c, 0));
     if (!strcmp(name, "hw.machine")) {
-        const char *v = "iPhone1,2";
+        const char *v = game_is_armv7() ? "iPhone5,2" : "iPhone1,2";
         uint32_t lenp = ARG(c, 2);
         if (ARG(c, 1)) store_str(ARG(c, 1), LD32(lenp), v);
         ST32(lenp, (uint32_t)strlen(v) + 1);
@@ -766,7 +794,7 @@ IMP(_sysconf) {   /* Darwin names: _SC_PAGESIZE 29, _SC_NPROCESSORS_CONF 57, _SC
 IMP(_gethostname) { my_strlcpy((char *)PTR(ARG(c, 0)), "iPhone", ARG(c, 1)); RET(c, 0); }
 IMP(_uname) {   /* five 256-byte fields */
     uint32_t g = ARG(c, 0);
-    const char *v[5] = {"Darwin", "iPhone", "11.0.0", "Darwin Kernel Version 11.0.0", "iPhone3,1"};
+    const char *v[5] = {"Darwin", "iPhone", "11.0.0", "Darwin Kernel Version 11.0.0", game_is_armv7() ? "iPhone5,2" : "iPhone3,1"};
     for (int i = 0; i < 5; i++) my_strlcpy((char *)PTR(g + 256 * i), v[i], 256);
     RET(c, 0);
 }
@@ -809,3 +837,388 @@ IMP(_gai_strerror) { if (!gai_text) gai_text = gstrdup("no network"); RET(c, gai
 IMP(_getnameinfo) { RET(c, 8); }
 IMP(_getpeername) { set_errno(ENOTCONN); RET(c, (uint32_t)-1); }
 IMP(_if_indextoname) { RET(c, 0); }
+
+/* ------------------------------------------------------------------ ARMv7 games (iOS 6/7 era): more of libc */
+/* 64-bit arguments follow Apple's ARMv7 ABI: 4-byte aligned, so they take the next two words (no even-pair rule). */
+IMP(_strdup) { const char *s = STR(ARG(c, 0)); uint32_t n = (uint32_t)strlen(s) + 1, g = gmalloc(n); memcpy(M + g, s, n); RET(c, g); }
+IMP(_strpbrk) { const char *s = STR(ARG(c, 0)); RET(c, sresult(s, ARG(c, 0), strpbrk(s, STR(ARG(c, 1))))); }
+IMP(_strtok_r) {
+    uint32_t s = ARG(c, 0) ? ARG(c, 0) : LD32(ARG(c, 2));
+    const char *delim = STR(ARG(c, 1));
+    if (!s) { RET(c, 0); return; }
+    s += (uint32_t)strspn((const char *)M + s, delim);
+    if (!M[s]) { ST32(ARG(c, 2), 0); RET(c, 0); return; }
+    uint32_t e = s + (uint32_t)strcspn((const char *)M + s, delim);
+    if (M[e]) { M[e] = 0; ST32(ARG(c, 2), e + 1); } else ST32(ARG(c, 2), 0);
+    RET(c, s);
+}
+IMP(_strtoll) {
+    const char *s = STR(ARG(c, 0)); char *end;
+    long long v = strtoll(s, &end, (int)ARG(c, 2));
+    if (ARG(c, 1)) ST32(ARG(c, 1), ARG(c, 0) + (uint32_t)(end - s));
+    RET64(c, (uint64_t)v);
+}
+IMP(_atol) { RET(c, (uint32_t)atol(STR(ARG(c, 0)))); }
+IMP(_bcopy) { memmove(PTR(ARG(c, 1)), PTR(ARG(c, 0)), ARG(c, 2)); }
+IMP(_basename) {
+    static uint32_t buf;
+    if (!buf) buf = gmalloc(1024);
+    const char *s = ARG(c, 0) ? STR(ARG(c, 0)) : "";
+    size_t n = strlen(s);
+    while (n > 1 && s[n - 1] == '/') n--;
+    size_t b = n; while (b > 0 && s[b - 1] != '/') b--;
+    size_t len = n - b; if (len == 0) { len = n ? 1 : 1; b = n ? n - 1 : 0; }
+    if (!*s) { strcpy((char *)M + buf, "."); RET(c, buf); return; }
+    if (len > 1023) len = 1023;
+    memcpy(M + buf, s + b, len); M[buf + len] = 0;
+    RET(c, buf);
+}
+IMP(_strerror_r) { store_str(ARG(c, 1), ARG(c, 2), strerror((int)ARG(c, 0))); RET(c, 0); }
+IMP(___strcat_chk) { strcat((char *)PTR(ARG(c, 0)), STR(ARG(c, 1))); RET(c, ARG(c, 0)); }
+IMP(___snprintf_chk) { ArgCursor a = regs_from(c, 5); char *s = guest_format(STR(ARG(c, 4)), &a); store_str(ARG(c, 0), ARG(c, 1), s); RET(c, (uint32_t)strlen(s)); free(s); }
+IMP(___sprintf_chk) { ArgCursor a = regs_from(c, 4); char *s = guest_format(STR(ARG(c, 3)), &a); strcpy((char *)PTR(ARG(c, 0)), s); RET(c, (uint32_t)strlen(s)); free(s); }
+IMP(_asprintf) {
+    ArgCursor a = regs_from(c, 2); char *s = guest_format(STR(ARG(c, 1)), &a);
+    uint32_t n = (uint32_t)strlen(s) + 1, g = gmalloc(n); memcpy(M + g, s, n);
+    ST32(ARG(c, 0), g); RET(c, n - 1); free(s);
+}
+IMP(_vfprintf) {
+    ArgCursor a = va_from(ARG(c, 2)); char *s = guest_format(STR(ARG(c, 1)), &a);
+    uint32_t g = ARG(c, 0);
+    if (g == guest_stdout || g == guest_stderr) out_console(s);
+    else { FILE *f = host_file(g); if (f) fputs(s, f); }
+    RET(c, (uint32_t)strlen(s)); free(s);
+}
+/* wide characters are 4 bytes on iOS */
+IMP(_wmemchr) { uint32_t s = ARG(c, 0), ch = ARG(c, 1), n = ARG(c, 2); for (uint32_t i = 0; i < n; i++) if (LD32(s + 4 * i) == ch) { RET(c, s + 4 * i); return; } RET(c, 0); }
+IMP(_wmemcmp) {
+    uint32_t a = ARG(c, 0), b = ARG(c, 1), n = ARG(c, 2);
+    for (uint32_t i = 0; i < n; i++) { int32_t x = (int32_t)LD32(a + 4 * i), y = (int32_t)LD32(b + 4 * i); if (x != y) { RET(c, x < y ? (uint32_t)-1 : 1); return; } }
+    RET(c, 0);
+}
+IMP(_wmemcpy) { memmove(PTR(ARG(c, 0)), PTR(ARG(c, 1)), 4 * ARG(c, 2)); RET(c, ARG(c, 0)); }
+IMP(_wmemmove) { memmove(PTR(ARG(c, 0)), PTR(ARG(c, 1)), 4 * ARG(c, 2)); RET(c, ARG(c, 0)); }
+IMP(_swprintf) {
+    /* the format is narrowed, formatted like printf (%ls / %S take wide strings), then widened */
+    uint32_t dst = ARG(c, 0), max = ARG(c, 1), wf = ARG(c, 2);
+    Buf f = {0}; bput(&f, "", 0);
+    for (uint32_t p = wf;; p += 4) { uint32_t ch = LD32(p); if (!ch) break; char b = ch < 128 ? (char)ch : '?'; bput(&f, &b, 1); }
+    ArgCursor a = regs_from(c, 3); char *s = guest_format(f.s, &a); free(f.s);
+    uint32_t n = (uint32_t)strlen(s), k;
+    if (max) { for (k = 0; k < n && k + 1 < max; k++) ST32(dst + 4 * k, (uint8_t)s[k]); ST32(dst + 4 * k, 0); }
+    RET(c, n < max ? n : (uint32_t)-1); free(s);
+}
+
+/* maths */
+IMP(_abs) { int32_t v = (int32_t)ARG(c, 0); RET(c, (uint32_t)(v < 0 ? -v : v)); }
+IMP(_div) {   /* div_t is returned through a pointer in r0 */
+    int32_t n = (int32_t)ARG(c, 1), d = (int32_t)ARG(c, 2);
+    ST32(ARG(c, 0), d ? (uint32_t)(n / d) : 0); ST32(ARG(c, 0) + 4, d ? (uint32_t)(n % d) : 0);
+}
+IMP(_asin) { RETD(c, asin(ARGD(c, 0))); }
+IMP(_sinh) { RETD(c, sinh(ARGD(c, 0))); }
+IMP(_exp) { RETD(c, exp(ARGD(c, 0))); }
+IMP(_sqrt) { RETD(c, sqrt(ARGD(c, 0))); }
+IMP(_fabs) { RETD(c, fabs(ARGD(c, 0))); }
+IMP(_trunc) { RETD(c, trunc(ARGD(c, 0))); }
+IMP(_round) { RETD(c, round(ARGD(c, 0))); }
+IMP(_fmax) { RETD(c, fmax(ARGD(c, 0), ARGD(c, 2))); }
+IMP(_fmin) { RETD(c, fmin(ARGD(c, 0), ARGD(c, 2))); }
+IMP(_lround) { RET(c, (uint32_t)(int32_t)lround(ARGD(c, 0))); }
+IMP(_atan2f) { RETF(c, atan2f(ARGF(c, 0), ARGF(c, 1))); }
+IMP(_expf) { RETF(c, expf(ARGF(c, 0))); }
+IMP(_fabsf) { RETF(c, fabsf(ARGF(c, 0))); }
+IMP(_fmodf) { RETF(c, fmodf(ARGF(c, 0), ARGF(c, 1))); }
+IMP(_powf) { RETF(c, powf(ARGF(c, 0), ARGF(c, 1))); }
+IMP(_lroundf) { RET(c, (uint32_t)(int32_t)lroundf(ARGF(c, 0))); }
+IMP(_modff) { float ip; float fr = modff(ARGF(c, 0), &ip); uint32_t u; memcpy(&u, &ip, 4); if (ARG(c, 1)) ST32(ARG(c, 1), u); RETF(c, fr); }
+IMP(___sincosf_stret) {   /* struct { float sin, cos } through a pointer in r0 */
+    float x = ARGF(c, 1), s = sinf(x), co = cosf(x); uint32_t u;
+    memcpy(&u, &s, 4); ST32(ARG(c, 0), u); memcpy(&u, &co, 4); ST32(ARG(c, 0) + 4, u);
+}
+IMP(___fixsfdi) { RET64(c, (uint64_t)(int64_t)ARGF(c, 0)); }
+IMP(___floatundidf) { RETD(c, (double)ARG64(c, 0)); }
+IMP(___divmodsi4) {
+    int32_t a = (int32_t)ARG(c, 0), b = (int32_t)ARG(c, 1);
+    int32_t q = b ? (b == -1 ? (int32_t)(0u - (uint32_t)a) : a / b) : 0;
+    if (ARG(c, 2)) ST32(ARG(c, 2), (uint32_t)(a - q * b));
+    RET(c, (uint32_t)q);
+}
+IMP(___udivmodsi4) {
+    uint32_t a = ARG(c, 0), b = ARG(c, 1), q = b ? a / b : 0;
+    if (ARG(c, 2)) ST32(ARG(c, 2), a - q * b);
+    RET(c, q);
+}
+static uint32_t rng_state = 1;
+IMP(_srand) { srand(ARG(c, 0)); rng_state = ARG(c, 0) ? ARG(c, 0) : 1; }
+IMP(_random) { rng_state = rng_state * 1103515245u + 12345u; RET(c, (rng_state >> 1) & 0x7fffffff); }
+IMP(_arc4random_uniform) {
+    uint32_t n = ARG(c, 0);
+    if (n < 2) { RET(c, 0); return; }
+    uint32_t v; do { v = ((uint32_t)rand() << 16) ^ (uint32_t)rand(); } while (v < (0u - n) % n);
+    RET(c, v % n);
+}
+
+/* files: Darwin's open() flags differ from Linux */
+static int host_oflags(uint32_t g) {
+    int f = (int)(g & 3);
+    if (g & 0x4) f |= O_NONBLOCK;
+    if (g & 0x8) f |= O_APPEND;
+    if (g & 0x200) f |= O_CREAT;
+    if (g & 0x400) f |= O_TRUNC;
+    if (g & 0x800) f |= O_EXCL;
+    return f;
+}
+IMP(_open) {
+    char p[1024];
+    int fd = open(host_path(STR(ARG(c, 0)), p, sizeof p), host_oflags(ARG(c, 1)), (int)ARG(c, 2));
+    if (fd < 0) set_errno(errno);
+    RET(c, (uint32_t)fd);
+}
+IMP(_access) { char p[1024]; int r = access(host_path(STR(ARG(c, 0)), p, sizeof p), (int)ARG(c, 1)); if (r) set_errno(errno); RET(c, (uint32_t)r); }
+IMP(_lstat) {
+    char p[1024]; struct stat st;
+    if (lstat(host_path(STR(ARG(c, 0)), p, sizeof p), &st)) { set_errno(errno); RET(c, (uint32_t)-1); return; }
+    put_stat(ARG(c, 1), &st); RET(c, 0);
+}
+IMP(_lseek) {   /* (fd, off_t in r1:r2, whence) -> off_t */
+    off_t r = lseek((int)ARG(c, 0), (off_t)(int64_t)ARG64(c, 1), (int)ARG(c, 3));
+    if (r < 0) set_errno(errno);
+    RET64(c, (uint64_t)(int64_t)r);
+}
+IMP(_pread) {   /* (fd, buf, n, off_t in r3 and the stack) */
+    long r = pread((int)ARG(c, 0), PTR(ARG(c, 1)), ARG(c, 2), (off_t)(int64_t)ARG64(c, 3));
+    if (r < 0) set_errno(errno);
+    RET(c, (uint32_t)r);
+}
+IMP(_fsync) { RET(c, (uint32_t)fsync((int)ARG(c, 0))); }
+IMP(_pipe) { int fds[2]; int r = pipe(fds); if (!r) { ST32(ARG(c, 0), (uint32_t)fds[0]); ST32(ARG(c, 0) + 4, (uint32_t)fds[1]); } RET(c, (uint32_t)r); }
+IMP(_isatty) { RET(c, 0); }
+IMP(_tcgetattr) { RET(c, (uint32_t)-1); }
+IMP(_tcsetattr) { RET(c, (uint32_t)-1); }
+IMP(_mkstemp) {
+    char p[1024];
+    char *t = (char *)PTR(ARG(c, 0));
+    int fd = mkstemp(t);   /* fills the X's in place, in guest memory */
+    (void)p;
+    if (fd < 0) set_errno(errno);
+    RET(c, (uint32_t)fd);
+}
+IMP(_fseeko) { FILE *f = host_file(ARG(c, 0)); RET(c, f ? (uint32_t)fseeko(f, (off_t)(int64_t)ARG64(c, 1), (int)ARG(c, 3)) : (uint32_t)-1); }
+IMP(_ftello) { FILE *f = host_file(ARG(c, 0)); RET64(c, f ? (uint64_t)(int64_t)ftello(f) : (uint64_t)-1); }
+IMP(_setvbuf) { RET(c, 0); }
+IMP(_putc) { uint32_t g = ARG(c, 1); FILE *f = host_file(g); char ch = (char)ARG(c, 0); if (g == guest_stdout || g == guest_stderr) { char s[2] = {ch, 0}; out_console(s); } else if (f) fputc(ch, f); RET(c, ARG(c, 0) & 0xff); }
+IMP(_putchar) { char s[2] = {(char)ARG(c, 0), 0}; out_console(s); RET(c, ARG(c, 0) & 0xff); }
+
+/* the process */
+IMP(_getuid) { RET(c, 501); }
+IMP(_geteuid) { RET(c, 501); }
+IMP(_getegid) { RET(c, 501); }
+IMP(_getprogname) { static uint32_t g; if (!g) { g = gmalloc(8); strcpy((char *)M + g, "game"); } RET(c, g); }
+IMP(_getpwuid) { RET(c, 0); }
+IMP(_alarm) { RET(c, 0); }
+IMP(_raise) { rt_log("the game raised signal %u (from %08x)", ARG(c, 0), c->r[14]); RET(c, 0); }
+IMP(_signal) { RET(c, 0); }
+IMP(_sigaction) { if (ARG(c, 2)) memset(PTR(ARG(c, 2)), 0, 12); RET(c, 0); }
+IMP(_sigaltstack) { RET(c, 0); }
+IMP(_system) { RET(c, (uint32_t)-1); }
+IMP(_syscall) { set_errno(ENOSYS); RET(c, (uint32_t)-1); }
+IMP(_sysctl) {   /* (int *mib, namelen, void *old, size_t *oldlen, new, newlen) */
+    uint32_t mib = ARG(c, 0), n = ARG(c, 1), old = ARG(c, 2), lenp = ARG(c, 3);
+    uint32_t m0 = n > 0 ? LD32(mib) : 0, m1 = n > 1 ? LD32(mib + 4) : 0;
+    uint32_t have = lenp ? LD32(lenp) : 0;
+    if (m0 == 4 && m1 == 17 && n >= 6 && LD32(mib + 16) == 3) {   /* CTL_NET, PF_ROUTE, NET_RT_IFLIST: one interface */
+        /* an if_msghdr (112 bytes) and its link address: en0 with the address iOS 7 and later give every app */
+        const uint32_t size = 132;
+        if (old) {
+            if (have < size) { set_errno(ENOMEM); RET(c, (uint32_t)-1); return; }
+            uint8_t *m = (uint8_t *)PTR(old);
+            memset(m, 0, size);
+            m[0] = size; m[2] = 5; m[3] = 0xe;                    /* msglen, RTM_VERSION, RTM_IFINFO */
+            ST32(old + 4, 0x10);                                  /* RTA_IFP */
+            m[12] = (uint8_t)(n >= 6 ? LD32(mib + 20) : 2);       /* ifm_index */
+            uint8_t *d = m + 112;
+            d[0] = 20; d[1] = 18; d[2] = m[12]; d[4] = 6; d[5] = 3; d[6] = 6;   /* AF_LINK, IFT_ETHER, "en0", 6 bytes */
+            memcpy(d + 8, "en0", 3);
+            static const uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0};
+            memcpy(d + 11, mac, 6);
+        }
+        if (lenp) ST32(lenp, size);
+        RET(c, 0); return;
+    }
+    if (m0 == 1 && m1 == 14) {           /* CTL_KERN, KERN_PROC: this process, not being traced */
+        if (old && have) memset(PTR(old), 0, have);
+        if (lenp) ST32(lenp, old ? have : 492);
+        RET(c, 0); return;
+    }
+    if (m0 == 6) {                        /* CTL_HW */
+        uint32_t v = 0; const char *str = NULL;
+        switch (m1) {
+        case 3: case 25: v = 4; break;                    /* HW_NCPU, HW_AVAILCPU */
+        case 5: case 24: v = 0x40000000; break;           /* HW_PHYSMEM / HW_MEMSIZE: 1 GB */
+        case 7: v = 4096; break;                          /* HW_PAGESIZE */
+        case 1: str = game_is_armv7() ? "iPhone5,2" : "iPad4,1"; break;   /* HW_MACHINE */
+        case 2: str = game_is_armv7() ? "N42AP" : "J71AP"; break;         /* HW_MODEL */
+        default: break;
+        }
+        if (str) { if (old) store_str(old, have, str); if (lenp) ST32(lenp, (uint32_t)strlen(str) + 1); RET(c, 0); return; }
+        if (m1 == 24 && have >= 8) { if (old) { ST32(old, v); ST32(old + 4, 0); } if (lenp) ST32(lenp, 8); RET(c, 0); return; }
+        if (old && have >= 4) ST32(old, v);
+        if (lenp) ST32(lenp, 4);
+        RET(c, 0); return;
+    }
+    set_errno(ENOENT); RET(c, (uint32_t)-1);
+}
+IMP(_times) { if (ARG(c, 0)) memset(PTR(ARG(c, 0)), 0, 16); struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); RET(c, (uint32_t)(ts.tv_sec * 100 + ts.tv_nsec / 10000000)); }
+IMP(_setlocale) { static uint32_t g; if (!g) { g = gmalloc(4); strcpy((char *)M + g, "C"); } RET(c, g); }
+IMP(___stack_chk_fail) { rt_fatal(c, "stack protector: the game's stack was overwritten (called from %08x)", c->r[14]); }
+
+/* time: Darwin's struct tm is 9 ints, tm_gmtoff and tm_zone (44 bytes); time_t is 32-bit */
+static void tm_from_guest(uint32_t g, struct tm *t) {
+    memset(t, 0, sizeof *t);
+    int *v[9] = {&t->tm_sec, &t->tm_min, &t->tm_hour, &t->tm_mday, &t->tm_mon, &t->tm_year, &t->tm_wday, &t->tm_yday, &t->tm_isdst};
+    for (int i = 0; i < 9; i++) *v[i] = (int)LD32(g + 4 * i);
+    t->tm_gmtoff = (int32_t)LD32(g + 36);
+}
+static void tm_to_guest(uint32_t g, const struct tm *t) {
+    int v[9] = {t->tm_sec, t->tm_min, t->tm_hour, t->tm_mday, t->tm_mon, t->tm_year, t->tm_wday, t->tm_yday, t->tm_isdst};
+    for (int i = 0; i < 9; i++) ST32(g + 4 * i, (uint32_t)v[i]);
+    ST32(g + 36, (uint32_t)t->tm_gmtoff); ST32(g + 40, 0);
+}
+IMP(_gmtime_r) { time_t t = (time_t)(int32_t)LD32(ARG(c, 0)); struct tm tm; gmtime_r(&t, &tm); tm_to_guest(ARG(c, 1), &tm); RET(c, ARG(c, 1)); }
+IMP(_difftime) { RETD(c, (double)(int32_t)ARG(c, 0) - (double)(int32_t)ARG(c, 1)); }
+IMP(_strftime) {
+    struct tm tm; tm_from_guest(ARG(c, 3), &tm);
+    char buf[1024]; size_t n = strftime(buf, sizeof buf, STR(ARG(c, 2)), &tm);
+    uint32_t max = ARG(c, 1);
+    if (n >= max) { RET(c, 0); return; }
+    memcpy(PTR(ARG(c, 0)), buf, n + 1); RET(c, (uint32_t)n);
+}
+char *strptime(const char *s, const char *format, struct tm *tm);
+IMP(_strptime) {
+    struct tm tm; tm_from_guest(ARG(c, 2), &tm);
+    const char *s = STR(ARG(c, 0)); const char *e = strptime(s, STR(ARG(c, 1)), &tm);
+    if (!e) { RET(c, 0); return; }
+    tm_to_guest(ARG(c, 2), &tm); RET(c, ARG(c, 0) + (uint32_t)(e - s));
+}
+IMP(_clock_get_time) {   /* (clock_serv_t, mach_timespec_t *) */
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    ST32(ARG(c, 1), (uint32_t)ts.tv_sec); ST32(ARG(c, 1) + 4, (uint32_t)ts.tv_nsec); RET(c, 0);
+}
+IMP(_host_get_clock_service) { if (ARG(c, 2)) ST32(ARG(c, 2), 0x3001); RET(c, 0); }
+
+/* dynamic loading: there is nothing else to load */
+IMP(_dlopen) { RET(c, ARG(c, 0) ? 0 : 0x1000); }
+/* dlsym: a game's optional libraries (SQLite for an SDK's cache, say) aren't here. Rather than a null the
+ * caller may not check, it gets a function that fails: SQLite's return SQLITE_ERROR, others 0. */
+static void dl_fail_sqlite(CPU *c) { c->r[0] = 1; c->r[1] = 0; }
+static void dl_fail(CPU *c) { c->r[0] = 0; c->r[1] = 0; }
+IMP(_dlsym) {
+    const char *n = ARG(c, 1) ? STR(ARG(c, 1)) : "(null)";
+    rt_log("[dl] dlsym(%s): not here; a stand-in that fails", n);
+    RET(c, native_address(!strncmp(n, "sqlite3_", 8) ? dl_fail_sqlite : dl_fail, n));
+}
+IMP(_dlclose) { RET(c, 0); }
+IMP(_dladdr) { RET(c, 0); }
+IMP(__dyld_image_count) { RET(c, 1); }
+IMP(__dyld_get_image_name) { static uint32_t g; if (!g) { g = gmalloc(1100); snprintf((char *)M + g, 1100, "%s/game", rt_bundle_path); } RET(c, ARG(c, 0) ? 0 : g); }
+IMP(__dyld_get_image_header) {   /* the Mach-O header: the start of the segment mapped from file offset 0 (__TEXT) */
+    uint32_t h = 0;
+    for (unsigned i = 0; i < G->segment_count; i++) if (G->segments[i].fileoff == 0 && G->segments[i].filesize) { h = G->segments[i].vmaddr; break; }
+    RET(c, ARG(c, 0) ? 0 : h);
+}
+IMP(__dyld_register_func_for_add_image) { }
+IMP(__dyld_register_func_for_remove_image) { }
+IMP(__NSGetExecutablePath) {
+    char p[1100]; snprintf(p, sizeof p, "%s/game", rt_bundle_path);
+    uint32_t n = LD32(ARG(c, 1));
+    if (strlen(p) + 1 > n) { ST32(ARG(c, 1), (uint32_t)strlen(p) + 1); RET(c, (uint32_t)-1); return; }
+    strcpy((char *)PTR(ARG(c, 0)), p); RET(c, 0);
+}
+
+/* Mach: crash reporters and memory statistics; none of it exists here, so calls fail politely (KERN_FAILURE) */
+#define KERN_FAILURE 5
+IMP(_mach_host_self) { RET(c, 0x2003); }
+IMP(_mach_thread_self) { RET(c, 0x2005); }
+IMP(_host_page_size) { if (ARG(c, 1)) ST32(ARG(c, 1), 4096); RET(c, 0); }
+IMP(_host_info) { RET(c, KERN_FAILURE); }
+IMP(_host_statistics) { RET(c, KERN_FAILURE); }
+IMP(_task_info) { RET(c, KERN_FAILURE); }
+IMP(_task_threads) { RET(c, KERN_FAILURE); }
+IMP(_task_get_exception_ports) { RET(c, KERN_FAILURE); }
+IMP(_task_swap_exception_ports) { RET(c, KERN_FAILURE); }
+IMP(_thread_get_exception_ports) { RET(c, KERN_FAILURE); }
+IMP(_thread_swap_exception_ports) { RET(c, KERN_FAILURE); }
+IMP(_thread_get_state) { RET(c, KERN_FAILURE); }
+IMP(_thread_info) { RET(c, KERN_FAILURE); }
+IMP(_thread_policy_get) { RET(c, KERN_FAILURE); }
+IMP(_thread_policy_set) { RET(c, 0); }
+IMP(_thread_resume) { RET(c, KERN_FAILURE); }
+IMP(_thread_suspend) { RET(c, KERN_FAILURE); }
+IMP(_exception_raise) { RET(c, KERN_FAILURE); }
+IMP(_exception_raise_state) { RET(c, KERN_FAILURE); }
+IMP(_exception_raise_state_identity) { RET(c, KERN_FAILURE); }
+IMP(_mach_port_allocate) { RET(c, KERN_FAILURE); }
+IMP(_mach_port_deallocate) { RET(c, 0); }
+IMP(_mach_port_insert_right) { RET(c, KERN_FAILURE); }
+IMP(_mach_port_mod_refs) { RET(c, 0); }
+IMP(_mach_port_move_member) { RET(c, KERN_FAILURE); }
+IMP(_mach_port_request_notification) { RET(c, KERN_FAILURE); }
+IMP(_mach_msg) { RET(c, 0x10000003); }   /* MACH_SEND_INVALID_DEST */
+IMP(_mach_make_memory_entry_64) { RET(c, KERN_FAILURE); }
+IMP(_vm_map) { RET(c, KERN_FAILURE); }
+IMP(_vm_read_overwrite) { RET(c, KERN_FAILURE); }
+IMP(_vm_protect) { RET(c, 0); }
+IMP(_vm_allocate) {   /* (task, vm_address_t *addr, size, flags): page-aligned, zeroed */
+    uint32_t size = ARG(c, 2), raw = gcalloc(1, size + 4096);
+    if (!raw) { RET(c, 3); return; }   /* KERN_NO_SPACE */
+    ST32(ARG(c, 1), (raw + 4095) & ~4095u); RET(c, 0);
+}
+IMP(_vm_deallocate) { RET(c, 0); }
+IMP(_kqueue) { set_errno(ENOSYS); RET(c, (uint32_t)-1); }
+IMP(_kevent) { set_errno(ENOSYS); RET(c, (uint32_t)-1); }
+
+/* atomics on guest memory */
+static inline uint32_t *gword(uint32_t a) { return (uint32_t *)(M + a); }
+IMP(_OSAtomicAnd32) { RET(c, __atomic_and_fetch(gword(ARG(c, 1)), ARG(c, 0), __ATOMIC_SEQ_CST)); }
+IMP(_OSAtomicOr32) { RET(c, __atomic_or_fetch(gword(ARG(c, 1)), ARG(c, 0), __ATOMIC_SEQ_CST)); }
+IMP(_OSAtomicOr32Orig) { RET(c, __atomic_fetch_or(gword(ARG(c, 1)), ARG(c, 0), __ATOMIC_SEQ_CST)); }
+IMP(_OSAtomicIncrement32Barrier) { RET(c, __atomic_add_fetch(gword(ARG(c, 0)), 1, __ATOMIC_SEQ_CST)); }
+IMP(_OSAtomicDecrement32Barrier) { RET(c, __atomic_sub_fetch(gword(ARG(c, 0)), 1, __ATOMIC_SEQ_CST)); }
+IMP(_OSAtomicCompareAndSwap32Barrier) { uint32_t old = ARG(c, 0); RET(c, __atomic_compare_exchange_n(gword(ARG(c, 2)), &old, ARG(c, 1), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)); }
+IMP(_OSAtomicCompareAndSwapPtrBarrier) { uint32_t old = ARG(c, 0); RET(c, __atomic_compare_exchange_n(gword(ARG(c, 2)), &old, ARG(c, 1), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)); }
+IMP(_OSMemoryBarrier) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+IMP(_OSSpinLockLock) { uint32_t z; do { z = 0; } while (!__atomic_compare_exchange_n(gword(ARG(c, 0)), &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED) && (sched_yield(), 1)); }
+IMP(_OSSpinLockUnlock) { __atomic_store_n(gword(ARG(c, 0)), 0, __ATOMIC_RELEASE); }
+
+/* networking the game probes for but can't use here */
+IMP(_getipnodebyname) { if (ARG(c, 3)) ST32(ARG(c, 3), 1); RET(c, 0); }   /* HOST_NOT_FOUND */
+IMP(_freehostent) { }
+IMP(_getservbyname) { RET(c, 0); }
+IMP(_if_nametoindex) {   /* lo0 and en0 */
+    const char *n = ARG(c, 0) ? STR(ARG(c, 0)) : "";
+    RET(c, !strcmp(n, "lo0") ? 1 : !strcmp(n, "en0") ? 2 : 0);
+}
+IMP(_inet_pton) {
+    if (ARG(c, 0) == 2) { struct in_addr a; int r = inet_pton(AF_INET, STR(ARG(c, 1)), &a); if (r == 1) memcpy(PTR(ARG(c, 2)), &a, 4); RET(c, (uint32_t)r); return; }
+    RET(c, 0);
+}
+IMP(_recvmsg) { set_errno(ENOTCONN); RET(c, (uint32_t)-1); }
+IMP(_sendmsg) { set_errno(ENOTCONN); RET(c, (uint32_t)-1); }
+
+/* setjmp-style jumps aren't supported by recompiled code (see _setjmp above) */
+IMP(_sigsetjmp) { RET(c, 0); }
+IMP(_siglongjmp) { rt_fatal(c, "siglongjmp (from %08x) is not supported yet", c->r[14]); }
+
+/* C++ exceptions: throwing is reported (with the type) rather than unwound */
+IMP(___cxa_allocate_exception) { RET(c, gcalloc(1, ARG(c, 0) + 128) + 128); }
+IMP(___cxa_free_exception) { }
+IMP(___cxa_throw) {
+    uint32_t ti = ARG(c, 1);
+    const char *name = ti ? STR(LD32(ti + 4)) : "?";
+    rt_fatal(c, "the game threw a C++ exception of type %s (from %08x)", name, c->r[14]);
+}
+IMP(___cxa_rethrow) { rt_fatal(c, "the game rethrew a C++ exception (from %08x)", c->r[14]); }
+IMP(___cxa_begin_catch) { RET(c, ARG(c, 0)); }
+IMP(___cxa_end_catch) { }
+IMP(___objc_personality_v0) { rt_fatal(c, "Objective-C exception handling is not supported (from %08x)", c->r[14]); }
