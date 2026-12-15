@@ -479,6 +479,18 @@ IMP(_CFURLCopyLastPathComponent) {
     const char *p = ns_cstr(LD32(ARG(c, 0) + 4)), *s = strrchr(p, '/');
     RET(c, ns_string_new(s ? s + 1 : p));
 }
+/* CFURLCreateStringByAddingPercentEscapes(alloc, string, leave, escape, encoding): a new string */
+IMP(_CFURLCreateStringByAddingPercentEscapes) {
+    const char *in = ARG(c, 1) ? ns_cstr(ARG(c, 1)) : "", *leave = ARG(c, 2) ? ns_cstr(ARG(c, 2)) : "", *esc = ARG(c, 3) ? ns_cstr(ARG(c, 3)) : "";
+    size_t n = strlen(in); char *out = malloc(n * 3 + 1), *o = out;
+    for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
+        int keep = (isalnum(*p) || strchr("-._~:/?#[]@!$&'()*+,;=", *p)) && !strchr(esc, *p);
+        if (strchr(leave, *p) && *p != '%') keep = 1;
+        if (keep) *o++ = (char)*p; else o += sprintf(o, "%%%02X", *p);
+    }
+    *o = 0;
+    RET(c, make_string(cls_string, out, (uint32_t)strlen(out))); free(out);
+}
 IMP(_CFURLCreateCopyAppendingPathComponent) {
     char p[2048]; snprintf(p, sizeof p, "%s/%s", ns_cstr(LD32(ARG(c, 1) + 4)), ns_cstr(ARG(c, 2)));
     RET(c, url_with(p));

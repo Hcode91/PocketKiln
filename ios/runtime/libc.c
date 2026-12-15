@@ -918,6 +918,8 @@ IMP(_div) {   /* div_t is returned through a pointer in r0 */
 IMP(_asin) { RETD(c, asin(ARGD(c, 0))); }
 IMP(_sinh) { RETD(c, sinh(ARGD(c, 0))); }
 IMP(_exp) { RETD(c, exp(ARGD(c, 0))); }
+IMP(_exp2) { RETD(c, exp2(ARGD(c, 0))); }
+IMP(_exp2f) { RETF(c, exp2f(u2f(ARG(c, 0)))); }
 IMP(_sqrt) { RETD(c, sqrt(ARGD(c, 0))); }
 IMP(_fabs) { RETD(c, fabs(ARGD(c, 0))); }
 IMP(_trunc) { RETD(c, trunc(ARGD(c, 0))); }
