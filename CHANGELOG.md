@@ -38,6 +38,33 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - GTR 2: car and track mods, added in the Mods section on its page. Mods that come as a Teams or Locations folder
   (or another of GameData's) on their own are put inside GameData. A .rar has to be unpacked first, then its folder
   added
+- King of Retail: shaders with more textures than GLES allows one stage (16 on Adreno) are kept to 16 instead of
+  failing to link and being skipped (a texture read through two samplers keeps the first one's filtering; past 16,
+  the last few share one). Texture units go to the pixel shader first. This was the likely cause of the black
+  scene with no models
+- King of Retail: the standard touch layout (stick, tap to click there, hold to right-click, buttons for its real
+  keys: Use E, Edit Q, Rotate Space, Cancel Delete, and in More: turn, camera, UI, speed, wheel rotate, mirror)
+- King of Retail: the 3D scene (including behind the menus) was black: Unreal draws its colour grading table, which
+  every 3D pixel goes through, into a volume texture with a geometry shader, which wasn't run, so the table stayed
+  black. Win64 games now draw such geometry-shader instances one slice at a time (the pixel shader is told the
+  slice), and log when they do; compute shader dispatches are logged as skipped
+- Win64: the game's save folder is created when it starts. It didn't exist, so every folder and file a game made
+  failed (King of Retail: its settings, and the manager save, so "Select manager" stayed empty)
+- Win64 (Direct3D 11): compute shaders run (GLES 3.2 compute): thread groups and their IDs, texture UAVs as images
+  (RGBA32F/16F, RGBA8, R32 and their integer forms), raw / structured / typed buffer UAVs as storage buffers,
+  shared memory, barriers and atomics; ClearUnorderedAccessView. Buffers a compute shader writes are read back so
+  the rest of the renderer sees the results. King of Retail's automatic exposure (the overbright picture) and
+  other passes that used them were skipped before
+- Win64: the log lists what happens to files in save folders (writes, renames, deletes, folder searches), to find
+  why King of Retail's new manager doesn't appear in "Select manager"
+- Win64: after a resolution change (Unreal then draws from another thread, on a shared GL context) every draw failed
+  (GL error 0x506): framebuffers are now made per GL context, and the GL state cache is reset when drawing moves
+  to another context
+- King of Retail (and any "fps" layout game whose config lists a "keyboard" key): a keyboard button left of Esc
+  opens the phone's keyboard for typing names; each character goes to the game as its key, Done presses Enter
+- Unreal Engine 4 games (Win64): the keyboard reaches the game as window messages (WM_KEYDOWN / WM_KEYUP /
+  WM_CHAR), MapVirtualKey answers, and the mouse comes as window messages too; a Win64 game's ShowCursor tells the
+  touch controls whether a pointer (menu) is showing
 
 ## 0.17.1
 

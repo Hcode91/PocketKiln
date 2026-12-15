@@ -176,10 +176,10 @@ FN(MFFail) { ret(c, E_NOTIMPL); }
 
 // ================================================================ networking: offline
 static constexpr uint64_t SOCKET_ERROR = 0xFFFFFFFFu, INVALID_SOCKET = ~0ull;
-// GameMaker's runner carries on without sockets when this fails. Unity's IL2CPP won't start without them, so for a Unity
-// game it succeeds (and the sockets themselves still fail, as with no network)
+// GameMaker's runner carries on without sockets when this fails. Unity's IL2CPP and UE4's libcurl won't start
+// without WSAStartup succeeding, so for those games it succeeds (and sockets themselves still fail, as offline).
 FN(WSAStartup) {
-    if (!game_module("unityplayer.dll")) { ret(c, 10091); return; }   // WSASYSNOTREADY
+    if (!game_module("unityplayer.dll") && !game_module("ucrtbase.dll")) { ret(c, 10091); return; }   // WSASYSNOTREADY
     uint64_t d = A(1);
     if (d) {
         std::memset((void*)(uintptr_t)d, 0, 408);

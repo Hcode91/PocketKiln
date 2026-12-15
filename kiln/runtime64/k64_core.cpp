@@ -11,10 +11,12 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <mutex>
 #include <cerrno>
 #include <csignal>
+#include <setjmp.h>
 #include <ctime>
 #include <pthread.h>
 #include <sched.h>
@@ -36,7 +38,7 @@
 // more for each of its DLLs (k64_modules.c)
 struct K64FuncEntry { uint64_t va; K64Func fn; };
 struct K64Table { const K64FuncEntry* f; uint64_t n; };
-static K64Table g_tables[16];
+static K64Table g_tables[64];
 static int g_ntables;
 static uint64_t k64_nfuncs;
 extern "C" void k64_set_function_table(const void* table, uint64_t count) {
@@ -47,7 +49,7 @@ extern "C" void k64_set_function_table(const void* table, uint64_t count) {
 }
 extern "C" void k64_add_function_table(const void* table, uint64_t count) {
     if (g_ntables == 0) g_ntables = 1;     // slot 0 is the exe's
-    if (g_ntables < 16) g_tables[g_ntables++] = {(const K64FuncEntry*)table, count};
+    if (g_ntables < 64) g_tables[g_ntables++] = {(const K64FuncEntry*)table, count};
     k64_nfuncs += count;
 }
 
@@ -130,8 +132,17 @@ static std::unordered_map<std::string, HostFn> g_imports;
 static std::string lower(std::string s) { for (auto& ch : s) ch = (char)tolower((unsigned char)ch); return s; }
 void reg_import(const char* dll, const char* name, HostFn fn) { g_imports[lower(dll) + "!" + name] = fn; }
 HostFn find_import(const std::string& dll, const std::string& name) {
-    auto it = g_imports.find(lower(dll) + "!" + name);
-    return it == g_imports.end() ? nullptr : it->second;
+    std::string dl = lower(dll);
+    auto it = g_imports.find(dl + "!" + name);
+    if (it != g_imports.end()) return it->second;
+    if (dl == "kernelbase.dll" || dl.rfind("api-ms-win-core-", 0) == 0) {
+        it = g_imports.find("kernel32.dll!" + name);
+        if (it != g_imports.end()) return it->second;
+    } else if (dl.rfind("api-ms-win-security-", 0) == 0) {
+        it = g_imports.find("advapi32.dll!" + name);
+        if (it != g_imports.end()) return it->second;
+    }
+    return nullptr;
 }
 
 static std::vector<uint64_t> g_import_thunks;   // per import of the game's modules, in order: a thunk or a function
@@ -381,6 +392,7 @@ static void watchdog() {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         uint64_t now = g_frames_shown.load();
         if (++tick % 30 == 0) { log("running: %llu frames shown, %llu in the last 30 s", (unsigned long long)now, (unsigned long long)(now - at30)); at30 = now; }
+        if (tick == 15 && now == 0) { log("still starting after 15 s (0 frames); the game's threads:"); report_threads(); }
         if (now != last || kplat::paused() || now == 0) {
             if (told && now != last) log("frames are being shown again (%llu)", (unsigned long long)now);
             told = false;
@@ -521,13 +533,30 @@ struct ThreadStart { ThreadInfo* t; uint64_t fn, param; ThreadObj* obj; };
 extern void thread_finished(ThreadObj* obj, uint32_t code);     // kernel32
 extern void thread_wait_resume(ThreadObj* obj);                  // kernel32: blocks while created suspended
 
+static thread_local bool t_can_exit = false;
+static thread_local sigjmp_buf t_exit_jmp;
+static thread_local uint32_t t_exit_code = 0;
+
+[[noreturn]] void exit_current_thread(uint32_t code) {
+    if (t_can_exit) {
+        t_exit_code = code;
+        siglongjmp(t_exit_jmp, 1);
+    }
+    log("ExitThread(%u) on main thread", code);
+    std::_Exit((int)code);
+}
+
 static void* thread_main(void* p) {
     auto* s = (ThreadStart*)p;
     t_self = s->t;
     threads_add(s->t);
     thread_wait_resume(s->obj);
     thread_attach();
-    uint64_t code = call_guest(s->fn, {s->param});
+    uint64_t code = 0;
+    t_can_exit = true;
+    if (sigsetjmp(t_exit_jmp, 1) == 0) code = call_guest(s->fn, {s->param});
+    else code = t_exit_code;
+    t_can_exit = false;
     threads_remove(s->t);
     thread_finished(s->obj, (uint32_t)code);
     delete s;
@@ -683,6 +712,7 @@ static std::string lower_name(std::string n) {
 }
 static GuestModule* mod_by_name(const std::string& name) {
     std::string n = lower_name(name);
+    if (n.rfind("api-ms-win-crt-", 0) == 0) n = "ucrtbase.dll";
     for (GuestModule* m : g_mods) if (m->name == n) return m;
     return nullptr;
 }
@@ -759,7 +789,19 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     g_proc.exe_path = exe;
     g_proc.game_dir = game_dir;
     g_proc.save_dir = save_dir;
+    // the save folder (everything the game writes, under its Windows paths) may not exist yet: without it nothing
+    // could be written (King of Retail's settings and saves all failed)
+    for (size_t k = 1; k <= save_dir.size(); ++k)
+        if (k == save_dir.size() || save_dir[k] == '/') ::mkdir(save_dir.substr(0, k).c_str(), 0755);
     g_proc.exe_name = exe.substr(exe.find_last_of('/') + 1);
+    std::string gd = game_dir;
+    while (!gd.empty() && gd.back() == '/') gd.pop_back();
+    if (!gd.empty() && exe.size() > gd.size() + 1 && exe.compare(0, gd.size(), gd) == 0 && exe[gd.size()] == '/') {
+        g_proc.exe_rel = exe.substr(gd.size() + 1);
+        for (auto& ch : g_proc.exe_rel) if (ch == '/') ch = '\\';
+    } else {
+        g_proc.exe_rel = g_proc.exe_name;
+    }
     std::vector<kiln::GameModule64> loaded;
     std::string err;
     if (!kiln::load_game_modules64(exe, g_dlls, loaded, err)) fatal("can't load the game: %s", err.c_str());
@@ -813,6 +855,12 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
 
     // Unity's player reads the mouse from window messages
     if (mod_by_name("unityplayer.dll")) set_mouse_messages(true);
+    // so does Unreal Engine 4 (FWindowsApplication), and its keyboard too: WM_KEYDOWN / WM_KEYUP / WM_CHAR
+    {
+        std::string low = g_proc.exe_path;
+        for (char& ch : low) ch = (char)tolower((unsigned char)ch);
+        if (low.find("-win64-shipping.exe") != std::string::npos) { set_mouse_messages(true); set_key_messages(true); }
+    }
 
     // imports: each IAT slot gets a thunk address, or the function when another of the game's modules exports it;
     // k64_import uses the same targets by number (numbered across the modules, as the recompiler numbered them)
@@ -865,7 +913,7 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
         w32(pp, 0x400);                          // MaximumLength
         w32(pp + 4, 0x400);                      // Length
         w32(pp + 8, 1);                          // Flags: RTL_USER_PROC_PARAMS_NORMALIZED
-        std::u16string path = utf8_to_utf16("C:\\Game\\" + g_proc.exe_name), cmd = u"\"" + path + u"\"";
+        std::u16string path = utf8_to_utf16("C:\\Game\\" + g_proc.exe_rel), cmd = u"\"" + path + u"\"";
         auto ustr = [&](uint64_t at, const std::u16string& v, uint64_t buf) {
             put_wstr(buf, v.size() + 1, v);
             w16(at, (uint16_t)(v.size() * 2));

@@ -30,7 +30,12 @@ static std::string find_ci(const std::string& dir, const std::string& rel) {
         size_t j = rel.find('/', i);
         if (j == std::string::npos) j = rel.size();
         std::string part = rel.substr(i, j - i), found;
-        if (!part.empty()) {
+        if (part == ".") {
+            // stay in cur
+        } else if (part == "..") {
+            size_t sl = cur.find_last_of('/');
+            if (sl != std::string::npos && sl > 0) cur = cur.substr(0, sl);
+        } else if (!part.empty()) {
             DIR* d = opendir(cur.c_str());
             if (!d) return "";
             while (dirent* e = readdir(d))

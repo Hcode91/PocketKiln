@@ -17,6 +17,10 @@ struct Pad {
 // Creates the GL ES 3 context + surface and makes it current on the calling thread.
 bool gl_init(int want_w, int want_h);
 void gl_swap();
+// Multi-thread GL handoff (engines that create the device on one thread and render on another).
+void gl_release();
+bool gl_acquire();
+bool gl_acquire_shared();
 int surface_width();
 int surface_height();
 

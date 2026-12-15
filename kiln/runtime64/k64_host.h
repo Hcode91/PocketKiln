@@ -26,6 +26,7 @@ struct Process {
     std::string game_dir;        // host folder holding it
     std::string save_dir;        // host folder for everything the game writes
     std::string exe_name;        // e.g. NO-SKIN_Ver1.exe
+    std::string exe_rel;         // path under C:\Game with '\', e.g. KingOfRetail\Binaries\Win64\KingOfRetail-Win64-Shipping.exe
     uint64_t image_base = 0, image_size = 0, entry = 0;
     uint64_t peb = 0;
     std::wstring cmdline;
@@ -58,6 +59,7 @@ void set_last_error(uint32_t e);
 uint32_t last_error();
 // Starts a guest thread running fn(param); returns its id. The handle is managed by kernel32.
 uint32_t start_thread(uint64_t fn, uint64_t param, bool suspended, struct ThreadObj* obj);
+[[noreturn]] void exit_current_thread(uint32_t code);
 // SuspendThread / ResumeThread by thread id: the previous suspend count, or -1 if there's no such thread; and a
 // thread's guest registers (while it's suspended, they hold still)
 int thread_suspend(uint32_t tid);
@@ -121,6 +123,7 @@ void register_winmore();
 HostFn steam_api_function(const std::string& name);   // steam_api64.dll functions made on request (k64_winmore.cpp)
 void register_seh();              // k64_seh.cpp: RaiseException, RtlUnwindEx and stack unwinding
 void seh_enable(bool on);         // exceptions are dispatched (games built with resume points: those split over DLLs)
+void set_key_messages(bool on);     // user32: platform keys as WM_KEYDOWN/WM_KEYUP/WM_CHAR (Unreal Engine 4)
 void set_mouse_messages(bool on);   // user32: the mouse (touch) as window messages, for games that read it so (Unity)   // k64_winmore.cpp: the registry, known folders, COM basics, Steam not running
 // Steam achievements (k64_steam.cpp): the game's API names in list order, set before run_game
 void set_achievement_names(const std::vector<std::string>& names);

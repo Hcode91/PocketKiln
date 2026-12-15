@@ -1,0 +1,181 @@
+{
+  "id": "king-of-retail-gog",
+  "title": "King of Retail (GOG)",
+  "platform": "win64-x64",
+  "exe": "KingOfRetail/Binaries/Win64/KingOfRetail-Win64-Shipping.exe",
+  "sha1": "02a48f6d847f6e4b8179e9d41e3d1b24f2999749",
+  "version": "the GOG version (Unreal Engine 4.22.3)",
+  "modules": [
+    "ucrtbase.dll",
+    "vcruntime140.dll",
+    "msvcp140.dll",
+    "concrt140.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PxFoundation_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PhysX3Common_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PhysX3_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PhysX3Cooking_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/ApexFramework_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/APEX_Clothing_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/APEX_Legacy_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/NvCloth_x64.dll",
+    "../../../Engine/Binaries/ThirdParty/Ogg/Win64/VS2015/libogg_64.dll",
+    "../../../Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015/libvorbis_64.dll",
+    "../../../Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015/libvorbisfile_64.dll",
+    "../../../Engine/Binaries/ThirdParty/PhysX3/Win64/VS2015/PxPvdSDK_x64.dll"
+  ],
+  "touch_layout": "fps",
+  "notes": "Work in progress: the first Unreal Engine 4 (4.22.3, Win64) game. KingOfRetail-Win64-Shipping.exe, the Visual C++ 2015/UCRT runtime, PhysX3/APEX/NvCloth, and Ogg/Vorbis DLLs are recompiled; the game's .pak archive is read from the game folder. Graphics are Direct3D 11 on OpenGL ES 3.",
+  "controls": [
+    {
+      "do": "Tap",
+      "does": "Click there: pick up, place, buy, press buttons; in menus, click"
+    },
+    {
+      "do": "Press and hold",
+      "does": "Right-click there"
+    },
+    {
+      "do": "Stick (bottom left)",
+      "does": "W A S D: walk in the shop; move the view on the city map"
+    },
+    {
+      "do": "Use (E)",
+      "does": "Use / interact; on the city map, rotate right"
+    },
+    {
+      "do": "Edit (Q)",
+      "does": "Edit mode; on the city map, rotate left"
+    },
+    {
+      "do": "Rotate (Space)",
+      "does": "Rotate the item you're holding"
+    },
+    {
+      "do": "Cancel (Delete)",
+      "does": "Cancel placing an item"
+    },
+    {
+      "do": "More: Turn L / Turn R",
+      "does": "Turn left / right (arrow keys); two-finger lean does the same"
+    },
+    {
+      "do": "More: Camera (C)",
+      "does": "Change camera; pinch does the same"
+    },
+    {
+      "do": "More: UI (Tab)",
+      "does": "Show or hide the interface; flick does the same"
+    },
+    {
+      "do": "More: Speed 1 / Speed 2",
+      "does": "Normal / fast time"
+    },
+    {
+      "do": "More: Rot ◀ / Rot ▶",
+      "does": "Mouse wheel: rotate the held item left / right"
+    },
+    {
+      "do": "More: Mirror",
+      "does": "Middle mouse button: mirror the held item"
+    },
+    {
+      "do": "Two-finger tap",
+      "does": "Use (E)"
+    },
+    {
+      "do": "Esc",
+      "does": "Pause menu / back"
+    },
+    {
+      "do": "Keyboard button (left of Esc)",
+      "does": "Opens the phone's keyboard to type a name; Done (or the button again) closes it"
+    }
+  ],
+  "fps_buttons": [
+    {
+      "label": "Use",
+      "key": "E"
+    },
+    {
+      "label": "Edit",
+      "key": "Q"
+    },
+    {
+      "label": "Rotate",
+      "key": "space"
+    },
+    {
+      "label": "Cancel",
+      "key": "delete"
+    }
+  ],
+  "fps_more": [
+    {
+      "label": "Keyboard",
+      "key": "keyboard"
+    },
+    {
+      "label": "Turn L",
+      "key": "0x25"
+    },
+    {
+      "label": "Turn R",
+      "key": "0x27"
+    },
+    {
+      "label": "Camera",
+      "key": "C"
+    },
+    {
+      "label": "UI",
+      "key": "tab"
+    },
+    {
+      "label": "Speed 1",
+      "key": "1"
+    },
+    {
+      "label": "Speed 2",
+      "key": "2"
+    },
+    {
+      "label": "Rot ◀",
+      "key": "wheel_up"
+    },
+    {
+      "label": "Rot ▶",
+      "key": "wheel_down"
+    },
+    {
+      "label": "Mirror",
+      "key": "mouse_m"
+    },
+    {
+      "label": "Right click",
+      "key": "mouse_r"
+    },
+    {
+      "label": "Map ↺",
+      "key": "Q"
+    },
+    {
+      "label": "Map ↻",
+      "key": "E"
+    },
+    {
+      "label": "Esc",
+      "key": "esc"
+    }
+  ],
+  "fps_gestures": {
+    "tap": "click_here",
+    "hold": "rclick_here",
+    "two_tap": "E",
+    "two_double_tap": "tab",
+    "lean_left": "0x25",
+    "lean_right": "0x27",
+    "pinch": "C",
+    "flick": "tab",
+    "three_swipe": "Q"
+  }
+}

@@ -377,11 +377,8 @@ FN(GetExitCodeThread) {
     w32(A(1), t->done ? t->code : 259);
     ret(c, 1);
 }
-FN(ExitThread) {
-    log("ExitThread(%llu) isn't supported: the thread keeps running its caller", (unsigned long long)A(0));
-    ret(c, 0);
-}
-FN(FreeLibraryAndExitThread) { ExitThread(c); }
+FN(ExitThread) { exit_current_thread((uint32_t)A32(0)); }
+FN(FreeLibraryAndExitThread) { exit_current_thread((uint32_t)A32(1)); }
 FN(SetThreadPriority) { ret(c, 1); }
 FN(SetPriorityClass) { ret(c, 1); }
 FN(SetProcessInformation) { ret(c, 1); }   // power throttling hints
@@ -409,7 +406,7 @@ FN(GetCurrentProcessorNumber) { ret(c, (uint64_t)std::max(0, sched_getcpu())); }
 FN(FlushProcessWriteBuffers) { __atomic_thread_fence(__ATOMIC_SEQ_CST); ret(c, 0); }
 FN(Sleep) { std::this_thread::sleep_for(std::chrono::milliseconds(A32(0))); ret(c, 0); }
 FN(SwitchToThread) { std::this_thread::yield(); ret(c, 1); }
-FN(ExitProcess) { log("ExitProcess(%llu)", (unsigned long long)A32(0)); std::_Exit((int)A32(0)); }
+FN(ExitProcess) { log("ExitProcess(%llu) from %#llx", (unsigned long long)A32(0), (unsigned long long)m64(c->r[4])); std::_Exit((int)A32(0)); }
 FN(TerminateProcess) { log("TerminateProcess(%llu)", (unsigned long long)A32(1)); std::_Exit((int)A32(1)); }
 FN(CreateProcessW) { log("CreateProcessW(%s) isn't supported", gwstr8(A(1)).c_str()); set_last_error(ERROR_NOT_SUPPORTED); ret(c, 0); }
 
@@ -659,7 +656,7 @@ static void system_info(uint64_t p) {
     w64(p + 8, 0x10000);
     w64(p + 16, 0x7FFFFFFEFFFFull);
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n < 1) n = 4;
+    if (n < 4) n = 4;
     w64(p + 24, (n >= 64 ? ~0ull : (1ull << n) - 1));
     w32(p + 32, (uint32_t)n);
     w32(p + 36, 8664);
@@ -728,7 +725,7 @@ static void env_set(const std::string& name, const std::string* v) {
 }
 FN(GetCommandLineW) {
     if (!g_cmdline_w) {
-        auto w = utf8_to_utf16("\"" + std::string(GAME_ROOT) + "\\" + g_proc.exe_name + "\"");
+        auto w = utf8_to_utf16("\"" + std::string(GAME_ROOT) + "\\" + g_proc.exe_rel + "\"");
         g_cmdline_w = heap_alloc((w.size() + 1) * 2, true);
         put_wstr(g_cmdline_w, w.size() + 1, w);
     }
@@ -736,7 +733,7 @@ FN(GetCommandLineW) {
 }
 FN(GetCommandLineA) {
     if (!g_cmdline_a) {
-        std::string s = "\"" + std::string(GAME_ROOT) + "\\" + g_proc.exe_name + "\"";
+        std::string s = "\"" + std::string(GAME_ROOT) + "\\" + g_proc.exe_rel + "\"";
         g_cmdline_a = heap_alloc(s.size() + 1, true);
         put_str(g_cmdline_a, s.size() + 1, s);
     }
@@ -805,7 +802,7 @@ static bool known_dll(const std::string& n) {
         "d3dcompiler_47.dll", "steam_api64.dll", "steamworks_x64.dll", "uxtheme.dll", "powrprof.dll", "setupapi.dll", "hid.dll",
         "dinput8.dll", "xaudio2_9.dll", "dsound.dll", "msvcrt.dll", "api-ms-win-core-synch-l1-2-0.dll", "api-ms-win-core-fibers-l1-1-1.dll",
         "api-ms-win-core-localization-l1-2-1.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll",
-        "bcrypt.dll", "crypt32.dll", "winhttp.dll", "opengl32.dll", "kernel32", "user32"};
+        "bcrypt.dll", "crypt32.dll", "winhttp.dll", "opengl32.dll", "libcef.dll", "kernel32", "user32"};
     for (auto* k : known) if (n == k) return true;
     return n.rfind("api-ms-win-", 0) == 0 || n.rfind("ext-ms-win-", 0) == 0;
 }
@@ -872,11 +869,22 @@ FN(GetProcAddress) {
     HostFn fn = dll.empty() ? nullptr : find_import(dll, name);
     if (!fn && dll.rfind("api-ms-win-", 0) == 0) fn = find_import("kernel32.dll", name);
     bool stub = false;
-    if (!fn && dll == "steam_api64.dll" && game_module("unityplayer.dll")) {
-        // Steamworks.NET asks for each function as it's first called: every one is there (see k64_winmore.cpp)
+    if (!fn && dll == "steam_api64.dll" && (game_module("unityplayer.dll") || game_module("ucrtbase.dll"))) {
+        // Steamworks.NET / UE4 asks for each function as it's first called: every one is there (see k64_winmore.cpp)
         fn = steam_api_function(name);
-        // (Steam's own functions only: a Unity plugin's entry points, which steam_api64 doesn't have, stay missing)
         if (!fn && name.rfind("Steam", 0) == 0) { fn = [](K64* c) { ret(c, 0); }; stub = true; }
+    }
+    if (!fn && dll == "libcef.dll" && name.rfind("cef_", 0) == 0) {
+        if (name == "cef_api_hash") {
+            fn = [](K64* c) {
+                static uint64_t empty = 0;
+                if (!empty) { empty = vmalloc(8); w8(empty, 0); }
+                ret(c, empty);
+            };
+        } else {
+            fn = [](K64* c) { ret(c, 0); };
+        }
+        stub = true;
     }
     if (!fn) {
         set_last_error(ERROR_PROC_NOT_FOUND);
@@ -889,7 +897,7 @@ FN(GetProcAddress) {
     ret(c, t);
 }
 static std::string module_path(uint64_t h) {
-    if (!h || h == g_proc.image_base) return std::string(GAME_ROOT) + "\\" + g_proc.exe_name;
+    if (!h || h == g_proc.image_base) return std::string(GAME_ROOT) + "\\" + g_proc.exe_rel;
     std::string f = game_module_file(h);
     if (!f.empty()) {
         for (auto& ch : f) if (ch == '/') ch = '\\';
@@ -950,6 +958,17 @@ static uint32_t errno_to_win(int e) {
     }
 }
 
+// What happens to files in a game's save folders (any path with "save" in it): writes, renames, deletes, folder
+// searches, so a log shows whether a save was written and found again. The first 300.
+static void file_trace(const char* what, const std::string& path, const std::string& path2, bool ok, uint64_t extra = 0) {
+    std::string l = path + "|" + path2;
+    for (auto& ch : l) ch = (char)std::tolower((unsigned char)ch);
+    if (l.find("save") == std::string::npos) return;
+    static std::atomic<int> n{0};
+    if (n++ >= 300) return;
+    log("file: %s %s%s%s -> %s%s", what, path.c_str(), path2.empty() ? "" : " to ", path2.c_str(), ok ? "ok" : "failed",
+        extra ? (" (" + std::to_string(extra) + ")").c_str() : "");
+}
 static uint64_t open_file(const std::string& name, uint32_t access, uint32_t disp, uint32_t flags) {
     bool write = access & (0x40000000u | 0x10000000u);   // GENERIC_WRITE / GENERIC_ALL
     bool create = disp == 1 || disp == 2 || disp == 4;   // CREATE_NEW, CREATE_ALWAYS, OPEN_ALWAYS
@@ -992,16 +1011,34 @@ static uint64_t open_file(const std::string& name, uint32_t access, uint32_t dis
     set_last_error((disp == 2 || disp == 4) && exists ? ERROR_ALREADY_EXISTS : 0);
     return new_file_handle(fd, hp);
 }
-FN(CreateFileW) { ret(c, open_file(gwstr8(A(0)), (uint32_t)A(1), (uint32_t)A(4), (uint32_t)A(5))); }
+FN(CreateFileW) {
+    std::string name = gwstr8(A(0));
+    uint32_t access = (uint32_t)A(1), disp = (uint32_t)A(4);
+    uint64_t h = open_file(name, access, disp, (uint32_t)A(5));
+    if (access & (0x40000000u | 0x10000000u)) file_trace("open for writing", name, "", h != INVALID_HANDLE, disp);
+    ret(c, h);
+}
 static FileObj* fobj(uint64_t h) { return handle_as<FileObj>(h); }
 FN(ReadFile) {
     FileObj* f = fobj(A(0));
+    uint64_t ov = A(4);
     uint64_t n = 0;
     bool ok = false;
     if (f && f->fd >= 0) {
-        ssize_t r = ::read(f->fd, (void*)(uintptr_t)A(1), (uint32_t)A(2));
+        ssize_t r;
+        if (ov) {
+            off_t off = (off_t)(((uint64_t)m32(ov + 0x14) << 32) | m32(ov + 0x10));
+            r = ::pread(f->fd, (void*)(uintptr_t)A(1), (uint32_t)A(2), off);
+        } else {
+            r = ::read(f->fd, (void*)(uintptr_t)A(1), (uint32_t)A(2));
+        }
         ok = r >= 0;
         n = ok ? (uint64_t)r : 0;
+        if (ov && ok) {
+            w64(ov + 0x00, 0);
+            w64(ov + 0x08, n);
+            if (uint64_t ev = m64(ov + 0x18)) event_set(ev);
+        }
     }
     if (A(3)) w32(A(3), (uint32_t)n);
     if (!ok) set_last_error(ERROR_INVALID_HANDLE);
@@ -1010,6 +1047,7 @@ FN(ReadFile) {
 FN(WriteFile) {
     FileObj* f = fobj(A(0));
     uint32_t len = (uint32_t)A(2);
+    uint64_t ov = A(4);
     uint64_t n = 0;
     bool ok = false;
     if (f && f->std_kind >= 2) {
@@ -1019,9 +1057,20 @@ FN(WriteFile) {
         n = len;
         ok = true;
     } else if (f && f->fd >= 0) {
-        ssize_t r = ::write(f->fd, (const void*)(uintptr_t)A(1), len);
+        ssize_t r;
+        if (ov) {
+            off_t off = (off_t)(((uint64_t)m32(ov + 0x14) << 32) | m32(ov + 0x10));
+            r = ::pwrite(f->fd, (const void*)(uintptr_t)A(1), len, off);
+        } else {
+            r = ::write(f->fd, (const void*)(uintptr_t)A(1), len);
+        }
         ok = r >= 0;
         n = ok ? (uint64_t)r : 0;
+        if (ov && ok) {
+            w64(ov + 0x00, 0);
+            w64(ov + 0x08, n);
+            if (uint64_t ev = m64(ov + 0x18)) event_set(ev);
+        }
     }
     if (A(3)) w32(A(3), (uint32_t)n);
     ret(c, ok);
@@ -1136,6 +1185,7 @@ FN(GetFinalPathNameByHandleW) {
 FN(DeleteFileW) {
     std::string hp = host_path(gwstr8(A(0)));
     bool ok = !hp.empty() && hp.rfind(g_proc.save_dir, 0) == 0 && ::unlink(hp.c_str()) == 0;
+    file_trace("delete", gwstr8(A(0)), "", ok);
     if (!ok) set_last_error(ERROR_FILE_NOT_FOUND);
     ret(c, ok);
 }
@@ -1147,7 +1197,11 @@ static bool move_file(const std::string& from, const std::string& to, bool repla
     if (::rename(a.c_str(), b.c_str()) != 0) { set_last_error(errno_to_win(errno)); return false; }
     return true;
 }
-FN(MoveFileExW) { ret(c, move_file(gwstr8(A(0)), gwstr8(A(1)), A32(2) & 1)); }
+FN(MoveFileExW) {
+    bool ok = move_file(gwstr8(A(0)), gwstr8(A(1)), A32(2) & 1);
+    file_trace("move", gwstr8(A(0)), gwstr8(A(1)), ok);
+    ret(c, ok);
+}
 FN(MoveFileA) { ret(c, move_file(gstr(A(0)), gstr(A(1)), false)); }
 static bool make_dir(const std::string& name) {
     std::string hp = host_path(name, true);
@@ -1156,7 +1210,7 @@ static bool make_dir(const std::string& name) {
     if (::mkdir(hp.c_str(), 0755) != 0) { set_last_error(errno_to_win(errno)); return false; }
     return true;
 }
-FN(CreateDirectoryW) { ret(c, make_dir(gwstr8(A(0)))); }
+FN(CreateDirectoryW) { bool ok = make_dir(gwstr8(A(0))); file_trace("make folder", gwstr8(A(0)), "", ok); ret(c, ok); }
 FN(CreateDirectoryA) { ret(c, make_dir(gstr(A(0)))); }
 FN(RemoveDirectoryW) {
     std::string hp = host_path(gwstr8(A(0)));
@@ -1241,8 +1295,14 @@ static uint64_t find_first(const std::string& pattern_path, uint64_t fd) {
     fill_find(fd, f);
     return handle_new(f);
 }
-FN(FindFirstFileW) { ret(c, find_first(gwstr8(A(0)), A(1))); }
-FN(FindFirstFileExW) { ret(c, find_first(gwstr8(A(0)), A(2))); }
+static uint64_t find_traced(const std::string& pat, uint64_t fd) {
+    uint64_t h = find_first(pat, fd);
+    auto* f = h == INVALID_HANDLE ? nullptr : handle_as<FindObj>(h);
+    file_trace("search", pat, "", h != INVALID_HANDLE, f ? f->names.size() : 0);
+    return h;
+}
+FN(FindFirstFileW) { ret(c, find_traced(gwstr8(A(0)), A(1))); }
+FN(FindFirstFileExW) { ret(c, find_traced(gwstr8(A(0)), A(2))); }
 FN(FindNextFileW) {
     auto* f = handle_as<FindObj>(A(0));
     if (!f || f->pos + 1 >= f->names.size()) { set_last_error(ERROR_NO_MORE_FILES); ret(c, 0); return; }
@@ -1289,6 +1349,21 @@ FN(CreateFileMappingW) {
     m->size = (A32(3) << 32) | (uint32_t)A32(4);
     if (!m->size && m->fd >= 0) { struct stat st; fstat(m->fd, &st); m->size = st.st_size; }
     ret(c, handle_new(m));
+}
+FN(CreateFileMappingA) { CreateFileMappingW(c); }
+FN(GetUserPreferredUILanguages) {
+    // (dwFlags, pulNumLanguages, pwszLanguagesBuffer, pcchLanguagesBuffer)
+    uint64_t pnum = A(1), buf = A(2), plen = A(3);
+    static const uint16_t en[] = {'e','n','-','U','S',0,0};
+    if (pnum) w32(pnum, 1);
+    if (!buf || !plen || m32(plen) < 7) {
+        if (plen) w32(plen, 7);
+        ret(c, buf ? 0 : 1);
+        return;
+    }
+    std::memcpy((void*)(uintptr_t)buf, en, sizeof(en));
+    w32(plen, 7);
+    ret(c, 1);
 }
 FN(MapViewOfFile) {
     auto* m = handle_as<MappingObj>(A(0));
@@ -1721,7 +1796,7 @@ FN(UnmapViewOfFile) {
     if (it != g_views.end()) { munmap((void*)(uintptr_t)it->first, it->second); g_views.erase(it); }
     ret(c, 1);
 }
-static int cpu_count() { long n = sysconf(_SC_NPROCESSORS_ONLN); return n < 1 ? 4 : n > 64 ? 64 : (int)n; }
+static int cpu_count() { long n = sysconf(_SC_NPROCESSORS_ONLN); return n < 4 ? 4 : n > 64 ? 64 : (int)n; }
 static uint64_t cpu_mask() { int n = cpu_count(); return n >= 64 ? ~0ull : (1ull << n) - 1; }
 FN(GetLogicalProcessorInformation) {
     // one core per processor (no hyperthreads), one package
@@ -1855,7 +1930,12 @@ FN(GetProcessId) { ret(c, (uint64_t)getpid()); }
 FN(GetExitCodeProcess) { if (A(1)) w32(A(1), 259); ret(c, 1); }
 FN(AttachConsole) { ret(c, 0); }
 FN(CancelIo) { ret(c, 1); }
-FN(GetOverlappedResult) { set_last_error(ERROR_INVALID_PARAMETER); ret(c, 0); }
+FN(GetOverlappedResult) {
+    uint64_t ov = A(1);
+    if (!ov) { set_last_error(ERROR_INVALID_PARAMETER); ret(c, 0); return; }
+    if (A(2)) w32(A(2), (uint32_t)m64(ov + 0x08));
+    ret(c, 1);
+}
 FN(SetHandleInformation) { ret(c, 1); }
 FN(GetLogicalDrives) { ret(c, 4); }    // C:
 FN(DisableThreadLibraryCalls) { ret(c, 1); }
@@ -1877,7 +1957,9 @@ FN(CopyFileW) {
 }
 FN(ReplaceFileW) {
     std::string to = host_path(gwstr8(A(0)), true), from = host_path(gwstr8(A(1)));
-    ret(c, !from.empty() && ::rename(from.c_str(), to.c_str()) == 0);
+    bool ok = !from.empty() && ::rename(from.c_str(), to.c_str()) == 0;
+    file_trace("replace", gwstr8(A(1)), gwstr8(A(0)), ok);
+    ret(c, ok);
 }
 
 // ================================================================ registration
@@ -1935,6 +2017,7 @@ void register_kernel32() {
     R(HeapQueryInformation); R(GetSystemTimes); R(GetSystemPowerStatus); R(GetNumaHighestNodeNumber); R(GetProcessId);
     R(GetExitCodeProcess); R(AttachConsole); R(CancelIo); R(GetOverlappedResult); R(SetHandleInformation); R(GetLogicalDrives);
     R(DisableThreadLibraryCalls); R(IsWow64Process); R(GetFileTime); R(SetFileTime); R(CopyFileW); R(ReplaceFileW);
+    R(CreateFileMappingA); R(GetUserPreferredUILanguages);
 #undef R
 }
 

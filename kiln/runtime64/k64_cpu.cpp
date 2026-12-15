@@ -71,7 +71,7 @@ void k64_cpuid(K64* c) {
         d = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 19) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
         break;
     case 7: (void)sub; break;                 // no AVX2, BMI, ERMS...
-    case 0x80000000: a = 0x80000004; break;
+    case 0x80000000: a = 0x80000006; break;
     case 0x80000001: cc = 1u; d = (1u << 29) | (1u << 20) | (1u << 11); break;  // LAHF, long mode, NX, SYSCALL
     case 0x80000002: case 0x80000003: case 0x80000004: {
         static const char brand[49] = "PocketKiln ARM64 (recompiled)                   ";
@@ -79,6 +79,7 @@ void k64_cpuid(K64* c) {
         std::memcpy(&a, p, 4); std::memcpy(&b, p + 4, 4); std::memcpy(&cc, p + 8, 4); std::memcpy(&d, p + 12, 4);
         break;
     }
+    case 0x80000006: cc = (256u << 16) | (6u << 12) | 64u; break;   // 256 KB L2, 8-way, 64-byte cache line
     default: break;
     }
     c->r[0] = a; c->r[3] = b; c->r[1] = cc; c->r[2] = d;

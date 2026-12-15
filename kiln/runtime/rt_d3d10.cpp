@@ -1143,7 +1143,8 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             }
             realize(tx);
             int dim = pr->dims[s][i];
-            GLenum want = dim == 5 ? GL_TEXTURE_3D : dim == 7 ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+            GLenum want = dim == 5 ? GL_TEXTURE_3D : dim == 6 ? GL_TEXTURE_CUBE_MAP :
+                          dim == 8 || dim == 10 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
             glBindTexture(want, tx && tx->target == want ? tx->gl : 0);
             SamplerState* sm = H<SamplerState>(g_st.sampler[s][smp]);
             // 32-bit float textures can't be filtered on GPUs without OES_texture_float_linear (phones): sampled

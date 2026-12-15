@@ -105,6 +105,29 @@ bool gl_init(int, int) {
     return make_surface();
 }
 
+void gl_release() {
+    if (g_dpy != EGL_NO_DISPLAY) eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
+bool gl_acquire() {
+    return g_dpy != EGL_NO_DISPLAY && g_ctx != EGL_NO_CONTEXT && g_surf != EGL_NO_SURFACE &&
+           eglMakeCurrent(g_dpy, g_surf, g_surf, g_ctx) == EGL_TRUE;
+}
+bool gl_acquire_shared() {
+    if (g_dpy == EGL_NO_DISPLAY || g_ctx == EGL_NO_CONTEXT) return false;
+    EGLint cattr[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    EGLContext sctx = eglCreateContext(g_dpy, g_cfg, g_ctx, cattr);
+    if (sctx == EGL_NO_CONTEXT) return false;
+    if (eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, sctx) == EGL_TRUE) return true;
+    EGLint pb_cfg_attr[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 8,
+                            EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+    EGLConfig pb_cfg = nullptr;
+    EGLint n = 0;
+    if (!eglChooseConfig(g_dpy, pb_cfg_attr, &pb_cfg, 1, &n) || n == 0) return false;
+    EGLint pb[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+    EGLSurface ssurf = eglCreatePbufferSurface(g_dpy, pb_cfg, pb);
+    return ssurf != EGL_NO_SURFACE && eglMakeCurrent(g_dpy, ssurf, ssurf, sctx) == EGL_TRUE;
+}
+
 void gl_swap() {
     // the "Limit to 60 fps" option: a game that runs one step per frame shown runs at the speed it was made for on a
     // 120 Hz screen (the app also asks the screen for 60 Hz, which keeps the frames evenly spaced)

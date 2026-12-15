@@ -100,6 +100,8 @@ object Kiln {
     external fun mouseMove(dx: Int, dy: Int)
     /** Puts the cursor at a point of the screen (pixels of the game's view), for tapping menus. */
     @JvmStatic external fun mouseTo(x: Float, y: Float)
+    /** Queue Win64 window input. 0 moves the cursor, -1 scrolls, positive codes press or release a VK. */
+    @JvmStatic external fun windowInput64(vk: Int, value: Int, x: Int, y: Int)
 
     /** Mouse button 0 left, 1 right, 2 middle. */
     @JvmStatic
