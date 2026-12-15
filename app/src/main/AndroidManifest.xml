@@ -139,13 +139,9 @@
                 android:resource="@xml/log_paths" />
         </provider>
 
-        <!-- OUYA / 32-bit Android games, brought over from PocketRelic (relic/). The converted copy of a game is
-             installed as its own app and started from here. The GameMaker engine runs in a process of its own. -->
-        <activity
-            android:name=".relic.MainActivity"
-            android:exported="false"
-            android:theme="@style/RelicTheme"
-            android:configChanges="orientation|screenSize|keyboardHidden" />
+        <!-- OUYA / 32-bit Android games, brought over from PocketRelic (relic/): the library shows them as a
+             platform of its own. The converted copy of a game is installed as its own app and started from the
+             library. The GameMaker engine runs in a process of its own. -->
         <activity
             android:name=".relic.GameActivity"
             android:process=":relic"

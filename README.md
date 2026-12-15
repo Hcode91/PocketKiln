@@ -223,12 +223,12 @@ for anything that old, and many no longer start on a modern phone. This part of 
 [PocketRelic](https://github.com/Hcode91/PocketRelic) and works the same way:
 
 1. Open the platform list and pick **OUYA / Android (32-bit)**.
-2. **MANAGE → Add game** and pick the game's original, complete `.apk`.
+2. Tap **+** and pick the game's original, complete `.apk`.
 3. PocketKiln raises the app's target Android version, applies any known compatibility repairs, optionally adds
    on-screen controls and a cheat menu, and signs it with a key made on your phone.
-4. Android installs the converted copy and it appears under **PLAY**. Long-press a game for its options (saves,
+4. Android installs the converted copy and it gets a tile in the library. Its page has Play and its options (saves,
    logs, OBB data, the beta GameMaker engine).
 
-**DISCOVER** browses an OUYA community server. The phone must still run 32-bit apps (for example the Snapdragon 8
+The ☰ menu's **DISCOVER** browses an OUYA community server. The phone must still run 32-bit apps (for example the Snapdragon 8
 Gen 2 in the Galaxy S23); some newer 64-bit-only phones can't, except for games the beta GameMaker engine runs. Games'
 own purchase checks are always left unchanged. This part is GPL-3.0 (see [NOTICES.md](NOTICES.md)).

@@ -1,6 +1,7 @@
 package com.hcode91.pocketkiln
 
 import android.app.Activity
+import com.hcode91.pocketkiln.relic.RelicLibrary
 import android.app.ActivityManager
 import android.app.AlertDialog
 import android.app.Dialog
@@ -64,6 +65,16 @@ class MainActivity : Activity() {
         get() = getSharedPreferences(PREFS, MODE_PRIVATE).getString("platform", "pc") ?: "pc"
         set(v) { getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("platform", v).apply() }
     private val iphone get() = section == "iphone"
+    /** OUYA and other old 32-bit Android games (from PocketRelic): converted copies installed as their own apps. */
+    private val androidGames get() = section == "android"
+    private lateinit var relic: RelicLibrary
+    /** The conversion being shown (a converted game's install), and the game it installs once handed to Android. */
+    private var convertScreen: BuildScreen? = null
+    private var convertStarted = 0L
+    private var convertPackage: String? = null
+    private val relicRefresh = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: android.content.Context, i: Intent) { relicInstallChanged(); if (androidGames) refreshLibrary() }
+    }
     // games with a tile of their own: an expansion is shown under its base game
     private val shown get() = catalog.filter { it.section == section && !underAnother(it) }
     private fun underAnother(cfg: GameConfig) = cfg.parent.isNotEmpty() && catalog.any { it.id == cfg.parent }
@@ -79,13 +90,15 @@ class MainActivity : Activity() {
         val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
         return variants(cfg).firstOrNull { it.id == id } ?: cfg
     }
-    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; else -> "Windows PC" }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "android" -> "OUYA / Android"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         catalog = GameCatalog.load(this)
+        relic = RelicLibrary(this, relicHost)
+        registerReceiver(relicRefresh, android.content.IntentFilter(RelicLibrary.ACTION_REFRESH), RECEIVER_NOT_EXPORTED)
         window.statusBarColor = Ui.BG_TOP
         window.navigationBarColor = Ui.BG_BOTTOM
         setContentView(buildLayout())
@@ -250,8 +263,9 @@ class MainActivity : Activity() {
 
     private fun refreshLibrary() {
         grid.removeAllViews()
-        platformIcon.setImageResource(when (section) { "iphone" -> R.drawable.ic_phone; "wiiu" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
+        platformIcon.setImageResource(when (section) { "iphone" -> R.drawable.ic_phone; "wiiu", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
         platformLabel.text = sectionName(section)
+        if (androidGames) { refreshAndroidLibrary(); return }
         val list = shown
         val games = list.filter { filter.isBlank() || it.title.contains(filter, ignoreCase = true) }
         countLabel.text = "${list.size} ${if (list.size == 1) "game" else "games"} supported"
@@ -335,6 +349,150 @@ class MainActivity : Activity() {
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2f), dp(2f), 0, 0)
         })
         return t
+    }
+
+    // ---------------------------------------------------------------- OUYA / Android games (from PocketRelic)
+
+    /** The OUYA / Android section: a tile for each converted game on this phone (they're installed as their own apps). */
+    private fun refreshAndroidLibrary() {
+        val list = relic.games()
+        val games = list.filter { filter.isBlank() || it.label.toString().contains(filter, ignoreCase = true) }
+        countLabel.text = "${list.size} ${if (list.size == 1) "game" else "games"} added"
+        games.chunked(2).forEach { pair ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            pair.forEachIndexed { i, g ->
+                row.addView(androidTile(g), LinearLayout.LayoutParams(0, -2, 1f).apply { if (i == 0) rightMargin = dp(12f) })
+            }
+            if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
+            grid.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16f) })
+        }
+        if (list.isEmpty()) grid.addView(Ui.text(this, "No OUYA / Android games yet. Tap + and pick a game's original .apk: PocketKiln converts it " +
+            "so it installs and runs on this phone. A Bluetooth controller works best: most OUYA games were made for one.", 14f, Ui.TEXT_DIM))
+        else if (games.isEmpty()) grid.addView(Ui.text(this, "No games match \"$filter\".", 14f, Ui.TEXT_DIM))
+    }
+
+    /** A game's OUYA tile art (or its TV banner) in a rounded frame of the OUYA tile's shape, else its icon. */
+    private fun androidCover(g: RelicLibrary.Game, radius: Float): FrameLayout {
+        val frame = object : FrameLayout(this) {
+            override fun onMeasure(w: Int, h: Int) {
+                val width = MeasureSpec.getSize(w)
+                super.onMeasure(w, MeasureSpec.makeMeasureSpec(width * 412 / 732, MeasureSpec.EXACTLY))
+            }
+        }
+        frame.background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Ui.PANEL_HI, Ui.PANEL)).apply {
+            cornerRadius = Ui.dp(this@MainActivity, radius)
+        }
+        frame.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(v: View, o: Outline) = o.setRoundRect(0, 0, v.width, v.height, Ui.dp(this@MainActivity, radius))
+        }
+        frame.clipToOutline = true
+        if (g.tile != null) frame.addView(ImageView(this).apply { setImageDrawable(g.tile); scaleType = ImageView.ScaleType.CENTER_CROP },
+            FrameLayout.LayoutParams(-1, -1))
+        else frame.addView(ImageView(this).apply { setImageDrawable(g.icon); scaleType = ImageView.ScaleType.FIT_CENTER },
+            FrameLayout.LayoutParams(-1, -1).apply { val m = dp(18f); setMargins(m, m, m, m) })
+        return frame
+    }
+
+    private fun androidTile(g: RelicLibrary.Game): View {
+        val t = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            setOnClickListener { showAndroidSheet(g) }
+            setOnLongClickListener { showAndroidSheet(g); true }
+        }
+        val c = androidCover(g, 14f)
+        c.addView(Ui.text(this, "Ready", 11f, Ui.GOOD, bold = true).apply {
+            background = Ui.panel(this@MainActivity, 10f, Color.argb(200, 8, 12, 26), Ui.GOOD)
+            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dp(8f), dp(8f), 0, 0) })
+        t.addView(c, LinearLayout.LayoutParams(-1, -2))
+        t.addView(Ui.text(this, g.label.toString(), 14f, Ui.TEXT, bold = true).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2f), dp(8f), 0, 0)
+        })
+        t.addView(Ui.text(this, "OUYA / Android · Ready to play", 12f, Ui.TEXT_DIM).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2f), dp(2f), 0, 0)
+        })
+        return t
+    }
+
+    /** A game's page: Play, then its options (saves, logs, OBB data, the GameMaker engine, removing it). */
+    private fun showAndroidSheet(g: RelicLibrary.Game) {
+        sheet?.dismiss()
+        val p = sheetPanel()
+        val d = bottomSheet(ScrollView(this).apply { addView(p) })
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        head.addView(androidCover(g, 10f), LinearLayout.LayoutParams(dp(124f), -2))
+        val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16f), dp(4f), dp(4f), 0) }
+        info.addView(Ui.text(this, g.label.toString(), 19f, Ui.TEXT, bold = true))
+        info.addView(Ui.text(this, "OUYA / Android · ${g.pkg}", 13f, Ui.TEXT_DIM).apply { setPadding(0, dp(4f), 0, 0); maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+        info.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12f), 0, 0)
+            addView(Ui.icon(this@MainActivity, R.drawable.ic_check_circle, Ui.GOOD, 18f))
+            addView(Ui.text(this@MainActivity, "Ready to play", 14f, Ui.GOOD, bold = true).apply { setPadding(dp(6f), 0, 0, 0) })
+        })
+        head.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(Ui.iconButton(this, R.drawable.ic_close, Ui.TEXT_DIM) { d.dismiss() })
+        p.addView(head)
+
+        val gap = { LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) } }
+        p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); relic.launch(g) },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) })
+        p.addView(Ui.text(this, "Saves", 13f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(20f), 0, 0) })
+        p.addView(Ui.button(this, "Back up saves", R.drawable.ic_download, false) { d.dismiss(); relic.backupSaves(g) }, gap())
+        p.addView(Ui.button(this, "Restore saves", R.drawable.ic_folder, false) { d.dismiss(); relic.restoreSaves(g) }, gap())
+        p.addView(Ui.button(this, "Add OBB data file (Shizuku)", R.drawable.ic_add, false) { d.dismiss(); relic.pickObb(g) }, gap())
+        p.addView(Ui.text(this, "Problems", 13f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(20f), 0, 0) })
+        p.addView(Ui.button(this, "Save game log", R.drawable.ic_share, false) { d.dismiss(); relic.saveLog(g) }, gap())
+        p.addView(Ui.button(this, "Capture log", R.drawable.ic_report, false) { d.dismiss(); relic.captureLog(g) }, gap())
+        p.addView(Ui.button(this, "Report a problem", R.drawable.ic_report, false) { d.dismiss(); relic.report(g) }, gap())
+        p.addView(Ui.text(this, "GameMaker engine (beta)", 13f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(20f), 0, 0) })
+        p.addView(Ui.text(this, "Runs a GameMaker game's 32-bit engine inside PocketKiln, with touch controls, instead of the installed copy.",
+            12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(4f), dp(4f), 0) })
+        p.addView(Ui.button(this, "Play with GameMaker engine", R.drawable.ic_play, false) { d.dismiss(); relic.playWithEngine(g) }, gap())
+        p.addView(Ui.button(this, "Engine test (developer)", R.drawable.ic_build, false) { d.dismiss(); relic.engineTest(g) }, gap())
+        p.addView(Ui.text(this, "This game", 13f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(20f), 0, 0) })
+        p.addView(Ui.button(this, "App info", R.drawable.ic_info, false) { d.dismiss(); relic.appInfo(g) }, gap())
+        p.addView(Ui.button(this, "Uninstall", R.drawable.ic_close, false) { d.dismiss(); relic.uninstall(g) }, gap())
+        sheet = d
+        d.show()
+    }
+
+    /** What RelicLibrary shows on this screen: the busy line, and the build screen while a game is converted. */
+    private val relicHost = object : RelicLibrary.Host {
+        override fun refresh() { if (androidGames) refreshLibrary() }
+        override fun busy(message: String?) { if (message == null) setIdle() else setBusy(message) }
+        override fun converting(step: String, percent: Int) {
+            val screen = convertScreen ?: BuildScreen(this@MainActivity, "OUYA / Android game", "OUYA / Android (32-bit)",
+                onPause = {}, onPlay = { convertPackage?.let { pkg -> relic.find(pkg)?.let { relic.launch(it) } } },
+                onShareLog = { LogReport.share(this@MainActivity, io) }, conversion = true).also {
+                    convertScreen = it
+                    convertStarted = System.currentTimeMillis()
+                    convertPackage = null
+                    it.setOnDismissListener { _ -> convertScreen = null }
+                    it.show()
+                }
+            screen.update(step, percent)
+        }
+        override fun conversionEnded(packageName: String?, error: String?) {
+            val screen = convertScreen
+            if (error != null) { screen?.failed(error) ?: Toast.makeText(this@MainActivity, error, Toast.LENGTH_LONG).show(); return }
+            convertPackage = packageName
+            screen?.update("Waiting for Android to install it: confirm the install prompt", 97)
+            relicInstallChanged()
+        }
+    }
+
+    /** After an install (or on coming back): whether the converted game being added is installed now. */
+    private fun relicInstallChanged() {
+        val screen = convertScreen ?: return
+        val pkg = convertPackage ?: return
+        if (relic.installedSince(pkg, convertStarted)) {
+            convertPackage = pkg
+            screen.finished("Installed on this phone. It's in the OUYA / Android library.")
+            if (androidGames) refreshLibrary()
+        }
     }
 
     // ---------------------------------------------------------------- game sheet
@@ -758,6 +916,18 @@ class MainActivity : Activity() {
     private fun showMenu() {
         val p = sheetPanel()
         val d = bottomSheet(p)
+        if (androidGames) {
+            p.addView(menuItem(R.drawable.ic_add, "Add game (.apk)") { d.dismiss(); relic.pickApk() })
+            p.addView(menuItem(R.drawable.ic_download, "DISCOVER: the OUYA store") { d.dismiss(); relic.openStore() })
+            p.addView(menuItem(R.drawable.ic_build, "APK compatibility doctor") { d.dismiss(); relic.openApkDoctor() })
+            p.addView(menuItem(R.drawable.ic_console, "Virtual controller test") { d.dismiss(); relic.openVirtualPadTest() })
+            p.addView(menuItem(R.drawable.ic_report, "Global game log") { d.dismiss(); relic.openGlobalLog() })
+            p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
+            p.addView(menuItem(R.drawable.ic_info, "OUYA / Android licences") { d.dismiss(); relic.showLicences() })
+            p.addView(menuItem(R.drawable.ic_info, "About PocketKiln") { d.dismiss(); showAbout() })
+            d.show()
+            return
+        }
         p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
         if (!iphone && section != "wiiu") p.addView(menuItem(R.drawable.ic_folder, "Install from a GOG installer (.exe)") { d.dismiss(); pickInstaller() })
         p.addView(menuItem(R.drawable.ic_account, SteamAccount.accountName(this)?.let { "Steam account: $it" } ?: "Sign in to Steam") { d.dismiss(); showSteamAccount() })
@@ -830,22 +1000,9 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
-        // OUYA and other old 32-bit Android games (from PocketRelic): a converted copy of each is installed as its own app,
-        // so they have a library screen of their own
-        p.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8f), dp(14f), dp(8f), dp(14f))
-            addView(Ui.icon(this@MainActivity, R.drawable.ic_console, Ui.ACCENT, 22f))
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16f), 0, 0, 0)
-                addView(Ui.text(this@MainActivity, "OUYA / Android (32-bit)", 16f, Ui.TEXT))
-                addView(Ui.text(this@MainActivity, "from your game's original .apk", 12f, Ui.TEXT_DIM))
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            isClickable = true
-            setOnClickListener { d.dismiss(); startActivity(Intent(this@MainActivity, com.hcode91.pocketkiln.relic.MainActivity::class.java)) }
-        })
+        // OUYA and other old 32-bit Android games (from PocketRelic): converted, not recompiled
+        val androidCount = relic.games().size.let { n -> "$n ${if (n == 1) "game" else "games"}" }
+        p.addView(row(R.drawable.ic_console, "OUYA / Android (32-bit)", "$androidCount · from your game's original .apk", "android"))
         p.addView(Ui.text(this, "More platforms are on the way.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(8f), dp(6f), 0, 0) })
         d.show()
     }
@@ -911,6 +1068,7 @@ class MainActivity : Activity() {
         Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra("android.content.extra.SHOW_ADVANCED", true), REQ_TREE)
 
     private fun pickGame(forIphone: Boolean = iphone) {
+        if (androidGames) { relic.pickApk(); return }
         if (!forIphone) { pickFolder(); return }
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_IPA)
     }
@@ -923,6 +1081,14 @@ class MainActivity : Activity() {
 
     /** Starts a game asked for by another app or a link (see the manifest); unknown or missing games stay on the library. */
     private fun launchFromIntent(i: Intent?) {
+        // a game the OUYA store downloaded: convert and install it
+        if (i?.action == RelicLibrary.ACTION_IMPORT_STORE) {
+            val apk = i.getStringExtra("apk")
+            i.action = null
+            if (!androidGames) { section = "android"; refreshLibrary() }
+            relic.importFromStore(apk)
+            return
+        }
         val id = when (i?.action) {
             "com.hcode91.pocketkiln.PLAY" -> i.getStringExtra("game_id")
             Intent.ACTION_VIEW -> i.data?.takeIf { it.scheme == "pocketkiln" && it.host == "play" }?.lastPathSegment
@@ -931,8 +1097,8 @@ class MainActivity : Activity() {
         val cfg = catalog.firstOrNull { it.id == id }
         // not one of the built games: an OUYA / Android game is started by its package name (or name) from that library
         if (cfg == null) {
-            startActivity(Intent(this, com.hcode91.pocketkiln.relic.MainActivity::class.java)
-                .setAction(com.hcode91.pocketkiln.relic.MainActivity.ACTION_LAUNCH_GAME).putExtra("game_id", id))
+            relic.find(id)?.let { relic.launch(it); return }
+            Toast.makeText(this, "PocketKiln: \"$id\" isn't set up on this phone yet", Toast.LENGTH_LONG).show()
             return
         }
         if (state(cfg) != State.READY) {
@@ -948,6 +1114,13 @@ class MainActivity : Activity() {
         BuildManager.listen(buildWatcher)
         if (buildScreen == null) refreshLibrary()
         pushSteamStats()
+        relic.resumed()
+        relicInstallChanged()
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(relicRefresh) }
+        super.onDestroy()
     }
 
     override fun onPause() {
@@ -958,6 +1131,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (RelicLibrary.ownsRequest(requestCode)) { relic.onActivityResult(requestCode, resultCode, data); return }
         if (requestCode == REQ_SAVE_PC && resultCode == RESULT_OK && data != null) {
             val uris = data.clipData?.let { cd -> (0 until cd.itemCount).map { cd.getItemAt(it).uri } } ?: listOfNotNull(data.data)
             importPcSaves(uris)
@@ -2169,10 +2343,12 @@ class BuildScreen(
     private val onPause: () -> Unit,
     private val onPlay: () -> Unit,
     private val onShareLog: () -> Unit,
+    /** Converting an OUYA / Android game rather than building: no pausing, quicker, and it makes an installable copy. */
+    private val conversion: Boolean = false,
 ) : Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar) {
     private fun dp(v: Float) = Ui.dpi(activity, v)
     private val ring = RingView(activity)
-    private val title = Ui.text(activity, "Building game…", 20f, Ui.TEXT, bold = true).apply { gravity = Gravity.CENTER }
+    private val title = Ui.text(activity, if (conversion) "Converting game…" else "Building game…", 20f, Ui.TEXT, bold = true).apply { gravity = Gravity.CENTER }
     private val step = Ui.text(activity, "Getting ready", 13f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER }
     private val percent = Ui.text(activity, "0%", 14f, Ui.TEXT, bold = true)
     private val barFill = View(activity).apply { background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(Ui.ACCENT_DIM, Ui.ACCENT)).apply { cornerRadius = Ui.dp(activity, 4f) } }
@@ -2189,7 +2365,7 @@ class BuildScreen(
         }
         val bar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         bar.addView(Ui.iconButton(activity, R.drawable.ic_back) { askClose() })
-        bar.addView(Ui.text(activity, "Build", 19f, Ui.TEXT, bold = true).apply { setPadding(dp(8f), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(Ui.text(activity, if (conversion) "Convert" else "Build", 19f, Ui.TEXT, bold = true).apply { setPadding(dp(8f), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
         bar.addView(Ui.iconButton(activity, R.drawable.ic_close, Ui.ACCENT) { askClose() })
         root.addView(bar, LinearLayout.LayoutParams(-1, dp(56f)))
 
@@ -2202,10 +2378,10 @@ class BuildScreen(
         progressRow.addView(percent)
         body.addView(progressRow, LinearLayout.LayoutParams(-1, -2))
         body.addView(step, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10f) })
-        body.addView(Ui.text(activity, "You can leave this screen or the app: it keeps building, and the notification shows how it's going.", 12f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER; setPadding(0, dp(4f), 0, 0) },
+        if (!conversion) body.addView(Ui.text(activity, "You can leave this screen or the app: it keeps building, and the notification shows how it's going.", 12f, Ui.TEXT_DIM).apply { gravity = Gravity.CENTER; setPadding(0, dp(4f), 0, 0) },
             LinearLayout.LayoutParams(-1, -2))
         // building uses every core for minutes: say so before anyone worries
-        body.addView(LinearLayout(activity).apply {
+        if (!conversion) body.addView(LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = Ui.panel(activity, 12f)
@@ -2221,7 +2397,7 @@ class BuildScreen(
         card.addView(Ui.divider(activity))
         card.addView(Ui.infoRow(activity, "Game", game))
         card.addView(Ui.divider(activity))
-        card.addView(Ui.infoRow(activity, "Output", "Native ARM64, on this phone"))
+        card.addView(Ui.infoRow(activity, "Output", if (conversion) "A converted copy, installed as its own app" else "Native ARM64, on this phone"))
         body.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24f) })
         body.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) })
         showRunningActions()
@@ -2241,6 +2417,7 @@ class BuildScreen(
 
     private fun showRunningActions() {
         actions.removeAllViews()
+        if (conversion) { actions.addView(Ui.button(activity, "Hide", 0, false) { dismiss() }); return }
         actions.addView(Ui.button(activity, "Build in Background", 0, true) { dismiss() })
         actions.addView(Ui.button(activity, "Pause", 0, false) { onPause() }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) })
     }
@@ -2279,7 +2456,7 @@ class BuildScreen(
     fun finished(summary: String) {
         update("Done", 100)
         running = false
-        title.text = "Ready to play"
+        title.text = if (conversion) "Game added" else "Ready to play"
         step.text = summary
         actions.removeAllViews()
         actions.addView(Ui.button(activity, "Play", R.drawable.ic_play, true) { dismiss(); onPlay() })
@@ -2288,7 +2465,7 @@ class BuildScreen(
 
     fun failed(message: String) {
         running = false
-        title.text = "Build failed"
+        title.text = if (conversion) "Couldn't add the game" else "Build failed"
         step.text = message.take(600)
         step.setTextColor(Ui.WARN)
         actions.removeAllViews()

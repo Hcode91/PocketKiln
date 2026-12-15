@@ -31,6 +31,6 @@ public class InstallReceiver extends BroadcastReceiver {
                        ? "\nUninstall the original version of this game first." : "");
         }
         Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show();
-        ctx.sendBroadcast(new Intent(MainActivity.ACTION_REFRESH).setPackage(ctx.getPackageName()));
+        ctx.sendBroadcast(new Intent(RelicLibrary.ACTION_REFRESH).setPackage(ctx.getPackageName()));
     }
 }

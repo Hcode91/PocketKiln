@@ -136,9 +136,9 @@ public class StoreGameActivity extends Activity {
         }, "store-download").start();
     }
 
-    /** Hands the APK to PocketRelic's main screen, which assesses, converts and installs it. */
+    /** Hands the APK to PocketKiln's library, which assesses, converts and installs it. */
     private void convert(File apk) {
-        startActivity(new Intent(this, MainActivity.class).setAction(MainActivity.ACTION_IMPORT_STORE).putExtra("apk", apk.getPath())
+        startActivity(new Intent(this, com.hcode91.pocketkiln.MainActivity.class).setAction(RelicLibrary.ACTION_IMPORT_STORE).putExtra("apk", apk.getPath())
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
     }
 
