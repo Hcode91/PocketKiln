@@ -18,7 +18,7 @@ android {
         applicationId = "com.hcode91.pocketkiln"
         minSdk = 29
         targetSdk = 35
-        versionCode = 51
+        versionCode = 53
         versionName = "0.17.1-alpha"
         // A game built by an older recompiler can be rebuilt for the improvements (optional; the runtime decides
         // whether an old build still runs at all).
