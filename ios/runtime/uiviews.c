@@ -757,16 +757,24 @@ static int view_hit(CPU *c, uint32_t view, Xform parent, float x, float y, uint3
     *out = view;
     return 1;
 }
-uint32_t ui_hit(CPU *c, float x, float y) {
+uint32_t ui_hit(CPU *c, float x, float y) {   /* the deepest view under the finger (what UITouch.view says) */
     uint32_t v = 0;
     if (ui_key_window) view_hit(c, ui_key_window, (Xform){1, 0, 0, 1, 0, 0}, x, y, &v, 0);
-    /* a plain view with nothing of its own hands the touch to the nearest one up the tree that handles touches */
-    for (uint32_t u = v; u; u = view_of(u)->superview) {
+    return v;
+}
+/* the responder chain, as UIKit walks it: a control handles its own; otherwise the first of the view, its view
+   controller, then its superview (and so on) that has touchesBegan: of the game's own gets the touch
+   (Sonic Spinball's on-screen pad is read by the GenesisConfig controller that owns the pad's view) */
+uint32_t ui_responder(CPU *c, uint32_t view) {
+    (void)c;
+    for (uint32_t u = view; u; u = view_of(u)->superview) {
         if (is_kind_of(u, cls_control)) return u;
         uint32_t imp = lookup_imp(object_class(u), S("touchesBegan:withEvent:"));
         if (imp && imp < NATIVE_BASE) return u;
+        uint32_t vc = view_of(u)->vc;
+        if (vc) { imp = lookup_imp(object_class(vc), S("touchesBegan:withEvent:")); if (imp && imp < NATIVE_BASE) return vc; }
     }
-    return v ? v : ui_touch_view;
+    return 0;
 }
 int ui_button_touch(CPU *c, uint32_t view, int action, float x, float y) {
     if (!view || !is_kind_of(view, cls_control)) return 0;

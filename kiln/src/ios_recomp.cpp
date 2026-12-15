@@ -589,6 +589,13 @@ Insn decode(uint32_t w, uint32_t a) {
         Insn i = mk(a, w, K_DP, cond);
         i.op = opc; i.s = s; i.rn = bits(w, 19, 16); i.rd = bits(w, 15, 12); i.has_rd = true;
         shifter(w, i);
+        // add/sub pc, pc, #n: a jump to a fixed place (the setjmp-style exception setup of SJLJ code uses
+        // "add pc, pc, #0" to step over its landing pad)
+        if (i.rd == 15 && i.rn == 15 && !i.s && i.has_imm && !i.has_rm && (opc == OP_ADD || opc == OP_SUB)) {
+            Insn b = mk(a, w, K_B, cond);
+            b.target = (a + 8 + (opc == OP_ADD ? (int64_t)i.imm : -(int64_t)i.imm)) & 0xffffffff;
+            return b;
+        }
         return i;
     }
     if (op == 0b010 || (op == 0b011 && !(w & 0x10))) {
