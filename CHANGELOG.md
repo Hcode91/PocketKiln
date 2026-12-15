@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- 64-bit PC games: Unity 6 support work for **Plants vs. Zombies: Replanted**. Shadow-stack instructions (in Unity 6's
+  setjmp) now do nothing, as on a PC without shadow stacks, instead of stopping the game; WaitOnAddress /
+  WakeByAddress (so Unity's threads sleep instead of spinning) and InitOnceBeginInitialize / InitOnceComplete are
+  implemented. PC games offer **Update**: only the recompiled files that changed are compiled again
 - New platform: **J2ME (Java phones)**, on PocketKiln's own J2ME runtime. A game's .jar is converted to Android code
   on the phone and drawn up to 6 times bigger, with sharp text and pixel-art smoothing for its pictures (Smooth
   graphics on its page). First game: **God of War: Betrayal** (the 132x176 build, version 1.4.68), with touch

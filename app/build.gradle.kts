@@ -9,7 +9,8 @@ plugins {
 // a change to one only offers a rebuild to the games it builds.
 // The PC (x86 / x64) recompiler:
 // 1: direct calls between a game's DLLs (Dec 2026)
-val recompilerVersion = 1
+// 2: shadow-stack (CET) instructions as on a PC without shadow stacks, for Unity 6's setjmp (Dec 2026)
+val recompilerVersion = 2
 // The ARM recompiler (iPhone and PS Vita games):
 // 2: ARMv7 / Thumb-2 and NEON support (Dec 2026)
 // 3: "add pc, pc, #n" (a computed jump, Sonic Spinball's New Game) (Dec 2026)

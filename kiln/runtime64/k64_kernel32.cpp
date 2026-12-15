@@ -511,6 +511,78 @@ FN(InitOnceExecuteOnce) {
     if (ctx) w64(ctx, got & ~3ull);
     ret(c, 1);
 }
+// The two-step form: Begin says whether this caller must run the initialisation (state 1 = running, owned by it) or it's
+// done already; Complete records the result (or, with INIT_ONCE_INIT_FAILED, lets the next caller try again).
+static std::condition_variable_any g_once_cv;
+FN(InitOnceBeginInitialize) {
+    uint64_t once = A(0), pending = A(2), ctx = A(3);
+    uint32_t flags = (uint32_t)A(1);   // 1 INIT_ONCE_CHECK_ONLY, 2 INIT_ONCE_ASYNC (not supported: run as synchronous)
+    std::unique_lock<std::recursive_mutex> lk(g_once_mu);
+    while (true) {
+        uint64_t st = m64(once);
+        if ((st & 3) == 2) {
+            if (pending) w32(pending, 0);
+            if (ctx) w64(ctx, st & ~3ull);
+            ret(c, 1);
+            return;
+        }
+        if (flags & 1) { set_last_error(ERROR_INVALID_PARAMETER); ret(c, 0); return; }   // not done, and only asked
+        if ((st & 3) == 0) {
+            w64(once, 1);
+            if (pending) w32(pending, 1);
+            ret(c, 1);
+            return;
+        }
+        g_once_cv.wait(lk);   // another thread is running it
+    }
+}
+FN(InitOnceComplete) {
+    uint64_t once = A(0), ctx = A(2);
+    uint32_t flags = (uint32_t)A(1);   // 4 INIT_ONCE_INIT_FAILED
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_once_mu);
+        w64(once, (flags & 4) ? 0 : ((ctx & ~3ull) | 2));
+    }
+    g_once_cv.notify_all();
+    ret(c, 1);
+}
+
+// WaitOnAddress: sleep while the value at an address still equals the caller's copy, until a WakeByAddress on that
+// address (or the timeout). Waiters and wakers meet in one of 64 buckets by address; a wake wakes the whole bucket, and
+// callers check the value again (Windows allows such early wakes).
+struct AddrWaitBucket { std::mutex mu; std::condition_variable cv; };
+static AddrWaitBucket g_addr_wait[64];
+static AddrWaitBucket& addr_bucket(uint64_t a) { return g_addr_wait[(a >> 3) * 0x9E3779B97F4A7C15ull >> 58]; }
+static bool addr_same(uint64_t a, uint64_t cmp, uint64_t size) {
+    switch (size) {
+    case 1: return m8(a) == m8(cmp);
+    case 2: return m16(a) == m16(cmp);
+    case 4: return m32(a) == m32(cmp);
+    default: return m64(a) == m64(cmp);
+    }
+}
+FN(WaitOnAddress) {
+    uint64_t a = A(0), cmp = A(1), size = A(2);
+    uint32_t ms = (uint32_t)A(3);
+    AddrWaitBucket& b = addr_bucket(a);
+    std::unique_lock<std::mutex> lk(b.mu);
+    if (!addr_same(a, cmp, size)) { ret(c, 1); return; }
+    if (ms == 0xFFFFFFFFu) { b.cv.wait(lk); ret(c, 1); return; }
+    if (b.cv.wait_for(lk, std::chrono::milliseconds(ms)) == std::cv_status::timeout && addr_same(a, cmp, size)) {
+        set_last_error(1460);   // ERROR_TIMEOUT
+        ret(c, 0);
+        return;
+    }
+    ret(c, 1);
+}
+static void addr_wake(uint64_t a) {
+    AddrWaitBucket& b = addr_bucket(a);
+    { std::lock_guard<std::mutex> lk(b.mu); }
+    b.cv.notify_all();
+}
+FN(WakeByAddressSingle) { addr_wake(A(0)); ret(c, 0); }
+FN(WakeByAddressAll) { addr_wake(A(0)); ret(c, 0); }
+
 // interlocked singly linked lists: SLIST_HEADER is 16 bytes; first qword: the next pointer (low bits = depth)
 static std::mutex g_slist_mu;
 FN(InitializeSListHead) { w64(A(0), 0); w64(A(0) + 8, 0); ret(c, 0); }
@@ -1978,7 +2050,7 @@ void register_kernel32() {
     R(EnterCriticalSection); R(TryEnterCriticalSection); R(LeaveCriticalSection); R(DeleteCriticalSection);
     R(InitializeSRWLock); R(AcquireSRWLockExclusive); R(ReleaseSRWLockExclusive); R(InitializeConditionVariable);
     R(WakeConditionVariable); R(WakeAllConditionVariable); R(SleepConditionVariableSRW); R(SleepConditionVariableCS);
-    R(InitOnceExecuteOnce); R(InitializeSListHead); R(InterlockedPushEntrySList); R(InterlockedFlushSList);
+    R(InitOnceExecuteOnce); R(InitOnceBeginInitialize); R(InitOnceComplete); R(WaitOnAddress); R(WakeByAddressSingle); R(WakeByAddressAll); R(InitializeSListHead); R(InterlockedPushEntrySList); R(InterlockedFlushSList);
     R(CreateThreadpoolWork); R(SubmitThreadpoolWork); R(CloseThreadpoolWork); R(CreateThreadpoolTimer); R(SetThreadpoolTimer);
     R(WaitForThreadpoolTimerCallbacks); R(CloseThreadpoolTimer); R(CreateThreadpoolWait); R(SetThreadpoolWait);
     R(CloseThreadpoolWait); R(FreeLibraryWhenCallbackReturns);

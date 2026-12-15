@@ -810,6 +810,12 @@ std::string Func::emit_insn(const Insn& i, bool& term, Recomp64Stats& st) {
     case ZYDIS_MNEMONIC_PREFETCHNTA: case ZYDIS_MNEMONIC_PREFETCHT0: case ZYDIS_MNEMONIC_PREFETCHT1: case ZYDIS_MNEMONIC_PREFETCHT2:
     case ZYDIS_MNEMONIC_FWAIT:
         return ";";
+    // Control-flow Enforcement (shadow stack) instructions sit in the hint space: on a CPU or a Windows without shadow
+    // stacks they do nothing (rdssp leaves its register as it was, which code reads as "no shadow stack").
+    // MSVC's setjmp reads the shadow stack pointer this way.
+    case ZYDIS_MNEMONIC_RDSSPD: case ZYDIS_MNEMONIC_RDSSPQ: case ZYDIS_MNEMONIC_INCSSPD: case ZYDIS_MNEMONIC_INCSSPQ:
+    case ZYDIS_MNEMONIC_ENDBR32:
+        return ";";
     case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX:
         b = W(0, R(1));
         break;
