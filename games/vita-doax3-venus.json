@@ -1,0 +1,9 @@
+{
+  "id": "vita-doax3-venus",
+  "title": "Dead or Alive Xtreme 3: Venus (PS Vita)",
+  "platform": "vita",
+  "exe": "eboot.elf",
+  "sha1": "bdc65a8a07cc77f1f2f7e74e8561a72aa80e175a",
+  "version": "PCSG00771 (Asia), version 1.00, from your own copy: the game's folder (PCSG00771, with 00, 01, sce_sys) with its decrypted executable saved in it as eboot.elf",
+  "notes": "Recompiled from the Vita game's ARM code to native Android code on your phone, and run on PocketKiln's PS Vita player, which draws the Vita's graphics with OpenGL ES 3.2. It reaches the title screen and the main menu; this is early, so expect things that don't work yet. Movies are skipped and there's no sound yet. The game's eboot.bin is encrypted: decrypt it (Vita3K or a decrypted dump) and put it in the game's folder as eboot.elf before adding the folder. The game's touch screen is the picture itself: tap it as you would the Vita's screen."
+}

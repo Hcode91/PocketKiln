@@ -36,6 +36,10 @@ the sources linked below.
 | OHRRPGCE (the player), to run OHRRPGCE games such as Axe Cop; built from source by `tools/android/build_ohrrpgce.sh` | MIT (dual GPL-2.0-or-later / MIT, used under MIT) | https://github.com/ohrrpgce/ohrrpgce |
 | FreeBASIC runtime library (inside the OHRRPGCE player) | LGPL-2.1-or-later with a static-linking exception | https://github.com/freebasic/fbc |
 | SDL 2.30 and SDL_mixer 2.8 (with libxmp-lite), for the OHRRPGCE and RPG Maker players | Zlib (libxmp-lite: MIT) | https://github.com/libsdl-org |
+| Vita3K's shader recompiler, GXM helpers and texture decoders (`third_party/vita3k`, from Vita3K commit a674ce6, trimmed and adapted to build without the rest of Vita3K), for the PS Vita player's graphics; `vita/runtime/gxm.cpp`, which builds on it, is under the same licence | GPL-2.0-or-later | https://github.com/Vita3K/Vita3K |
+| glslang's SPIR-V builder (`third_party/glslang-spirv`, used by Vita3K's shader recompiler) | BSD-3-Clause and others (see its LICENSE.txt) | https://github.com/KhronosGroup/glslang |
+| SPIRV-Cross (`third_party/spirv-cross`), turns the Vita's shaders into OpenGL ES 3.2 GLSL | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Cross |
+| {fmt} (`third_party/fmt`, used by Vita3K's code) | MIT | https://github.com/fmtlib/fmt |
 
 The full licence texts are in [licenses/](licenses/), and the app includes them all (About PocketKiln →
 Licences), together with the exact Termux package versions each build contains.

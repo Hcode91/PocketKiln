@@ -10,6 +10,7 @@
 #include "kiln/ios_recomp.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -160,6 +161,9 @@ struct Section {
 struct Segment { std::string name; uint32_t va, vs, fo, fs; };
 struct Symbol { std::string name; uint32_t val; uint8_t typ, sect; uint16_t desc; };
 struct ImportInfo { bool stub; std::string name; };
+struct VitaTag {};
+struct VitaExport { uint32_t nid, value; bool func; };
+struct VitaVar { std::string name; uint32_t addr; };
 
 struct MachO {
     std::string data;
@@ -175,6 +179,18 @@ struct MachO {
     std::vector<uint32_t> function_starts;   // LC_FUNCTION_STARTS (stripped iOS 4+ games): every function
     std::optional<uint32_t> lc_main;         // LC_MAIN (iOS 6+): the entry point, as an address
     std::optional<uint32_t> unixthread_pc;   // LC_UNIXTHREAD (older games): crt1's start
+    // a PS Vita executable (vita_elf.inc)
+    bool vita = false;
+    std::map<uint32_t, ImportInfo> vita_imports;
+    std::vector<VitaVar> vita_vars;
+    std::vector<VitaExport> vita_exports;
+    std::set<uint32_t> vita_pointer_starts;
+    std::string vita_module_name;
+    std::array<uint32_t, 3> vita_tls{};       // start, file size, memory size
+    uint64_t vita_var_refs = 0;
+    MachO(VitaTag, std::string elf);
+    template <class Need> void patch_var_refs(uint32_t refs, uint32_t addr, uint32_t base, Need& need);
+    bool looks_thumb(uint32_t a) const;
 
     explicit MachO(std::string d) {
         if (rd32(d, 0) == 0xbebafecau) {                 // fat: take the last 32-bit ARM slice (not ARM64)
@@ -322,6 +338,7 @@ struct MachO {
     }
 
     std::map<uint32_t, ImportInfo> imports() {
+        if (vita) return vita_imports;
         std::map<uint32_t, ImportInfo> out;
         uint32_t indoff = dysymtab[12];
         for (auto& sn : section_order) {
@@ -410,6 +427,8 @@ struct MachO {
         return out;
     }
 };
+
+#include "vita_elf.inc"
 
 // ------------------------------------------------------------------ arm.py
 
@@ -699,6 +718,12 @@ Insn decode(uint32_t w, uint32_t a) {
     const char* name = nullptr;
     switch (ext) {
     case 0: name = "vmov"; break; case 1: name = "vabs"; break; case 2: name = "vneg"; break; case 3: name = "vsqrt"; break;
+    // half precision (VFPv3-FP16, which the PS Vita's Cortex-A9 has): vcvtb/vcvtt between F16 and F32
+    case 4: case 5: case 6: case 7:
+        if (dbl) return mk(a, w, K_UNDEF, cond);
+        { Insn i = mk(a, w, K_VFP2, cond);
+          static const char* const h[] = {"vcvtb_f32_f16", "vcvtt_f32_f16", "vcvtb_f16_f32", "vcvtt_f16_f32"};
+          i.vop = h[ext - 4]; i.dbl = false; i.d = sreg(vd, dbit); i.m = sreg(vm, mbit); return i; }
     case 8: name = "vcmp"; break; case 9: name = "vcmpe"; break; case 10: name = "vcmpz"; break; case 11: name = "vcmpez"; break;
     case 15: name = "vcvt_prec"; break; case 16: name = "vcvt_from_u"; break; case 17: name = "vcvt_from_s"; break;
     case 24: name = "vcvt_to_u"; break; case 25: name = "vcvt_to_uz"; break; case 26: name = "vcvt_to_s"; break; case 27: name = "vcvt_to_sz"; break;
@@ -1205,7 +1230,8 @@ public:
     std::unordered_set<uint32_t> funcs_seen_arm;
     std::map<std::string, size_t> imp_index;
 
-    explicit Recompiler(std::string data) : m(std::move(data)) {
+    explicit Recompiler(std::string data) : Recompiler(MachO(std::move(data))) {}
+    explicit Recompiler(MachO&& mo) : m(std::move(mo)) {
         const Section& text = m.sections.at("__text");
         text_lo = text.addr; text_hi = text.addr + text.size;
         for (auto& sec : m.all_sections)
@@ -1556,6 +1582,55 @@ public:
         return out;
     }
 
+    // When the cmp isn't on rm itself: follows rm back through copies (mov, add #0) and add / sub #k to the register
+    // that was compared, and takes the bound from its unsigned range check (cmp rX, #n followed, maybe after a few
+    // instructions that don't set the flags, by bhi / bhs out of the table). PS Vita compilers write these.
+    std::optional<int64_t> tracked_bound(const Function& f, const Insn& i) const {
+        int track = i.rm;
+        int64_t off = 0;   // rm = track - off
+        bool moved = false;
+        auto it = f.insns.find(i.addr);
+        for (int back = 0; back < 16 && it != f.insns.begin(); ++back) {
+            --it;
+            const Insn& q = it->second;
+            std::optional<int64_t> cmp_imm;
+            if (q.kind == K_DP && q.op == OP_CMP && q.rn == track && moved) {
+                if (q.has_imm) cmp_imm = q.imm;
+                else if (q.has_rm && (!q.has_sh || q.sh == 0)) {   // cmp rX, rY with rY a constant (movw)
+                    auto jt = it;
+                    for (int k = 0; k < 4 && jt != f.insns.begin(); ++k) {
+                        --jt;
+                        const Insn& w = jt->second;
+                        if (w.has_rd && w.rd == q.rm) { if (w.kind == K_DP && w.op == OP_MOV && w.has_imm && w.cond == 14) cmp_imm = w.imm; break; }
+                    }
+                }
+            }
+            if (cmp_imm) {
+                auto nx = std::next(it);
+                for (int fwd = 0; fwd < 4 && nx != f.insns.end(); ++fwd, ++nx) {
+                    const Insn& b = nx->second;
+                    if (b.kind == K_B && b.cond != 14) {
+                        // bhi / bgt out of the table (bgt: a signed range, its lower end checked separately)
+                        if (b.cond == 8 || b.cond == 12) { int64_t n = *cmp_imm + 1 - off; return n > 0 ? std::optional<int64_t>(n) : std::nullopt; }
+                        if (b.cond == 2 || b.cond == 10) { int64_t n = *cmp_imm - off; return n > 0 ? std::optional<int64_t>(n) : std::nullopt; }
+                        break;
+                    }
+                    if (b.s || b.kind == K_B || (b.kind == K_DP && (b.op == OP_CMP || b.op == OP_CMN || b.op == OP_TST || b.op == OP_TEQ))) break;
+                }
+                continue;   // an equality test (cmp rX, #0; beq ...): keep looking
+            }
+            if (!(q.has_rd && q.rd == track) || q.kind == K_B || q.kind == K_STR || q.kind == K_STRH || q.kind == K_STRD) continue;
+            if (q.cond != 14) return std::nullopt;
+            if (q.kind == K_DP && q.op == OP_MOV && q.has_rm && !q.has_imm && (!q.has_sh || q.sh == 0) && (!q.has_stype || q.stype == 0)) { track = q.rm; moved = true; continue; }
+            if (q.kind == K_DP && q.op == OP_ADD && q.has_imm && q.rn != track) { track = q.rn; off -= q.imm; moved = true; continue; }
+            if (q.kind == K_DP && q.op == OP_SUB && q.has_imm && q.rn != track) { track = q.rn; off += q.imm; moved = true; continue; }
+            if (q.kind == K_DP && q.op == OP_SUB && q.has_imm && q.rn == track) { off += q.imm; moved = true; continue; }
+            if (q.kind == K_DP && q.op == OP_ADD && q.has_imm && q.rn == track) { off -= q.imm; moved = true; continue; }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
     // tbb / tbh [pc, rm]: the bound from the cmp rm, #n before it
     std::optional<std::vector<int64_t>> table_branch(const Function& f, const Insn& i) {
         // the constant a register was last set to (mov / movw / adr) in the few instructions before 'from'
@@ -1618,6 +1693,25 @@ public:
                 }
             }
             if (from_branches) n = from_branches;
+        }
+        if (!n) n = tracked_bound(f, i);
+        // Vita: a table whose bound comes from constants the tracker can't follow (movt/mvn arithmetic), or that
+        // a nearer compare cut short (cmp r, #11; bgt; cmp r, #0; bge table). The compiler puts the cases right
+        // after the table, so the table ends where its nearest target begins: never use fewer entries than that.
+        if (m.vita) {
+            const bool h = i.vop == "tbh";
+            int64_t nearest = INT64_MAX, k = 0;
+            for (; k < 1024; ++k) {
+                int64_t at = base + (h ? 2 : 1) * k;
+                if (at >= nearest) break;
+                auto w = word(at & ~3LL);
+                if (!w) break;
+                uint32_t v = h ? (*w >> (8 * (at & 2))) & 0xffff : (*w >> (8 * (at & 3))) & 0xff;
+                int64_t target = (int64_t)i.addr + 4 + 2 * (int64_t)v;
+                if (target <= (int64_t)i.addr) break;   // not a forward case: past the table
+                nearest = std::min(nearest, target);
+            }
+            if (k > 0 && k < 1024 && (!n || *n < k)) { n = k; problems["table branch bounded by its targets"]++; }
         }
         if (!n || *n > 4096) { problems["table branch without a bound"]++; return std::nullopt; }
         bool half = i.vop == "tbh";
@@ -1838,8 +1932,12 @@ public:
         case K_SWP:
             if (i.byte) return {"{ uint32_t t = LD8(c->r[" + dec(i.rn) + "]); ST8(c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]); c->r[" + dec(i.rd) + "] = t; }"};
             return {"{ uint32_t t = LD32(c->r[" + dec(i.rn) + "]); ST32(c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]); c->r[" + dec(i.rd) + "] = t; }"};
-        case K_LDREX: return {"c->r[" + dec(i.rd) + "] = LD32(c->r[" + dec(i.rn) + "]);"};
-        case K_STREX: return {"ST32(c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]); c->r[" + dec(i.rd) + "] = 0;"};
+        case K_LDREX:
+            if (m.vita) return {"c->r[" + dec(i.rd) + "] = LDREX32(c, c->r[" + dec(i.rn) + "]);"};
+            return {"c->r[" + dec(i.rd) + "] = LD32(c->r[" + dec(i.rn) + "]);"};
+        case K_STREX:
+            if (m.vita) return {"c->r[" + dec(i.rd) + "] = STREX32(c, c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]);"};
+            return {"ST32(c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]); c->r[" + dec(i.rd) + "] = 0;"};
         case K_CLZ: return {"c->r[" + dec(i.rd) + "] = c->r[" + dec(i.rm) + "] ? __builtin_clz(c->r[" + dec(i.rm) + "]) : 32;"};
         case K_EXT: {
             std::string v = i.rot ? "ROR(c->r[" + dec(i.rm) + "], " + dec(i.rot) + ")" : "c->r[" + dec(i.rm) + "]";
@@ -1971,6 +2069,16 @@ public:
         if (v == "ldrex" || v == "strex") {
             // one thread runs the game at a time here, so the exclusive pair is a plain load and a store that succeeds
             std::string ea = "(" + R(i.rn) + " + " + hx(i.imm) + "u)";
+            if (m.vita) {   // PS Vita games run threads at the same time: a real exclusive pair (vita/runtime/vcpu.h)
+                static const char* const W[] = {"8", "16", "", "64"};
+                std::string w = i.half == 2 ? "32" : W[i.half];
+                if (v == "ldrex") {
+                    if (i.half == 3) return {"{ uint64_t v = LDREX64(c, " + ea + "); " + R(i.rt) + " = (uint32_t)v; " + R(i.rt2) + " = (uint32_t)(v >> 32); }"};
+                    return {R(i.rt) + " = LDREX" + w + "(c, " + ea + ");"};
+                }
+                if (i.half == 3) return {R(i.rd) + " = STREX64(c, " + ea + ", " + R(i.rt) + " | (uint64_t)" + R(i.rt2) + " << 32);"};
+                return {R(i.rd) + " = STREX" + w + "(c, " + ea + ", " + R(i.rt) + ");"};
+            }
             if (v == "ldrex") {
                 if (i.half == 3) return {"{ uint32_t ea = " + ea + "; " + R(i.rt) + " = LD32(ea); " + R(i.rt2) + " = LD32(ea + 4); }"};
                 return {R(i.rt) + " = " + (i.half == 0 ? "LD8(" : i.half == 1 ? "LD16(" : "LD32(") + ea + ");"};
@@ -2281,6 +2389,10 @@ public:
             if (i.dbl) return {"c->f.s[" + dec(i.d) + "] = (float)c->f.d[" + dec(i.m) + "];"};
             return {"c->f.d[" + dec(i.d) + "] = (double)c->f.s[" + dec(i.m) + "];"};
         }
+        if (op == "vcvtb_f32_f16") return {"c->f.s[" + dec(i.d) + "] = h2f(c->f.sw[" + dec(i.m) + "] & 0xffffu);"};
+        if (op == "vcvtt_f32_f16") return {"c->f.s[" + dec(i.d) + "] = h2f(c->f.sw[" + dec(i.m) + "] >> 16);"};
+        if (op == "vcvtb_f16_f32") return {"c->f.sw[" + dec(i.d) + "] = (c->f.sw[" + dec(i.d) + "] & 0xffff0000u) | f2h(c->f.s[" + dec(i.m) + "]);"};
+        if (op == "vcvtt_f16_f32") return {"c->f.sw[" + dec(i.d) + "] = (c->f.sw[" + dec(i.d) + "] & 0xffffu) | (f2h(c->f.s[" + dec(i.m) + "]) << 16);"};
         if (op == "vcvt_from_u") return {"c->f." + t + "[" + dec(i.d) + "] = c->f.sw[" + dec(i.m) + "];"};
         if (op == "vcvt_from_s") return {"c->f." + t + "[" + dec(i.d) + "] = (int32_t)c->f.sw[" + dec(i.m) + "];"};
         if (op.rfind("vcvt_to", 0) == 0) {
@@ -2303,6 +2415,7 @@ public:
     std::vector<std::pair<uint32_t, std::string>> extrels() const {
         std::vector<std::pair<uint32_t, std::string>> out;
         const uint32_t* d = m.dysymtab;
+        if (!m.has_dysymtab) return out;
         for (uint32_t k = 0; k < d[15]; ++k) {
             uint32_t a = rd32(m.data, d[14] + 8 * (size_t)k), info = rd32(m.data, d[14] + 8 * (size_t)k + 4);
             out.push_back({a, m.symbols.at(info & 0xffffff).name});
@@ -2422,6 +2535,20 @@ public:
     }
 };
 
+// ---- PS Vita: what the runtime needs beyond the iPhone tables (vita/runtime/vita_abi.h)
+void write_vita_tables(const MachO& m, const std::string& outdir) {
+    std::string t = "#include \"vita_abi.h\"\n\nstatic const VitaVarSlot vars[] = {\n";
+    for (auto& v : m.vita_vars) t += "  {\"" + v.name + "\", " + hx(v.addr) + "u},\n";
+    t += "  {0, 0}\n};\nstatic const VitaExportSlot exports[] = {\n";
+    for (auto& e : m.vita_exports) t += "  {" + hx(e.nid) + "u, " + hx(e.value) + "u, " + dec(e.func ? 1 : 0) + "},\n";
+    t += "  {0, 0, 0}\n};\nconst VitaModule vita_module = {\n  VITA_ABI, \"" + m.vita_module_name + "\",\n  vars, " +
+         dec(m.vita_vars.size()) + ", exports, " + dec(m.vita_exports.size()) + ",\n  " + hx(m.vita_tls[0]) + "u, " +
+         hx(m.vita_tls[1]) + "u, " + hx(m.vita_tls[2]) + "u,\n};\n";
+    std::ofstream o(outdir + "/vita.c", std::ios::binary);
+    o << t;
+    if (!o) throw std::runtime_error("can't write " + outdir + "/vita.c");
+}
+
 } // namespace
 
 bool recompile(const std::string& exe, const std::string& out_dir, RecompResult& res, std::string& err,
@@ -2438,6 +2565,29 @@ bool recompile(const std::string& exe, const std::string& out_dir, RecompResult&
         res.instructions = 0;
         for (auto& [e, f] : r.functions) res.instructions += f.addrs.size();
         res.problems = r.problems;
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool recompile_vita(const std::string& elf, const std::string& out_dir, RecompResult& res, std::string& err,
+                    const std::function<void(const char*, uint64_t, uint64_t)>& progress) {
+    try {
+        std::ifstream in(elf, std::ios::binary);
+        if (!in) { err = "can't open " + elf; return false; }
+        std::stringstream ss;
+        ss << in.rdbuf();
+        Recompiler r(MachO(VitaTag{}, ss.str()));
+        r.discover(progress);
+        res.files = r.write(out_dir, progress);
+        write_vita_tables(r.m, out_dir);
+        res.functions = r.functions.size();
+        res.instructions = 0;
+        for (auto& [e, f] : r.functions) res.instructions += f.addrs.size();
+        res.problems = r.problems;
+        res.vita_var_refs = r.m.vita_var_refs;
         return true;
     } catch (const std::exception& e) {
         err = e.what();

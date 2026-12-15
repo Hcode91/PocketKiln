@@ -79,7 +79,7 @@ class MainActivity : Activity() {
         val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
         return variants(cfg).firstOrNull { it.id == id } ?: cfg
     }
-    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; else -> "Windows PC" }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "vita" -> "PS Vita"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -236,7 +236,7 @@ class MainActivity : Activity() {
     }
 
     private fun name(cfg: GameConfig) = cfg.title.substringBefore(" (").trim()
-    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else "PC" }
+    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else "PC" }
     private fun platformName(cfg: GameConfig) = sectionName(cfg.section)
 
     private fun stateText(s: State) = when (s) {
@@ -250,7 +250,7 @@ class MainActivity : Activity() {
 
     private fun refreshLibrary() {
         grid.removeAllViews()
-        platformIcon.setImageResource(when (section) { "iphone" -> R.drawable.ic_phone; "wiiu" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
+        platformIcon.setImageResource(when (section) { "iphone" -> R.drawable.ic_phone; "wiiu", "vita" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
         platformLabel.text = sectionName(section)
         val list = shown
         val games = list.filter { filter.isBlank() || it.title.contains(filter, ignoreCase = true) }
@@ -531,7 +531,7 @@ class MainActivity : Activity() {
 
         // mods: each switched on and off here; off puts the game's original files back
         val folder = gameFolder(cfg)
-        if (!cfg.isIphone && !cfg.isPlayerGame && s != State.NOT_ADDED && folder != null) {
+        if (!cfg.isIphone && !cfg.isVita && !cfg.isPlayerGame && s != State.NOT_ADDED && folder != null) {
             p.addView(Ui.text(this, "MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             val mods = Mods.list(filesDir, cfg, folder)
             if (mods.isEmpty()) p.addView(Ui.text(this, "No mods yet. Add one from its .zip, .7z or folder.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(4f), dp(4f), dp(4f)) })
@@ -572,7 +572,7 @@ class MainActivity : Activity() {
             })
         }
 
-        if (s == State.READY && !cfg.isIphone && !cfg.isWin64 && !cfg.isPlayerGame) {
+        if (s == State.READY && !cfg.isIphone && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
@@ -637,7 +637,7 @@ class MainActivity : Activity() {
             })
         }
         // switches to try one at a time if a game runs slowly or won't draw properly; all off unless turned on
-        if (s == State.READY && !cfg.isIphone && !cfg.isPlayerGame) {
+        if (s == State.READY && !cfg.isIphone && !cfg.isVita && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "PERFORMANCE (TESTING)", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(Ui.text(this, "Try these one at a time and restart the game after each. Turn one off again if it makes no difference or something looks wrong. The Mali ones are only worth trying if the game doesn't run properly as it is.", 12f, Ui.TEXT_DIM).apply {
@@ -830,6 +830,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
+        p.addView(row(R.drawable.ic_console, "PS Vita", "${count("vita")} · from your game's folder (decrypted eboot.elf)", "vita"))
         p.addView(Ui.text(this, "More platforms are on the way.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(8f), dp(6f), 0, 0) })
         d.show()
     }
@@ -847,6 +848,8 @@ class MainActivity : Activity() {
         val dir = gameDir(cfg.id)
         val task: ((String, Int) -> Unit) -> String = when {
             cfg.isIphone -> { val exe = iosExe(cfg); { progress -> GameBuilder.buildIos(app, cfg, dir, exe, progress) } }
+            // a PS Vita game: its decrypted eboot.elf, read from its folder
+            cfg.isVita -> { val eboot = gameFolderExe(cfg); { progress -> GameBuilder.buildVita(app, cfg, dir, eboot, progress) } }
             // a game split over an exe and DLLs (Unity) is read from its folder, where the DLLs are
             cfg.isWin64 -> { val exe = if (cfg.hasModules) gameFolderExe(cfg) else File(dir, cfg.exe); val data = gameMakerData(cfg); { progress -> GameBuilder.build64(app, cfg, dir, exe, data, progress) } }
             cfg.hasModules -> { val c = configFile(cfg); val exe = gameFolderExe(cfg); { progress -> GameBuilder.build(app, cfg, dir, c, progress, exe) } }
@@ -1741,6 +1744,7 @@ class MainActivity : Activity() {
     /** Recompiled game library: a personal build bundled in the APK, or one compiled on this phone. */
     private fun gameLibrary(cfg: GameConfig): File? {
         if (cfg.isIphone) return GameBuilder.builtIosLibrary(gameDir(cfg.id))
+        if (cfg.isVita) return GameBuilder.builtVitaLibrary(gameDir(cfg.id))
         val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
         if (bundled.exists()) return bundled
         return GameBuilder.builtFor(gameDir(cfg.id), cfg)
@@ -1801,6 +1805,16 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this).setTitle("Game folder not found")
                 .setMessage("Couldn't open the game folder at \"$path\". Make sure the storage (or SD card / USB drive) is connected and file access is allowed, or add the game folder again.")
                 .setPositiveButton("OK", null).show()
+            return
+        }
+        if (cfg.isVita) {
+            // the Vita player has a process of its own (VitaGameActivity)
+            startActivity(Intent(this, VitaGameActivity::class.java)
+                .putExtra("library", lib.path)
+                .putExtra("eboot", File(path, cfg.exe).path)
+                .putExtra("game", path)
+                .putExtra("save", saveDir(cfg).apply { mkdirs() }.path)
+                .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
             return
         }
         val running = runningPcGame()

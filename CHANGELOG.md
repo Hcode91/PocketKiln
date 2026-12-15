@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New (work in progress): **PS Vita games** — a PS Vita player (`vita/runtime`, `libkilnvita.so`) and the Vita's
+  ARM code recompiled to native code on the phone (`kiln-ios-recomp --vita`). First game: **Dead or Alive Xtreme 3:
+  Venus** (PCSG00771), which reaches its title screen and main menu. GXM graphics on OpenGL ES 3.2 through Vita3K's
+  shader recompiler and SPIRV-Cross; FIOS2 and PSARC archives; threads with the Vita's wake-up order; on-screen
+  Vita controls (with the PlayStation symbols), controllers, and the touch screen on the picture. Movies are skipped
+  and there's no sound yet. See `vita/README.md`
+
 ## 0.17.0
 
 - New: **The Witcher: Enhanced Edition Director's Cut (GOG)** — full D3DX9 effects framework (`ID3DXEffect`, effect

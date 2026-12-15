@@ -77,6 +77,8 @@ data class GameConfig(
      *  BACK, LS, RS) and the symbol drawn on it (ButtonIcons; the label when empty). */
     data class PadButton(val label: String, val button: String, val icon: String)
     val isIphone get() = platform.startsWith("iphone")
+    /** A PS Vita game: its decrypted eboot.elf recompiled, run from its own folder on the Vita player (libkilnvita.so). */
+    val isVita get() = platform == "vita"
     /** A 64-bit Windows game, run on the 64-bit runtime. */
     val isWin64 get() = platform == "win64-x64"
     /** A Godot game: its data pack, inside its exe, runs on Godot's own Android engine (nothing is compiled). */
@@ -89,8 +91,8 @@ data class GameConfig(
     val isWiiuWeb get() = platform == "wiiu-nwf"
     /** Runs as it is on a player in the app: nothing to build, no PC options or mods. */
     val isPlayerGame get() = isGodot || isOhr || isRgss || isWiiuWeb
-    /** The library section it's listed in: "pc", "pc64", "iphone" or "wiiu". */
-    val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; else -> "pc" }
+    /** The library section it's listed in: "pc", "pc64", "iphone", "wiiu" or "vita". */
+    val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; else -> "pc" }
 }
 
 /** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position. */

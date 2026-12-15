@@ -45,6 +45,40 @@ file(READ ${IOS_RT}/cpu.h IOS_CPU_H)
 configure_file(${CMAKE_CURRENT_LIST_DIR}/ios_header.cpp.in ${CMAKE_BINARY_DIR}/ios_header.cpp @ONLY)
 target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/ios_header.cpp jni_ios.cpp)
 
+# ---------------------------------------------------------------- PS Vita games
+# libkilnvita.so: the player recompiled PS Vita games run on (vita/runtime): the Vita's system libraries, and
+# GXM drawn with GLES 3.2 through Vita3K's shader recompiler (GPL-2.0, third_party/vita3k) and SPIRV-Cross.
+# A game's library links against it.
+set(VITA_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../vita/runtime)
+set(TP ${CMAKE_CURRENT_LIST_DIR}/../../../../third_party)
+file(GLOB VITA3K_SRC ${TP}/vita3k/src/shader/*.cpp ${TP}/vita3k/src/shader/translator/*.cpp
+     ${TP}/vita3k/src/gxm/*.cpp ${TP}/vita3k/src/renderer/*.cpp)
+add_library(kilnvita SHARED
+    ${VITA_RT}/core.c ${VITA_RT}/kernel.c ${VITA_RT}/libc.c ${VITA_RT}/io.c ${VITA_RT}/misc.c ${VITA_RT}/nids.c
+    ${VITA_RT}/platform_android.c ${IOS_RT}/neon.c ${VITA_RT}/gxm.cpp
+    ${VITA3K_SRC}
+    ${TP}/glslang-spirv/SPIRV/SpvBuilder.cpp ${TP}/glslang-spirv/SPIRV/SpvPostProcess.cpp
+    ${TP}/glslang-spirv/SPIRV/InReadableOrder.cpp ${TP}/glslang-spirv/SPIRV/Logger.cpp
+    ${TP}/glslang-spirv/SPIRV/disassemble.cpp ${TP}/glslang-spirv/SPIRV/doc.cpp
+    ${TP}/spirv-cross/spirv_cross.cpp ${TP}/spirv-cross/spirv_parser.cpp ${TP}/spirv-cross/spirv_cross_parsed_ir.cpp
+    ${TP}/spirv-cross/spirv_cfg.cpp ${TP}/spirv-cross/spirv_glsl.cpp
+    ${TP}/fmt/src/format.cc)
+target_include_directories(kilnvita PRIVATE ${VITA_RT} ${TP}/vita3k/include ${TP}/glslang-spirv ${TP}/spirv-cross
+                           ${TP}/fmt/include)
+target_compile_definitions(kilnvita PRIVATE NDEBUG)
+target_compile_options(kilnvita PRIVATE -w -O2 $<$<COMPILE_LANGUAGE:CXX>:-std=c++23> $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
+target_link_options(kilnvita PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(kilnvita PRIVATE EGL GLESv3 android log dl m z)
+
+# vita/runtime/cpu.h as one string (with the iPhone CPU it builds on put in its place) and vita_abi.h: the
+# headers a Vita game's C is compiled against on the phone
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${VITA_RT}/cpu.h ${VITA_RT}/vita_abi.h)
+file(READ ${VITA_RT}/cpu.h VITA_CPU_H)
+string(REPLACE "#include \"../../ios/runtime/cpu.h\"" "${IOS_CPU_H}" VITA_CPU_H "${VITA_CPU_H}")
+file(READ ${VITA_RT}/vita_abi.h VITA_ABI_H)
+configure_file(${CMAKE_CURRENT_LIST_DIR}/vita_header.cpp.in ${CMAKE_BINARY_DIR}/vita_header.cpp @ONLY)
+target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/vita_header.cpp jni_vita.cpp)
+
 # ---------------------------------------------------------------- 64-bit Windows games
 # The 64-bit runtime (kiln/runtime64) is in libpocketkiln.so too; k64_rt.h as a string for building games on the phone.
 set(K64_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtime64/k64_rt.h)

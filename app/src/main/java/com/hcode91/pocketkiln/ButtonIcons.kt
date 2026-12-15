@@ -10,7 +10,8 @@ import android.graphics.RectF
  * Symbols for on-screen buttons, drawn with paths in white so they read on any button colour: what a button does
  * rather than a controller letter. Shared by the touch layouts; a game's config names them ("icon" in "pad_buttons").
  *
- * jump, pistol, grab, target, bolt, pause, ok, back, whip, lamp, sword, hat, menu
+ * jump, pistol, grab, target, bolt, pause, ok, back, whip, lamp, sword, hat, menu;
+ * ps_cross, ps_circle, ps_square, ps_triangle: the PlayStation face-button shapes, for PS Vita games
  */
 object ButtonIcons {
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 255, 255) }
@@ -30,6 +31,19 @@ object ButtonIcons {
         }
         path.reset()
         when (name) {
+            "ps_cross" -> {   // the PlayStation face buttons, as outlines
+                pen.strokeWidth = s * 0.1f; line(-0.28f, -0.28f, 0.28f, 0.28f); line(-0.28f, 0.28f, 0.28f, -0.28f)
+            }
+            "ps_circle" -> { pen.strokeWidth = s * 0.1f; c.drawCircle(x, y, 0.3f * s, pen) }
+            "ps_square" -> {
+                pen.strokeWidth = s * 0.1f
+                box.set(x - 0.28f * s, y - 0.28f * s, x + 0.28f * s, y + 0.28f * s); c.drawRect(box, pen)
+            }
+            "ps_triangle" -> {
+                pen.strokeWidth = s * 0.1f
+                path.moveTo(x, y - 0.32f * s); path.lineTo(x + 0.32f * s, y + 0.24f * s); path.lineTo(x - 0.32f * s, y + 0.24f * s); path.close()
+                c.drawPath(path, pen)
+            }
             "ok" -> {   // OK: a tick
                 path.moveTo(x - 0.36f * s, y + 0.02f * s); path.lineTo(x - 0.1f * s, y + 0.28f * s); path.lineTo(x + 0.38f * s, y - 0.26f * s)
                 pen.strokeWidth = s * 0.14f; c.drawPath(path, pen)
