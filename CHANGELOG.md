@@ -7,6 +7,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - iPhone: **Sonic Spinball** plays (try it from its .ipa): games drawn with UIKit views and images, touches reaching
   a view's controller (Spinball's on-screen pad and menus), its New Game, and fat .ipa programs with a 64-bit part.
   iPhone games offer **Update** once
+- The PC recompiler and the ARM one (iPhone and Vita games) now have version numbers of their own, so a change to one
+  only offers **Update** to the games it builds
 - New: **OUYA and other old 32-bit Android games**, brought over from PocketRelic, as a platform of the library:
   pick **OUYA / Android (32-bit)** in the platform list, tap **+** and choose the game's original `.apk`. PocketKiln
   converts it (newer target Android version, known compatibility repairs, optional on-screen controls and cheat menu)

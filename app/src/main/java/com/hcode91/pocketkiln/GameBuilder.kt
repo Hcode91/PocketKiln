@@ -66,8 +66,11 @@ object GameBuilder {
         // "v<n>": the recompiler version it was built with. Builds from before versions were kept (no value, or a
         // fingerprint) count as version 1.
         val built = if (recomp.startsWith("v")) recomp.drop(1).toIntOrNull() ?: 1 else 1
-        return built < BuildConfig.RECOMP_VERSION
+        return built < recompVersion(cfg)
     }
+
+    /** The version of the recompiler that builds this game: the ARM one (iPhone and Vita games) or the PC one. */
+    fun recompVersion(cfg: GameConfig) = if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
 
     /** A library built here exists but for an older runtime: the game needs building again. */
     fun needsRebuild(gameDir: File, cfg: GameConfig) = File(gameDir, LIB_NAME).exists() && builtFor(gameDir, cfg) == null
@@ -405,7 +408,7 @@ object GameBuilder {
         val secs = (System.currentTimeMillis() - t0) / 1000
         File(gameDir, "build.json").writeText(JSONObject()
             .put("runtime", runtime)
-            .put("recomp", "v${BuildConfig.RECOMP_VERSION}")
+            .put("recomp", "v${recompVersion(cfg)}")
             .put("game_rev", cfg.buildRev)
             .put("app", runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "")
             .put("files", sources.size)

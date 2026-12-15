@@ -3,13 +3,17 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// The recompilers' version: bump it by hand only when a change makes the code they write better (faster, fixed),
-// so games built before it are offered an optional rebuild. Changes that don't alter the written code, or that
-// are in the runtime (which every game picks up without a rebuild), leave it alone.
+// The recompilers' versions: bump one by hand only when a change makes the code that recompiler writes better (faster,
+// fixed), so games built before it are offered an optional rebuild. Changes that don't alter the written code, or that
+// are in a runtime (which every game picks up without a rebuild), leave them alone. Each recompiler has its own, so
+// a change to one only offers a rebuild to the games it builds.
+// The PC (x86 / x64) recompiler:
 // 1: direct calls between a game's DLLs (Dec 2026)
-// 2: the iPhone recompiler's ARMv7 / Thumb-2 and NEON support (Dec 2026)
-// 3: iPhone: "add pc, pc, #n" (a computed jump, Sonic Spinball's New Game) (Dec 2026)
-val recompilerVersion = 3
+val recompilerVersion = 1
+// The ARM recompiler (iPhone and PS Vita games):
+// 2: ARMv7 / Thumb-2 and NEON support (Dec 2026)
+// 3: "add pc, pc, #n" (a computed jump, Sonic Spinball's New Game) (Dec 2026)
+val armRecompilerVersion = 3
 
 android {
     namespace = "com.hcode91.pocketkiln"
@@ -20,11 +24,12 @@ android {
         applicationId = "com.hcode91.pocketkiln"
         minSdk = 29
         targetSdk = 35
-        versionCode = 56
+        versionCode = 57
         versionName = "0.17.1-alpha"
         // A game built by an older recompiler can be rebuilt for the improvements (optional; the runtime decides
         // whether an old build still runs at all).
         buildConfigField("int", "RECOMP_VERSION", "$recompilerVersion")
+        buildConfigField("int", "ARM_RECOMP_VERSION", "$armRecompilerVersion")
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }
