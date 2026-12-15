@@ -180,7 +180,8 @@ object GameDetect {
     }
 
     private class MachO(val arm32: Boolean, val arch: String, val encrypted: Boolean)
-    /** A Mach-O program's slice the recompiler would take (a fat binary's last), or null if it isn't one. */
+    /** A Mach-O program's slice the recompiler would take (a fat binary's last 32-bit ARM one, else its last),
+     *  or null if it isn't one. Later games carry a 64-bit slice after the 32-bit one, which is the one used. */
     private fun macho(f: File): MachO? = runCatching {
         RandomAccessFile(f, "r").use { r ->
             fun le(at: Long): Int { r.seek(at); return Integer.reverseBytes(r.readInt()) }
@@ -189,7 +190,9 @@ object GameDetect {
             if (be(0) == 0xCAFEBABE.toInt()) {
                 val n = be(4)
                 if (n < 1 || n > 16) return null
-                base = be(8 + 20L * (n - 1) + 8).toLong() and 0xFFFFFFFFL
+                var pick = n - 1
+                for (k in n - 1 downTo 0) if (be(8 + 20L * k) == 12) { pick = k; break }   // CPU_TYPE_ARM
+                base = be(8 + 20L * pick + 8).toLong() and 0xFFFFFFFFL
             }
             val magic = le(base)
             if (magic == 0xFEEDFACF.toInt()) return MachO(false, "arm64", false)

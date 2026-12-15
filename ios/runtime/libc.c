@@ -1175,8 +1175,154 @@ IMP(_vm_allocate) {   /* (task, vm_address_t *addr, size, flags): page-aligned, 
     ST32(ARG(c, 1), (raw + 4095) & ~4095u); RET(c, 0);
 }
 IMP(_vm_deallocate) { RET(c, 0); }
-IMP(_kqueue) { set_errno(ENOSYS); RET(c, (uint32_t)-1); }
-IMP(_kevent) { set_errno(ENOSYS); RET(c, (uint32_t)-1); }
+/* ------------------------------------------------------------------ kqueue, kept by the runtime
+ * A queue is named by the read end of a pipe (so close() frees the name); its write end wakes a waiter when
+ * another thread triggers a user event. Reads and writes are watched with poll(); timers and user events are
+ * kept here. Guest struct kevent (32-bit): ident, int16 filter, uint16 flags, fflags, intptr data, udata. */
+#include <poll.h>
+#include <pthread.h>
+#include <sys/ioctl.h>
+enum { KF_READ = -1, KF_WRITE = -2, KF_TIMER = -7, KF_USER = -10 };
+enum { KV_ADD = 1, KV_DELETE = 2, KV_ENABLE = 4, KV_DISABLE = 8, KV_ONESHOT = 0x10, KV_CLEAR = 0x20,
+       KV_RECEIPT = 0x40, KV_DISPATCH = 0x80, KV_ERROR = 0x4000, KV_EOF = 0x8000 };
+typedef struct { uint32_t ident, fflags, udata; int16_t filter; uint16_t flags; int32_t data; int on, fired; double next, period; } Knote;
+typedef struct { int fd, wake; pthread_mutex_t m; Knote *n; int nn, cap; } Kq;
+static Kq *kqs[64];
+static pthread_mutex_t kq_lock = PTHREAD_MUTEX_INITIALIZER;
+static double kq_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static Kq *kq_of(int fd) {
+    pthread_mutex_lock(&kq_lock);
+    Kq *q = NULL;
+    for (int i = 0; i < 64; i++) if (kqs[i] && kqs[i]->fd == fd) q = kqs[i];
+    pthread_mutex_unlock(&kq_lock);
+    return q;
+}
+IMP(_kqueue) {
+    int p[2];
+    if (pipe(p)) { set_errno(errno); RET(c, (uint32_t)-1); return; }
+    fcntl(p[0], F_SETFL, O_NONBLOCK); fcntl(p[1], F_SETFL, O_NONBLOCK);
+    Kq *q = calloc(1, sizeof *q);
+    q->fd = p[0]; q->wake = p[1]; pthread_mutex_init(&q->m, NULL);
+    pthread_mutex_lock(&kq_lock);
+    int slot = -1;
+    for (int i = 0; i < 64; i++) {
+        if (kqs[i] && fcntl(kqs[i]->fd, F_GETFD) < 0) { close(kqs[i]->wake); free(kqs[i]->n); free(kqs[i]); kqs[i] = NULL; }  /* closed */
+        if (!kqs[i] && slot < 0) slot = i;
+    }
+    if (slot >= 0) kqs[slot] = q;
+    pthread_mutex_unlock(&kq_lock);
+    if (slot < 0) { close(p[0]); close(p[1]); free(q); set_errno(EMFILE); RET(c, (uint32_t)-1); return; }
+    RET(c, (uint32_t)p[0]);
+}
+static Knote *kq_find(Kq *q, uint32_t ident, int16_t filter) {
+    for (int i = 0; i < q->nn; i++) if (q->n[i].ident == ident && q->n[i].filter == filter) return &q->n[i];
+    return NULL;
+}
+static double kq_period(uint32_t fflags, int32_t data) {
+    double v = data;
+    if (fflags & 1) return v; if (fflags & 2) return v * 1e-6; if (fflags & 4) return v * 1e-9;   /* seconds, us, ns */
+    return v * 1e-3;                                                                                 /* ms */
+}
+static void kq_out(uint32_t at, Knote *k, uint16_t flags, int32_t data, uint32_t fflags) {
+    ST32(at, k->ident); M[at + 4] = (uint8_t)k->filter; M[at + 5] = (uint8_t)((uint16_t)k->filter >> 8);
+    M[at + 6] = (uint8_t)flags; M[at + 7] = (uint8_t)(flags >> 8);
+    ST32(at + 8, fflags); ST32(at + 12, (uint32_t)data); ST32(at + 16, k->udata);
+}
+IMP(_kevent) {
+    int fd = (int)ARG(c, 0), nch = (int)ARG(c, 2), nev = (int)ARG(c, 4);
+    uint32_t ch = ARG(c, 1), ev = ARG(c, 3), tsp = ARG(c, 5);
+    Kq *q = kq_of(fd);
+    if (!q) { set_errno(EBADF); RET(c, (uint32_t)-1); return; }
+    int out = 0, wake = 0;
+    pthread_mutex_lock(&q->m);
+    for (int i = 0; i < nch; i++) {
+        uint32_t a = ch + 20 * i;
+        uint32_t ident = LD32(a), fflags = LD32(a + 8), udata = LD32(a + 16);
+        int16_t filter = (int16_t)(M[a + 4] | M[a + 5] << 8);
+        uint16_t flags = (uint16_t)(M[a + 6] | M[a + 7] << 8);
+        int32_t data = (int32_t)LD32(a + 12);
+        Knote *k = kq_find(q, ident, filter);
+        int err = 0;
+        if (flags & KV_ADD) {
+            if (!k) {
+                if (q->nn == q->cap) { q->cap = q->cap ? q->cap * 2 : 16; q->n = realloc(q->n, q->cap * sizeof *q->n); }
+                k = &q->n[q->nn++]; memset(k, 0, sizeof *k); k->ident = ident; k->filter = filter; k->on = 1;
+            }
+            k->udata = udata; k->flags = flags & (KV_ONESHOT | KV_CLEAR | KV_DISPATCH);
+            if (filter == KF_TIMER) { k->fflags = fflags; k->period = kq_period(fflags, data); k->next = kq_now() + k->period; k->fired = 0; }
+            else if (filter != KF_USER) k->fflags = fflags;
+        } else if (!k && (flags & (KV_DELETE | KV_ENABLE | KV_DISABLE))) err = ENOENT;
+        if (k && !err) {
+            if (flags & KV_DELETE) { *k = q->n[--q->nn]; k = NULL; }
+            else {
+                if (flags & KV_ENABLE) k->on = 1;
+                if (flags & KV_DISABLE) k->on = 0;
+                if (filter == KF_USER) {   /* NOTE_FF* combine the low 24 bits; NOTE_TRIGGER fires */
+                    uint32_t ctl = fflags & 0xc0000000u, v = fflags & 0x00ffffffu;
+                    if (ctl == 0x40000000u) k->fflags &= v; else if (ctl == 0x80000000u) k->fflags |= v; else if (ctl == 0xc0000000u) k->fflags = v;
+                    if (fflags & 0x01000000u) { k->fired = 1; wake = 1; }
+                }
+            }
+        }
+        if ((err || (flags & KV_RECEIPT)) && out < nev) {
+            Knote t = {0}; t.ident = ident; t.filter = filter; t.udata = udata;
+            kq_out(ev + 20 * out++, &t, KV_ERROR, err, 0);
+        } else if (err) { pthread_mutex_unlock(&q->m); set_errno(err); RET(c, (uint32_t)-1); return; }
+    }
+    pthread_mutex_unlock(&q->m);
+    if (wake) { char b = 1; (void)!write(q->wake, &b, 1); }
+    if (out || nev <= 0) { RET(c, (uint32_t)out); return; }
+    double deadline = -1;
+    if (tsp) deadline = kq_now() + (double)(int32_t)LD32(tsp) + (int32_t)LD32(tsp + 4) * 1e-9;
+    for (;;) {
+        pthread_mutex_lock(&q->m);
+        struct pollfd pf[65]; int np = 0, map[65];
+        double now = kq_now(), soonest = deadline;
+        for (int i = 0; i < q->nn && np < 64; i++) {
+            Knote *k = &q->n[i];
+            if (!k->on) continue;
+            if (k->filter == KF_READ || k->filter == KF_WRITE) { pf[np].fd = (int)k->ident; pf[np].events = k->filter == KF_READ ? POLLIN : POLLOUT; pf[np].revents = 0; map[np++] = i; }
+            if (k->filter == KF_TIMER && (soonest < 0 || k->next < soonest)) soonest = k->next;
+        }
+        if (np) poll(pf, (nfds_t)np, 0);
+        int n = 0;
+        for (int j = 0; j < np && n < nev; j++) {
+            if (!pf[j].revents) continue;
+            Knote *k = &q->n[map[j]];
+            uint16_t fl = k->flags; int32_t data = 0;
+            if (pf[j].revents & (POLLHUP | POLLERR)) fl |= KV_EOF;
+            if (k->filter == KF_READ) { int avail = 0; ioctl((int)k->ident, FIONREAD, &avail); data = avail; }
+            kq_out(ev + 20 * n++, k, fl, data, 0);
+            if (k->flags & KV_DISPATCH) k->on = 0;
+            if (k->flags & KV_ONESHOT) k->on = -1;
+        }
+        for (int i = 0; i < q->nn && n < nev; i++) {
+            Knote *k = &q->n[i];
+            if (k->on != 1) continue;
+            if (k->filter == KF_USER && k->fired) {
+                kq_out(ev + 20 * n++, k, k->flags, 0, k->fflags);
+                if (k->flags & KV_CLEAR) k->fired = 0;
+            } else if (k->filter == KF_TIMER && now >= k->next) {
+                int32_t times = 1;
+                if (k->period > 0) { times = (int32_t)((now - k->next) / k->period) + 1; k->next += times * k->period; }
+                kq_out(ev + 20 * n++, k, k->flags, times, 0);
+            } else continue;
+            if (k->flags & KV_DISPATCH) k->on = 0;
+            if (k->flags & KV_ONESHOT) k->on = -1;
+        }
+        for (int i = 0; i < q->nn; ) if (q->n[i].on == -1) q->n[i] = q->n[--q->nn]; else i++;   /* one-shots fired */
+        pthread_mutex_unlock(&q->m);
+        if (n) { RET(c, (uint32_t)n); return; }
+        now = kq_now();
+        if (deadline >= 0 && now >= deadline) { RET(c, 0); return; }
+        int ms = soonest < 0 ? 100 : (int)((soonest - now) * 1000) + 1;
+        if (ms > 100) ms = 100;   /* registrations made meanwhile by other threads are seen within this */
+        if (ms < 0) ms = 0;
+        pf[np].fd = q->fd; pf[np].events = POLLIN; pf[np].revents = 0;
+        poll(pf, (nfds_t)np + 1, ms);
+        char b[64]; while (read(q->fd, b, sizeof b) > 0) {}
+    }
+}
 
 /* atomics on guest memory */
 static inline uint32_t *gword(uint32_t a) { return (uint32_t *)(M + a); }
