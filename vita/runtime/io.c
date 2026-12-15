@@ -196,6 +196,62 @@ static int file_new(void) {
 static VFile *file_get(uint32_t h) { return h < 1024 && files[h].used ? &files[h] : NULL; }
 
 /* opens a file the game names; flags in the Vita's SCE_O_* values. Returns a handle or a negative error */
+/* English text. DOAX3 (Asia) has its text in four languages (00/message/chn, jpn, kor, usa), and a new save picks
+   Japanese whatever the system language. The game finds its files through 00/package_data.bin (a table of 36-byte
+   entries: name hash, type, name offset, location, size; the names after them), and reads each at the size given
+   there, so the English text comes in there: the game gets a copy of the table in which every Japanese message
+   file's entry describes the English one (its name, size and place; the hash stays, so lookups still find it).
+   The copy is kept beside the save folder. VITA_TEXT_LANG=jpn keeps the Japanese. */
+static const char *english_index(const char *host, char *out, size_t n) {
+    const char *e = getenv("VITA_TEXT_LANG");
+    size_t hl = strlen(host);
+    if ((e && !strcmp(e, "jpn")) || hl < 16 || strcmp(host + hl - 16, "package_data.bin")) return host;
+    FILE *f = fopen(host, "rb");
+    if (!f) return host;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *d = sz > 0x90 && sz < (64 << 20) ? malloc(sz) : NULL;
+    if (!d || fread(d, 1, sz, f) != (size_t)sz) { fclose(f); free(d); return host; }
+    fclose(f);
+    uint32_t count; memcpy(&count, d + 0x68, 4);
+    if (memcmp(d, "pkginfo", 7) || memcmp(d + 0x60, "btif", 4) || 0x90 + (uint64_t)count * 36 >= (uint64_t)sz) { free(d); return host; }
+    const size_t names = 0x90 + (size_t)count * 36;
+    #define ENT(i) (d + 0x90 + (size_t)(i) * 36)
+    #define NAME(i) ((const char *)d + names + ({ uint32_t o_; memcpy(&o_, ENT(i) + 8, 4); o_; }))
+    int changed = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *nm = NAME(i);
+        if ((size_t)(nm - (const char *)d) >= (size_t)sz) continue;
+        const char *m = strstr(nm, "/message/jpn/"), *suf = m ? strstr(m, "_JPN.") : NULL;
+        if (!suf) continue;
+        char want[512];
+        snprintf(want, sizeof want, "%.*s/message/usa/%.*s_USA%s", (int)(m - nm), nm, (int)(suf - (m + 13)), m + 13, suf + 4);
+        for (uint32_t j = 0; j < count; j++) {
+            if (strcmp(NAME(j), want)) continue;
+            memcpy(ENT(i) + 4, ENT(j) + 4, 32);   /* all but the hash */
+            changed++;
+            break;
+        }
+    }
+    #undef NAME
+    #undef ENT
+    if (!changed) { free(d); return host; }
+    char dir[1100]; snprintf(dir, sizeof dir, "%s", vrt_save_path);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir) snprintf(slash, sizeof dir - (slash - dir), "/patched");
+    else snprintf(dir, sizeof dir, "patched");   /* (a save folder given as a bare name) */
+    mkdir(dir, 0755);
+    unsigned h = 5381; for (const char *q = host; *q; q++) h = h * 33 + (unsigned char)*q;
+    snprintf(out, n, "%s/package_data_english_%08x.bin", dir, h);
+    FILE *w = fopen(out, "wb");
+    int ok = w && fwrite(d, 1, sz, w) == (size_t)sz;
+    if (w && fclose(w)) ok = 0;
+    free(d);
+    if (!ok) return host;
+    static int said;
+    if (!said++) rt_log("[io] English text: %d message files in %s", changed, host);
+    return out;
+}
+
 static int vopen(const char *gpath, uint32_t flags) {
     if (!gpath) return (int)0x80010002;
     Psarc *a; PsarcFile *af = psarc_find(gpath, &a);
@@ -209,6 +265,8 @@ static int vopen(const char *gpath, uint32_t flags) {
     char hp[1100], fx[1100];
     host_path(gpath, hp, sizeof hp);
     const char *p = fix_case(hp, fx, sizeof fx);
+    char eng[1100];
+    p = english_index(p, eng, sizeof eng);
     int of = 0;
     switch (flags & 3) { case 1: of = O_RDONLY; break; case 2: of = O_WRONLY; break; default: of = O_RDWR; }
     if (flags & 0x100) of |= O_APPEND;

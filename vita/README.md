@@ -60,4 +60,8 @@ change), `VITA_CRASH_INFO=1` (on a crash, what every thread last waited on).
 ## Dead or Alive Xtreme 3: Venus (PCSG00771)
 
 Reaches the notices, the logos, the title screen, the main menu and character select on the desktop test build.
+Its text is in English: the game picks Japanese for a new save whatever the system language, so the player gives
+it a copy of `00/package_data.bin` (its file index) in which the Japanese message files' entries describe the
+English ones (`io.c`, `english_index`; `VITA_TEXT_LANG=jpn` keeps the Japanese). Voices stay Japanese.
+
 Not yet: sound (NGS / ATRAC9), movies, the rear touch panel.
