@@ -4,6 +4,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC games: **control profiles**. Each game can have several, switched from its page or in the game (Back → Controls),
+  and exported or imported as a file. A profile can add your own on-screen buttons (drag to move, tap to change), remap
+  any controller button, trigger, stick direction or keyboard key, and bind two- and three-finger taps, two-finger
+  swipes and pinches. Anything can do a controller button, a key, a mouse button or wheel, or a tap, two-finger tap,
+  hold, swipe or pinch at a spot you pick. The game's own touch layout can stay, be faded or be hidden
+- PC games: a physical keyboard now reaches the game as a PC keyboard
 - iPhone: **Sonic Spinball** plays (try it from its .ipa): games drawn with UIKit views and images, touches reaching
   a view's controller (Spinball's on-screen pad and menus), its New Game, and fat .ipa programs with a 64-bit part.
   iPhone games offer **Update** once

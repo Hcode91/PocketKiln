@@ -614,6 +614,12 @@ class MainActivity : Activity() {
             State.READY -> {
                 p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
                 p.addView(Ui.button(this, "Add to Home Screen", R.drawable.ic_add, false) { pinShortcut(cfg) }, gap())
+                if (!cfg.isIphone && !cfg.isVita && !cfg.isPlayerGame) {
+                    val (profiles, active) = ControlProfiles.load(this, cfg.id)
+                    p.addView(Ui.button(this, if (profiles.size > 1) "Controls: $active" else "Control Profiles", R.drawable.ic_build, false) {
+                        ControlsMenu(this, cfg.id, cfg.title, controlsHost).show()
+                    }, gap())
+                }
                 if (GameBuilder.canImprove(gameDir(cfg.id), cfg)) {
                     p.addView(Ui.text(this, "This version of PocketKiln compiles games better than the one that built this game. " +
                         "Rebuilding is optional: the game still plays as it is. Parts that come out the same are kept, so it can be quick.",
@@ -1195,9 +1201,41 @@ class MainActivity : Activity() {
     }
 
     @Deprecated("Deprecated in Java")
+    // control profiles from the game's page (ControlsMenu): export and import go through the system file picker
+    private var controlsExport: String? = null
+    private var controlsImport: ((String) -> Unit)? = null
+    private val controlsHost = object : ControlsMenu.Host {
+        override fun applied(p: ControlProfile) {}
+        override fun exportFile(name: String, text: String) {
+            controlsExport = text
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/json").putExtra(Intent.EXTRA_TITLE, name), REQ_CONTROLS_EXPORT)
+        }
+        override fun importFile(got: (String) -> Unit) {
+            controlsImport = got
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_CONTROLS_IMPORT)
+        }
+    }
+
+    private fun controlsResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val uri = data?.data
+        if (requestCode == REQ_CONTROLS_EXPORT) {
+            val text = controlsExport; controlsExport = null
+            if (resultCode != RESULT_OK || uri == null || text == null) return
+            val ok = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) } }.isSuccess
+            Toast.makeText(this, if (ok) "Profile exported" else "Couldn't save the file", Toast.LENGTH_SHORT).show()
+        } else {
+            val got = controlsImport; controlsImport = null
+            if (resultCode != RESULT_OK || uri == null || got == null) return
+            val text = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytes().let { b -> b.copyOf(minOf(b.size, 1 shl 20)) }.decodeToString() } }.getOrNull()
+            if (text == null) Toast.makeText(this, "Couldn't read the file", Toast.LENGTH_SHORT).show() else got(text)
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (RelicLibrary.ownsRequest(requestCode)) { relic.onActivityResult(requestCode, resultCode, data); return }
+        if (requestCode == REQ_CONTROLS_EXPORT || requestCode == REQ_CONTROLS_IMPORT) { controlsResult(requestCode, resultCode, data); return }
         if (requestCode == REQ_SAVE_PC && resultCode == RESULT_OK && data != null) {
             val uris = data.clipData?.let { cd -> (0 until cd.itemCount).map { cd.getItemAt(it).uri } } ?: listOfNotNull(data.data)
             importPcSaves(uris)
@@ -2412,6 +2450,8 @@ class MainActivity : Activity() {
         private const val REQ_SAVE_BACKUP = 7
         private const val REQ_SAVE_IMPORT = 8
         private const val REQ_SAVE_PC = 9
+        private const val REQ_CONTROLS_EXPORT = 10
+        private const val REQ_CONTROLS_IMPORT = 11
         const val PREFS = "library"
     }
 }

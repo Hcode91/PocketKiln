@@ -43,6 +43,20 @@ class GameActivity : Activity() {
     private var trophy: TextView? = null
     private var listOpen = false
 
+    // the player's control profile (ControlProfile.kt): own buttons, gestures, and remapped controller and keyboard input
+    private lateinit var root: FrameLayout
+    private var profile = ControlProfile(ControlProfile.DEFAULT_NAME)
+    private val runner = ActionRunner({ root.width to root.height }) { push() }
+    private lateinit var layer: ProfileLayer
+    private lateinit var gestures: GestureWatcher
+    private var menu: ControlsMenu? = null
+    private var editBar: View? = null
+    private var picking: View? = null
+    private val heldMapped = HashSet<String>()   // remapped inputs held now ("key:<code>", "axis:...")
+    private val keyboardDown = HashSet<Int>()     // keyboard keys passed to the game as they are
+    private var pendingImport: ((String) -> Unit)? = null
+    private var pendingExport: String? = null
+
     // Unlock pop-ups, and the Achievements button that shows while the game's pause menu is open
     private val tick = object : Runnable {
         override fun run() {
@@ -61,7 +75,7 @@ class GameActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val root = FrameLayout(this)
+        root = FrameLayout(this)
         val surface = SurfaceView(this)
         val limit60 = intent.getBooleanExtra("limit60", false)
         Kiln.setFrameLimit(if (limit60) 60 else 0)
@@ -91,6 +105,12 @@ class GameActivity : Activity() {
             { vk, down -> Kiln.setKey(vk, down) }, cfg?.touchLayout ?: "sadx")
         root.addView(surface)
         root.addView(controls)
+        layer = ProfileLayer(this, runner, root, controls)
+        gestures = GestureWatcher(this) { g -> profile.gestures[g]?.let { runner.once(it) } }
+        intent.getStringExtra("gameId")?.let { id ->
+            menu = ControlsMenu(this, id, cfg?.title ?: id, menuHost)
+            applyProfile(ControlProfiles.active(this, id))
+        }
         saveDir = intent.getStringExtra("saveDir")?.let { File(it) }
         popup = cfg?.let { c ->
             Achievements.fetchIcons(this, c) {}  // so the first unlock pop-up already has its picture
@@ -155,7 +175,123 @@ class GameActivity : Activity() {
         }
     }
 
-    override fun onResume() { super.onResume(); Kiln.setPaused(false); hideSystemUi() }
+    override fun onResume() { super.onResume(); Kiln.setPaused(layer.editing); hideSystemUi() }
+
+    // ---- control profiles ----
+
+    private fun applyProfile(p: ControlProfile) {
+        runner.releaseAll()
+        heldMapped.clear()
+        profile = p
+        layer.show(p)
+        controls.alpha = if (layer.editing || p.layout == ControlProfile.LAYOUT_FADED) 0.3f else 1f
+        if (p.layout == ControlProfile.LAYOUT_HIDDEN) {
+            (controls as? RetailControls)?.reset()
+            controls.visibility = View.GONE
+        } else if (!layer.editing) controls.visibility = View.VISIBLE
+    }
+
+    private val menuHost = object : ControlsMenu.Host {
+        override fun applied(p: ControlProfile) = applyProfile(p)
+        override fun exportFile(name: String, text: String) {
+            pendingExport = text
+            @Suppress("DEPRECATION")
+            startActivityForResult(android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(android.content.Intent.CATEGORY_OPENABLE).setType("application/json")
+                .putExtra(android.content.Intent.EXTRA_TITLE, name), REQ_EXPORT)
+        }
+        override fun importFile(got: (String) -> Unit) {
+            pendingImport = got
+            @Suppress("DEPRECATION")
+            startActivityForResult(android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(android.content.Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_IMPORT)
+        }
+        override val editButtons: (() -> Unit) get() = { startEditing() }
+        override val pickSpot: ((Boolean, (FloatArray?) -> Unit) -> Unit) get() = { swipe, done -> pickSpot(swipe, done) }
+        override fun closed() = hideSystemUi()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data
+        when (requestCode) {
+            REQ_EXPORT -> {
+                val text = pendingExport; pendingExport = null
+                if (resultCode != RESULT_OK || uri == null || text == null) return
+                val ok = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) } }.isSuccess
+                android.widget.Toast.makeText(this, if (ok) "Profile exported" else "Couldn't save the file", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            REQ_IMPORT -> {
+                val got = pendingImport; pendingImport = null
+                if (resultCode != RESULT_OK || uri == null || got == null) return
+                val text = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytes().let { b -> b.copyOf(minOf(b.size, 1 shl 20)) }.decodeToString() } }.getOrNull()
+                if (text == null) android.widget.Toast.makeText(this, "Couldn't read the file", android.widget.Toast.LENGTH_SHORT).show() else got(text)
+            }
+        }
+    }
+
+    // On-screen button edit mode: the game pauses, the player's buttons get dashed outlines; drag one to move it, tap it
+    // to change it, and the bar at the top adds buttons or finishes.
+    private fun startEditing() {
+        if (layer.editing) return
+        runner.releaseAll()
+        layer.editing = true
+        Kiln.setPaused(true)
+        if (profile.layout != ControlProfile.LAYOUT_HIDDEN) controls.visibility = View.VISIBLE
+        controls.alpha = 0.3f
+        val d = resources.displayMetrics.density
+        fun chip(label: String, click: () -> Unit) = TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE); textSize = 15f; setTypeface(typeface, Typeface.BOLD)
+            background = GradientDrawable().apply { cornerRadius = 20 * d; setColor(Color.argb(220, 30, 30, 36)); setStroke((2 * d).toInt(), Color.rgb(255, 196, 40)) }
+            setPadding((16 * d).toInt(), (8 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
+            setOnClickListener { click() }
+        }
+        val bar = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(chip("+ Add button") { menu?.addButton() })
+            addView(View(context), android.widget.LinearLayout.LayoutParams((12 * d).toInt(), 1))
+            addView(chip("Controls menu") { menu?.show() })
+            addView(View(context), android.widget.LinearLayout.LayoutParams((12 * d).toInt(), 1))
+            addView(chip("Done") { stopEditing() })
+        }
+        root.addView(bar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; topMargin = (14 * d).toInt()
+        })
+        editBar = bar
+        layer.onEditTap = { b -> menu?.buttonMenu(b) }
+        layer.onMoved = { b -> menu?.updateButton(b) }
+        android.widget.Toast.makeText(this, "Drag your buttons to move them, tap one to change it", android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    private fun stopEditing() {
+        editBar?.let { root.removeView(it) }
+        editBar = null
+        layer.editing = false
+        applyProfile(profile)
+        Kiln.setPaused(false)
+        hideSystemUi()
+    }
+
+    private fun pickSpot(swipe: Boolean, done: (FloatArray?) -> Unit) {
+        val wasPaused = layer.editing
+        Kiln.setPaused(true)
+        editBar?.visibility = View.GONE
+        val v = SpotPicker(this, swipe) { f ->
+            picking?.let { root.removeView(it) }
+            picking = null
+            editBar?.visibility = View.VISIBLE
+            if (!wasPaused) Kiln.setPaused(false)
+            hideSystemUi()
+            done(f)
+        }
+        picking = v
+        root.addView(v, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        v.requestFocus()
+    }
 
     // The back gesture asks whether to quit. With touch on the game itself there's no Pause button, so there the first
     // back opens the game's pause menu and a second one within 2 seconds asks whether to quit.
@@ -164,6 +300,8 @@ class GameActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (quitting) return
+        if (picking != null) { (picking as SpotPicker).onKeyDown(KeyEvent.KEYCODE_BACK, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK)); return }
+        if (layer.editing) { stopEditing(); return }
         val now = android.os.SystemClock.uptimeMillis()
         if (cfg?.touchLayout == "native" && now - lastBack > 2000) {
             lastBack = now
@@ -171,11 +309,13 @@ class GameActivity : Activity() {
             return
         }
         lastBack = 0L
+        val items = mutableListOf<Pair<String, () -> Unit>>("Back to the game" to {})
+        menu?.let { m -> items += "Controls (${profile.name})" to { m.show() } }
+        items += "Capture a frame" to { captureFrame() }
+        items += "Quit" to { quitGame() }
         AlertDialog.Builder(this)
-            .setTitle("Quit the game?")
-            .setPositiveButton("Quit") { _, _ -> quitGame() }
-            .setNegativeButton("Back to the game", null)
-            .setNeutralButton("Capture a frame") { _, _ -> captureFrame() }
+            .setTitle("Paused")
+            .setItems(items.map { it.first }.toTypedArray()) { _, k -> items[k].second() }
             .setOnDismissListener { hideSystemUi() }
             .show()
     }
@@ -255,6 +395,10 @@ class GameActivity : Activity() {
     }
     override fun onPause() {
         (controls as? RetailControls)?.reset()
+        runner.releaseAll()
+        heldMapped.clear()
+        for (code in keyboardDown) Kiln.setKey(Keys.vkFor(code), false)
+        keyboardDown.clear()
         Kiln.setPaused(true)
         super.onPause()
     }
@@ -264,12 +408,15 @@ class GameActivity : Activity() {
         val ly = if (padLx != 0 || padLy != 0) padLy else touchLy
         val rx = if (padRx != 0 || padRy != 0) padRx else touchRx
         val ry = if (padRx != 0 || padRy != 0) padRy else touchRy
-        Kiln.setPad(touchButtons or padButtons, lx, ly, rx, ry, maxOf(padLt, touchLt), maxOf(padRt, touchRt))
+        Kiln.setPad(touchButtons or padButtons or runner.buttons, lx, ly, rx, ry,
+            maxOf(padLt, touchLt, runner.lt), maxOf(padRt, touchRt, runner.rt))
     }
 
     // a controller hides the touch controls; touching the screen brings them back
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN && controls.visibility != View.VISIBLE) controls.visibility = View.VISIBLE
+        if (picking == null && !layer.editing && profile.gestures.isNotEmpty()) gestures.watch(ev)
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && controls.visibility != View.VISIBLE &&
+            profile.layout != ControlProfile.LAYOUT_HIDDEN) controls.visibility = View.VISIBLE
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) setTouchMode(true)
         return super.dispatchTouchEvent(ev)
     }
@@ -302,12 +449,25 @@ class GameActivity : Activity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // a remapped button or key does what the profile says instead
+        profile.physical["key:$keyCode"]?.let { bind ->
+            if (event.repeatCount == 0 && heldMapped.add("key:$keyCode")) runner.press(bind)
+            return true
+        }
+        // a keyboard's keys reach the game as the PC keys they are
+        if (Keys.fromKeyboard(event)) {
+            val vk = Keys.vkFor(keyCode)
+            if (vk != 0) { if (keyboardDown.add(keyCode)) Kiln.setKey(vk, true); return true }
+        }
         val b = bitFor(keyCode)
         if (b != 0) { padButtons = padButtons or b; push(); setTouchMode(false); return true }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (heldMapped.remove("key:$keyCode")) { profile.physical["key:$keyCode"]?.let { runner.release(it) }; return true }
+        if (profile.physical.containsKey("key:$keyCode")) return true
+        if (keyboardDown.remove(keyCode)) { Kiln.setKey(Keys.vkFor(keyCode), false); return true }
         val b = bitFor(keyCode)
         if (b != 0) { padButtons = padButtons and b.inv(); push(); return true }
         return super.onKeyUp(keyCode, event)
@@ -327,6 +487,7 @@ class GameActivity : Activity() {
             padButtons = (padButtons and 0x000F.inv()) or
                 (if (hy < -0.5f) 0x0001 else 0) or (if (hy > 0.5f) 0x0002 else 0) or
                 (if (hx < -0.5f) 0x0004 else 0) or (if (hx > 0.5f) 0x0008 else 0)
+            mapAxes(e)
             if (controls.visibility == View.VISIBLE) (controls as? RetailControls)?.reset()
             controls.visibility = View.GONE // a controller is in use: hide the touch overlay
             push()
@@ -336,7 +497,35 @@ class GameActivity : Activity() {
         return super.onGenericMotionEvent(e)
     }
 
+    // Remapped triggers and stick directions: pressed past half way, they do what the profile says, and their own
+    // half of the axis stops reaching the game.
+    private fun mapAxes(e: MotionEvent) {
+        val mapped = profile.physical.keys.filter { it.startsWith("axis:") }
+        if (mapped.isEmpty()) return
+        val now = ControlProfileInput.held(e)
+        for (input in mapped) {
+            val bind = profile.physical.getValue(input)
+            val on = input in now
+            if (on && heldMapped.add(input)) runner.press(bind)
+            else if (!on && heldMapped.remove(input)) runner.release(bind)
+            when (input) {
+                "axis:lt" -> padLt = 0
+                "axis:rt" -> padRt = 0
+                "axis:ls_up" -> if (padLy > 0) padLy = 0
+                "axis:ls_down" -> if (padLy < 0) padLy = 0
+                "axis:ls_left" -> if (padLx < 0) padLx = 0
+                "axis:ls_right" -> if (padLx > 0) padLx = 0
+                "axis:rs_up" -> if (padRy > 0) padRy = 0
+                "axis:rs_down" -> if (padRy < 0) padRy = 0
+                "axis:rs_left" -> if (padRx < 0) padRx = 0
+                "axis:rs_right" -> if (padRx > 0) padRx = 0
+            }
+        }
+    }
+
     companion object {
+        private const val REQ_EXPORT = 7201
+        private const val REQ_IMPORT = 7202
         // the native game runs once per process
         private var started = false
         /** In the app's files: the id of the game running in the game process, and that process's pid. */
