@@ -122,22 +122,8 @@ IMP(_CGAffineTransformMakeScale) {
     for (int i = 0; i < 6; i++) ST32(c->r[0] + 4 * i, f2u(r[i]));
 }
 
-/* ------------------------------------------------------------------ CoreGraphics drawing: accepted, not drawn */
-static uint32_t ctx_stack[8]; static int ctx_depth;
+/* ------------------------------------------------------------------ CoreGraphics drawing is cg.c's */
 IMP(_CGColorSpaceCreateDeviceRGB) { RET(c, 1); }
-IMP(_UIGraphicsBeginImageContext) { uint32_t ctx = gmalloc(16); if (ctx_depth < 8) ctx_stack[ctx_depth++] = ctx; }
-IMP(_UIGraphicsEndImageContext) { if (ctx_depth) ctx_depth--; }
-IMP(_UIGraphicsGetCurrentContext) { RET(c, ctx_depth ? ctx_stack[ctx_depth - 1] : 0); }
-IMP(_UIGraphicsGetImageFromCurrentImageContext) { RET(c, 0); }
-IMP(_UIImagePNGRepresentation) { RET(c, 0); }
-#define CG_NOP(n) IMP(n) { (void)c; }
-CG_NOP(_CGContextAddArcToPoint) CG_NOP(_CGContextAddRect) CG_NOP(_CGContextBeginPath) CG_NOP(_CGContextClosePath)
-CG_NOP(_CGContextFillPath) CG_NOP(_CGContextFillRect) CG_NOP(_CGContextMoveToPoint) CG_NOP(_CGContextRestoreGState)
-CG_NOP(_CGContextSaveGState) CG_NOP(_CGContextScaleCTM) CG_NOP(_CGContextSetAllowsAntialiasing)
-CG_NOP(_CGContextSetFillColor) CG_NOP(_CGContextSetFillColorWithColor) CG_NOP(_CGContextSetLineWidth)
-CG_NOP(_CGContextSetStrokeColor) CG_NOP(_CGContextSetStrokeColorSpace) CG_NOP(_CGContextStrokeLineSegments)
-CG_NOP(_CGContextTranslateCTM) CG_NOP(_CGContextAddLineToPoint) CG_NOP(_CGContextStrokePath)
-CG_NOP(_CGContextSetRGBFillColor) CG_NOP(_CGContextSetRGBStrokeColor)
 
 void cf_setup(void) {
     static const uint32_t zero[8];
