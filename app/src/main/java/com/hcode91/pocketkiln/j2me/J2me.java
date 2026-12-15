@@ -1,0 +1,49 @@
+package com.hcode91.pocketkiln.j2me;
+
+import javax.microedition.lcdui.Display;
+
+/**
+ * The J2ME runtime's settings for the running game: the platform underneath, the phone screen the game was made for
+ * (in its own pixels), how many times bigger it's drawn ([scale]), and how pictures are enlarged ([smooth]).
+ */
+public final class J2me {
+    private J2me() {}
+
+    public static volatile Platform platform;
+    /** The game's screen: the size of the phone it was made for (God of War: Betrayal's Siemens build: 132 x 176). */
+    public static int screenW = 176;
+    public static int screenH = 208;
+    /** Every game pixel is drawn as scale x scale pixels: text and lines at full detail, pictures enlarged by [smooth]. */
+    public static int scale = 1;
+    /** Pictures enlarged with pixel-art smoothing (Scale2x/Scale3x) rather than as blocks. */
+    public static boolean smooth = true;
+
+    /** The class loader the game's classes and files come from. */
+    public static volatile ClassLoader gameLoader;
+
+    /** One of the game's files ("/RP1"), or null. */
+    public static java.io.InputStream resource(String name) {
+        ClassLoader l = gameLoader;
+        if (l == null || name == null) return null;
+        return l.getResourceAsStream(name.startsWith("/") ? name.substring(1) : name);
+    }
+
+    /** The game's key presses go to the screen it shows: call from any thread. */
+    public static void key(int code, boolean down) {
+        Display d = Display.current();
+        if (d != null) d.key(code, down);
+    }
+
+    /** The game is hidden (the app paused) or shown again. */
+    public static void visible(boolean shown) {
+        Display d = Display.current();
+        if (d != null) d.visible(shown);
+    }
+
+    /** The scales the smoothing can make: 2, 3, 4 (2 x 2), 6 (2 x 3), and 1. The biggest that fits [fit]. */
+    public static int pickScale(int fit) {
+        int[] ok = {6, 4, 3, 2};
+        for (int s : ok) if (s <= fit) return s;
+        return 1;
+    }
+}

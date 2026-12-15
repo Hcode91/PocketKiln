@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New platform: **J2ME (Java phones)**, on PocketKiln's own J2ME runtime. A game's .jar is converted to Android code
+  on the phone and drawn up to 6 times bigger, with sharp text and pixel-art smoothing for its pictures (Smooth
+  graphics on its page). First game: **God of War: Betrayal** (the 132x176 build, version 1.4.68), with touch
+  controls beside the screen (d-pad, Attack, Jump, Block, Weapon, Power Up, Menu) and controller support
 - iPhone: **Sonic Spinball** plays (try it from its .ipa): games drawn with UIKit views and images, touches reaching
   a view's controller (Spinball's on-screen pad and menus), its New Game, and fat .ipa programs with a 64-bit part.
   iPhone games offer **Update** once

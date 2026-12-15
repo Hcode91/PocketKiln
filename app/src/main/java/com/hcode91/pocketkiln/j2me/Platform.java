@@ -1,0 +1,36 @@
+package com.hcode91.pocketkiln.j2me;
+
+import java.io.File;
+
+/**
+ * What PocketKiln's J2ME runtime (the javax.microedition classes in the app) needs from the system it runs on: the
+ * Android player, or the desktop test harness. Everything else (drawing, fonts' layout, saves) is the runtime's own.
+ */
+public interface Platform {
+    /** A PNG (or other picture) from the game decoded to ARGB pixels, size[0] wide and size[1] high; null if it isn't one. */
+    int[] decodeImage(byte[] data, int off, int len, int[] size);
+
+    /**
+     * Text drawn as an alpha mask: [px] font height in pixels, [style] Font.STYLE_* bits. Returns the mask, with out[0] its
+     * width, out[1] its height and out[2] its baseline (from the top).
+     */
+    byte[] renderText(String s, int px, int style, int[] out);
+
+    /** A font's ascent and descent in pixels at font size [px]: out[0] ascent, out[1] descent. */
+    void fontMetrics(int px, int style, int[] out);
+
+    /** The width of [s] in pixels at font height [px]. */
+    float measureText(String s, int px, int style);
+
+    /** A finished frame: [w] x [h] ARGB pixels (the game's screen at the runtime's scale). */
+    void present(int[] pixels, int w, int h);
+
+    /** Where the game's saves (record stores) live. */
+    File saveDir();
+
+    /** A property from the game's manifest (MIDlet-Name...), or null. */
+    String appProperty(String key);
+
+    /** The game asked to close. */
+    void exit();
+}

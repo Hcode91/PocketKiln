@@ -1,0 +1,34 @@
+{
+  "id": "j2me-god-of-war-betrayal",
+  "title": "God of War: Betrayal (J2ME)",
+  "platform": "j2me",
+  "exe": "game.jar",
+  "sha1": "c0e48718ef14abedd6cb727bc7ec5c10ef7607ac",
+  "other_versions": [
+    { "sha1": "d38b523d3cc94629335681bfe602728bd8cd686c", "note": "the same build with another name in its manifest" }
+  ],
+  "version": "version 1.4.68, the 132x176 build (MIDlet-Version 1.4.68, about 318 KB)",
+  "notes": "The 2007 Java phone game, converted from your .jar to Android code and run on PocketKiln's J2ME runtime. It's drawn at up to 6 times its 132x176 size: text and lines sharp at full detail, and the pictures enlarged with pixel-art smoothing (switch Smooth Graphics off for the original pixels). Saves are kept in the app.",
+  "j2me": {
+    "screen": [132, 176],
+    "keys": "siemens",
+    "buttons": [
+      { "label": "Attack", "key": "ok", "place": "main", "pad": "A" },
+      { "label": "Jump", "key": "up", "place": "main", "pad": "B" },
+      { "label": "Block", "key": "down", "place": "main", "pad": "X" },
+      { "label": "Weapon", "key": "soft_right", "place": "top_right", "pad": "Y" },
+      { "label": "Power Up", "key": "#", "place": "top_right", "pad": "BACK" },
+      { "label": "Menu", "key": "soft_left", "place": "top_left", "pad": "START" }
+    ]
+  },
+  "controls": [
+    { "do": "D-pad", "does": "Run left and right, Up jumps (twice for a double jump), Down blocks and grabs a weakened enemy; menus" },
+    { "do": "Attack (OK)", "does": "Attack: tap quickly for combos (in the air too); hold for the selected magic. Selects in menus" },
+    { "do": "Jump", "does": "Up on the d-pad" },
+    { "do": "Block", "does": "Down on the d-pad: block, and grab a weakened enemy" },
+    { "do": "Weapon", "does": "The right soft key: cycle through Athena's Blades and magic; Select and Continue in menus" },
+    { "do": "Power Up", "does": "The # key: the Power Up menu, to spend Red Orbs" },
+    { "do": "Menu", "does": "The left soft key: the game's menu; Skip and Exit" },
+    { "do": "Controller", "does": "D-pad or left stick moves, A attacks, B jumps, X blocks, Y cycles weapons, Start is the menu, Back is Power Up" }
+  ]
+}

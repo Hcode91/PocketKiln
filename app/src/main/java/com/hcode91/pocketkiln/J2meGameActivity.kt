@@ -1,0 +1,307 @@
+package com.hcode91.pocketkiln
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.os.Bundle
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.widget.FrameLayout
+import com.hcode91.pocketkiln.j2me.J2me
+import com.hcode91.pocketkiln.j2me.Platform
+import com.hcode91.pocketkiln.j2me.Runner
+import dalvik.system.DexClassLoader
+import java.io.File
+import javax.microedition.lcdui.Canvas as MidpCanvas
+
+/**
+ * Plays a J2ME game: its converted classes (game.dex.jar) run on PocketKiln's J2ME runtime, in a process of its own
+ * (":j2me"). The game's screen is drawn up to 6 times bigger in the middle, with touch controls either side.
+ */
+class J2meGameActivity : Activity(), Platform {
+    private lateinit var surface: SurfaceView
+    private lateinit var controls: J2meControls
+    private var holder: SurfaceHolder? = null
+    private val lock = Object()
+    private var frame: Bitmap? = null
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var manifest: Map<String, String> = emptyMap()
+    private lateinit var saves: File
+    private lateinit var cfg: GameConfig
+    private var keys: Map<String, Int> = emptyMap()
+    private var wasPaused = false
+    private val padHeld = HashSet<String>()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val id = intent.getStringExtra(EXTRA_GAME_ID) ?: return finish()
+        cfg = GameCatalog.load(this).firstOrNull { it.id == id } ?: return finish()
+        val dexJar = File(intent.getStringExtra(EXTRA_DEX_JAR) ?: return finish())
+        saves = File(intent.getStringExtra(EXTRA_SAVE_DIR) ?: return finish()).apply { mkdirs() }
+        manifest = J2meBuilder.manifest(File(dexJar.parentFile, J2meBuilder.JAR))
+        keys = keyCodes(cfg.j2meKeys)
+        runCatching { File(filesDir, RUNNING_FILE).writeText("$id\n${android.os.Process.myPid()}\n") }
+
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        surface = SurfaceView(this)
+        surface.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(h: SurfaceHolder) { synchronized(lock) { holder = h }; start(dexJar) }
+            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) { synchronized(lock) { holder = h }; redraw() }
+            override fun surfaceDestroyed(h: SurfaceHolder) { synchronized(lock) { holder = null } }
+        })
+        root.addView(surface)
+        controls = J2meControls(this, cfg.j2meButtons) { k, down -> key(k, down) }
+        root.addView(controls, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        setContentView(root)
+        hideSystemUi()
+    }
+
+    private var started = false
+
+    private fun start(dexJar: File) {
+        if (started) return
+        started = true
+        val (sw, sh) = cfg.j2meScreen
+        // the biggest scale the smoothing can make that fits the phone's height (landscape)
+        val m = resources.displayMetrics
+        val fit = minOf(m.widthPixels, m.heightPixels) / sh
+        J2me.platform = this
+        J2me.screenW = sw
+        J2me.screenH = sh
+        J2me.scale = J2me.pickScale(maxOf(1, fit))
+        J2me.smooth = intent.getBooleanExtra(EXTRA_SMOOTH, true)
+        MidpCanvas.codeUp = keys.getValue("up"); MidpCanvas.codeDown = keys.getValue("down")
+        MidpCanvas.codeLeft = keys.getValue("left"); MidpCanvas.codeRight = keys.getValue("right")
+        MidpCanvas.codeFire = keys.getValue("ok")
+        controls.gameWidth = gameRect(sw * J2me.scale, sh * J2me.scale).width()
+        val cls = Runner.midletClass(manifest["MIDlet-1"])
+        if (cls == null) { crashed(IllegalStateException("The .jar's manifest doesn't say which class starts the game.")); return }
+        val loader = DexClassLoader(dexJar.path, codeCacheDir.path, null, classLoader)
+        Runner.start(loader, cls) { _, e -> crashed(e) }
+    }
+
+    private fun crashed(e: Throwable) {
+        val text = android.util.Log.getStackTraceString(e)
+        runCatching { File(File(filesDir, "logs").apply { mkdirs() }, "crash.txt").writeText("J2ME game stopped:\n$text") }
+        runOnUiThread {
+            if (isFinishing) return@runOnUiThread
+            AlertDialog.Builder(this).setTitle("The game stopped")
+                .setMessage("${e.javaClass.simpleName}: ${e.message ?: ""}\n\nShare the log from PocketKiln's menu to show what happened.")
+                .setPositiveButton("Close") { _, _ -> exit() }
+                .setCancelable(false).show()
+        }
+    }
+
+    // ---- the game's screen ----
+
+    /** Where a w x h frame goes on the phone's screen: as big as fits, in the middle. */
+    private fun gameRect(w: Int, h: Int): Rect {
+        val vw = surface.width.takeIf { it > 0 } ?: maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+        val vh = surface.height.takeIf { it > 0 } ?: minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+        val k = minOf(vw.toFloat() / w, vh.toFloat() / h)
+        val dw = (w * k).toInt(); val dh = (h * k).toInt()
+        return Rect((vw - dw) / 2, (vh - dh) / 2, (vw - dw) / 2 + dw, (vh - dh) / 2 + dh)
+    }
+
+    override fun present(pixels: IntArray, w: Int, h: Int) {
+        synchronized(lock) {
+            val f = frame?.takeIf { it.width == w && it.height == h } ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { frame = it }
+            f.setPixels(pixels, 0, w, 0, 0, w, h)
+            draw()
+        }
+    }
+
+    private fun redraw() { synchronized(lock) { draw() } }
+
+    private fun draw() {
+        val h = holder ?: return
+        val f = frame
+        val c: Canvas = runCatching { h.lockHardwareCanvas() }.getOrNull() ?: return
+        try {
+            c.drawColor(Color.BLACK)
+            if (f != null) {
+                // whole multiples are drawn pixel for pixel; anything else is filtered
+                paint.isFilterBitmap = true
+                c.drawBitmap(f, null, gameRect(f.width, f.height), paint)
+            }
+        } finally {
+            h.unlockCanvasAndPost(c)
+        }
+    }
+
+    // ---- fonts and pictures for the runtime ----
+
+    override fun decodeImage(data: ByteArray, off: Int, len: Int, size: IntArray): IntArray? {
+        val o = BitmapFactory.Options().apply { inScaled = false; inPremultiplied = false; inPreferredConfig = Bitmap.Config.ARGB_8888 }
+        val b = BitmapFactory.decodeByteArray(data, off, len, o) ?: return null
+        size[0] = b.width; size[1] = b.height
+        val px = IntArray(b.width * b.height)
+        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+        b.recycle()
+        return px
+    }
+
+    private fun typeface(style: Int) = Typeface.create(Typeface.SANS_SERIF,
+        (if (style and 1 != 0) Typeface.BOLD else 0) or (if (style and 2 != 0) Typeface.ITALIC else 0))
+
+    private fun font(px: Int, style: Int) = synchronized(textPaint) {
+        textPaint.typeface = typeface(style); textPaint.textSize = px.toFloat(); textPaint
+    }
+
+    override fun fontMetrics(px: Int, style: Int, out: IntArray) = synchronized(textPaint) {
+        val m = font(px, style).fontMetrics
+        out[0] = kotlin.math.ceil(-m.ascent).toInt(); out[1] = kotlin.math.ceil(m.descent).toInt()
+    }
+
+    override fun measureText(s: String, px: Int, style: Int): Float = synchronized(textPaint) { font(px, style).measureText(s) }
+
+    override fun renderText(s: String, px: Int, style: Int, out: IntArray): ByteArray = synchronized(textPaint) {
+        val p = font(px, style)
+        val m = p.fontMetrics
+        val asc = kotlin.math.ceil(-m.ascent).toInt()
+        val w = maxOf(1, kotlin.math.ceil(p.measureText(s)).toInt() + 1)
+        val h = maxOf(1, asc + kotlin.math.ceil(m.descent).toInt())
+        val b = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8)
+        p.color = Color.WHITE
+        Canvas(b).drawText(s, 0f, asc.toFloat(), p)
+        val bytes = ByteArray(w * h)
+        val buf = java.nio.ByteBuffer.allocate(b.rowBytes * h)
+        b.copyPixelsToBuffer(buf)
+        val raw = buf.array()
+        for (y in 0 until h) System.arraycopy(raw, y * b.rowBytes, bytes, y * w, w)
+        b.recycle()
+        out[0] = w; out[1] = h; out[2] = asc
+        bytes
+    }
+
+    override fun saveDir(): File = saves
+    override fun appProperty(key: String): String? = manifest[key]
+    override fun exit() { runOnUiThread { exitNow() } }
+
+    private fun exitNow() {
+        controls.releaseAll()
+        runCatching { File(filesDir, RUNNING_FILE).delete() }
+        finish()
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
+    // ---- keys ----
+
+    private fun key(name: String, down: Boolean) {
+        val code = keys[name] ?: return
+        J2me.key(code, down)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val k = physical(keyCode, event) ?: return super.onKeyDown(keyCode, event)
+        if (event.repeatCount == 0 && padHeld.add("k$keyCode")) key(k, true)
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        val k = physical(keyCode, event) ?: return super.onKeyUp(keyCode, event)
+        if (padHeld.remove("k$keyCode")) key(k, false)
+        return true
+    }
+
+    /** A controller button or keyboard key as the phone key it presses (see the game's buttons for the controller). */
+    private fun physical(code: Int, e: KeyEvent): String? {
+        val pad = when (code) {
+            KeyEvent.KEYCODE_BUTTON_A -> "A"; KeyEvent.KEYCODE_BUTTON_B -> "B"; KeyEvent.KEYCODE_BUTTON_X -> "X"
+            KeyEvent.KEYCODE_BUTTON_Y -> "Y"; KeyEvent.KEYCODE_BUTTON_L1 -> "LB"; KeyEvent.KEYCODE_BUTTON_R1 -> "RB"
+            KeyEvent.KEYCODE_BUTTON_START -> "START"; KeyEvent.KEYCODE_BUTTON_SELECT -> "BACK"
+            else -> null
+        }
+        if (pad != null) return cfg.j2meButtons.firstOrNull { it.pad == pad }?.key
+        return when (code) {
+            KeyEvent.KEYCODE_DPAD_UP -> "up"; KeyEvent.KEYCODE_DPAD_DOWN -> "down"
+            KeyEvent.KEYCODE_DPAD_LEFT -> "left"; KeyEvent.KEYCODE_DPAD_RIGHT -> "right"
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> "ok"
+            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> ('0' + (code - KeyEvent.KEYCODE_0)).toString()
+            KeyEvent.KEYCODE_STAR -> "*"; KeyEvent.KEYCODE_POUND -> "#"
+            KeyEvent.KEYCODE_F1 -> "soft_left"; KeyEvent.KEYCODE_F2 -> "soft_right"
+            else -> null
+        }
+    }
+
+    // the left stick and the hat as the d-pad
+    override fun onGenericMotionEvent(e: MotionEvent): Boolean {
+        if (e.source and InputDevice.SOURCE_JOYSTICK != InputDevice.SOURCE_JOYSTICK || e.action != MotionEvent.ACTION_MOVE)
+            return super.onGenericMotionEvent(e)
+        val x = e.getAxisValue(MotionEvent.AXIS_X).let { if (kotlin.math.abs(it) > 0.5f) it else e.getAxisValue(MotionEvent.AXIS_HAT_X) }
+        val y = e.getAxisValue(MotionEvent.AXIS_Y).let { if (kotlin.math.abs(it) > 0.5f) it else e.getAxisValue(MotionEvent.AXIS_HAT_Y) }
+        stick("left", x < -0.5f); stick("right", x > 0.5f); stick("up", y < -0.5f); stick("down", y > 0.5f)
+        return true
+    }
+
+    private fun stick(dir: String, on: Boolean) {
+        if (on && padHeld.add("s$dir")) key(dir, true) else if (!on && padHeld.remove("s$dir")) key(dir, false)
+    }
+
+    // ---- life cycle ----
+
+    private fun hideSystemUi() {
+        window.insetsController?.let {
+            it.hide(WindowInsets.Type.systemBars())
+            it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    override fun onPause() {
+        controls.releaseAll()
+        for (k in padHeld.toList()) { val name = k.drop(1); if (k[0] == 's') key(name, false) }
+        padHeld.clear()
+        if (started) { Runner.paused(true); wasPaused = true }
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemUi()
+        if (wasPaused) { wasPaused = false; Runner.paused(false) }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        AlertDialog.Builder(this)
+            .setTitle("Quit the game?")
+            .setMessage("The game saves at its own save points; anything since the last one is lost.")
+            .setPositiveButton("Quit") { _, _ -> Runner.stop(); exitNow() }
+            .setNegativeButton("Back to the game", null)
+            .setOnDismissListener { hideSystemUi() }
+            .show()
+    }
+
+    companion object {
+        const val EXTRA_GAME_ID = "gameId"
+        const val EXTRA_DEX_JAR = "dexJar"
+        const val EXTRA_SAVE_DIR = "saveDir"
+        const val EXTRA_SMOOTH = "smooth"
+        const val RUNNING_FILE = "running_j2me"
+
+        /** The phone keys' codes for a phone maker's key set. */
+        fun keyCodes(set: String): Map<String, Int> {
+            val m = HashMap<String, Int>()
+            for (c in '0'..'9') m[c.toString()] = c.code
+            m["*"] = 42; m["#"] = 35
+            when (set) {
+                "siemens" -> { m["up"] = -59; m["down"] = -60; m["left"] = -61; m["right"] = -62; m["ok"] = -26; m["soft_left"] = -1; m["soft_right"] = -4 }
+                "motorola" -> { m["up"] = -1; m["down"] = -6; m["left"] = -2; m["right"] = -5; m["ok"] = -20; m["soft_left"] = -21; m["soft_right"] = -22 }
+                else -> { m["up"] = -1; m["down"] = -2; m["left"] = -3; m["right"] = -4; m["ok"] = -5; m["soft_left"] = -6; m["soft_right"] = -7 }
+            }
+            return m
+        }
+    }
+}

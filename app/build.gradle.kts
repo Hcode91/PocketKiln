@@ -153,6 +153,8 @@ dependencies {
     // and the optional virtual controller and log capture through Shizuku (Apache-2.0)
     implementation("com.android.tools.build:apksig:8.7.3")
     implementation("org.smali:dexlib2:2.5.2")
+    // J2ME games: their .jar's Java classes converted to Android code on the phone (dx, Apache-2.0)
+    implementation("com.jakewharton.android.repackaged:dalvik-dx:16.0.1")
     implementation("com.google.guava:guava:33.3.1-android")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")

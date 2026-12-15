@@ -232,3 +232,18 @@ for anything that old, and many no longer start on a modern phone. This part of 
 The ☰ menu's **DISCOVER** browses an OUYA community server. The phone must still run 32-bit apps (for example the Snapdragon 8
 Gen 2 in the Galaxy S23); some newer 64-bit-only phones can't, except for games the beta GameMaker engine runs. Games'
 own purchase checks are always left unchanged. This part is GPL-3.0 (see [NOTICES.md](NOTICES.md)).
+
+## J2ME (Java phone) games
+
+Old Java phone games (J2ME / MIDP) play on PocketKiln's own J2ME runtime, written for the app
+(`app/src/main/java/javax/microedition` and `com/hcode91/pocketkiln/j2me`):
+
+1. Open the platform list and pick **J2ME (Java phones)**.
+2. Tap **+** and pick the game's `.jar`. It's recognised by its SHA-1: J2ME games came in a different build for each
+   phone (screen size and keys), so each supported game names the build it needs.
+3. **Build Game** converts the .jar's Java classes to Android code on the phone (dx), which Android compiles to the
+   phone's own machine code. No game files come with the app.
+
+The game's screen is drawn up to 6 times its original size: text and lines at full detail, and its pictures enlarged
+with Scale2x/Scale3x pixel-art smoothing (or kept as their original pixels). Saves (record stores) are kept in the app.
+`j2me/tests/DesktopHarness.java` runs a .jar on the same runtime on a desktop, with scripted keys and saved frames.

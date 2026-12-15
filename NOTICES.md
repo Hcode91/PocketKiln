@@ -39,6 +39,7 @@ the sources linked below.
 | PocketRelic's OUYA / 32-bit Android game support (`relic/` and `app/src/main/java/com/hcode91/pocketkiln/relic`): APK conversion and repairs, touch controls, cheat menu, saves, store, GameMaker engine | GPL-3.0-or-later | https://github.com/Hcode91/PocketRelic |
 | apksig (signs converted games) | Apache-2.0 | https://android.googlesource.com/platform/tools/apksig |
 | smali / dexlib2 (reads and rewrites converted games' code) and Guava | BSD-3-Clause, Apache-2.0 | https://github.com/JesusFreke/smali, https://github.com/google/guava |
+| dx (dalvik-dx 16.0.1, repackaged by Jake Wharton): converts J2ME games' Java classes to Android code on the phone | Apache-2.0 | https://github.com/JakeWharton/dalvik-dx |
 | Shizuku API (optional virtual controller and log capture) | Apache-2.0 | https://github.com/RikkaApps/Shizuku-API |
 | dynarmic (32-bit ARM translator in the GameMaker engine) with {fmt}, mcl, oaknut, robin-map and Boost headers | 0BSD, MIT, MIT, MIT, MIT, BSL-1.0 | https://github.com/azahar-emu/dynarmic |
 | Vita3K's shader recompiler, GXM helpers and texture decoders (`third_party/vita3k`, from Vita3K commit a674ce6, trimmed and adapted to build without the rest of Vita3K), for the PS Vita player's graphics; `vita/runtime/gxm.cpp`, which builds on it, is under the same licence | GPL-2.0-or-later | https://github.com/Vita3K/Vita3K |

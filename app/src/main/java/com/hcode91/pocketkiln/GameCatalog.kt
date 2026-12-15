@@ -74,7 +74,21 @@ data class GameConfig(
     /** Mods: folders a mod can come as on their own that live inside one of the game's folders, lower-case name ->
      *  that folder ("teams" -> "GameData": a GTR2 car mod packed as Teams/... goes into GameData/Teams/...). */
     val modFolders: Map<String, String> = emptyMap(),
+    /** J2ME games: the phone screen the game was made for (its own pixels), and its phone's key codes ("siemens"). */
+    val j2meScreen: Pair<Int, Int> = 176 to 208,
+    val j2meKeys: String = "nokia",
+    /** J2ME games: the touch buttons beside the d-pad, each with the phone key it presses and the controller button
+     *  that presses it too. */
+    val j2meButtons: List<J2meButton> = emptyList(),
 ) {
+    /** A J2ME game's touch button: what it does ([label]), the phone key it presses ("ok", "soft_left", "soft_right",
+     *  "up", "down", "left", "right", "0".."9", "*", "#"), where it sits ("main", "top_left", "top_right") and the
+     *  controller button that presses it too (A, B, X, Y, LB, RB, START, BACK; empty for none). */
+    data class J2meButton(val label: String, val key: String, val place: String, val pad: String)
+    /** A J2ME (Java phone) game: its .jar converted to Android code and run on PocketKiln's J2ME runtime. */
+    val isJ2me get() = platform == "j2me"
+    /** Added from a single file rather than a game folder: an iPhone .ipa or a J2ME .jar. */
+    val fromFile get() = isIphone || isJ2me
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
     /** Every supported version of the exe: [sha1] (the latest) first. */
@@ -98,7 +112,7 @@ data class GameConfig(
     /** Runs as it is on a player in the app: nothing to build, no PC options or mods. */
     val isPlayerGame get() = isGodot || isOhr || isRgss || isWiiuWeb
     /** The library section it's listed in: "pc", "pc64", "iphone", "wiiu" or "vita". */
-    val section get() = when { isIphone -> "iphone"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; else -> "pc" }
+    val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; else -> "pc" }
 }
 
 /** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position. */
@@ -200,6 +214,13 @@ object GameCatalog {
                 o.keys().asSequence().associate { it.lowercase() to o.getString(it) }
             } ?: emptyMap(),
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
+            j2meScreen = j.optJSONObject("j2me")?.optJSONArray("screen")?.let { it.getInt(0) to it.getInt(1) } ?: (176 to 208),
+            j2meKeys = j.optJSONObject("j2me")?.optString("keys", "nokia") ?: "nokia",
+            j2meButtons = j.optJSONObject("j2me")?.optJSONArray("buttons")?.let { a ->
+                (0 until a.length()).map { k -> a.getJSONObject(k).let {
+                    GameConfig.J2meButton(it.getString("label"), it.getString("key"), it.optString("place", "main"), it.optString("pad"))
+                } }
+            } ?: emptyList(),
             padButtons = j.optJSONArray("pad_buttons")?.let { a ->
                 (0 until a.length()).map { k -> a.getJSONObject(k).let { GameConfig.PadButton(it.optString("label"), it.optString("button"), it.optString("icon")) } }
             } ?: emptyList(),

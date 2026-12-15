@@ -51,7 +51,8 @@ object GameBuilder {
 
     /** The library for [cfg] built on this phone for this version of the app, if there is one. */
     fun builtFor(gameDir: File, cfg: GameConfig): File? =
-        if (cfg.isIphone) builtIosLibrary(gameDir) else if (cfg.isVita) builtVitaLibrary(gameDir)
+        if (cfg.isJ2me) J2meBuilder.built(gameDir)
+        else if (cfg.isIphone) builtIosLibrary(gameDir) else if (cfg.isVita) builtVitaLibrary(gameDir)
         else builtLibrary(gameDir, cfg.isWin64, mayKeepBeforeMemoryOrder(cfg))
 
     /** The game runs, but was built by an older recompiler: building it again would bring in the improvements. */
@@ -70,7 +71,7 @@ object GameBuilder {
     }
 
     /** The version of the recompiler that builds this game: the ARM one (iPhone and Vita games) or the PC one. */
-    fun recompVersion(cfg: GameConfig) = if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
+    fun recompVersion(cfg: GameConfig) = if (cfg.isJ2me) J2meBuilder.VERSION else if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
 
     /** A library built here exists but for an older runtime: the game needs building again. */
     fun needsRebuild(gameDir: File, cfg: GameConfig) = File(gameDir, LIB_NAME).exists() && builtFor(gameDir, cfg) == null

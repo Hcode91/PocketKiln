@@ -90,7 +90,7 @@ class MainActivity : Activity() {
         val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
         return variants(cfg).firstOrNull { it.id == id } ?: cfg
     }
-    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "vita" -> "PS Vita"; "android" -> "OUYA / Android"; else -> "Windows PC" }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "vita" -> "PS Vita"; "android" -> "OUYA / Android"; "j2me" -> "J2ME (Java phones)"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -249,7 +249,7 @@ class MainActivity : Activity() {
     }
 
     private fun name(cfg: GameConfig) = cfg.title.substringBefore(" (").trim()
-    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else "PC" }
+    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else if (cfg.isJ2me) "J2ME" else "PC" }
     private fun platformName(cfg: GameConfig) = sectionName(cfg.section)
 
     private fun stateText(s: State) = when (s) {
@@ -263,7 +263,7 @@ class MainActivity : Activity() {
 
     private fun refreshLibrary() {
         grid.removeAllViews()
-        platformIcon.setImageResource(when (section) { "iphone" -> R.drawable.ic_phone; "wiiu", "vita", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
+        platformIcon.setImageResource(when (section) { "iphone", "j2me" -> R.drawable.ic_phone; "wiiu", "vita", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
         platformLabel.text = sectionName(section)
         if (androidGames) { refreshAndroidLibrary(); return }
         val list = shown
@@ -281,7 +281,7 @@ class MainActivity : Activity() {
         for (cfg in list.flatMap { variants(it) }) {
             Covers.fetch(this, cfg) { refreshLibrary() }
             // the game's own icon, from the copy of its .exe kept when the folder was added
-            if (!cfg.isIphone && getSharedPreferences(PREFS, MODE_PRIVATE).contains("tree_${cfg.id}"))
+            if (!cfg.fromFile && getSharedPreferences(PREFS, MODE_PRIVATE).contains("tree_${cfg.id}"))
                 Covers.fromExe(this, cfg, File(gameDir(cfg.id), cfg.exe)) { refreshLibrary() }
         }
     }
@@ -592,8 +592,8 @@ class MainActivity : Activity() {
         val first = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) }
         when (s) {
             State.NOT_ADDED -> {
-                p.addView(Ui.button(this, if (cfg.isIphone) "Add .ipa" else "Add Game Folder", R.drawable.ic_folder, true) {
-                    d.dismiss(); pickGame(cfg.isIphone)
+                p.addView(Ui.button(this, if (cfg.isIphone) "Add .ipa" else if (cfg.isJ2me) "Add .jar" else "Add Game Folder", R.drawable.ic_folder, true) {
+                    d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me)
                 }, first)
                 // a game that's on Steam: straight from the player's own Steam account
                 if (cfg.steamApp != 0 && !cfg.isIphone) {
@@ -649,8 +649,8 @@ class MainActivity : Activity() {
                     .setNegativeButton("Cancel", null).show()
             }, gap())
         }
-        if (s != State.NOT_ADDED) p.addView(Ui.button(this, if (cfg.isIphone) "Change .ipa" else "Change Game Folder", R.drawable.ic_folder, false) {
-            d.dismiss(); pickGame(cfg.isIphone)
+        if (s != State.NOT_ADDED) p.addView(Ui.button(this, if (cfg.isIphone) "Change .ipa" else if (cfg.isJ2me) "Change .jar" else "Change Game Folder", R.drawable.ic_folder, false) {
+            d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me)
         }, gap())
 
         if (s != State.NOT_ADDED) {
@@ -689,7 +689,7 @@ class MainActivity : Activity() {
 
         // mods: each switched on and off here; off puts the game's original files back
         val folder = gameFolder(cfg)
-        if (!cfg.isIphone && !cfg.isVita && !cfg.isPlayerGame && s != State.NOT_ADDED && folder != null) {
+        if (!cfg.fromFile && !cfg.isVita && !cfg.isPlayerGame && s != State.NOT_ADDED && folder != null) {
             p.addView(Ui.text(this, "MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             val mods = Mods.list(filesDir, cfg, folder)
             if (mods.isEmpty()) p.addView(Ui.text(this, "No mods yet. Add one from its .zip, .7z or folder.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(4f), dp(4f), dp(4f)) })
@@ -794,7 +794,18 @@ class MainActivity : Activity() {
                 setPadding(dp(4f), 0, dp(4f), dp(6f))
             })
         }
-        if (s == State.READY && !cfg.isIphone && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
+        // J2ME games: how the pictures are enlarged
+        if (s == State.READY && cfg.isJ2me) {
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            p.addView(Ui.text(this, "GRAPHICS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            p.addView(toggle("Smooth graphics", prefs.getBoolean("j2me_smooth_${cfg.id}", true)) {
+                prefs.edit().putBoolean("j2me_smooth_${cfg.id}", it).apply()
+            })
+            p.addView(Ui.text(this, "The game is drawn several times bigger, with text and lines sharp at full detail. On, its pictures are " +
+                "enlarged with pixel-art smoothing (rounded edges); off, they keep the original pixels. Takes effect the next time the game starts.",
+                12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+        }
+        if (s == State.READY && !cfg.fromFile && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
@@ -859,7 +870,7 @@ class MainActivity : Activity() {
             })
         }
         // switches to try one at a time if a game runs slowly or won't draw properly; all off unless turned on
-        if (s == State.READY && !cfg.isIphone && !cfg.isVita && !cfg.isPlayerGame) {
+        if (s == State.READY && !cfg.fromFile && !cfg.isVita && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "PERFORMANCE (TESTING)", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(Ui.text(this, "Try these one at a time and restart the game after each. Turn one off again if it makes no difference or something looks wrong. The Mali ones are only worth trying if the game doesn't run properly as it is.", 12f, Ui.TEXT_DIM).apply {
@@ -1064,6 +1075,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
         p.addView(row(R.drawable.ic_console, "PS Vita", "${count("vita")} · from your game's folder (decrypted eboot.elf)", "vita"))
+        p.addView(row(R.drawable.ic_phone, "J2ME (Java phones)", "${count("j2me")} · from your game's .jar", "j2me"))
         // OUYA and other old 32-bit Android games (from PocketRelic): converted, not recompiled
         val androidCount = relic.games().size.let { n -> "$n ${if (n == 1) "game" else "games"}" }
         p.addView(row(R.drawable.ic_console, "OUYA / Android (32-bit)", "$androidCount · from your game's original .apk", "android"))
@@ -1084,6 +1096,8 @@ class MainActivity : Activity() {
         val dir = gameDir(cfg.id)
         val task: ((String, Int) -> Unit) -> String = when {
             cfg.isIphone -> { val exe = iosExe(cfg); { progress -> GameBuilder.buildIos(app, cfg, dir, exe, progress) } }
+            // a J2ME game: its .jar's classes converted to Android code
+            cfg.isJ2me -> { progress -> J2meBuilder.build(cfg, dir, progress) }
             // a PS Vita game: its decrypted eboot.elf, read from its folder
             cfg.isVita -> { val eboot = gameFolderExe(cfg); { progress -> GameBuilder.buildVita(app, cfg, dir, eboot, progress) } }
             // a game split over an exe and DLLs (Unity) is read from its folder, where the DLLs are
@@ -1133,8 +1147,12 @@ class MainActivity : Activity() {
     private fun pickFolder() = startActivityForResult(
         Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra("android.content.extra.SHOW_ADVANCED", true), REQ_TREE)
 
-    private fun pickGame(forIphone: Boolean = iphone) {
+    private fun pickGame(forIphone: Boolean = iphone, forJar: Boolean = section == "j2me") {
         if (androidGames) { relic.pickApk(); return }
+        if (forJar) {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_JAR)
+            return
+        }
         if (!forIphone) { pickFolder(); return }
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_IPA)
     }
@@ -1211,6 +1229,7 @@ class MainActivity : Activity() {
                 importGame(uri)
             }
             REQ_IPA -> importIpa(uri)
+            REQ_JAR -> importJar(uri)
             REQ_GOG -> installFromGog(uri)
             REQ_MOD_FILE -> documentPath(uri)?.let { addMod(File(it)) } ?: modPickFailed()
             REQ_MOD_DIR -> DocumentFile.fromTreeUri(this, uri)?.let { treePath(uri, it) }?.takeIf { it.isNotEmpty() }?.let { addMod(File(it)) } ?: modPickFailed()
@@ -1419,7 +1438,7 @@ class MainActivity : Activity() {
             val found = mutableListOf<GameConfig>()
             val wrong = mutableListOf<Pair<GameConfig, String>>()
             for (dir in candidates) {
-                for (cfg in catalog.filter { !it.isIphone }) {
+                for (cfg in catalog.filter { !it.fromFile }) {
                     val exe = findPath(dir, cfg.exe) ?: continue
                     post("Checking ${cfg.exe.substringAfterLast('/')}…")
                     val dest = File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }
@@ -1678,7 +1697,7 @@ class MainActivity : Activity() {
             // every supported game in the folder (a game and its expansion can share one)
             val found = mutableListOf<GameConfig>()
             val wrong = mutableListOf<Pair<GameConfig, String>>()
-            for (cfg in catalog.filter { !it.isIphone }) {
+            for (cfg in catalog.filter { !it.fromFile }) {
                 val exe = File(dir, cfg.exe).takeIf { it.isFile } ?: continue
                 post("Checking ${exe.name}…")
                 val dest = File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }
@@ -1902,6 +1921,47 @@ class MainActivity : Activity() {
      * Adds an iPhone game: unpacks the .ipa's app into the game's folder (it stays on this phone) and
      * recognises it by its bundle identifier. The app's iTunes artwork becomes the cover.
      */
+    /** Adds a J2ME game from its .jar: recognised by its SHA-1, copied into the game's folder to be built. */
+    private fun importJar(uri: Uri) {
+        setBusy("Checking the .jar…")
+        io.execute {
+            val tmp = File(filesDir, "games/.import.jar")
+            val result = runCatching {
+                tmp.parentFile?.mkdirs()
+                val hash = copyAndHash(uri, tmp)
+                val cfg = catalog.filter { it.isJ2me }.firstOrNull { hash in it.sha1s } ?: run {
+                    val name = J2meBuilder.manifest(tmp)["MIDlet-Name"]
+                    val same = name?.let { n -> catalog.filter { it.isJ2me }.firstOrNull { c -> name(c).equals(n, true) || c.title.startsWith(n, true) } }
+                    if (same != null) error("This is ${same.title}, but a different build from the one PocketKiln supports. J2ME games came in a " +
+                        "different build for each phone, with its own screen size and keys.\n\nYou need ${same.version.ifEmpty { "the build listed on the game's page" }}." +
+                        "\n\nYour copy's SHA-1: $hash")
+                    error(if (name != null) "$name isn't on PocketKiln's list of J2ME games yet." else "That file isn't a J2ME game (.jar) PocketKiln knows.")
+                }
+                val dir = gameDir(cfg.id)
+                val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+                // a different .jar needs converting again
+                if (prefs.getString("sha1_${cfg.id}", null) != hash) {
+                    File(dir, J2meBuilder.OUT).let { it.setWritable(true); it.delete() }
+                    File(dir, "build.json").delete()
+                }
+                val dest = File(dir, J2meBuilder.JAR)
+                dest.delete()
+                if (!tmp.renameTo(dest)) error("Couldn't move the game into place.")
+                prefs.edit().putString("tree_${cfg.id}", uri.toString()).putString("sha1_${cfg.id}", hash).apply()
+                cfg
+            }
+            tmp.delete()
+            ui.post {
+                setIdle()
+                result.onSuccess { cfg -> section = "j2me"; refreshLibrary(); showSheet(cfg) }
+                    .onFailure { e ->
+                        AlertDialog.Builder(this).setTitle("Can't add this game").setMessage(e.message ?: e.toString())
+                            .setPositiveButton("OK", null).show()
+                    }
+            }
+        }
+    }
+
     private fun importIpa(uri: Uri) {
         setBusy("Unpacking the .ipa…")
         io.execute {
@@ -2004,6 +2064,7 @@ class MainActivity : Activity() {
     private fun gameLibrary(cfg: GameConfig): File? {
         if (cfg.isIphone) return GameBuilder.builtIosLibrary(gameDir(cfg.id))
         if (cfg.isVita) return GameBuilder.builtVitaLibrary(gameDir(cfg.id))
+        if (cfg.isJ2me) return J2meBuilder.built(gameDir(cfg.id))
         val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
         if (bundled.exists()) return bundled
         return GameBuilder.builtFor(gameDir(cfg.id), cfg)
@@ -2028,6 +2089,7 @@ class MainActivity : Activity() {
         if (cfg.isOhr) { playOhr(cfg); return }
         if (cfg.isRgss) { playRgss(cfg); return }
         if (cfg.isWiiuWeb) { playWiiu(cfg); return }
+        if (cfg.isJ2me) { playJ2me(cfg); return }
         val lib = gameLibrary(cfg) ?: return
         if (cfg.isIphone) {
             val app = iosApp(cfg) ?: return
@@ -2204,6 +2266,18 @@ class MainActivity : Activity() {
             .putExtra(OhrGameActivity.EXTRA_GAME_ID, cfg.id)
             .putExtra(OhrGameActivity.EXTRA_RPG, godotExe(cfg).path)
             .putExtra(OhrGameActivity.EXTRA_SAVE_DIR, saveDir(cfg).path))
+    }
+
+    /** Starts a J2ME game on PocketKiln's J2ME runtime, in the ":j2me" process. */
+    private fun playJ2me(cfg: GameConfig) {
+        val built = J2meBuilder.built(gameDir(cfg.id)) ?: return
+        playInProcess(cfg, J2meGameActivity.RUNNING_FILE, ":j2me") {
+            startActivity(Intent(this, J2meGameActivity::class.java)
+                .putExtra(J2meGameActivity.EXTRA_GAME_ID, cfg.id)
+                .putExtra(J2meGameActivity.EXTRA_DEX_JAR, built.path)
+                .putExtra(J2meGameActivity.EXTRA_SAVE_DIR, saveDir(cfg).path)
+                .putExtra(J2meGameActivity.EXTRA_SMOOTH, getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("j2me_smooth_${cfg.id}", true)))
+        }
     }
 
     /** Starts an RPG Maker game on mkxp-z, the RPG Maker player in the app, in the ":rgss" process, from its folder. */
@@ -2412,6 +2486,7 @@ class MainActivity : Activity() {
         private const val REQ_SAVE_BACKUP = 7
         private const val REQ_SAVE_IMPORT = 8
         private const val REQ_SAVE_PC = 9
+        private const val REQ_JAR = 12
         const val PREFS = "library"
     }
 }
