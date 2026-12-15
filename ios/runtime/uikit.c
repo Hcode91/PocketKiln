@@ -163,6 +163,7 @@ NM(w_make_key) { ui_key_window = SELF; rt_log("[ui] window is key and visible");
 /* ------------------------------------------------------------------ view controllers */
 typedef struct { uint32_t view; uint32_t nib; char nib_name[128]; } VC;
 static VC *vc_of(uint32_t o) { VC *v = native_state(o); if (!v) { v = calloc(1, sizeof *v); set_native_state(o, v); } return v; }
+static void vc_owns(uint32_t vc, uint32_t view) { if (view && is_kind_of(view, cls_view)) view_of(view)->vc = vc; }
 NM(vc_init_nib) {
     uint32_t self = SELF; VC *v = vc_of(self);
     v->nib = c->r[2]; if (c->r[2]) { obj_retain(c->r[2]); snprintf(v->nib_name, sizeof v->nib_name, "%s", ns_cstr(c->r[2])); }
@@ -217,21 +218,21 @@ NM(vc_init_coder) {
     char name[128];
     if (nib_controller_nib_name(name, sizeof name)) snprintf(vc_of(self)->nib_name, sizeof vc_of(self)->nib_name, "%s", name);
     uint32_t view = nib_view_of_controller(c);
-    if (view) { obj_retain(view); vc_of(self)->view = view; }
+    if (view) { obj_retain(view); vc_of(self)->view = view; vc_owns(self, view); }
     c->r[0] = self;
 }
-NM(vc_set_view) { uint32_t self = SELF; VC *v = vc_of(self); if (c->r[2]) obj_retain(c->r[2]); v->view = c->r[2]; (void)self; }
+NM(vc_set_view) { uint32_t self = SELF; VC *v = vc_of(self); if (c->r[2]) obj_retain(c->r[2]); v->view = c->r[2]; vc_owns(self, c->r[2]); }
 void nib_load_text_entry(CPU *c, uint32_t owner);
 NM(vc_load_view) {
     uint32_t self = SELF; VC *v = vc_of(self);
     if (v->nib_name[0] && strcmp(v->nib_name, "TextEntry")) {   /* its nib, with the controller as File's Owner
                                                                   (a name-entry screen is text.c's own) */
         extern int nib_load_named(CPU *c, const char *name, uint32_t owner, uint32_t *tops, int max);
-        if (nib_load_named(c, v->nib_name, self, NULL, 0) >= 0 && v->view) return;
+        if (nib_load_named(c, v->nib_name, self, NULL, 0) >= 0 && v->view) { vc_owns(self, v->view); return; }
     }
-    if (v->nib) { nib_load_text_entry(c, self); if (v->view) return; }
+    if (v->nib) { nib_load_text_entry(c, self); if (v->view) { vc_owns(self, v->view); return; } }
     uint32_t view = objc_send(c, objc_alloc(cls_view), S("initWithFrame:"), 4, 0, 0, f2u((float)ui_width), f2u((float)ui_height));
-    v->view = view;
+    v->view = view; vc_owns(self, view);
 }
 
 /* ------------------------------------------------------------------ the application */
@@ -308,7 +309,7 @@ NM(t_phase) { TouchState *t = native_state(SELF); c->r[0] = t ? (uint32_t)t->pha
 NM(t_view) { TouchState *t = native_state(SELF); c->r[0] = t ? t->view : 0; }
 
 #define MAXT 10
-static struct { int id, active, control; uint32_t obj; TouchState st; double down; } touches[MAXT];
+static struct { int id, active, control; uint32_t obj, recv; TouchState st; double down; } touches[MAXT];
 typedef struct { int id, action; float x, y; } TouchEvent;   /* action: 0 down, 1 move, 2 up */
 static TouchEvent tq[256]; static int tq_n;
 static pthread_mutex_t tq_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -334,15 +335,21 @@ static void deliver_touches(CPU *c) {
         if (k < 0) continue;
         if (ev[i].action == 0) {
             /* a game drawn with views: the view under the finger gets it, and a button handles its own */
-            if (ui_views_drawn) { uint32_t hit = ui_hit(c, ev[i].x, ev[i].y); if (hit) view = hit; }
-            if (!view) continue;
-            touches[k].control = ui_button_touch(c, view, 0, ev[i].x, ev[i].y);
+            uint32_t recv = view;
+            if (ui_views_drawn) {
+                uint32_t hit = ui_hit(c, ev[i].x, ev[i].y);
+                if (hit) { view = hit; recv = ui_responder(c, hit); if (!recv) recv = ui_touch_view; }   /* nothing that handles touches: none gets it */
+            }
+            if (!view || !recv) continue;
+            if (getenv("PPN_TOUCH_LOG")) rt_log("[touch] %.0f,%.0f on %s, to %s", ev[i].x, ev[i].y, class_name(object_class(view)), class_name(object_class(recv)));
+            touches[k].recv = recv;
+            touches[k].control = ui_button_touch(c, recv, 0, ev[i].x, ev[i].y);
             touches[k].active = 1; touches[k].id = ev[i].id;
             touches[k].obj = objc_alloc(cls_touch);
             touches[k].st.taps = 1; touches[k].st.view = view;
             set_native_state(touches[k].obj, &touches[k].st);
         }
-        view = touches[k].st.view;
+        view = touches[k].recv;
         if (touches[k].control) {
             if (ev[i].action) ui_button_touch(c, view, ev[i].action, ev[i].x, ev[i].y);
             if (ev[i].action == 2) { set_native_state(touches[k].obj, NULL); touches[k].active = 0; }

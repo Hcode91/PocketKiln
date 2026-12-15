@@ -1021,6 +1021,21 @@ NM(set_add_m) { uint32_t self = SELF; if (!LD32(self + 12)) { ST32(self + 8, gma
 NM(set_add_from_array) { uint32_t self = SELF, src = c->r[2]; if (!LD32(self + 12)) { ST32(self + 8, gmalloc(16)); ST32(self + 12, 4); } for (uint32_t i = 0; i < arr_n(src); i++) set_add(c, self, arr_at(src, i)); }
 NM(set_remove) { uint32_t self = SELF; int i = c->r[2] && LD32(self + 12) ? index_of(c, self, c->r[2]) : -1; if (i >= 0) remove_at(c, self, (uint32_t)i); }
 NM(set_copy_mutable) { uint32_t s = SELF; uint32_t a = ns_array((uint32_t *)PTR(LD32(s + 8)), LD32(s + 4)); ST32(a, cls_mset); c->r[0] = a; }
+static void set_ready(uint32_t s) { if (!LD32(s + 12)) { ST32(s + 8, gmalloc(16)); ST32(s + 12, 4); ST32(s + 4, 0); } }
+/* the other set (or array) given: its items, copied first (it may be this set) */
+static uint32_t set_items(uint32_t o, uint32_t *out, uint32_t max) { uint32_t n = o ? arr_n(o) : 0; if (n > max) n = max; for (uint32_t i = 0; i < n; i++) out[i] = arr_at(o, i); return n; }
+NM(set_union) { uint32_t self = SELF, it[1024], n = set_items(c->r[2], it, 1024); set_ready(self); for (uint32_t i = 0; i < n; i++) set_add(c, self, it[i]); }
+NM(set_minus) {
+    uint32_t self = SELF, it[1024], n = set_items(c->r[2], it, 1024); set_ready(self);
+    for (uint32_t i = 0; i < n; i++) { int j = index_of(c, self, it[i]); if (j >= 0) remove_at(c, self, (uint32_t)j); }
+}
+NM(set_intersect) {
+    uint32_t self = SELF, other = c->r[2]; set_ready(self);
+    for (uint32_t i = arr_n(self); i-- > 0; ) if (!other || index_of(c, other, arr_at(self, i)) < 0) remove_at(c, self, i);
+}
+NM(set_set) { uint32_t self = SELF, it[1024], n = set_items(c->r[2], it, 1024); set_ready(self); while (arr_n(self)) remove_at(c, self, arr_n(self) - 1); for (uint32_t i = 0; i < n; i++) set_add(c, self, it[i]); }
+NM(set_intersects) { uint32_t self = SELF, other = c->r[2]; int r = 0; for (uint32_t i = 0; other && i < arr_n(self) && !r; i++) r = index_of(c, other, arr_at(self, i)) >= 0; c->r[0] = r; }
+NM(set_subset) { uint32_t self = SELF, other = c->r[2]; int r = 1; for (uint32_t i = 0; i < arr_n(self) && r; i++) r = other && index_of(c, other, arr_at(self, i)) >= 0; c->r[0] = r; }
 NM(set_enum_block) { uint32_t self = SELF, b = c->r[2], stop = gcalloc(1, 4); for (uint32_t i = 0; i < LD32(self + 4) && !M[stop]; i++) call_block3(c, b, arr_at(self, i), stop, 0); gfree(stop); }
 
 /* NSDictionary */
@@ -1188,9 +1203,11 @@ void foundation3_setup(void) {
     DEF("initWithArray:", set_init_array); DEF("+set", set_new); DEF("init", set_init); DEF("containsObject:", set_contains);
     DEF("member:", set_member); DEF("mutableCopy", set_copy_mutable); DEF("enumerateObjectsUsingBlock:", set_enum_block);
     DEF("+setWithObject:", set_with_objects); DEF("objectEnumerator", a_object_enum);
+    DEF("intersectsSet:", set_intersects); DEF("isSubsetOfSet:", set_subset);
     K = native_class("NSMutableSet", "NSSet", 16); cls_mset = native_class_addr(K);
     DEF("addObject:", set_add_m); DEF("removeObject:", set_remove); DEF("addObjectsFromArray:", set_add_from_array);
     DEF("+setWithCapacity:", set_new); DEF("initWithCapacity:", set_init); DEF("removeAllObjects", a_remove_all);
+    DEF("unionSet:", set_union); DEF("minusSet:", set_minus); DEF("intersectSet:", set_intersect); DEF("setSet:", set_set);
     K = native_class("NSDictionary", "NSObject", 16);
     DEF("+dictionaryWithObjects:forKeys:count:", d_with_objects_keys_count); DEF("initWithObjects:forKeys:count:", d_init_objects_keys_count);
     DEF("+dictionaryWithDictionary:", d_with_dict); DEF("initWithDictionary:", d_init_dict); DEF("mutableCopy", d_copy_mutable);
