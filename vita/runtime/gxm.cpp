@@ -217,6 +217,8 @@ void vita_frame_shot(int w, int h);
 static void perf_frame(double swap_secs);   // performance log, below
 static int perf_shaders, perf_shaders_loaded;   // programs built from the Vita's code / loaded from the cache
 static double perf_shader_secs;
+static double perf_gpu;   // GPU time, from timer queries (GL_EXT_disjoint_timer_query)
+static int perf_gpu_frames;
 namespace gl {
 static bool ready;
 static GLuint vao, vbo[16], ibo, ssbo[2], info_ubo[2];
@@ -238,6 +240,7 @@ static uint64_t frame_no = 1;
 static std::map<std::string, GLuint> shader_cache;
 static std::map<std::pair<GLuint, GLuint>, GLuint> program_cache;
 
+static std::unordered_map<GLuint, std::string> shader_src;   // each compiled shader's GLSL
 static GLuint compile(GLenum type, const std::string &src, const char *what) {
     GLuint s = glCreateShader(type);
     const char *p = src.c_str();
@@ -250,7 +253,47 @@ static GLuint compile(GLenum type, const std::string &src, const char *what) {
         glDeleteShader(s);
         return 0;
     }
+    shader_src[s] = src;
     return s;
+}
+/* A fragment shader may read an output its vertex shader never writes (the Vita reads zero). Some drivers
+   (Adreno) won't link that, so the vertex shader gets those outputs, set to zero. "" if nothing's missing. */
+static std::string add_missing_outputs(const std::string &vs, const std::string &fs) {
+    std::string decls, sets;
+    size_t pos = 0;
+    while ((pos = fs.find("layout(location = ", pos)) != std::string::npos) {
+        size_t end = fs.find(';', pos);
+        if (end == std::string::npos) break;
+        std::string line = fs.substr(pos, end - pos);
+        pos = end;
+        size_t in = line.find(") in ");
+        if (in == std::string::npos) continue;
+        size_t name_at = line.find_last_of(' ');
+        std::string name = line.substr(name_at + 1);
+        if (name.rfind("v_", 0) != 0) continue;
+        std::string type = line.find("vec4") != std::string::npos ? "vec4" : line.find("vec3") != std::string::npos ? "vec3" :
+                           line.find("vec2") != std::string::npos ? "vec2" : "float";
+        // already an output of the vertex shader?
+        bool have = false;
+        for (size_t q = 0; (q = vs.find(name, q)) != std::string::npos; q += name.size()) {
+            size_t ls = vs.rfind('\n', q); ls = ls == std::string::npos ? 0 : ls + 1;
+            std::string l = vs.substr(ls, q - ls);
+            if (l.find(" out ") != std::string::npos) { have = true; break; }
+        }
+        if (have) continue;
+        std::string loc = line.substr(0, in + 1);   // layout(location = N)
+        decls += loc + " out " + type + " " + name + ";\n";
+        sets += "    " + name + " = " + type + "(0.0);\n";
+    }
+    if (decls.empty()) return "";
+    std::string out = vs;
+    size_t main_at = out.find("void main()");
+    if (main_at == std::string::npos) return "";
+    out.insert(main_at, decls);
+    size_t brace = out.find('{', main_at + decls.size());
+    if (brace == std::string::npos) return "";
+    out.insert(brace + 1, "\n" + sets);
+    return out;
 }
 
 static FeatureState features() {
@@ -337,34 +380,9 @@ static uint64_t gxp_hash(uint32_t gxp) {
     uint32_t size = std::min<uint32_t>(LD32(gxp + 8), 1u << 20);   // SceGxmProgram.size
     return memo[gxp] = fnv_full(M + gxp, size);
 }
-static GLuint cached_program(const VertexProgram *vp, const FragmentProgram *fp, uint32_t color_format, const SceGxmTexture *tex) {
-    uint64_t k = fnv_full("pk-v1", 5, driver_id);
-    uint64_t vh = gxp_hash(vp->gxp), fh = gxp_hash(fp->gxp);
-    k = fnv_full(&vh, 8, k);
-    if (!vp->attributes.empty()) k = fnv_full(vp->attributes.data(), vp->attributes.size() * sizeof(SceGxmVertexAttribute), k);
-    k = fnv_full(&fh, 8, k);
-    k = fnv_full(&color_format, 4, k);
-    for (int i = 0; i < 16; i++) if (fp->textures_used[i]) { uint32_t f = (uint32_t)gxm::get_format(tex[i]); k = fnv_full(&f, 4, k); }
-    static std::unordered_map<uint64_t, GLuint> programs;
-    auto it = programs.find(k);
-    if (it != programs.end()) return it->second;
-
-    char path[1200] = "";
-    if (!cache_dir.empty()) snprintf(path, sizeof path, "%s/%016llx.bin", cache_dir.c_str(), (unsigned long long)k);
-    if (path[0]) if (FILE *f = fopen(path, "rb")) {
-        std::vector<uint8_t> b;
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        if (n > 4 && n < (64 << 20)) { b.resize(n); if (fread(b.data(), 1, n, f) != (size_t)n) b.clear(); }
-        fclose(f);
-        if (b.size() > 4) {
-            GLenum fmt; memcpy(&fmt, b.data(), 4);
-            GLuint p = glCreateProgram();
-            glProgramBinary(p, fmt, b.data() + 4, (GLsizei)(b.size() - 4));
-            GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
-            if (ok) { perf_shaders_loaded++; return programs[k] = p; }
-            glDeleteProgram(p);   // the driver won't take it: build it again below
-        }
-    }
+/* builds a program from the Vita's shaders (translating them, the driver compiling them), saving it at path */
+static GLuint build_program(const VertexProgram *vp, const FragmentProgram *fp, uint32_t color_format, const SceGxmTexture *tex,
+                            const char *path) {
     double t0 = platform_time();
     GLuint vs = vertex_shader(vp), fs = fragment_shader(fp, color_format, tex);
     GLuint p = 0;
@@ -375,10 +393,22 @@ static GLuint cached_program(const VertexProgram *vp, const FragmentProgram *fp,
         glLinkProgram(p);
         GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
         if (!ok) {
-            char log[2048]; glGetProgramInfoLog(p, sizeof log, nullptr, log);
-            rt_log("[gxm] program link failed: %.600s", log);
-            glDeleteProgram(p); p = 0;
-        } else if (path[0]) {
+            // a fragment input the vertex shader doesn't write: give the vertex shader that output, and try again
+            std::string fixed = add_missing_outputs(shader_src[vs], shader_src[fs]);
+            GLuint vs2 = fixed.empty() ? 0 : compile(GL_VERTEX_SHADER, fixed, "vertex (with outputs added)");
+            if (vs2) {
+                glDetachShader(p, vs);
+                glAttachShader(p, vs2);
+                glLinkProgram(p);
+                glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            }
+            if (!ok) {
+                char log[2048]; glGetProgramInfoLog(p, sizeof log, nullptr, log);
+                rt_log("[gxm] program link failed: %.600s", log);
+                glDeleteProgram(p); p = 0;
+            }
+        }
+        if (ok && path[0]) {
             GLint len = 0; glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &len);
             if (len > 0) {
                 std::vector<uint8_t> b(len + 4);
@@ -395,6 +425,98 @@ static GLuint cached_program(const VertexProgram *vp, const FragmentProgram *fp,
     }
     perf_shaders++;
     perf_shader_secs += platform_time() - t0;
+    return p;
+}
+
+static uint64_t program_key(const VertexProgram *vp, const FragmentProgram *fp, uint32_t color_format, const SceGxmTexture *tex) {
+    uint64_t k = fnv_full("pk-v1", 5, driver_id);
+    uint64_t vh = gxp_hash(vp->gxp), fh = gxp_hash(fp->gxp);
+    k = fnv_full(&vh, 8, k);
+    if (!vp->attributes.empty()) k = fnv_full(vp->attributes.data(), vp->attributes.size() * sizeof(SceGxmVertexAttribute), k);
+    k = fnv_full(&fh, 8, k);
+    k = fnv_full(&color_format, 4, k);
+    for (int i = 0; i < 16; i++) if (fp->textures_used[i]) { uint32_t f = (uint32_t)gxm::get_format(tex[i]); k = fnv_full(&f, 4, k); }
+    return k;
+}
+
+/* New programs are built on a thread of their own, with a GL context sharing the render thread's, so a scene's
+   first frames don't stop while the driver compiles (on a phone, up to a second or more a shader): until its
+   program is ready a draw is left out. Saved programs load at once. Without a second context, they're built
+   where they're needed. */
+struct BuildJob { uint64_t key; VertexProgram vp; FragmentProgram fp; uint32_t color_format; SceGxmTexture tex[16]; std::string path; };
+static std::mutex prog_lock;
+static std::condition_variable build_cv;
+static std::unordered_map<uint64_t, GLuint> programs;   // 0: being built (or failed)
+static std::deque<BuildJob> build_jobs;
+static int build_thread_state;   // 0 not started, 1 ready, -1 no second context
+static void build_thread_main() {
+    int ok = platform_shared_context();
+    {
+        std::lock_guard<std::mutex> l(prog_lock);
+        build_thread_state = ok ? 1 : -1;
+        build_cv.notify_all();
+    }
+    if (!ok) { rt_log("[gxm] shaders are built on the render thread (no second GL context)"); return; }
+    pthread_setname_np(pthread_self(), "shader builder");
+    for (;;) {
+        BuildJob j;
+        {
+            std::unique_lock<std::mutex> l(prog_lock);
+            build_cv.wait(l, [] { return !build_jobs.empty(); });
+            j = std::move(build_jobs.front());
+            build_jobs.pop_front();
+        }
+        GLuint p = build_program(&j.vp, &j.fp, j.color_format, j.tex, j.path.c_str());
+        glFinish();   // done before the render thread uses it
+        std::lock_guard<std::mutex> l(prog_lock);
+        programs[j.key] = p;
+    }
+}
+static GLuint cached_program(const VertexProgram *vp, const FragmentProgram *fp, uint32_t color_format, const SceGxmTexture *tex) {
+    uint64_t k = program_key(vp, fp, color_format, tex);
+    {
+        std::lock_guard<std::mutex> l(prog_lock);
+        auto it = programs.find(k);
+        if (it != programs.end()) return it->second;
+    }
+    char path[1200] = "";
+    if (!cache_dir.empty()) snprintf(path, sizeof path, "%s/%016llx.bin", cache_dir.c_str(), (unsigned long long)k);
+    if (path[0]) if (FILE *f = fopen(path, "rb")) {
+        std::vector<uint8_t> b;
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        if (n > 4 && n < (64 << 20)) { b.resize(n); if (fread(b.data(), 1, n, f) != (size_t)n) b.clear(); }
+        fclose(f);
+        if (b.size() > 4) {
+            GLenum fmt; memcpy(&fmt, b.data(), 4);
+            GLuint p = glCreateProgram();
+            glProgramBinary(p, fmt, b.data() + 4, (GLsizei)(b.size() - 4));
+            GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (ok) {
+                perf_shaders_loaded++;
+                std::lock_guard<std::mutex> l(prog_lock);
+                return programs[k] = p;
+            }
+            glDeleteProgram(p);   // the driver won't take it: build it again
+        }
+    }
+    {
+        std::unique_lock<std::mutex> l(prog_lock);
+        if (!build_thread_state) {
+            build_thread_state = 2;   // starting
+            std::thread(build_thread_main).detach();
+        }
+        build_cv.wait(l, [] { return build_thread_state != 2; });
+        if (build_thread_state == 1) {
+            BuildJob j;
+            j.key = k; j.vp = *vp; j.fp = *fp; j.color_format = color_format; memcpy(j.tex, tex, sizeof j.tex); j.path = path;
+            programs[k] = 0;   // left out until it's built
+            build_jobs.push_back(std::move(j));
+            build_cv.notify_all();
+            return 0;
+        }
+    }
+    GLuint p = build_program(vp, fp, color_format, tex, path);
+    std::lock_guard<std::mutex> l(prog_lock);
     return programs[k] = p;
 }
 
@@ -1069,6 +1191,36 @@ static void run_scene(Scene &sc) {
 
 // shows a frame: a render target if one has this address, else the guest memory as pixels
 static GLuint blit_prog, blit_vao, mem_tex;
+/* the GPU's time for each frame (from one present to the next), read a few frames later so nothing waits */
+static void gpu_timer(bool begin) {
+    const GLenum TIME_ELAPSED = 0x88BF, QUERY_RESULT = 0x8866, QUERY_RESULT_AVAILABLE = 0x8867;
+    static int state;   // 0 unknown, 1 on, -1 no timer queries
+    static GLuint q[4];
+    static bool pending[4], active;
+    static int next;
+    if (!state) {
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        state = ext && strstr(ext, "GL_EXT_disjoint_timer_query") ? 1 : -1;
+        if (state > 0) glGenQueries(4, q);
+        while (glGetError()) {}
+    }
+    if (state < 0) return;
+    if (!begin) {
+        if (active) { glEndQuery(TIME_ELAPSED); active = false; pending[(next + 3) % 4] = true; }
+        for (int i = 0; i < 4; i++) if (pending[i]) {
+            GLuint avail = 0; glGetQueryObjectuiv(q[i], QUERY_RESULT_AVAILABLE, &avail);
+            if (!avail) continue;
+            GLuint ns = 0; glGetQueryObjectuiv(q[i], QUERY_RESULT, &ns);
+            perf_gpu += ns / 1e9; perf_gpu_frames++;
+            pending[i] = false;
+        }
+    } else if (!pending[next]) {
+        glBeginQuery(TIME_ELAPSED, q[next]);
+        active = true;
+        next = (next + 1) % 4;
+    }
+    if (glGetError()) state = -1;   // (a driver that lists it but won't do it)
+}
 static void present(uint32_t base, uint32_t pitch, uint32_t fmt, uint32_t w, uint32_t h) {
     init();
     static GLuint vs_, fs_;
@@ -1117,7 +1269,9 @@ static void present(uint32_t base, uint32_t pitch, uint32_t fmt, uint32_t w, uin
     if (gxm_log) { GLenum e = glGetError(); if (e) rt_log("[gxm] GL error %#x at present (texture %u)", e, tex); }
     glBindVertexArray(vao);
     vita_frame_shot(screen_w, screen_h);
+    gpu_timer(false);
     { double t0 = platform_time(); platform_frame(); perf_frame(platform_time() - t0); }
+    gpu_timer(true);
     frame_no++;
 }
 } // namespace gl
@@ -1135,11 +1289,12 @@ static void perf_frame(double swap_secs) {
     double now = platform_time(), span = now - since;
     if (span < 5) return;
     rt_log("[perf] %.1f fps; render thread busy %.0f%% (%.1f ms a frame), waiting for the screen %.1f ms a frame; "
-           "shaders: %d built (%.0f ms), %d from the cache",
+           "shaders: %d built (%.0f ms), %d from the cache; GPU %.1f ms a frame",
            perf_frames / span, 100 * (perf_busy - perf_swap) / span, 1000 * (perf_busy - perf_swap) / std::max(perf_frames, 1),
-           1000 * perf_swap / std::max(perf_frames, 1), perf_shaders, 1000 * perf_shader_secs, perf_shaders_loaded);
+           1000 * perf_swap / std::max(perf_frames, 1), perf_shaders, 1000 * perf_shader_secs, perf_shaders_loaded,
+           perf_gpu_frames ? 1000 * perf_gpu / perf_gpu_frames : 0.0);
     since = now; perf_frames = 0; perf_busy = perf_swap = 0;
-    perf_shaders = perf_shaders_loaded = 0; perf_shader_secs = 0;
+    perf_shaders = perf_shaders_loaded = 0; perf_shader_secs = 0; perf_gpu = 0; perf_gpu_frames = 0;
 }
 
 static void render_thread_main() {

@@ -76,6 +76,23 @@ void platform_init(int width, int height) {
     take_window();
 }
 void platform_make_current(void) { eglMakeCurrent(dpy, surf, surf, ctx); }
+/* a GL context sharing objects with the render thread's, current on the calling thread (for building shaders):
+   without a surface (EGL_KHR_surfaceless_context), else a 1x1 one */
+int platform_shared_context(void) {
+    EGLint ca[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
+    EGLContext c2 = eglCreateContext(dpy, cfg, ctx, ca);
+    if (c2 == EGL_NO_CONTEXT) return 0;
+    if (eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, c2)) return 1;
+    EGLint attr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, 0x40, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
+    EGLConfig pc; EGLint n = 0;
+    if (eglChooseConfig(dpy, attr, &pc, 1, &n) && n) {
+        EGLint pb[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+        EGLSurface s2 = eglCreatePbufferSurface(dpy, pc, pb);
+        if (s2 != EGL_NO_SURFACE && eglMakeCurrent(dpy, s2, s2, c2)) return 1;
+    }
+    eglDestroyContext(dpy, c2);
+    return 0;
+}
 
 int platform_frame(void) {
     eglSwapBuffers(dpy, surf);

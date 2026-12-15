@@ -10,6 +10,7 @@
 static EGLDisplay dpy;
 static EGLContext ctx;
 static EGLSurface surf;
+static EGLConfig cfg_used;
 static int frames;
 static double quit_at = -1;
 
@@ -29,6 +30,7 @@ void platform_init(int width, int height) {
     EGLConfig cfg; EGLint n = 0;
     eglChooseConfig(dpy, cfg_attr, &cfg, 1, &n);
     if (!n) rt_fatal(NULL, "[desktop] no EGL config");
+    cfg_used = cfg;
     EGLint pb[] = {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE};
     surf = eglCreatePbufferSurface(dpy, cfg, pb);
     EGLint ca[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
@@ -39,6 +41,18 @@ void platform_init(int width, int height) {
     rt_log("[desktop] GLES context %dx%d", width, height);
 }
 void platform_make_current(void) { eglMakeCurrent(dpy, surf, surf, ctx); }
+/* a GL context sharing objects with the render thread's, current on the calling thread (for building shaders) */
+int platform_shared_context(void) {
+    EGLint ca[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
+    EGLContext c2 = eglCreateContext(dpy, cfg_used, ctx, ca);
+    if (c2 == EGL_NO_CONTEXT) return 0;
+    if (eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, c2)) return 1;
+    EGLint pb[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+    EGLSurface s2 = eglCreatePbufferSurface(dpy, cfg_used, pb);
+    if (s2 != EGL_NO_SURFACE && eglMakeCurrent(dpy, s2, s2, c2)) return 1;
+    eglDestroyContext(dpy, c2);
+    return 0;
+}
 
 void *platform_gl_proc(const char *name) { return (void *)eglGetProcAddress(name); }
 

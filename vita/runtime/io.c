@@ -201,7 +201,8 @@ static VFile *file_get(uint32_t h) { return h < 1024 && files[h].used ? &files[h
    entries: name hash, type, name offset, location, size; the names after them), and reads each at the size given
    there, so the English text comes in there: the game gets a copy of the table in which every Japanese message
    file's entry describes the English one (its name, size and place; the hash stays, so lookups still find it).
-   The copy is kept beside the save folder. VITA_TEXT_LANG=jpn keeps the Japanese. */
+   Screen layouts with their own text (X_KSLT.kslt: options, character profiles, guides, status) get the same
+   swap for their X_ENG_KSLT.kslt. The copy is kept beside the save folder. VITA_TEXT_LANG=jpn keeps the Japanese. */
 static const char *english_index(const char *host, char *out, size_t n) {
     const char *e = getenv("VITA_TEXT_LANG");
     size_t hl = strlen(host);
@@ -221,10 +222,14 @@ static const char *english_index(const char *host, char *out, size_t n) {
     for (uint32_t i = 0; i < count; i++) {
         const char *nm = NAME(i);
         if ((size_t)(nm - (const char *)d) >= (size_t)sz) continue;
-        const char *m = strstr(nm, "/message/jpn/"), *suf = m ? strstr(m, "_JPN.") : NULL;
-        if (!suf) continue;
         char want[512];
-        snprintf(want, sizeof want, "%.*s/message/usa/%.*s_USA%s", (int)(m - nm), nm, (int)(suf - (m + 13)), m + 13, suf + 4);
+        const char *m = strstr(nm, "/message/jpn/"), *suf = m ? strstr(m, "_JPN.") : NULL;
+        const char *kslt = strstr(nm, "_KSLT.kslt");
+        if (suf)        /* message text: 00/message/jpn/X_JPN.bin -> 00/message/usa/X_USA.bin */
+            snprintf(want, sizeof want, "%.*s/message/usa/%.*s_USA%s", (int)(m - nm), nm, (int)(suf - (m + 13)), m + 13, suf + 4);
+        else if (kslt && !strstr(nm, "_ENG_KSLT"))   /* screens with text in them: X_KSLT.kslt -> X_ENG_KSLT.kslt */
+            snprintf(want, sizeof want, "%.*s_ENG%s", (int)(kslt - nm), nm, kslt);
+        else continue;
         for (uint32_t j = 0; j < count; j++) {
             if (strcmp(NAME(j), want)) continue;
             memcpy(ENT(i) + 4, ENT(j) + 4, 32);   /* all but the hash */
@@ -248,7 +253,7 @@ static const char *english_index(const char *host, char *out, size_t n) {
     free(d);
     if (!ok) return host;
     static int said;
-    if (!said++) rt_log("[io] English text: %d message files in %s", changed, host);
+    if (!said++) rt_log("[io] English text: %d files (messages and screens) in %s", changed, host);
     return out;
 }
 
