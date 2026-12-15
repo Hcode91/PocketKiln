@@ -480,7 +480,7 @@ static GLuint build_program(const VertexProgram *vp, const FragmentProgram *fp, 
 }
 
 static uint64_t program_key(const VertexProgram *vp, const FragmentProgram *fp, uint32_t color_format, const SceGxmTexture *tex) {
-    uint64_t k = fnv_full("pk-v2", 5, driver_id);   // (v2: uniforms in uniform buffers)
+    uint64_t k = fnv_full("pk-v3", 5, driver_id);   // (v2: uniforms in uniform buffers; v3: the uniform copy unrolled)
     uint64_t vh = gxp_hash(vp->gxp), fh = gxp_hash(fp->gxp);
     k = fnv_full(&vh, 8, k);
     if (!vp->attributes.empty()) k = fnv_full(vp->attributes.data(), vp->attributes.size() * sizeof(SceGxmVertexAttribute), k);

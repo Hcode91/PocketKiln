@@ -1456,7 +1456,7 @@ static void present(uint32_t base, uint32_t pitch, uint32_t fmt, uint32_t w, uin
     bool shown = false;
     if (!headless && swapchain && !swapchain_bad) {
         VkResult r = p_vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &idx);
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) { fb = sc_fbs[idx]; shown = true; }
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) { fb = sc_fbs[idx]; shown = true; }   // (suboptimal: see below)
         else { swapchain_bad = true; rt_log("[vk] acquiring the screen: %d", (int)r); }
     }
     wait_secs += platform_time() - t0;
@@ -1500,7 +1500,9 @@ static void present(uint32_t base, uint32_t pitch, uint32_t fmt, uint32_t w, uin
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &f.rendered; pi.swapchainCount = 1; pi.pSwapchains = &swapchain; pi.pImageIndices = &idx;
         VkResult r = p_vkQueuePresentKHR(queue, &pi);
-        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) swapchain_bad = true;
+        // only a swapchain that can't be shown any more is made again. "Suboptimal" comes every frame on a phone
+        // turned from its natural way up (the system turns the picture): making it again each frame stalled the GPU
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) swapchain_bad = true;
     }
     if (headless) shot(off_img);
     int pf = platform_frame();

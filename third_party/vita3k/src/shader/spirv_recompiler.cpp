@@ -911,21 +911,21 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
 }
 
 // For uniform buffer resigned in registers
+// PocketKiln: unrolled (one copy a vec4, at constant indices) instead of a loop with a variable index. A register
+// bank indexed by a variable can't be kept in registers, and phone drivers (Adreno) then keep the whole bank in
+// slow scratch memory for every access in the shader: a full-screen pass took 15-40 ms. Same result either way.
 static void copy_uniform_block_to_register(spv::Builder &builder, spv::Id sa_bank, spv::Id block, spv::Id ite, const int start, const int vec4_count) {
-    int start_in_vec4_granularity = start / 4;
-
-    utils::make_for_loop(builder, ite, builder.makeIntConstant(0), builder.makeIntConstant(vec4_count), [&]() {
-        spv::Id to_copy = utils::create_access_chain(builder, builder.getStorageClass(block), block, { builder.createLoad(ite, spv::NoPrecision) });
+    (void)ite;
+    const int start_in_vec4_granularity = start / 4;
+    for (int k = 0; k < vec4_count; k++) {
+        spv::Id to_copy = utils::create_access_chain(builder, builder.getStorageClass(block), block, { builder.makeIntConstant(k) });
         to_copy = builder.createLoad(to_copy, spv::NoPrecision);
-        const spv::Id ite_loaded = builder.createLoad(ite, spv::NoPrecision);
-        const spv::Id ite_type = builder.getTypeId(ite_loaded);
-        spv::Id dest = utils::create_access_chain(builder, spv::StorageClassPrivate, sa_bank, { builder.createBinOp(spv::OpIAdd, ite_type, ite_loaded, builder.makeIntConstant(start_in_vec4_granularity)) });
-        spv::Id dest_friend = spv::NoResult;
+        spv::Id dest = utils::create_access_chain(builder, spv::StorageClassPrivate, sa_bank, { builder.makeIntConstant(k + start_in_vec4_granularity) });
 
         if (start % 4 == 0) {
             builder.createStore(to_copy, dest);
         } else {
-            dest_friend = utils::create_access_chain(builder, spv::StorageClassPrivate, sa_bank, { builder.createBinOp(spv::OpIAdd, ite_type, ite_loaded, builder.makeIntConstant(start_in_vec4_granularity + 1)) });
+            spv::Id dest_friend = utils::create_access_chain(builder, spv::StorageClassPrivate, sa_bank, { builder.makeIntConstant(k + start_in_vec4_granularity + 1) });
 
             std::vector<spv::IdImmediate> ops_copy_1 = { { true, builder.createLoad(dest, spv::NoPrecision) }, { true, to_copy } };
             std::vector<spv::IdImmediate> ops_copy_2 = { { true, builder.createLoad(dest_friend, spv::NoPrecision) }, { true, to_copy } };
@@ -946,7 +946,7 @@ static void copy_uniform_block_to_register(spv::Builder &builder, spv::Id sa_ban
             builder.createStore(to_copy, dest);
             builder.createStore(to_copy_2, dest_friend);
         }
-    });
+    }
 }
 
 static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProgram &program, utils::SpirvUtilFunctions &utils,
