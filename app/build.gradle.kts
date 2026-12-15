@@ -7,7 +7,8 @@ plugins {
 // so games built before it are offered an optional rebuild. Changes that don't alter the written code, or that
 // are in the runtime (which every game picks up without a rebuild), leave it alone.
 // 1: direct calls between a game's DLLs (Dec 2026)
-val recompilerVersion = 1
+// 2: iPhone: add/sub pc, pc, #n is a jump inside the function (Sonic Spinball's New Game) (Dec 2026)
+val recompilerVersion = 2
 
 android {
     namespace = "com.hcode91.pocketkiln"
