@@ -42,7 +42,8 @@ public final class StoreClientTest {
     }
 
     public static void main(String[] args) throws Exception {
-        check(StoreClient.validateServer(" http://OUYA.cweiske.de/ ").equals("http://ouya.cweiske.de"), "server normalised");
+        check(StoreClient.validateServer(" http://OUYA.cweiske.de/ ").equals("https://ouya.cweiske.de"), "server normalised, and taken as https");
+        check(StoreClient.validateServer("https://ouya.cweiske.de").equals("https://ouya.cweiske.de"), "https server kept");
         for (String bad : List.of("ftp://x", "http://ouya.cweiske.de/api/v1", "http://u:p@host", "nonsense"))
             try { StoreClient.validateServer(bad); throw new AssertionError("accepted " + bad); } catch (IllegalArgumentException expected) {}
 
@@ -58,11 +59,12 @@ public final class StoreClientTest {
         Map<String, Fake> routes = new HashMap<>();
         StoreClient client = new StoreClient("http://ouya.cweiske.de", url -> {
             String key = url.toString();
-            if (key.equals("http://ouya.cweiske.de/api/v1/discover/discover")) return new Fake(url, 200, DISCOVER.getBytes(StandardCharsets.UTF_8), null);
-            if (key.equals("http://ouya.cweiske.de/api/v1/details?app=com.ryo.armagetronadouya")) return new Fake(url, 200, details(apk.length, md5).getBytes(StandardCharsets.UTF_8), null);
-            if (key.equals("http://ouya.cweiske.de/api/v1/apps/53aeff84-ad7c-4239-9b0d-a4681a74a8dc/download"))
+            if (!key.startsWith("https://")) throw new AssertionError("plain http opened: " + key);
+            if (key.equals("https://ouya.cweiske.de/api/v1/discover/discover")) return new Fake(url, 200, DISCOVER.getBytes(StandardCharsets.UTF_8), null);
+            if (key.equals("https://ouya.cweiske.de/api/v1/details?app=com.ryo.armagetronadouya")) return new Fake(url, 200, details(apk.length, md5).getBytes(StandardCharsets.UTF_8), null);
+            if (key.equals("https://ouya.cweiske.de/api/v1/apps/53aeff84-ad7c-4239-9b0d-a4681a74a8dc/download"))
                 return new Fake(url, 200, "{\"app\":{\"fileSize\":17,\"version\":\"53aeff84\",\"downloadLink\":\"http://ouya.cweiske.de/apks/com.ryo.armagetronadouya/com.ryo.armagetronadouya-8.apk\"}}".getBytes(StandardCharsets.UTF_8), null);
-            if (key.equals("http://ouya.cweiske.de/apks/com.ryo.armagetronadouya/com.ryo.armagetronadouya-8.apk")) return new Fake(url, 302, new byte[0], "https://archive.example/dl/game.apk");
+            if (key.equals("https://ouya.cweiske.de/apks/com.ryo.armagetronadouya/com.ryo.armagetronadouya-8.apk")) return new Fake(url, 302, new byte[0], "http://archive.example/dl/game.apk");
             if (key.equals("https://archive.example/dl/game.apk")) return new Fake(url, 200, apk, null);
             return new Fake(url, 404, new byte[0], null);
         });
@@ -73,7 +75,7 @@ public final class StoreClientTest {
         File dir = Files.createTempDirectory("store").toFile(), target = new File(dir, "game.apk");
         long[] seen = {0};
         client.download(g, target, new StoreClient.Progress() { public void update(long d, long t) { seen[0] = d; } public boolean cancelled() { return false; } });
-        check(Arrays.equals(Files.readAllBytes(target.toPath()), apk) && seen[0] == apk.length, "download followed http->https redirect and saved the APK");
+        check(Arrays.equals(Files.readAllBytes(target.toPath()), apk) && seen[0] == apk.length, "http download link and redirect upgraded to https, and the APK saved");
         g.md5 = "00000000000000000000000000000000";
         try { client.download(g, target, null); throw new AssertionError("bad checksum accepted"); } catch (IOException expected) {}
         check(!new File(dir, "game.apk.part").exists(), "partial file removed after a failed check");

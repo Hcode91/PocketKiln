@@ -9,14 +9,14 @@ import java.util.*;
 import org.json.*;
 
 /**
- * Client for a stouyapi community OUYA server (default http://ouya.cweiske.de): the Discover
+ * Client for a stouyapi community OUYA server (default https://ouya.cweiske.de): the Discover
  * pages, game detail pages and APK download links that the OUYA's own store used. Plain Java
- * (org.json) so it runs in host tests. The public server answers over plain HTTP and redirects
- * HTTPS to HTTP; game files may be served by other hosts (e.g. the Internet Archive) through
- * redirects, which are followed for http/https only.
+ * (org.json) so it runs in host tests. Everything goes over HTTPS only: the server's data still
+ * gives http:// links (images, downloads, redirects to other hosts such as the Internet Archive),
+ * and each is upgraded to https:// before it's opened. A host that only answers plain HTTP fails.
  */
 public final class StoreClient {
-    public static final String DEFAULT_SERVER = "http://ouya.cweiske.de";
+    public static final String DEFAULT_SERVER = "https://ouya.cweiske.de";
     static final int MAX_JSON = 4 * 1024 * 1024, MAX_REDIRECTS = 6;
     static final long MAX_APK = 4L * 1024 * 1024 * 1024;
 
@@ -30,16 +30,16 @@ public final class StoreClient {
     StoreClient(String server, Connections connections) { base = validateServer(server); this.connections = connections; }
     public String server() { return base; }
 
-    /** http(s)://host[:port] with no credentials, path, query or fragment. */
+    /** https://host[:port] with no credentials, path, query or fragment (an http:// address is taken as https://). */
     public static String validateServer(String value) {
         try {
             URI u = new URI(value == null ? "" : value.trim());
             String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
             if (!(scheme.equals("http") || scheme.equals("https")) || u.getHost() == null || u.getRawUserInfo() != null || u.getRawQuery() != null || u.getRawFragment() != null)
-                throw new IllegalArgumentException("Use a server address like http://ouya.cweiske.de");
+                throw new IllegalArgumentException("Use a server address like https://ouya.cweiske.de");
             String path = u.getRawPath();
             if (path != null && !path.isEmpty() && !path.equals("/")) throw new IllegalArgumentException("Use the server address only, without /api/...");
-            return new URI(scheme, null, u.getHost().toLowerCase(Locale.ROOT), u.getPort(), null, null, null).toASCIIString();
+            return new URI("https", null, u.getHost().toLowerCase(Locale.ROOT), u.getPort() == 80 ? -1 : u.getPort(), null, null, null).toASCIIString();
         } catch (URISyntaxException e) { throw new IllegalArgumentException("Invalid server address", e); }
     }
 
@@ -158,11 +158,23 @@ public final class StoreClient {
         return URLEncoder.encode(value, "UTF-8").replace("+", "%20");
     }
 
-    /** Opens url following up to MAX_REDIRECTS http/https redirects (HttpURLConnection does not cross schemes). */
+    /** The https:// form of an http:// or https:// address; anything else is refused. */
+    static String secure(String url) throws IOException {
+        String lower = url.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("https://")) return url;
+        if (lower.startsWith("http://")) {
+            URL u = new URL(url);
+            int port = u.getPort() == 80 ? -1 : u.getPort();
+            return new URL("https", u.getHost(), port, u.getFile()).toString();
+        }
+        throw new IOException("Unsupported address " + url);
+    }
+
+    /** Opens url over HTTPS, following up to MAX_REDIRECTS redirects (each upgraded to HTTPS too). */
     HttpURLConnection open(String url, int timeoutMs) throws IOException {
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            URL u = new URL(url);
-            if (!(u.getProtocol().equals("http") || u.getProtocol().equals("https"))) throw new IOException("Unsupported address " + u.getProtocol());
+            URL u = new URL(secure(url));
+            if (!u.getProtocol().equals("https")) throw new IOException("Unsupported address " + u.getProtocol());
             HttpURLConnection c = connections.open(u);
             c.setInstanceFollowRedirects(false); c.setConnectTimeout(timeoutMs); c.setReadTimeout(timeoutMs);
             c.setRequestProperty("User-Agent", "PocketKiln-store/1");
