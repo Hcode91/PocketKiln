@@ -781,6 +781,39 @@ int ui_button_touch(CPU *c, uint32_t view, int action, float x, float y) {
     return 1;
 }
 
+/* ------------------------------------------------------------------ Core Animation's functions */
+double now_seconds(void);
+IMP(_CACurrentMediaTime) { RETD(c, now_seconds()); }
+/* CATransform3D: 16 floats, passed in r1-r3 and the stack (r0 is where the result goes) */
+static void t3d_args(CPU *c, int first, float *m) { for (int i = 0; i < 16; i++) m[i] = u2f(ARG(c, first + i)); }
+static void t3d_mul(const float *a, const float *b, float *r) {   /* a then b, row vectors: a x b */
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { float s = 0; for (int k = 0; k < 4; k++) s += a[4 * i + k] * b[4 * k + j]; r[4 * i + j] = s; }
+}
+IMP(_CATransform3DConcat) { float a[16], b[16], r[16]; t3d_args(c, 1, a); t3d_args(c, 17, b); t3d_mul(a, b, r); put_floats(c->r[0], r, 16); }
+IMP(_CATransform3DMakeRotation) {   /* (angle, x, y, z) */
+    float a = argf(c, 1), x = argf(c, 2), y = argf(c, 3), z = argf(c, 4), l = sqrtf(x * x + y * y + z * z);
+    float r[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    if (l > 0) {
+        x /= l; y /= l; z /= l; float s = sinf(a), co = cosf(a), t = 1 - co;
+        float m[16] = {t * x * x + co, t * x * y + z * s, t * x * z - y * s, 0, t * x * y - z * s, t * y * y + co, t * y * z + x * s, 0,
+                       t * x * z + y * s, t * y * z - x * s, t * z * z + co, 0, 0, 0, 0, 1};
+        memcpy(r, m, sizeof r);
+    }
+    put_floats(c->r[0], r, 16);
+}
+IMP(_CATransform3DMakeScale) { float r[16] = {argf(c, 1), 0, 0, 0, 0, argf(c, 2), 0, 0, 0, 0, argf(c, 3), 0, 0, 0, 0, 1}; put_floats(c->r[0], r, 16); }
+IMP(_CATransform3DMakeTranslation) { float r[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, argf(c, 1), argf(c, 2), argf(c, 3), 1}; put_floats(c->r[0], r, 16); }
+IMP(_CGRectContainsPoint) {   /* (rect, point) */
+    float x = argf(c, 0), y = argf(c, 1), w = argf(c, 2), h = argf(c, 3), px = argf(c, 4), py = argf(c, 5);
+    if (w < 0) { x += w; w = -w; } if (h < 0) { y += h; h = -h; }
+    RET(c, px >= x && px < x + w && py >= y && py < y + h);
+}
+/* a layer's transform: a 3D one is kept as its 2D part */
+NM(lay_set_transform) {
+    Layer *s = layer_of(SELF); float m[16]; t3d_args(c, 2, m);
+    s->xf = (Xform){m[0], m[1], m[4], m[5], m[12], m[13]}; s->has_xf = 1;
+}
+
 /* ------------------------------------------------------------------ CATransaction: nothing animates */
 NM(ca_nothing) { (void)c; }
 NM(ca_no) { c->r[0] = 0; }
@@ -805,10 +838,10 @@ void uiviews_setup(void) {
     DEF("setBackgroundColor:", lay_set_bg); DEF("setAffineTransform:", lay_set_affine); DEF("addSublayer:", lay_add_sub);
     DEF("insertSublayer:atIndex:", lay_insert_sub); DEF("removeFromSuperlayer", lay_remove); DEF("sublayers", lay_sublayers);
     DEF("superlayer", lay_superlayer); DEF("delegate", lay_delegate); DEF("dealloc", lay_dealloc);
-    DEF("setContentsRect:", lay_set_contents_rect);
+    DEF("setContentsRect:", lay_set_contents_rect); DEF("setTransform:", lay_set_transform);
     static const char *nops[] = {"setMinificationFilter:", "setMagnificationFilter:", "setEdgeAntialiasingMask:", "setNeedsDisplay",
         "setNeedsDisplayInRect:", "setMasksToBounds:", "setCornerRadius:", "setBorderWidth:", "setBorderColor:", "setDelegate:",
-        "setContentsScale:", "setTransform:", "setZPosition:", "setShouldRasterize:", "setRasterizationScale:", "setAnchorPoint:",
+        "setContentsScale:", "setZPosition:", "setShouldRasterize:", "setRasterizationScale:", "setAnchorPoint:",
         "setShadowOpacity:", "setShadowColor:", "setShadowOffset:", "setShadowRadius:", "removeAllAnimations", "addAnimation:forKey:",
         "removeAnimationForKey:", "setName:", "setDoubleSided:", "layoutIfNeeded", "setNeedsLayout", "setActions:"};
     for (unsigned i = 0; i < sizeof nops / sizeof *nops; i++) DEF(nops[i], lay_nop);

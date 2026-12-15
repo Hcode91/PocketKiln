@@ -111,6 +111,8 @@ IMP(_alcCloseDevice) { if (unwrap(ARG(c, 0)) == open_device) open_device = NULL;
 IMP(_alcCreateContext) { RET(c, get_alcCreateContext() ? wrap(get_alcCreateContext()(unwrap(ARG(c, 0)), NULL)) : 0x1fe); }
 IMP(_alcDestroyContext) { if (get_alcDestroyContext()) get_alcDestroyContext()(unwrap(ARG(c, 0))); }
 IMP(_alcGetCurrentContext) { RET(c, get_alcGetCurrentContext() ? wrap(get_alcGetCurrentContext()()) : 0x1fe); }
+IMP(_alcProcessContext) { (void)c; }
+IMP(_alcSuspendContext) { (void)c; }
 IMP(_alcMakeContextCurrent) { RET(c, get_alcMakeContextCurrent() ? get_alcMakeContextCurrent()(unwrap(ARG(c, 0))) : 1); }
 /* extension functions by name: alBufferDataStatic (Apple's, data kept by the caller) is the same call as
    alBufferData here, since the data is copied */

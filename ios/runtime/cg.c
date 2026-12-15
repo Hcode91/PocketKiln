@@ -397,6 +397,10 @@ static void begin_image_context(CPU *c, float w, float h) {
     if (ui_ctx_depth < 16) ui_ctx_stack[ui_ctx_depth++] = ctx;
     memcpy(c->r, saved, sizeof saved);
 }
+IMP(_UIRectFill) {   /* (rect): the current context, its fill colour */
+    Ctx *x = ui_ctx_depth ? ctx_of(ui_ctx_stack[ui_ctx_depth - 1]) : NULL;
+    if (x) fill_rect(x, argf(c, 0), argf(c, 1), argf(c, 2), argf(c, 3), x->g.fill);
+}
 IMP(_UIGraphicsBeginImageContext) { begin_image_context(c, argf(c, 0), argf(c, 1)); }
 IMP(_UIGraphicsBeginImageContextWithOptions) { begin_image_context(c, argf(c, 0), argf(c, 1)); }
 IMP(_UIGraphicsEndImageContext) {

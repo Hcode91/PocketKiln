@@ -1,6 +1,7 @@
 /* Starts the recompiled game: memory, the image, the runtime classes, static constructors, main(). */
 #include "objc.h"
 #include <unistd.h>
+#include <ctype.h>
 
 void load_image(const char *exe);
 void foundation_setup(void);
@@ -35,6 +36,19 @@ uint32_t data_constant(const char *name) {
         if (!strcmp(name, "_CGRectNull")) { ST32(g, u); ST32(g + 4, u); }
         else { float m = -1e30f, b = 2e30f; memcpy(&u, &m, 4); ST32(g, u); ST32(g + 4, u); memcpy(&u, &b, 4); ST32(g + 8, u); ST32(g + 12, u); }
         return g;
+    }
+    /* Core Animation's names have short values: kCAGravityResizeAspect is "resizeAspect", kCAFilterLinear "linear" */
+    {   static const char *pre[] = {"_kCAGravity", "_kCAFilter", "_kCATransaction", "_kCAMediaTimingFunction", "_kCAFillMode",
+                                    "_kCATransition", "_kCAAnimation", "_kCAOnOrder"};
+        for (unsigned i = 0; i < sizeof pre / sizeof *pre; i++) {
+            size_t n = strlen(pre[i]);
+            if (strncmp(name, pre[i], n) || !name[n]) continue;
+            char v[64]; snprintf(v, sizeof v, "%s", name + n);
+            v[0] = (char)tolower((unsigned char)v[0]);
+            extern uint32_t ns_string_new(const char *s);
+            uint32_t g = gmalloc(4); ST32(g, ns_string_new(v));
+            return g;
+        }
     }
     if (!strcmp(name, "_NSFoundationVersionNumber")) { uint32_t g = gcalloc(1, 8); double v = 1047.25; memcpy(M + g, &v, 8); return g; }   /* iOS 7 */
     if (!strncmp(name, "_kCMTime", 8) || !strcmp(name, "_NDR_record") || !strcmp(name, "_UIBackgroundTaskInvalid")
