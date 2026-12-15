@@ -1,3 +1,4 @@
+#include <unordered_set>
 // PocketKiln - the PS Vita runtime: SceGxm (the GPU library) on OpenGL ES 3.2.
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
@@ -219,6 +220,11 @@ static int perf_shaders, perf_shaders_loaded;   // programs built from the Vita'
 static double perf_shader_secs;
 static double perf_gpu;   // GPU time, from timer queries (GL_EXT_disjoint_timer_query)
 static int perf_gpu_frames;
+/* GPU profile: every 5 s one frame has each scene timed, and the next one each draw; the slowest go to the log */
+static int prof_mode, prof_request, prof_next = 1;   // 0 off, 1 scenes, 2 draws
+struct ProfQ { unsigned q; std::string what; };
+static std::vector<ProfQ> prof_pending;
+static int prof_pending_kind;
 namespace gl {
 static bool ready;
 static GLuint vao, vbo[16], ibo, ssbo[2], info_ubo[2];
@@ -1125,8 +1131,18 @@ static void run_draw(const Draw &d, const DrawOffs &o, size_t base) {
     // indices
     const GLenum itype = d.index_type == SCE_GXM_INDEX_FORMAT_U32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
     const void *ioff = (const void *)(uintptr_t)(base + o.idx);
+    GLuint draw_q = 0;
+    if (prof_mode == 2) { glGenQueries(1, &draw_q); glBeginQuery(0x88BF, draw_q); }
     if (d.instances > 1) glDrawElementsInstanced(prim(d.prim), d.index_count, itype, ioff, d.instances);
     else glDrawElements(prim(d.prim), d.index_count, itype, ioff);
+    if (draw_q) {
+        glEndQuery(0x88BF);
+        int ntex = 0; for (int k = 0; k < 16; k++) if (d.textures[k].data_addr) ntex++;
+        char w[200]; snprintf(w, sizeof w, "draw on %ux%u: vertex %08x fragment %08x, %u indices x%u, %d textures, blend %s",
+                              cur_color.width, cur_color.height, vp->gxp, fp->gxp, d.index_count, d.instances, ntex,
+                              glIsEnabled(GL_BLEND) ? "on" : "off");
+        prof_pending.push_back({draw_q, w});
+    }
 }
 
 static void run_scene(Scene &sc) {
@@ -1136,6 +1152,8 @@ static void run_scene(Scene &sc) {
                         sc.color.colorFormat, sc.has_ds ? sc.ds.depth_data : 0, sc.draws.size());
     cur_color = sc.color;
     cur_fb_h = sc.color.height;
+    GLuint scene_q = 0;
+    if (prof_mode == 1) { glGenQueries(1, &scene_q); glBeginQuery(0x88BF /* TIME_ELAPSED */, scene_q); }
     GLuint fbo = framebuffer(sc.color, sc.has_ds ? &sc.ds : nullptr);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glBindVertexArray(vao);
@@ -1174,6 +1192,19 @@ static void run_scene(Scene &sc) {
         for (size_t i = 0; i < sc.draws.size(); i++) run_draw(sc.draws[i], offs[i], base);
         ring_fence(base, base + staging.size());
     }
+    // a depth buffer not stored to memory is not needed after the scene: a tiled GPU (Adreno) then skips writing it out
+    static std::unordered_set<uint32_t> loaded_depths;   // (never for a depth buffer a scene has loaded)
+    if (sc.has_ds && sc.ds.force_load) loaded_depths.insert(sc.ds.depth_data);
+    if (sc.has_ds && !sc.ds.disabled() && !sc.ds.force_store && !loaded_depths.count(sc.ds.depth_data)) {
+        const GLenum att[] = {GL_DEPTH_STENCIL_ATTACHMENT};
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, att);
+    }
+    if (scene_q) {
+        glEndQuery(0x88BF);
+        char w[160]; snprintf(w, sizeof w, "scene %08x %ux%u format %08x, %zu draws%s", sc.color.data, sc.color.width, sc.color.height,
+                              sc.color.colorFormat, sc.draws.size(), sc.has_ds && !sc.ds.disabled() ? ", depth" : "");
+        prof_pending.push_back({scene_q, w});
+    }
     surfaces[sc.color.data].used = frame_no;
     surfaces[sc.color.data].version++;
     if (const char *dd = getenv("VITA_SCENE_DUMP")) {
@@ -1198,6 +1229,7 @@ static void gpu_timer(bool begin) {
     static GLuint q[4];
     static bool pending[4], active;
     static int next;
+    while (glGetError()) {}   // (errors the game's draws left are not the timer's)
     if (!state) {
         const char *ext = (const char *)glGetString(GL_EXTENSIONS);
         state = ext && strstr(ext, "GL_EXT_disjoint_timer_query") ? 1 : -1;
@@ -1220,6 +1252,25 @@ static void gpu_timer(bool begin) {
         next = (next + 1) % 4;
     }
     if (glGetError()) state = -1;   // (a driver that lists it but won't do it)
+}
+/* the profiled frame's times, logged once the GPU has them all (slowest first) */
+static void prof_collect() {
+    if (prof_pending.empty()) return;
+    GLuint avail = 0;
+    glGetQueryObjectuiv(prof_pending.back().q, 0x8867 /* RESULT_AVAILABLE */, &avail);
+    if (!avail) return;
+    std::vector<std::pair<double, std::string>> t;
+    double total = 0;
+    for (auto &p : prof_pending) {
+        GLuint ns = 0; glGetQueryObjectuiv(p.q, 0x8866 /* RESULT */, &ns);
+        glDeleteQueries(1, &p.q);
+        t.push_back({ns / 1e6, p.what}); total += ns / 1e6;
+    }
+    size_t n = t.size();
+    std::sort(t.begin(), t.end(), [](auto &a, auto &b) { return a.first > b.first; });
+    rt_log("[gpu] %s: %zu timed, %.1f ms in all", prof_pending_kind == 1 ? "scenes" : "draws", n, total);
+    for (size_t i = 0; i < t.size() && i < (prof_pending_kind == 1 ? 8u : 12u); i++) rt_log("[gpu]   %.2f ms  %s", t[i].first, t[i].second.c_str());
+    prof_pending.clear();
 }
 static void present(uint32_t base, uint32_t pitch, uint32_t fmt, uint32_t w, uint32_t h) {
     init();
@@ -1265,13 +1316,19 @@ static void present(uint32_t base, uint32_t pitch, uint32_t fmt, uint32_t w, uin
     glBindVertexArray(blit_vao);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
+    // scaled up smoothly (the game's own sampling of this surface, if any, sets its filter again when it binds it)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     if (gxm_log) { GLenum e = glGetError(); if (e) rt_log("[gxm] GL error %#x at present (texture %u)", e, tex); }
     glBindVertexArray(vao);
     vita_frame_shot(screen_w, screen_h);
+    if (prof_mode) { prof_pending_kind = prof_mode; prof_mode = 0; }
     gpu_timer(false);
+    prof_collect();
     { double t0 = platform_time(); platform_frame(); perf_frame(platform_time() - t0); }
-    gpu_timer(true);
+    if (prof_request && prof_pending.empty()) { prof_mode = prof_request; prof_request = 0; }
+    else gpu_timer(true);
     frame_no++;
 }
 } // namespace gl
@@ -1293,6 +1350,7 @@ static void perf_frame(double swap_secs) {
            perf_frames / span, 100 * (perf_busy - perf_swap) / span, 1000 * (perf_busy - perf_swap) / std::max(perf_frames, 1),
            1000 * perf_swap / std::max(perf_frames, 1), perf_shaders, 1000 * perf_shader_secs, perf_shaders_loaded,
            perf_gpu_frames ? 1000 * perf_gpu / perf_gpu_frames : 0.0);
+    if (perf_gpu_frames) { prof_request = prof_next; prof_next = 3 - prof_next; }   // (only where the timer works)
     since = now; perf_frames = 0; perf_busy = perf_swap = 0;
     perf_shaders = perf_shaders_loaded = 0; perf_shader_secs = 0; perf_gpu = 0; perf_gpu_frames = 0;
 }
