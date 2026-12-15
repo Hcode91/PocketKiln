@@ -1212,7 +1212,7 @@ class MainActivity : Activity() {
                 offerTry(dirs, "No supported game found in that folder.")
             } else if (m == null) {
                 ui.post { setIdle(); showWrongVersion(wrong) }
-            } else if (m.isWin64 || m.hasModules || m.isPlayerGame) {
+            } else if (m.isWin64 || m.hasModules || m.isPlayerGame || m.isVita) {
                 // these recompilers read the game when it's built; nothing to analyse first
                 ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
             } else {
@@ -1262,7 +1262,7 @@ class MainActivity : Activity() {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("tree_${cfg.id}", uri)
                 .putString("path_${cfg.id}", dir.path).apply()
-            if (cfg.isWin64 || cfg.hasModules || cfg.isPlayerGame) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
+            if (cfg.isWin64 || cfg.hasModules || cfg.isPlayerGame || cfg.isVita) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
             else { ui.post { section = cfg.section }; runAnalysis(cfg) }
         }
     }
@@ -1445,7 +1445,7 @@ class MainActivity : Activity() {
                     showSheet(m)
                 }
             }
-            if (m != null && !m.isWin64 && !m.hasModules) runAnalysis(m)
+            if (m != null && !m.isWin64 && !m.hasModules && !m.isVita) runAnalysis(m)
         }
     }
 

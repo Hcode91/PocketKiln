@@ -31,6 +31,7 @@ extern "C" {
 #include <deque>
 #include <functional>
 #include <map>
+#include <pthread.h>
 #include <set>
 #include <tuple>
 #include <memory>
@@ -212,6 +213,7 @@ static void wait_idle() {
 extern int screen_w, screen_h;
 void vita_frame_shot(int w, int h);
 
+static void perf_frame(double swap_secs);   // performance log, below
 namespace gl {
 static bool ready;
 static GLuint vao, vbo[16], ibo, ssbo[2], info_ubo[2];
@@ -959,12 +961,28 @@ static void present(uint32_t base, uint32_t pitch, uint32_t fmt, uint32_t w, uin
     if (gxm_log) { GLenum e = glGetError(); if (e) rt_log("[gxm] GL error %#x at present (texture %u)", e, tex); }
     glBindVertexArray(vao);
     vita_frame_shot(screen_w, screen_h);
-    platform_frame();
+    { double t0 = platform_time(); platform_frame(); perf_frame(platform_time() - t0); }
     frame_no++;
 }
 } // namespace gl
 
 int screen_w = 960, screen_h = 544;
+
+/* performance, logged every few seconds: frames shown, and how busy the render thread was (its time in the
+   swap, which waits for the screen, counted apart) */
+static double perf_busy, perf_swap;
+static int perf_frames;
+static void perf_frame(double swap_secs) {
+    static double since = platform_time();
+    perf_frames++;
+    perf_swap += swap_secs;
+    double now = platform_time(), span = now - since;
+    if (span < 5) return;
+    rt_log("[perf] %.1f fps; render thread busy %.0f%% (%.1f ms a frame), waiting for the screen %.1f ms a frame",
+           perf_frames / span, 100 * (perf_busy - perf_swap) / span, 1000 * (perf_busy - perf_swap) / std::max(perf_frames, 1),
+           1000 * perf_swap / std::max(perf_frames, 1));
+    since = now; perf_frames = 0; perf_busy = perf_swap = 0;
+}
 
 static void render_thread_main() {
     platform_init(screen_w, screen_h);
@@ -976,7 +994,9 @@ static void render_thread_main() {
             fn = std::move(rq.front());
             rq.pop_front();
         }
+        double t0 = platform_time();
         fn();
+        perf_busy += platform_time() - t0;
         {
             std::lock_guard<std::mutex> l(rq_lock);
             rq_completed++;
@@ -1003,6 +1023,7 @@ void vita_frame_shot(int w, int h) {
 
 // ------------------------------------------------------------------ initialisation
 static uint32_t display_cb, display_cb_size, notif_region;
+static uint32_t dq_max = 2;   // displayQueueMaxPendingCount
 static bool gxm_log_on() { static int v = getenv("VITA_GXM_LOG") != nullptr; return v; }
 
 /* sceGxmInitialize(params): flags, displayQueueMaxPendingCount, displayQueueCallback, displayQueueCallbackDataSize,
@@ -1010,6 +1031,7 @@ static bool gxm_log_on() { static int v = getenv("VITA_GXM_LOG") != nullptr; ret
 HLE(sceGxmInitialize) {
     uint32_t p = ARG(c, 0);
     display_cb = LD32(p + 8); display_cb_size = LD32(p + 12);
+    dq_max = std::clamp<uint32_t>(LD32(p + 4), 1, 3);   // displayQueueMaxPendingCount
     if (!notif_region) notif_region = rtdata(512 * 4, 4096);
     rt_log("[gxm] initialised (display callback %08x, %u bytes of data)", display_cb, display_cb_size);
     render_start();
@@ -1781,19 +1803,56 @@ HLE(sceGxmGetContextType) { CTX(); ST32(ARG(c, 1), cx->deferred ? 1 : 0); RET(c,
 // ------------------------------------------------------------------ display
 /* sceGxmDisplayQueueAddEntry(oldBuffer, newBuffer, callbackData): once the frame is drawn, the game's display
    callback runs (it calls sceDisplaySetFrameBuf) */
-HLE(sceGxmDisplayQueueAddEntry) {
-    wait_idle();
-    if (display_cb) {
-        static __thread uint32_t data;
-        if (!data) data = rtdata(std::max<uint32_t>(display_cb_size, 16), 16);
-        memcpy(M + data, M + ARG(c, 2), display_cb_size);
-        uint32_t saved[4] = {c->r[0], c->r[1], c->r[2], c->r[3]};
-        call_guest4(c, display_cb, data, 0, 0, 0);
-        (void)saved;
+/* The display queue, as the Vita has it: a thread of its own calls the game's display callback for each entry
+   once the frame's drawing is done, while the game goes on with the next frame; the game waits only when
+   displayQueueMaxPendingCount entries are waiting already. */
+struct DqEntry { std::vector<uint8_t> data; uint64_t ticket; };
+static std::mutex dq_lock;
+static std::condition_variable dq_cv;
+static std::deque<DqEntry> dq;
+static int dq_busy;
+static void display_thread_main() {
+    CPU *cpu = cpu_new(0x10000);
+    current_cpu = cpu;
+    pthread_setname_np(pthread_self(), "display queue");
+    uint32_t data = rtdata(std::max<uint32_t>(display_cb_size, 16), 16);
+    for (;;) {
+        DqEntry e;
+        {
+            std::unique_lock<std::mutex> l(dq_lock);
+            dq_cv.wait(l, [] { return !dq.empty(); });
+            e = std::move(dq.front());
+            dq.pop_front();
+            dq_busy = 1;
+        }
+        wait_done(e.ticket);   // the frame is drawn
+        if (!e.data.empty()) memcpy(M + data, e.data.data(), e.data.size());
+        call_guest4(cpu, display_cb, data, 0, 0, 0);
+        {
+            std::lock_guard<std::mutex> l(dq_lock);
+            dq_busy = 0;
+            dq_cv.notify_all();
+        }
     }
+}
+HLE(sceGxmDisplayQueueAddEntry) {
+    if (!display_cb) { RET(c, 0); return; }
+    static std::once_flag once;
+    std::call_once(once, [] { std::thread(display_thread_main).detach(); });
+    DqEntry e;
+    e.data.assign(M + ARG(c, 2), M + ARG(c, 2) + display_cb_size);
+    std::unique_lock<std::mutex> l(dq_lock);
+    dq_cv.wait(l, [] { return dq.size() + dq_busy < dq_max; });
+    { std::lock_guard<std::mutex> r(rq_lock); e.ticket = rq_submitted; }
+    dq.push_back(std::move(e));
+    dq_cv.notify_all();
     RET(c, 0);
 }
-HLE(sceGxmDisplayQueueFinish) { wait_idle(); RET(c, 0); }
+HLE(sceGxmDisplayQueueFinish) {
+    { std::unique_lock<std::mutex> l(dq_lock); dq_cv.wait(l, [] { return dq.empty() && !dq_busy; }); }
+    wait_idle();
+    RET(c, 0);
+}
 /* sceDisplaySetFrameBuf(param, sync): param = size, base, pitch, pixelformat, width, height */
 extern "C" void vita_watch_words(void);
 HLE(sceDisplaySetFrameBuf) {
@@ -1801,8 +1860,7 @@ HLE(sceDisplaySetFrameBuf) {
     uint32_t p = ARG(c, 0);
     if (!p) { RET(c, 0); return; }
     uint32_t base = LD32(p + 4), pitch = LD32(p + 8), fmt = LD32(p + 12), w = LD32(p + 16), h = LD32(p + 20);
-    uint64_t t = submit([=] { gl::present(base, pitch, fmt, w, h); });
-    wait_done(t);
-    vrt_wait_vblank();
+    // shown at the next vblank (the render thread's swap waits for the screen); the caller doesn't wait for it
+    submit([=] { gl::present(base, pitch, fmt, w, h); });
     RET(c, 0);
 }
