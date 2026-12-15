@@ -230,6 +230,47 @@ static void tex_image(CPU *c) {
 }
 void gl_tex_image(CPU *c) { gl_virtual_begin(); tex_image(c); gl_virtual_end(); }
 
+/* glTexStorage2DEXT (target, levels, internal format, w, h). EXT_texture_storage on iOS takes the old one- and
+   two-channel sizes (LUMINANCE8, ALPHA8, LUMINANCE8_ALPHA8), which ES 3's glTexStorage2D doesn't: a desktop driver
+   lets them through, Adreno refuses them and the texture is never made (Gangstar Vegas's fonts drew as white
+   boxes). Those are made level by level with glTexImage2D in the old unsized format, so the game's
+   glTexSubImage2D(GL_LUMINANCE...) uploads match them; every other format goes to glTexStorage2D. */
+void gl_call_tex_image(uint32_t t, uint32_t l, uint32_t f, uint32_t w, uint32_t h, uint32_t b, uint32_t ff, uint32_t ty, const void *px);
+void gl_tex_storage(CPU *c) {
+    uint32_t target = ARG(c, 0), levels = ARG(c, 1), fmt = ARG(c, 2), w = ARG(c, 3), h = ARG(c, 4);
+    uint32_t base = 0, type = GL_UNSIGNED_BYTE;
+    switch (fmt) {
+    case 0x803C: base = GL_ALPHA; break;                                    /* ALPHA8_EXT */
+    case 0x8040: base = GL_LUMINANCE; break;                                /* LUMINANCE8_EXT */
+    case 0x8045: base = GL_LUMINANCE_ALPHA; break;                          /* LUMINANCE8_ALPHA8_EXT */
+    case 0x881C: base = GL_ALPHA; type = 0x8D61; break;                     /* ALPHA16F_EXT: HALF_FLOAT_OES */
+    case 0x881E: base = GL_LUMINANCE; type = 0x8D61; break;                 /* LUMINANCE16F_EXT */
+    case 0x881F: base = GL_LUMINANCE_ALPHA; type = 0x8D61; break;           /* LUMINANCE_ALPHA16F_EXT */
+    case 0x8816: base = GL_ALPHA; type = GL_FLOAT; break;                   /* ALPHA32F_EXT */
+    case 0x8818: base = GL_LUMINANCE; type = GL_FLOAT; break;               /* LUMINANCE32F_EXT */
+    case 0x8819: base = GL_LUMINANCE_ALPHA; type = GL_FLOAT; break;         /* LUMINANCE_ALPHA32F_EXT */
+    }
+    gl_virtual_begin();
+    if (!base) {
+        static void (*p)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+        if (!p) p = platform_gl_proc("glTexStorage2D");
+        p(target, (GLsizei)levels, fmt, (GLsizei)w, (GLsizei)h);
+        if (target == GL_TEXTURE_2D) for (uint32_t l = 0; l < levels && l < 16; l++)
+            gl_note_level(target, l, w >> l ? w >> l : 1, h >> l ? h >> l : 1);
+    } else {
+        static void (*param)(GLenum, GLenum, GLint);
+        if (!param) param = platform_gl_proc("glTexParameteri");
+        uint32_t faces = target == 0x8513 ? 6 : 1;   /* TEXTURE_CUBE_MAP */
+        for (uint32_t l = 0; l < levels && l < 16; l++) {
+            uint32_t lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1;
+            for (uint32_t f = 0; f < faces; f++)
+                gl_call_tex_image(faces == 6 ? 0x8515 + f : target, l, base, lw, lh, 0, base, type, NULL);
+        }
+        param(target, 0x813D /* TEXTURE_MAX_LEVEL */, (GLint)(levels ? levels - 1 : 0));   /* complete with only the levels made, as storage is */
+    }
+    gl_virtual_end();
+}
+
 void gl_before_draw(void) { }
 
 int frames_presented;
