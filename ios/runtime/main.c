@@ -64,6 +64,7 @@ void rt_define_data_symbols(void) {
     objc_runtime_init();
     foundation_setup();
     uikit_setup();
+    extern void cg_setup(void); cg_setup();
     extern void text_setup(void); text_setup();
     extern void nib_setup(void); nib_setup();
     extern void cf_setup(void); cf_setup();
@@ -168,7 +169,11 @@ int game_start(const char *game_so, const char *exe, const char *bundle, const c
     if ((family & 4) && !(family & 2)) { ui_width = 768; ui_height = 1024; rt_log("[ui] an iPad game: 768x1024 screen"); }
     /* an ARMv7 iPhone game is told it runs on an iPhone 5 (libc.c): its 4-inch, 320x568 screen too, which
        fits today's long phones better */
-    else { extern int game_is_armv7(void); if (game_is_armv7()) { ui_height = 568; rt_log("[ui] an iPhone 5 screen: 320x568"); } }
+    else { extern int game_is_armv7(void);
+        /* only a game made for the 4-inch screen (it has its launch picture) gets it: on an iPhone 5 any other runs
+           on the 3.5-inch, 320x480 screen it was made for, with bars at the sides */
+        char tall[1200]; snprintf(tall, sizeof tall, "%s/Default-568h@2x.png", bundle);
+        if (game_is_armv7() && access(tall, R_OK) == 0) { ui_height = 568; rt_log("[ui] an iPhone 5 screen: 320x568"); } }
     int w, h; platform_window_size(&w, &h);
     gl_init();
     extern int app_start_landscape(void); extern void gl_set_orientation(int);

@@ -16,7 +16,7 @@ the sources linked below.
 | vkd3d-shader 2.2, HLSL shader compiling and preprocessing for D3DX (a separate shared library, unmodified; its API headers in `third_party/vkd3d`) | LGPL-2.1-or-later | https://gitlab.winehq.org/wine/vkd3d |
 | Khronos EGL/GLES headers (iPhone player) | MIT | https://github.com/KhronosGroup |
 | ANGLE EGL extension headers (`Platform.h`, `eglext_angle.h`, iPhone player) | BSD-3-Clause | https://chromium.googlesource.com/angle/angle |
-| stb_image and stb_image_write (Sean Barrett) | MIT or Unlicense (public domain) | https://github.com/nothings/stb |
+| stb_image, stb_image_write and stb_truetype (Sean Barrett; stb_truetype draws text in the iPhone player) | MIT or Unlicense (public domain) | https://github.com/nothings/stb |
 | Icon shapes based on Google's Material icons | Apache-2.0 | https://github.com/google/material-design-icons |
 | LZMA SDK decoders (Igor Pavlov), for unpacking GOG installers | Public domain | https://www.7-zip.org/sdk.html |
 | libmspack (Stuart Caie), cabinet reader in `third_party/libmspack`, for taking the DLLs a game needs (such as the Visual C++ 2005 runtime) out of the redistributable installer that came with it | LGPL-2.1 | https://github.com/kyz/libmspack |

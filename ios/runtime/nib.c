@@ -13,6 +13,7 @@
 uint32_t ns_array(const uint32_t *items, uint32_t n);
 
 static uint32_t S(const char *s) { return objc_sel(s); }
+static void connect_event(CPU *c, uint32_t i);
 
 typedef struct { int key; uint8_t type; uint64_t i; double d; const uint8_t *data; uint32_t len; } Val;
 typedef struct { int cls; uint32_t first, count; } Obj;
@@ -258,8 +259,21 @@ static uint32_t make(CPU *c, uint32_t i) {
         Val *v = find(i, "UIProxiedObjectIdentifier");
         const char *id = v && v->type == 10 ? string_of((uint32_t)v->i, buf, sizeof buf) : NULL;
         o = id && !strcmp(id, "IBFilesOwner") ? owner : 0;
-    } else if (!strcmp(k, "UIColor") || !strcmp(k, "UIRuntimeOutletConnection") || !strcmp(k, "UIRuntimeEventConnection")
-               || !strcmp(k, "NSObject")) {
+    } else if (!strcmp(k, "NSNumber")) {
+        Val *v = find(i, "NS.intval"); if (!v) v = find(i, "NS.dblval"); if (!v) v = find(i, "NS.boolval");
+        o = ns_number_int(v ? (int)v->i : 0); obj_retain(o);
+    } else if (!strcmp(k, "NSDictionary") || !strcmp(k, "NSMutableDictionary")) {
+        uint32_t ks[128], vs[128], n = 0, pend = 0, have = 0;   /* UINibEncoderEmptyKey entries: key, value, key, ... */
+        for (uint32_t e = 0; e < objs[i].count && n < 128; e++) {
+            Val *v = &vals[objs[i].first + e];
+            if (strcmp(keys[v->key], "UINibEncoderEmptyKey")) continue;
+            uint32_t x = ref(c, v);
+            if (!have) { pend = x; have = 1; } else { ks[n] = pend; vs[n] = x; n++; have = 0; }
+        }
+        o = objc_alloc(objc_class(k));
+        ST32(o + 4, n); ST32(o + 8, ns_array(ks, n)); ST32(o + 12, ns_array(vs, n));
+        obj_retain(LD32(o + 8)); obj_retain(LD32(o + 12));
+    } else if (!strcmp(k, "UIRuntimeOutletConnection") || !strcmp(k, "UIRuntimeEventConnection") || !strcmp(k, "NSObject")) {
         o = 0;                              /* not objects the game gets */
     } else {
         const char *cname = k, *kind = k;
@@ -327,6 +341,11 @@ void nib_view_finish(CPU *c, uint32_t view) {
     if ((v = find(i, "UIHidden")) && v->i) objc_send(c, view, S("setHidden:"), 1, 1);
     if ((v = find(i, "UIMultipleTouchEnabled")) && v->i) objc_send(c, view, S("setMultipleTouchEnabled:"), 1, 1);
 }
+/* the nib a view controller in a nib loads its view from (UINibName), or NULL */
+const char *nib_controller_nib_name(char *buf, size_t n) {
+    Val *v = find(current, "UINibName");
+    return v && v->type == 10 ? string_of((uint32_t)v->i, buf, n) : NULL;
+}
 uint32_t nib_view_of_controller(CPU *c) {
     Val *v = find(current, "UIView");
     uint32_t i = current, o = ref(c, v);
@@ -367,6 +386,17 @@ static void connect(CPU *c, uint32_t i) {
         ST32(src + off, dst);
     }
     rt_log("[nib] outlet %s.%s = %s", class_name(object_class(src)), label, dst ? class_name(object_class(dst)) : "nil");
+}
+
+/* a control's action: [source addTarget:destination action:label forControlEvents:mask] */
+static void connect_event(CPU *c, uint32_t i) {
+    char label[128];
+    Val *l = find(i, "UILabel"), *s = find(i, "UISource"), *d = find(i, "UIDestination"), *m = find(i, "UIEventMask");
+    if (!l || l->type != 10 || !string_of((uint32_t)l->i, label, sizeof label)) return;
+    uint32_t src = ref(c, s), dst = ref(c, d);
+    if (!src) return;
+    objc_send(c, src, S("addTarget:action:forControlEvents:"), 3, dst, S(label), m ? (uint32_t)m->i : 64);
+    rt_log("[nib] action %s -> %s %s", class_name(object_class(src)), dst ? class_name(object_class(dst)) : "nil", label);
 }
 
 /* ------------------------------------------------------------------ the main nib */
@@ -474,13 +504,89 @@ int app_device_family(void) {
     return mask;
 }
 
+/* ------------------------------------------------------------------ a nib loaded by name (a view controller's
+ * view, or loadNibNamed:owner:options:), with an owner as File's Owner. The parser's tables are one set, so
+ * a load inside another (a controller asking for its view while the main nib is being made) keeps the outer
+ * one's and puts them back. */
+typedef struct { const uint8_t *nb; size_t nb_len; char **keys, **classes; Val *vals; Obj *objs; uint32_t nobjs, *made;
+                 uint8_t *state; uint32_t owner, decoder, current; } NibState;
+static void nib_save(NibState *t) { *t = (NibState){nb, nb_len, keys, classes, vals, objs, nobjs, made, state, owner, decoder, current}; }
+static void nib_restore(const NibState *t) {
+    nb = t->nb; nb_len = t->nb_len; keys = t->keys; classes = t->classes; vals = t->vals; objs = t->objs;
+    nobjs = t->nobjs; made = t->made; state = t->state; owner = t->owner; decoder = t->decoder; current = t->current;
+}
+static char *read_file(const char *path, size_t *len);
+static char *find_nib(const char *name, size_t *len, char *path, size_t pn) {
+    static const char *dirs[] = {"", "eng.lproj/", "en.lproj/", "English.lproj/", "Base.lproj/"};
+    for (unsigned k = 0; k < sizeof dirs / sizeof *dirs; k++) {
+        snprintf(path, pn, "%s/%s%s.nib", rt_bundle_path, dirs[k], name);
+        char *d = read_file(path, len); if (d) return d;
+        snprintf(path, pn, "%s/%s%s.nib/runtime.nib", rt_bundle_path, dirs[k], name);
+        d = read_file(path, len); if (d) return d;
+    }
+    return NULL;
+}
+static void connect_all(CPU *c);
+int nib_load_named(CPU *c, const char *name, uint32_t file_owner, uint32_t *tops, int max_tops) {
+    char path[1300]; size_t len;
+    char *data = find_nib(name, &len, path, sizeof path);
+    if (!data) { rt_log("[nib] %s.nib: not found", name); return -1; }
+    NibState saved; nib_save(&saved);
+    current = ~0u;
+    if (!(parse((const uint8_t *)data, len) || parse_keyed((const uint8_t *)data, len))) {
+        rt_log("[nib] %s.nib: not a compiled nib this player reads", name);
+        nib_restore(&saved); return -1;
+    }
+    rt_log("[nib] loading %s.nib (%u objects) for %s", name, nobjs, file_owner ? class_name(object_class(file_owner)) : "nobody");
+    owner = file_owner;
+    decoder = objc_send(c, objc_alloc(objc_class("UINibDecoder")), S("init"), 0);
+    Val *all = find(0, "UINibObjectsKey");
+    uint32_t list[512], n = 0; int nt = 0;
+    if (all && all->type == 10) {
+        uint32_t a = (uint32_t)all->i;
+        for (uint32_t k = 0; k < objs[a].count && n < 512; k++) {
+            Val *v = &vals[objs[a].first + k];
+            if (v->type == 10) { list[n++] = (uint32_t)v->i; make(c, (uint32_t)v->i); }
+        }
+    }
+    connect_all(c);
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t o = made[list[k]];
+        if (o && o != owner && responds(o, S("awakeFromNib"))) objc_send(c, o, S("awakeFromNib"), 0);
+        if (o && o != owner && tops && nt < max_tops && strcmp(cls_of(list[k]), "UIProxyObject")) tops[nt++] = o;
+    }
+    nib_restore(&saved);
+    return nt;
+}
+static void connect_all(CPU *c) {
+    Val *conns = find(0, "UINibConnectionsKey");
+    if (!conns || conns->type != 10) return;
+    uint32_t a = (uint32_t)conns->i;
+    for (uint32_t k = 0; k < objs[a].count; k++) {
+        Val *v = &vals[objs[a].first + k];
+        if (v->type != 10) continue;
+        uint32_t ci = (uint32_t)v->i;
+        if (!strcmp(cls_of(ci), "UIRuntimeOutletConnection")) connect(c, ci);
+        else if (!strcmp(cls_of(ci), "UIRuntimeEventConnection")) connect_event(c, ci);
+    }
+}
+/* -[NSBundle loadNibNamed:owner:options:]: the top-level objects */
+NM(b_load_nib) {
+    uint32_t tops[256];
+    int n = c->r[2] ? nib_load_named(c, ns_cstr(c->r[2]), c->r[3], tops, 256) : -1;
+    c->r[0] = n < 0 ? 0 : autorelease(ns_array(tops, (uint32_t)n));
+}
+
 int nib_load_main(CPU *c, uint32_t app) {
     char path[1200], name[256];
     size_t len;
     snprintf(path, sizeof path, "%s/Info.plist", rt_bundle_path);
     char *info = read_file(path, &len);
     if (!info) return 0;
-    int found = plist_string(info, len, "NSMainNibFile~ipad", name, sizeof name)
+    /* the iPad's own window file only on an iPad screen; an iPhone takes ~iphone's, or the plain one */
+    extern int ui_width;
+    int found = (ui_width == 768 ? plist_string(info, len, "NSMainNibFile~ipad", name, sizeof name)
+                                 : plist_string(info, len, "NSMainNibFile~iphone", name, sizeof name))
              || plist_string(info, len, "NSMainNibFile", name, sizeof name);
     free(info);
     if (!found) return 0;
@@ -513,7 +619,8 @@ int nib_load_main(CPU *c, uint32_t app) {
             if (v->type != 10) continue;
             uint32_t ci = (uint32_t)v->i;
             if (!strcmp(cls_of(ci), "UIRuntimeOutletConnection")) connect(c, ci);
-            else rt_log("[nib] %s not wired (only outlets are)", cls_of(ci));
+            else if (!strcmp(cls_of(ci), "UIRuntimeEventConnection")) connect_event(c, ci);
+            else rt_log("[nib] %s not wired", cls_of(ci));
         }
     }
     for (uint32_t k = 0; k < n; k++) {
@@ -534,6 +641,7 @@ int nib_load_main(CPU *c, uint32_t app) {
 static NClass *K;
 #define DEF(sel, fn) native_method(K, sel, fn)
 void nib_setup(void) {
+    K = native_class("NSBundle", "NSObject", 8); native_method(K, "loadNibNamed:owner:options:", b_load_nib);
     K = native_class("NSCoder", "NSObject", 8);
     K = native_class("UINibDecoder", "NSCoder", 8);
     DEF("decodeObjectForKey:", d_object); DEF("decodeBoolForKey:", d_int); DEF("decodeIntForKey:", d_int);

@@ -15,20 +15,10 @@ uint32_t ns_string_new(const char *s);
 /* the screen the game sees, in points */
 int ui_width = 320, ui_height = 480;
 
-typedef struct { float x, y, w, h; } Rect;
-typedef struct { float a, b, c, d, tx, ty; } Xform;
+#include "ui.h"
 
 static void put_floats(uint32_t g, const float *f, int n) { memcpy(M + g, f, 4 * (size_t)n); }
 static float argf(CPU *c, int i) { return u2f(ARG(c, i)); }
-
-/* ------------------------------------------------------------------ views */
-typedef struct View {
-    Rect frame, bounds;
-    Xform xf;
-    float alpha;
-    uint32_t layer, superview, subviews;   /* subviews: an NSArray we own */
-    int hidden, multitouch;
-} View;
 
 static uint32_t cls_view, cls_window, cls_layer, cls_eagl_layer, cls_touch, cls_event, cls_acceleration;
 uint32_t ui_app, ui_key_window, ui_touch_view;
@@ -37,7 +27,7 @@ View *view_of(uint32_t v) {
     View *s = native_state(v);
     if (!s && v) {
         s = calloc(1, sizeof *s);
-        s->alpha = 1; s->xf.a = s->xf.d = 1;
+        s->alpha = 1; s->xf.a = s->xf.d = 1; s->opaque = 1;
         set_native_state(v, s);
     }
     return s;
@@ -66,10 +56,12 @@ int nib_frame(float r[4]);
 void nib_view_finish(CPU *c, uint32_t view);
 uint32_t nib_view_of_controller(CPU *c);
 NM(v_init_with_coder) {
-    uint32_t self = SELF;
+    uint32_t self = SELF, coder = c->r[2];
     float f[4] = {0, 0, (float)ui_width, (float)ui_height};
     nib_frame(f);
     view_init(c, self, (Rect){f[0], f[1], f[2], f[3]});
+    extern void ui_view_decode(CPU *c, uint32_t view, uint32_t coder);
+    ui_view_decode(c, self, coder);
     nib_view_finish(c, self);
     c->r[0] = self;
 }
@@ -79,7 +71,7 @@ NM(v_layer) { c->r[0] = view_of(SELF)->layer; }
 NM(v_frame) { View *s = view_of(c->r[1]); put_floats(c->r[0], &s->frame.x, 4); }
 NM(v_bounds) { View *s = view_of(c->r[1]); put_floats(c->r[0], &s->bounds.x, 4); }
 /* a view's origin in window coordinates (transforms other than the frame aren't applied) */
-static void view_origin(uint32_t v, float *x, float *y) {
+void view_origin(uint32_t v, float *x, float *y) {
     *x = *y = 0;
     for (int depth = 0; v && depth < 64; depth++) {
         View *s = view_of(v);
@@ -169,9 +161,13 @@ NM(v_dealloc) {
 NM(w_make_key) { ui_key_window = SELF; rt_log("[ui] window is key and visible"); }
 
 /* ------------------------------------------------------------------ view controllers */
-typedef struct { uint32_t view; uint32_t nib; } VC;
+typedef struct { uint32_t view; uint32_t nib; char nib_name[128]; } VC;
 static VC *vc_of(uint32_t o) { VC *v = native_state(o); if (!v) { v = calloc(1, sizeof *v); set_native_state(o, v); } return v; }
-NM(vc_init_nib) { uint32_t self = SELF; vc_of(self)->nib = c->r[2]; if (c->r[2]) obj_retain(c->r[2]); c->r[0] = self; }
+NM(vc_init_nib) {
+    uint32_t self = SELF; VC *v = vc_of(self);
+    v->nib = c->r[2]; if (c->r[2]) { obj_retain(c->r[2]); snprintf(v->nib_name, sizeof v->nib_name, "%s", ns_cstr(c->r[2])); }
+    c->r[0] = self;
+}
 NM(vc_view) {
     uint32_t self = SELF; VC *v = vc_of(self);
     if (!v->view) {   /* as UIKit: load it, then tell the controller */
@@ -192,7 +188,7 @@ NM(vc_present) {   /* presentViewController:animated:completion: -- shown at onc
     if (done) call_guest4(c, LD32(done + 12), done, 0, 0, 0);
 }
 NM(vc_dismiss) { uint32_t done = c->r[3]; if (done) call_guest4(c, LD32(done + 12), done, 0, 0, 0); }
-static uint32_t ui_root_vc;
+uint32_t ui_root_vc;
 NM(w_set_root) {
     uint32_t win = SELF, vc = c->r[2];
     if (vc == ui_root_vc) return;
@@ -216,7 +212,11 @@ NM(w_set_root) {
 }
 NM(w_root) { c->r[0] = ui_root_vc; }
 NM(vc_init_coder) {
-    uint32_t self = SELF, view = nib_view_of_controller(c);
+    extern const char *nib_controller_nib_name(char *buf, size_t n);
+    uint32_t self = SELF;
+    char name[128];
+    if (nib_controller_nib_name(name, sizeof name)) snprintf(vc_of(self)->nib_name, sizeof vc_of(self)->nib_name, "%s", name);
+    uint32_t view = nib_view_of_controller(c);
     if (view) { obj_retain(view); vc_of(self)->view = view; }
     c->r[0] = self;
 }
@@ -224,6 +224,11 @@ NM(vc_set_view) { uint32_t self = SELF; VC *v = vc_of(self); if (c->r[2]) obj_re
 void nib_load_text_entry(CPU *c, uint32_t owner);
 NM(vc_load_view) {
     uint32_t self = SELF; VC *v = vc_of(self);
+    if (v->nib_name[0] && strcmp(v->nib_name, "TextEntry")) {   /* its nib, with the controller as File's Owner
+                                                                  (a name-entry screen is text.c's own) */
+        extern int nib_load_named(CPU *c, const char *name, uint32_t owner, uint32_t *tops, int max);
+        if (nib_load_named(c, v->nib_name, self, NULL, 0) >= 0 && v->view) return;
+    }
     if (v->nib) { nib_load_text_entry(c, self); if (v->view) return; }
     uint32_t view = objc_send(c, objc_alloc(cls_view), S("initWithFrame:"), 4, 0, 0, f2u((float)ui_width), f2u((float)ui_height));
     v->view = view;
@@ -290,9 +295,12 @@ static void deliver_accel(CPU *c) {
 
 /* ------------------------------------------------------------------ touches */
 typedef struct { float x, y; int phase, taps; uint32_t view; } TouchState;
+void view_origin(uint32_t v, float *x, float *y);
 NM(t_location) {   /* stret: r0 result, r1 self, r2 sel, r3 view */
     TouchState *t = native_state(c->r[1]);
-    float p[2] = {t ? t->x : 0, t ? t->y : 0};
+    float ox = 0, oy = 0;
+    if (c->r[3]) view_origin(c->r[3], &ox, &oy);
+    float p[2] = {t ? t->x - ox : 0, t ? t->y - oy : 0};
     put_floats(c->r[0], p, 2);
 }
 NM(t_tap_count) { TouchState *t = native_state(SELF); c->r[0] = t ? (uint32_t)t->taps : 1; }
@@ -300,7 +308,7 @@ NM(t_phase) { TouchState *t = native_state(SELF); c->r[0] = t ? (uint32_t)t->pha
 NM(t_view) { TouchState *t = native_state(SELF); c->r[0] = t ? t->view : 0; }
 
 #define MAXT 10
-static struct { int id, active; uint32_t obj; TouchState st; double down; } touches[MAXT];
+static struct { int id, active, control; uint32_t obj; TouchState st; double down; } touches[MAXT];
 typedef struct { int id, action; float x, y; } TouchEvent;   /* action: 0 down, 1 move, 2 up */
 static TouchEvent tq[256]; static int tq_n;
 static pthread_mutex_t tq_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -315,19 +323,30 @@ void ui_touch(int id, int action, float x, float y) {   /* from the platform, an
 static void deliver_touches(CPU *c) {
     TouchEvent ev[256]; int n;
     pthread_mutex_lock(&tq_lock); n = tq_n; memcpy(ev, tq, sizeof(TouchEvent) * (size_t)n); tq_n = 0; pthread_mutex_unlock(&tq_lock);
-    uint32_t view = ui_touch_view;
-    if (!view || !n) return;
+    extern int ui_views_drawn;
+    if (!n || (!ui_touch_view && !ui_views_drawn)) return;
     for (int i = 0; i < n; i++) {
+        uint32_t view = ui_touch_view;
         int k = -1;
         for (int j = 0; j < MAXT; j++) if (touches[j].active && touches[j].id == ev[i].id) k = j;
         if (ev[i].action == 0 && k < 0)
             for (int j = 0; j < MAXT; j++) if (!touches[j].active) { k = j; break; }
         if (k < 0) continue;
         if (ev[i].action == 0) {
+            /* a game drawn with views: the view under the finger gets it, and a button handles its own */
+            if (ui_views_drawn) { uint32_t hit = ui_hit(c, ev[i].x, ev[i].y); if (hit) view = hit; }
+            if (!view) continue;
+            touches[k].control = ui_button_touch(c, view, 0, ev[i].x, ev[i].y);
             touches[k].active = 1; touches[k].id = ev[i].id;
             touches[k].obj = objc_alloc(cls_touch);
             touches[k].st.taps = 1; touches[k].st.view = view;
             set_native_state(touches[k].obj, &touches[k].st);
+        }
+        view = touches[k].st.view;
+        if (touches[k].control) {
+            if (ev[i].action) ui_button_touch(c, view, ev[i].action, ev[i].x, ev[i].y);
+            if (ev[i].action == 2) { set_native_state(touches[k].obj, NULL); touches[k].active = 0; }
+            continue;
         }
         touches[k].st.x = ev[i].x; touches[k].st.y = ev[i].y;
         touches[k].st.phase = ev[i].action == 0 ? 0 : ev[i].action == 1 ? 1 : 3;
@@ -363,6 +382,7 @@ NM(eagl_init_api) {
     extern int gl_es2;
     if (c->r[2] >= 3 || (c->r[2] == 2 && !gl_es2)) { rt_log("[eagl] context for API %u: not offered", c->r[2]); c->r[0] = 0; return; }
     ST32(SELF + 4, c->r[2]);
+    extern int ui_uses_gl; ui_uses_gl = 1;
     c->r[0] = SELF; rt_log("[eagl] context, API %u", c->r[2]);
 }
 NM(eagl_api) { c->r[0] = LD32(SELF + 4) ? LD32(SELF + 4) : 1; }
@@ -442,6 +462,7 @@ void run_loop_once(CPU *c, double max_wait) {
     pool_pop(c);
     extern void dispatch_drain_main(CPU *c); dispatch_drain_main(c);
     double wait = run_timers(c);
+    if (ui_composite(c) && wait > 1.0 / 60) wait = 1.0 / 60;
     if (wait > max_wait) wait = max_wait;
     if (wait > 0.0005) usleep((useconds_t)(wait * 1e6));
 }
@@ -539,4 +560,5 @@ void uikit_setup(void) {
     DEF("presentRenderbuffer:", eagl_present);
     DEF("initWithAPI:sharegroup:", eagl_init_api); DEF("API", eagl_api); DEF("sharegroup", eagl_sharegroup);
     (void)cls_window; (void)cls_eagl_layer;
+    uiviews_setup();
 }
