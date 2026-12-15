@@ -585,6 +585,34 @@ struct SurfaceCopy { Image im; uint64_t version = ~0ull; };
 static std::unordered_map<uint32_t, Surface> surfaces;
 static std::map<std::tuple<uint32_t, uint32_t, uint32_t>, SurfaceCopy> surface_copies;   // (address, width, height)
 static std::unordered_map<uint32_t, Image> depths;
+static VkComponentMapping mapping(const GLint *s);   // (textures, below)
+/* depth drawn with no colour (shadow maps): images the game then samples at the depth buffer's address */
+struct ShadowDepth { Image im; VkFramebuffer fb = VK_NULL_HANDLE; std::map<uint32_t, VkImageView> views; };
+static std::unordered_map<uint32_t, ShadowDepth> shadow_depths;
+static ShadowDepth &shadow_depth(uint32_t addr, uint32_t w, uint32_t h) {
+    ShadowDepth &d = shadow_depths[addr];
+    if (!d.im.img || d.im.w != w || d.im.h != h) {
+        if (d.im.img) {
+            VkFramebuffer f = d.fb; auto views = d.views;
+            later([f, views] { if (f) vkDestroyFramebuffer(dev, f, nullptr); for (auto &v : views) vkDestroyImageView(dev, v.second, nullptr); });
+            destroy_image_later(d.im);
+        }
+        d = ShadowDepth{};
+        d.im = make_image(w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                          VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+        transition(d.im, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    }
+    return d;
+}
+static VkImageView shadow_view(ShadowDepth &d, uint32_t swz) {   // the depth alone, as red (with the texture's swizzle)
+    auto it = d.views.find(swz);
+    if (it != d.views.end()) return it->second;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = d.im.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = depth_format; vi.components = mapping(gl::sw1(swz));
+    vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    VkImageView v = VK_NULL_HANDLE; VKR(vkCreateImageView(dev, &vi, nullptr, &v));
+    return d.views[swz] = v;
+}
 static std::map<std::tuple<VkImageView, VkImageView, uint64_t>, VkFramebuffer> fbs;
 static void forget_framebuffers(VkImageView v) {
     for (auto it = fbs.begin(); it != fbs.end();) {
@@ -626,6 +654,31 @@ static VkRenderPass render_pass(VkFormat color, int depth, bool keep_depth) {
     auto key = std::make_tuple(color, depth, keep_depth);
     auto it = m.find(key);
     if (it != m.end()) return it->second;
+    if (color == VK_FORMAT_UNDEFINED) {   // depth only (shadow maps): the depth stays in a layout shaders can sample
+        VkAttachmentDescription d{};
+        d.format = depth_format; d.samples = VK_SAMPLE_COUNT_1_BIT;
+        d.loadOp = d.stencilLoadOp = depth == 2 ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+        d.storeOp = d.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        d.initialLayout = depth == 2 ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        d.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        VkAttachmentReference dr{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sp{}; sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.pDepthStencilAttachment = &dr;
+        VkSubpassDependency dep[2] = {};
+        dep[0].srcSubpass = VK_SUBPASS_EXTERNAL; dep[0].dstSubpass = 0;
+        dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep[1].srcSubpass = 0; dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        dep[1].srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+        dep[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        ci.attachmentCount = 1; ci.pAttachments = &d; ci.subpassCount = 1; ci.pSubpasses = &sp; ci.dependencyCount = 2; ci.pDependencies = dep;
+        VkRenderPass rp; VKR(vkCreateRenderPass(dev, &ci, nullptr, &rp));
+        return m[key] = rp;
+    }
     VkAttachmentDescription a[2] = {};
     a[0].format = color; a[0].samples = VK_SAMPLE_COUNT_1_BIT;
     a[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; a[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -801,7 +854,7 @@ static bool decode(const SceGxmTexture &t, Decoded &out) {
         case SCE_GXM_TEXTURE_BASE_FORMAT_F32F32: vf = VK_FORMAT_R32G32_SFLOAT; obpp = 8; swiz = sw2(swz); break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10: vf = VK_FORMAT_A2B10G10R10_UNORM_PACK32; obpp = 4; swiz = sw4(swz); break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_F11F11F10: vf = VK_FORMAT_B10G11R11_UFLOAT_PACK32; obpp = 4; swiz = swz == 1 ? SW_RGB : SW_BGR; break;
-        case SCE_GXM_TEXTURE_BASE_FORMAT_U16: vf = VK_FORMAT_R16_UINT; obpp = 2; swiz = sw1(swz); break;
+        case SCE_GXM_TEXTURE_BASE_FORMAT_U16: vf = VK_FORMAT_R16_UNORM; obpp = 2; swiz = sw1(swz); break;   // (normalised: shadow depth maps)
         default: {
             static int told; if (told++ < 20) rt_log("[vk] texture format %#x is not handled yet", (unsigned)fmt);
             return false;
@@ -914,6 +967,13 @@ static VkSamplerAddressMode wrap(uint32_t m) {
 }
 static VkDescriptorImageInfo texture_info(const SceGxmTexture &t, uint32_t scene_target) {
     const uint32_t addr = (uint32_t)t.data_addr << 2;
+    auto dit = shadow_depths.find(addr);
+    if (dit != shadow_depths.end() && dit->second.im.img) {   // a shadow map the GPU drew: its depth, 0-1, in red
+        bool lin = t.mag_filter == SCE_GXM_TEXTURE_FILTER_LINEAR && format_filters(depth_format);
+        VkFilter f = lin ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        return {sampler_cache(f, f, wrap(t.uaddr_mode), wrap(t.vaddr_mode)), shadow_view(dit->second, (gxm::get_format(t) & 0x7000) >> 12),
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    }
     VkFormat f = VK_FORMAT_R8G8B8A8_UNORM;
     VkImageView v;
     auto sit = surfaces.find(addr);
@@ -1208,7 +1268,8 @@ static VkPipeline build_pipeline(const BuildJob &j, int *layout_out) {
         ba.srcColorBlendFactor = (VkBlendFactor)s.c_src; ba.dstColorBlendFactor = (VkBlendFactor)s.c_dst;
         ba.srcAlphaBlendFactor = (VkBlendFactor)s.a_src; ba.dstAlphaBlendFactor = (VkBlendFactor)s.a_dst;
     }
-    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &ba;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = s.color_vk == VK_FORMAT_UNDEFINED ? 0 : 1; cb.pAttachments = &ba;   // (none: depth only)
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
                             VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
     VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; ds.dynamicStateCount = 6; ds.pDynamicStates = dyn;
@@ -1252,11 +1313,11 @@ static uint64_t fragment_key(const FragmentProgram *fp, uint32_t color_format, c
     for (int i = 0; i < 16; i++) if (fp->textures_used[i]) { uint32_t f = (uint32_t)gxm::get_format(tex[i]); h = gl::fnv_full(&f, 4, h); }
     return h;
 }
-static const Pipe *pipeline(const Draw &d, VertexProgram *vp, FragmentProgram *fp, uint32_t color_format, bool has_depth) {
+static const Pipe *pipeline(const Draw &d, VertexProgram *vp, FragmentProgram *fp, uint32_t color_format, bool has_depth, bool depth_only) {
     PipeState s{};
     s.vkey = vertex_key(vp);
     s.fkey = fragment_key(fp, color_format, d.textures);
-    s.color_vk = surface_format(color_format);
+    s.color_vk = depth_only ? VK_FORMAT_UNDEFINED : surface_format(color_format);
     s.depth_kind = has_depth;
     s.topology = topology(d.prim);
     s.cull = d.st.cull;
@@ -1316,12 +1377,17 @@ static void run_scene(Scene &sc) {
     gl::stat_scenes++;
     if (gl::gxm_log) rt_log("[gxm] scene: surface %08x %ux%u format %08x, depth %08x, %zu draws", sc.color.data, sc.color.width, sc.color.height,
                         sc.color.colorFormat, sc.has_ds ? sc.ds.depth_data : 0, sc.draws.size());
-    if (!sc.color.data || !sc.color.width || !sc.color.height) return;   // (a depth-only scene: not drawn yet)
-    Surface &s = surface(sc.color);
+    const bool depth_only = !sc.color.data && sc.has_ds && !sc.ds.disabled() && sc.ds.depth_data && sc.rt_w && sc.rt_h &&
+                            depth_format != VK_FORMAT_UNDEFINED;
+    if (!depth_only && (!sc.color.data || !sc.color.width || !sc.color.height)) return;
+    Surface *sp = depth_only ? nullptr : &surface(sc.color);
     const bool has_depth = sc.has_ds && !sc.ds.disabled() && depth_format != VK_FORMAT_UNDEFINED;
     const uint32_t daddr = has_depth ? (sc.ds.depth_data ? sc.ds.depth_data : sc.ds.stencil_data ? sc.ds.stencil_data : 1) : 0;
-    Image *dimg = has_depth ? depth_image(daddr, sc.color.width, sc.color.height) : nullptr;
+    ShadowDepth *shadow = depth_only ? &shadow_depth(sc.ds.depth_data, sc.rt_w, sc.rt_h) : nullptr;
+    Image *dimg = depth_only ? &shadow->im : has_depth ? depth_image(daddr, sc.color.width, sc.color.height) : nullptr;
+    const uint32_t tw = depth_only ? sc.rt_w : sp->im.w, th = depth_only ? sc.rt_h : sp->im.h;
     gl::cur_color = sc.color;
+    if (depth_only) { gl::cur_color.width = sc.rt_w; gl::cur_color.height = sc.rt_h; }
 
     // before the pass: each draw's pipeline, textures (uploads and copies) and data
     struct Ready { const Pipe *pipe; VkDescriptorSet vset, fset; DrawOffs o; };
@@ -1335,7 +1401,7 @@ static void run_scene(Scene &sc) {
         VertexProgram *vp = vp_of(d.st.vp);
         FragmentProgram *fp = fp_of(d.st.fp);
         if (!vp || !fp) continue;
-        r.pipe = pipeline(d, vp, fp, sc.color.colorFormat, has_depth);
+        r.pipe = pipeline(d, vp, fp, sc.color.colorFormat, has_depth, depth_only);
         if (!r.pipe) continue;
         // textures: fragment units in set 3, vertex units in set 2
         VkDescriptorImageInfo img[32]; VkWriteDescriptorSet w[32]; int nw = 0;
@@ -1363,14 +1429,23 @@ static void run_scene(Scene &sc) {
 
     // the pass
     const int dkind = !has_depth ? 0 : sc.ds.force_load ? 2 : 1;
-    VkRenderPass rp = render_pass(s.im.fmt, dkind, has_depth && sc.ds.force_store);
-    VkFramebuffer fb = framebuffer(rp, s.im, dimg);
+    VkRenderPass rp = render_pass(depth_only ? VK_FORMAT_UNDEFINED : sp->im.fmt, dkind, has_depth && sc.ds.force_store);
+    VkFramebuffer fb;
+    if (depth_only) {
+        if (!shadow->fb) {
+            VkFramebufferCreateInfo ci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            ci.renderPass = rp; ci.attachmentCount = 1; ci.pAttachments = &shadow->im.view; ci.width = tw; ci.height = th; ci.layers = 1;
+            VKR(vkCreateFramebuffer(dev, &ci, nullptr, &shadow->fb));
+        }
+        fb = shadow->fb;
+    } else fb = framebuffer(rp, sp->im, dimg);
     uint32_t scene_q = prof_mode == 1 ? prof_begin(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) : UINT32_MAX;
     VkClearValue clear[2] = {};
     clear[1].depthStencil = {std::clamp(sc.ds.background_depth, 0.0f, 1.0f), (uint32_t)sc.ds.stencil};
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    bi.renderPass = rp; bi.framebuffer = fb; bi.renderArea = {{0, 0}, {s.im.w, s.im.h}};
-    bi.clearValueCount = has_depth ? 2 : 1; bi.pClearValues = clear;
+    bi.renderPass = rp; bi.framebuffer = fb; bi.renderArea = {{0, 0}, {tw, th}};
+    if (depth_only) clear[0] = clear[1];
+    bi.clearValueCount = depth_only ? 1 : has_depth ? 2 : 1; bi.pClearValues = clear;
     vkCmdBeginRenderPass(f.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     VkPipeline last = VK_NULL_HANDLE;
     for (size_t i = 0; i < sc.draws.size(); i++) {
@@ -1393,13 +1468,13 @@ static void run_scene(Scene &sc) {
             v.x = d.st.vp_off[0] - d.st.vp_scale[0]; v.width = 2 * d.st.vp_scale[0];
             v.y = d.st.vp_off[1] - d.st.vp_scale[1]; v.height = 2 * d.st.vp_scale[1];
             if (v.width < 0) { v.x += v.width; v.width = -v.width; }
-        } else { v.x = 0; v.y = 0; v.width = (float)s.im.w; v.height = (float)s.im.h; }
+        } else { v.x = 0; v.y = 0; v.width = (float)tw; v.height = (float)th; }
         v.minDepth = 0; v.maxDepth = 1;
         vkCmdSetViewport(f.cb, 0, 1, &v);
-        VkRect2D sc2{{0, 0}, {s.im.w, s.im.h}};
+        VkRect2D sc2{{0, 0}, {tw, th}};
         if (d.st.clip_mode == SCE_GXM_REGION_CLIP_OUTSIDE) {
-            int32_t x0 = std::min<int32_t>(d.st.clip_xmin, s.im.w), y0 = std::min<int32_t>(d.st.clip_ymin, s.im.h);
-            int32_t x1 = std::min<int32_t>(d.st.clip_xmax + 1, s.im.w), y1 = std::min<int32_t>(d.st.clip_ymax + 1, s.im.h);
+            int32_t x0 = std::min<int32_t>(d.st.clip_xmin, tw), y0 = std::min<int32_t>(d.st.clip_ymin, th);
+            int32_t x1 = std::min<int32_t>(d.st.clip_xmax + 1, tw), y1 = std::min<int32_t>(d.st.clip_ymax + 1, th);
             sc2 = {{x0, y0}, {(uint32_t)std::max(0, x1 - x0), (uint32_t)std::max(0, y1 - y0)}};
         } else if (d.st.clip_mode == SCE_GXM_REGION_CLIP_ALL) sc2 = {{0, 0}, {0, 0}};
         vkCmdSetScissor(f.cb, 0, 1, &sc2);
@@ -1412,7 +1487,7 @@ static void run_scene(Scene &sc) {
         vkCmdDrawIndexed(f.cb, d.index_count, std::max(1u, d.instances), 0, 0, 0);
         if (q != UINT32_MAX) {
             VertexProgram *vp = vp_of(d.st.vp); FragmentProgram *fp = fp_of(d.st.fp);
-            char w[200]; snprintf(w, sizeof w, "draw on %ux%u: vertex %08x fragment %08x, %u indices x%u", s.im.w, s.im.h, vp ? vp->gxp : 0, fp ? fp->gxp : 0, d.index_count, d.instances);
+            char w[200]; snprintf(w, sizeof w, "draw on %ux%u: vertex %08x fragment %08x, %u indices x%u", tw, th, vp ? vp->gxp : 0, fp ? fp->gxp : 0, d.index_count, d.instances);
             prof_end(q, w);
         }
     }
@@ -1422,7 +1497,7 @@ static void run_scene(Scene &sc) {
                               sc.color.colorFormat, sc.draws.size(), has_depth ? ", depth" : "");
         prof_end(scene_q, w);
     }
-    s.version++;
+    if (sp) sp->version++;
 }
 
 // ------------------------------------------------------------------ showing a frame

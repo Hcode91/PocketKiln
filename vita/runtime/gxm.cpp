@@ -159,6 +159,7 @@ struct Scene {
     GColorSurface color{};
     GDepthStencil ds{};
     bool has_ds = false;
+    uint32_t rt_w = 0, rt_h = 0;   // the render target's size (a scene drawing only depth has no colour surface to say)
     std::vector<Draw> draws;
     GNotification vnotif{}, fnotif{};
 };
@@ -234,6 +235,7 @@ namespace gl {
 static bool ready;
 static GLuint vao, vbo[16], ibo, ssbo[2], info_ubo[2];
 static bool fetch_ext;          // GL_EXT_shader_framebuffer_fetch: programmable blending
+static bool norm16_ext;         // GL_EXT_texture_norm16: 16-bit normalised textures
 
 struct Surface { GLuint tex = 0, fbo = 0; uint32_t w = 0, h = 0, format = 0; uint64_t used = 0, version = 0; };
 /* a render target sampled through a texture bigger than itself (games draw at a lower resolution into a
@@ -243,6 +245,9 @@ static std::unordered_map<uint32_t, Surface> surfaces;          // by color surf
 struct DepthBuf { GLuint rb = 0; uint32_t w = 0, h = 0; };
 static std::unordered_map<uint32_t, DepthBuf> depths;           // by depth data address
 static std::map<std::pair<uint32_t, uint32_t>, GLuint> fbos;     // (color, depth) -> framebuffer
+/* depth drawn with no colour (shadow maps), kept as textures the game then samples at the depth buffer's address */
+struct DepthTex { GLuint tex = 0, fbo = 0; uint32_t w = 0, h = 0; };
+static std::unordered_map<uint32_t, DepthTex> depth_textures;
 
 struct TexEntry { GLuint tex = 0; uint64_t hash = 0; uint64_t frame = 0; SceGxmTexture desc{}; };
 static std::unordered_map<uint64_t, TexEntry> textures;
@@ -582,6 +587,7 @@ static void init() {
     glGenBuffers(2, info_ubo);
     const char *ext = (const char *)glGetString(GL_EXTENSIONS);
     fetch_ext = ext && strstr(ext, "GL_EXT_shader_framebuffer_fetch");
+    norm16_ext = ext && strstr(ext, "GL_EXT_texture_norm16");
 
     rt_log("[gxm] GL: %s / %s; framebuffer fetch: %s", glGetString(GL_VERSION), glGetString(GL_RENDERER), fetch_ext ? "yes" : "no");
     {
@@ -872,7 +878,17 @@ static bool upload_texture(GLuint tex, const SceGxmTexture &t) {
         case SCE_GXM_TEXTURE_BASE_FORMAT_F32F32: up = {GL_RG32F, GL_RG, GL_FLOAT, sw2(swz), 64}; break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10: up = {GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, sw4(swz), 32}; break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_F11F11F10: up = {GL_R11F_G11F_B10F, GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV, swz == 1 ? SW_RGB : SW_BGR, 32}; break;
-        case SCE_GXM_TEXTURE_BASE_FORMAT_U16: up = {GL_R16UI, GL_RED_INTEGER, GL_UNSIGNED_SHORT, sw1(swz), 16}; break;
+        case SCE_GXM_TEXTURE_BASE_FORMAT_U16:
+            // normalised (as every GXM U format is: depth maps for shadows are this), not an integer texture: with
+            // GL_EXT_texture_norm16 as R16, else as floats
+            if (norm16_ext) { up = {0x822A /* GL_R16_EXT */, GL_RED, GL_UNSIGNED_SHORT, sw1(swz), 16}; break; }
+            {
+                std::vector<uint8_t> d((size_t)stride * mem_h * 4);
+                for (size_t i = 0; i < (size_t)stride * mem_h; i++) { uint16_t v; memcpy(&v, pix + i * 2, 2); float f = v / 65535.0f; memcpy(&d[i * 4], &f, 4); }
+                a.swap(d); pix = a.data();
+            }
+            up = {GL_R32F, GL_RED, GL_FLOAT, sw1(swz), 32};
+            break;
         default: {
             static int told; if (told++ < 20) rt_log("[gxm] texture format %#x is not handled yet", (unsigned)fmt);
             return false;
@@ -901,6 +917,16 @@ static void bind_texture(int unit, const SceGxmTexture &t) {
     glActiveTexture(GL_TEXTURE0 + unit);
     const uint32_t addr = (uint32_t)t.data_addr << 2;
     GLuint tex = 0;
+    auto dit = depth_textures.find(addr);
+    if (dit != depth_textures.end() && dit->second.tex) {   // a shadow map the GPU drew: its depth, 0-1, in red
+        glBindTexture(GL_TEXTURE_2D, dit->second.tex);
+        const GLint *sw = sw1((gxm::get_format(t) & 0x7000) >> 12);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, sw[0]); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, sw[1]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, sw[2]); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, sw[3]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap(t.uaddr_mode));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap(t.vaddr_mode));
+        return;
+    }
     auto sit = surfaces.find(addr);
     if (sit != surfaces.end() && sit->second.tex) {    // a render target
         Surface &rs = sit->second;
@@ -959,6 +985,7 @@ static void bind_texture(int unit, const SceGxmTexture &t) {
     glBindTexture(GL_TEXTURE_2D, tex);
     GLenum mag = t.mag_filter == SCE_GXM_TEXTURE_FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
     GLenum min = (t.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED ? t.mag_filter : t.min_filter) == SCE_GXM_TEXTURE_FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
+    if (gxm::get_base_format(gxm::get_format(t)) == SCE_GXM_TEXTURE_BASE_FORMAT_U16 && !norm16_ext) mag = min = GL_NEAREST;   // (floats: not filtered in GL ES)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap(t.uaddr_mode));
@@ -1201,9 +1228,33 @@ static void run_scene(Scene &sc) {
                         sc.color.colorFormat, sc.has_ds ? sc.ds.depth_data : 0, sc.draws.size());
     cur_color = sc.color;
     cur_fb_h = sc.color.height;
+    const bool depth_only = !sc.color.data && sc.has_ds && !sc.ds.disabled() && sc.ds.depth_data && sc.rt_w && sc.rt_h;
+    if (!sc.color.data && !depth_only) return;   // (nothing to draw to)
     GLuint scene_q = 0;
     if (prof_mode == 1) { glGenQueries(1, &scene_q); glBeginQuery(0x88BF /* TIME_ELAPSED */, scene_q); }
-    GLuint fbo = framebuffer(sc.color, sc.has_ds ? &sc.ds : nullptr);
+    GLuint fbo;
+    if (depth_only) {
+        DepthTex &dt = depth_textures[sc.ds.depth_data];
+        if (!dt.tex || dt.w != sc.rt_w || dt.h != sc.rt_h) {
+            if (dt.tex) glDeleteTextures(1, &dt.tex);
+            if (!dt.fbo) glGenFramebuffers(1, &dt.fbo);
+            glGenTextures(1, &dt.tex);
+            glBindTexture(GL_TEXTURE_2D, dt.tex);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, sc.rt_w, sc.rt_h);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            dt.w = sc.rt_w; dt.h = sc.rt_h;
+            glBindFramebuffer(GL_FRAMEBUFFER, dt.fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, dt.tex, 0);
+            const GLenum none = GL_NONE;
+            glDrawBuffers(1, &none); glReadBuffer(GL_NONE);
+            GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if (st != GL_FRAMEBUFFER_COMPLETE) rt_log("[gxm] depth-only framebuffer for %08x incomplete (%#x)", sc.ds.depth_data, st);
+        }
+        fbo = dt.fbo;
+        cur_color.width = sc.rt_w; cur_color.height = sc.rt_h;   // (the size the draws see)
+        cur_fb_h = sc.rt_h;
+    } else fbo = framebuffer(sc.color, sc.has_ds ? &sc.ds : nullptr);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glBindVertexArray(vao);
     static bool debug_clear = getenv("VITA_GXM_CLEAR") != nullptr;   // testing: each scene starts magenta
@@ -1238,13 +1289,31 @@ static void run_scene(Scene &sc) {
         glBindVertexArray(vao);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring);
         last_program = 0;
-        for (size_t i = 0; i < sc.draws.size(); i++) run_draw(sc.draws[i], offs[i], base);
+        static long step_frame = getenv("VITA_STEP_FRAME") ? atol(getenv("VITA_STEP_FRAME")) : -1;   // testing: the picture after each draw
+        const bool steps = (long)frame_no == step_frame && sc.draws.size() > 40;
+        for (size_t i = 0; i < sc.draws.size(); i++) {
+            run_draw(sc.draws[i], offs[i], base);
+            if (steps) {
+                { VertexProgram *v_ = vp_of(sc.draws[i].st.vp); FragmentProgram *f_ = fp_of(sc.draws[i].st.fp);
+                  std::string tx; for (int k = 0; k < 16; k++) { char b_[80]; snprintf(b_, sizeof b_, " u%d%s=%08x/%ux%u/%08x", k, sc.draws[i].frag_tex[k] ? "*" : "",
+                      (uint32_t)sc.draws[i].textures[k].data_addr << 2, gxm::get_width(sc.draws[i].textures[k]), gxm::get_height(sc.draws[i].textures[k]), (uint32_t)gxm::get_format(sc.draws[i].textures[k])); if (sc.draws[i].textures[k].data_addr) tx += b_; }
+                  { uint32_t a_ = (uint32_t)sc.draws[i].textures[11].data_addr << 2; if (a_ && i < 3) { uint32_t nz = 0; uint16_t mn = 0xffff, mx = 0; for (uint32_t q = 0; q < 512 * 512; q++) { uint16_t v; memcpy(&v, M + a_ + q * 2, 2); nz += v != 0; mn = std::min(mn, v); mx = std::max(mx, v); }
+                    rt_log("[step] u11 memory: %u of 262144 nonzero, min %04x max %04x", nz, mn, mx); } }
+                  rt_log("[step] %zu: vertex gxp %08x fragment gxp %08x, %u indices%s", i, v_ ? v_->gxp : 0, f_ ? f_->gxp : 0, sc.draws[i].index_count, tx.c_str()); }
+                std::vector<uint8_t> px((size_t)sc.color.width * sc.color.height * 4);
+                glReadPixels(0, 0, sc.color.width, sc.color.height, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                char path[300]; snprintf(path, sizeof path, "%s/step_%03zu.ppm", getenv("VITA_STEP_DIR") ? getenv("VITA_STEP_DIR") : ".", i);
+                if (FILE *f = fopen(path, "wb")) { fprintf(f, "P6\n%u %u\n255\n", sc.color.width, sc.color.height);
+                    for (uint32_t y = 0; y < sc.color.height; y++) for (uint32_t x = 0; x < sc.color.width; x++) fwrite(&px[((size_t)y * sc.color.width + x) * 4], 1, 3, f);
+                    fclose(f); }
+            }
+        }
         ring_fence(base, base + staging.size());
     }
     // a depth buffer not stored to memory is not needed after the scene: a tiled GPU (Adreno) then skips writing it out
     static std::unordered_set<uint32_t> loaded_depths;   // (never for a depth buffer a scene has loaded)
     if (sc.has_ds && sc.ds.force_load) loaded_depths.insert(sc.ds.depth_data);
-    if (sc.has_ds && !sc.ds.disabled() && !sc.ds.force_store && !loaded_depths.count(sc.ds.depth_data)) {
+    if (!depth_only && sc.has_ds && !sc.ds.disabled() && !sc.ds.force_store && !loaded_depths.count(sc.ds.depth_data)) {
         const GLenum att[] = {GL_DEPTH_STENCIL_ATTACHMENT};
         glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, att);
     }
@@ -1254,6 +1323,7 @@ static void run_scene(Scene &sc) {
                               sc.color.colorFormat, sc.draws.size(), sc.has_ds && !sc.ds.disabled() ? ", depth" : "");
         prof_pending.push_back({scene_q, w});
     }
+    if (depth_only) return;
     surfaces[sc.color.data].used = frame_no;
     surfaces[sc.color.data].version++;
     if (const char *dd = getenv("VITA_SCENE_DUMP")) {
@@ -2146,6 +2216,10 @@ HLE(sceGxmBeginScene) {
     CTX();
     uint32_t cs = ARG(c, 6), ds = ARG(c, 7);
     cx->scene = std::make_unique<Scene>();
+    if (uint32_t rt = ARG(c, 2)) {   // SceGxmRenderTargetParams: flags, then width and height (16 bits each)
+        uint16_t wh[2]; memcpy(wh, M + rt + 4, 4);
+        cx->scene->rt_w = wh[0]; cx->scene->rt_h = wh[1];
+    }
     if (cs) memcpy(&cx->scene->color, M + cs, sizeof(GColorSurface));
     if (ds) { memcpy(&cx->scene->ds, M + ds, sizeof(GDepthStencil)); cx->scene->has_ds = true; }
     cx->in_scene = true;
