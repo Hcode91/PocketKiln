@@ -804,6 +804,12 @@ class MainActivity : Activity() {
             p.addView(Ui.text(this, "The game is drawn several times bigger, with text and lines sharp at full detail. On, its pictures are " +
                 "enlarged with pixel-art smoothing (rounded edges); off, they keep the original pixels. Takes effect the next time the game starts.",
                 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            p.addView(toggle("Landscape", prefs.getBoolean("j2me_landscape_${cfg.id}", false)) {
+                prefs.edit().putBoolean("j2me_landscape_${cfg.id}", it).apply()
+            })
+            p.addView(Ui.text(this, "Off, the game plays upright like the phone it was made for: its screen across the top, as big as fits, and " +
+                "the controls below. On, it plays sideways, with the screen in the middle and the controls either side.",
+                12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
         }
         if (s == State.READY && !cfg.fromFile && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -2276,7 +2282,8 @@ class MainActivity : Activity() {
                 .putExtra(J2meGameActivity.EXTRA_GAME_ID, cfg.id)
                 .putExtra(J2meGameActivity.EXTRA_DEX_JAR, built.path)
                 .putExtra(J2meGameActivity.EXTRA_SAVE_DIR, saveDir(cfg).path)
-                .putExtra(J2meGameActivity.EXTRA_SMOOTH, getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("j2me_smooth_${cfg.id}", true)))
+                .putExtra(J2meGameActivity.EXTRA_SMOOTH, getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("j2me_smooth_${cfg.id}", true))
+                .putExtra(J2meGameActivity.EXTRA_LANDSCAPE, getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("j2me_landscape_${cfg.id}", false)))
         }
     }
 

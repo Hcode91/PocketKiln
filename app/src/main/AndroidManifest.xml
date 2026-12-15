@@ -87,7 +87,6 @@
             android:name=".J2meGameActivity"
             android:exported="false"
             android:process=":j2me"
-            android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
         <!-- PS Vita games, on the PS Vita player (libkilnvita.so), in a process of their own -->

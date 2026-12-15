@@ -12,12 +12,18 @@ import kotlin.math.atan2
 import kotlin.math.hypot
 
 /**
- * Touch controls for a J2ME game, beside its screen (the game is portrait in the middle of a landscape phone): an
- * 8-way d-pad on the left, the game's buttons on the right ([buttons] placed "main"), and the soft keys and other
- * keys along the top ("top_left", "top_right"). [key] gets the phone key's name ("up", "ok", "soft_left", "5"...).
+ * Touch controls for a J2ME game: an 8-way d-pad on the left, the game's buttons on the right ([buttons] placed
+ * "main"), and the soft keys and other keys in a row ("top_left", "top_right"). Upright, they're all below the game's
+ * screen, the row of keys first; in [landscape] they're either side of it, the row along the top. [key] gets the phone
+ * key's name ("up", "ok", "soft_left", "5"...).
  */
 @SuppressLint("ViewConstructor")
-class J2meControls(context: Context, private val buttons: List<GameConfig.J2meButton>, private val key: (String, Boolean) -> Unit) : View(context) {
+class J2meControls(
+    context: Context,
+    private val buttons: List<GameConfig.J2meButton>,
+    private val landscape: Boolean,
+    private val key: (String, Boolean) -> Unit,
+) : View(context) {
     private val d = resources.displayMetrics.density
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2 * d }
@@ -33,15 +39,23 @@ class J2meControls(context: Context, private val buttons: List<GameConfig.J2meBu
     private val held = HashMap<Int, Set<String>>()
     private val down = HashMap<String, Int>()
 
-    /** The game's picture sits in the middle this wide: the controls go either side of it. */
-    var gameWidth = 0
-        set(v) { field = v; layoutControls(); invalidate() }
+    private var gameWidth = 0
+    private var gameBottom = 0
+
+    /** Where the game's picture is: [width] wide in the middle (landscape), or down to [bottom] (upright). */
+    fun setGame(width: Int, bottom: Int) {
+        gameWidth = width
+        gameBottom = bottom
+        layoutControls()
+        invalidate()
+    }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) { layoutControls() }
 
     private fun layoutControls() {
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 0 || h <= 0) return
+        if (!landscape) { layoutUpright(w, h); return }
         val side = ((w - gameWidth) / 2).coerceAtLeast(150 * d)
         padR = (side * 0.36f).coerceAtMost(h * 0.28f).coerceAtMost(110 * d)
         padX = side / 2
@@ -78,6 +92,44 @@ class J2meControls(context: Context, private val buttons: List<GameConfig.J2meBu
         spots = list
     }
 
+    /** Upright: the row of keys under the game's picture, then the d-pad and the main buttons below it. */
+    private fun layoutUpright(w: Float, h: Float) {
+        val list = mutableListOf<Spot>()
+        val rowTop = gameBottom + 12 * d
+        val bh = 44 * d
+        val left = buttons.filter { it.place == "top_left" }
+        val right = buttons.filter { it.place == "top_right" }
+        val n = maxOf(1, left.size + right.size)
+        val bw = ((w - 28 * d - (n - 1) * 8 * d) / n).coerceAtMost(130 * d)
+        left.forEachIndexed { i, b -> val x0 = 14 * d + i * (bw + 8 * d); list += Spot(b, RectF(x0, rowTop, x0 + bw, rowTop + bh), false) }
+        right.forEachIndexed { i, b ->
+            val x1 = w - 14 * d - (right.size - 1 - i) * (bw + 8 * d)
+            list += Spot(b, RectF(x1 - bw, rowTop, x1, rowTop + bh), false)
+        }
+        val top = rowTop + bh + 16 * d
+        val room = (h - top - 24 * d).coerceAtLeast(120 * d)
+        padR = minOf(w * 0.2f, room * 0.42f, 110 * d)
+        padX = 20 * d + padR * 1.1f
+        padY = top + room / 2 + padR * 0.15f
+        val main = buttons.filter { it.place == "main" }
+        if (main.isNotEmpty()) {
+            val big = padR * 0.58f
+            val small = big * 0.68f
+            val cx = w - 24 * d - big
+            val cy = padY + big * 0.35f
+            list += Spot(main[0], RectF(cx - big, cy - big, cx + big, cy + big), true)
+            val offsets = listOf(-1.05f to 0.25f, -0.4f to -1.05f, -1.45f to -0.8f, 0.45f to -1.3f)
+            main.drop(1).forEachIndexed { i, b ->
+                val (ox, oy) = offsets.getOrElse(i) { -1.05f - 0.7f * i to -0.3f }
+                val dist = big + small + 8 * d
+                val x = cx + ox * dist
+                val y = cy + oy * dist
+                list += Spot(b, RectF(x - small, y - small, x + small, y + small), true)
+            }
+        }
+        spots = list
+    }
+
     override fun onDraw(c: Canvas) {
         // the d-pad
         fill.color = Color.argb(50, 255, 255, 255)
@@ -110,7 +162,11 @@ class J2meControls(context: Context, private val buttons: List<GameConfig.J2meBu
     }
 
     private fun keysAt(x: Float, y: Float): Set<String> {
-        // the d-pad (and a little around it): 8 ways
+        // a button first (one near the d-pad keeps its own edge), then the d-pad and a little around it: 8 ways
+        for (s in spots) {
+            val slack = 10 * d
+            if (x >= s.r.left - slack && x <= s.r.right + slack && y >= s.r.top - slack && y <= s.r.bottom + slack) return setOf(s.b.key)
+        }
         val dx = x - padX; val dy = y - padY
         if (hypot(dx, dy) <= padR * 1.35f) {
             if (hypot(dx, dy) < padR * 0.18f) return emptySet()
@@ -121,10 +177,6 @@ class J2meControls(context: Context, private val buttons: List<GameConfig.J2meBu
             if (a in 112.5..247.5) set += "left"
             if (a in 202.5..337.5) set += "down"
             return set
-        }
-        for (s in spots) {
-            val slack = 10 * d
-            if (x >= s.r.left - slack && x <= s.r.right + slack && y >= s.r.top - slack && y <= s.r.bottom + slack) return setOf(s.b.key)
         }
         return emptySet()
     }

@@ -27,7 +27,9 @@ import javax.microedition.lcdui.Canvas as MidpCanvas
 
 /**
  * Plays a J2ME game: its converted classes (game.dex.jar) run on PocketKiln's J2ME runtime, in a process of its own
- * (":j2me"). The game's screen is drawn up to 6 times bigger in the middle, with touch controls either side.
+ * (":j2me"). Upright by default, like the phone it was made for: the game's screen across the top, as big as fits, and
+ * the touch controls below it. In landscape (the game's Landscape switch) the screen is in the middle with the
+ * controls either side.
  */
 class J2meGameActivity : Activity(), Platform {
     private lateinit var surface: SurfaceView
@@ -43,6 +45,7 @@ class J2meGameActivity : Activity(), Platform {
     private var keys: Map<String, Int> = emptyMap()
     private var wasPaused = false
     private val padHeld = HashSet<String>()
+    private var landscape = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,17 +55,24 @@ class J2meGameActivity : Activity(), Platform {
         saves = File(intent.getStringExtra(EXTRA_SAVE_DIR) ?: return finish()).apply { mkdirs() }
         manifest = J2meBuilder.manifest(File(dexJar.parentFile, J2meBuilder.JAR))
         keys = keyCodes(cfg.j2meKeys)
+        landscape = intent.getBooleanExtra(EXTRA_LANDSCAPE, false)
+        requestedOrientation = if (landscape) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         runCatching { File(filesDir, RUNNING_FILE).writeText("$id\n${android.os.Process.myPid()}\n") }
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         surface = SurfaceView(this)
         surface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) { synchronized(lock) { holder = h }; start(dexJar) }
-            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) { synchronized(lock) { holder = h }; redraw() }
+            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
+                synchronized(lock) { holder = h }
+                if (started) gameRect(J2me.screenW * J2me.scale, J2me.screenH * J2me.scale).let { r -> controls.post { controls.setGame(r.width(), r.bottom) } }
+                redraw()
+            }
             override fun surfaceDestroyed(h: SurfaceHolder) { synchronized(lock) { holder = null } }
         })
         root.addView(surface)
-        controls = J2meControls(this, cfg.j2meButtons) { k, down -> key(k, down) }
+        controls = J2meControls(this, cfg.j2meButtons, landscape) { k, down -> key(k, down) }
         root.addView(controls, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         setContentView(root)
         hideSystemUi()
@@ -74,9 +84,9 @@ class J2meGameActivity : Activity(), Platform {
         if (started) return
         started = true
         val (sw, sh) = cfg.j2meScreen
-        // the biggest scale the smoothing can make that fits the phone's height (landscape)
-        val m = resources.displayMetrics
-        val fit = minOf(m.widthPixels, m.heightPixels) / sh
+        // the biggest scale the smoothing can make that fits the game's part of the screen
+        val area = gameArea()
+        val fit = minOf(area.width() / sw, area.height() / sh)
         J2me.platform = this
         J2me.screenW = sw
         J2me.screenH = sh
@@ -85,7 +95,7 @@ class J2meGameActivity : Activity(), Platform {
         MidpCanvas.codeUp = keys.getValue("up"); MidpCanvas.codeDown = keys.getValue("down")
         MidpCanvas.codeLeft = keys.getValue("left"); MidpCanvas.codeRight = keys.getValue("right")
         MidpCanvas.codeFire = keys.getValue("ok")
-        controls.gameWidth = gameRect(sw * J2me.scale, sh * J2me.scale).width()
+        gameRect(sw * J2me.scale, sh * J2me.scale).let { controls.setGame(it.width(), it.bottom) }
         val cls = Runner.midletClass(manifest["MIDlet-1"])
         if (cls == null) { crashed(IllegalStateException("The .jar's manifest doesn't say which class starts the game.")); return }
         val loader = DexClassLoader(dexJar.path, codeCacheDir.path, null, classLoader)
@@ -106,13 +116,24 @@ class J2meGameActivity : Activity(), Platform {
 
     // ---- the game's screen ----
 
-    /** Where a w x h frame goes on the phone's screen: as big as fits, in the middle. */
+    /** The part of the screen the game's picture may fill: all of it in landscape (the controls go either side);
+     *  upright, the top, leaving at least 38% of the height below for the controls. */
+    private fun gameArea(): Rect {
+        val m = resources.displayMetrics
+        val long = maxOf(m.widthPixels, m.heightPixels); val short = minOf(m.widthPixels, m.heightPixels)
+        val vw = surface.width.takeIf { it > 0 } ?: if (landscape) long else short
+        val vh = surface.height.takeIf { it > 0 } ?: if (landscape) short else long
+        return if (landscape) Rect(0, 0, vw, vh) else Rect(0, 0, vw, (vh * 0.62f).toInt())
+    }
+
+    /** Where a w x h frame goes: as big as fits in the game's part of the screen, centred across (and down, in landscape). */
     private fun gameRect(w: Int, h: Int): Rect {
-        val vw = surface.width.takeIf { it > 0 } ?: maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
-        val vh = surface.height.takeIf { it > 0 } ?: minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
-        val k = minOf(vw.toFloat() / w, vh.toFloat() / h)
+        val a = gameArea()
+        val k = minOf(a.width().toFloat() / w, a.height().toFloat() / h)
         val dw = (w * k).toInt(); val dh = (h * k).toInt()
-        return Rect((vw - dw) / 2, (vh - dh) / 2, (vw - dw) / 2 + dw, (vh - dh) / 2 + dh)
+        val x = a.left + (a.width() - dw) / 2
+        val y = if (landscape) a.top + (a.height() - dh) / 2 else a.top
+        return Rect(x, y, x + dw, y + dh)
     }
 
     override fun present(pixels: IntArray, w: Int, h: Int) {
@@ -289,6 +310,7 @@ class J2meGameActivity : Activity(), Platform {
         const val EXTRA_DEX_JAR = "dexJar"
         const val EXTRA_SAVE_DIR = "saveDir"
         const val EXTRA_SMOOTH = "smooth"
+        const val EXTRA_LANDSCAPE = "landscape"
         const val RUNNING_FILE = "running_j2me"
 
         /** The phone keys' codes for a phone maker's key set. */
