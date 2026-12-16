@@ -8,6 +8,8 @@
 //   KILN_MAX_FRAMES   exit after N frames (default 0 = never)
 //   KILN_QUIT_FRAME   ask the game to quit at that frame, as the Quit button does on the phone
 //   KILN_INPUT        "frame:BUTTON:1,frame:BUTTON:0,..."  BUTTON = A B X Y START BACK UP DOWN LEFT RIGHT LB RB, LX LY RX RY (-100..100), LT RT (0..100) or vk<num>
+//   KILN_CONTROL      a file checked every frame for commands while the game runs (it's removed once read), one a line:
+//                     click X Y (surface pixels), key VK, type TEXT, tap VK (typed key), shot (writes <shot dir>/now.png), report (thread report)
 #include "../runtime/platform.h"
 #include "../runtime/perf_flags.h"
 
@@ -26,6 +28,8 @@ extern "C" void kiln_protect_now() __attribute__((weak));
 #include <time.h>
 
 #include <atomic>
+#include <deque>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -124,7 +128,49 @@ int surface_width() { return g_w; }
 int surface_height() { return g_h; }
 
 static Mouse g_mouse;
+extern "C" void k64_report_threads() __attribute__((weak));
+static std::deque<uint32_t> g_typed;
+static bool g_shot_now = false;
+// KILN_CONTROL: commands from a file, for driving a running game from outside
+static void poll_control() {
+    static const char* path = getenv("KILN_CONTROL");
+    static int click_up = -1, key_up = -1, key_vk = 0;
+    if (click_up == g_frame) g_mouse.buttons &= ~1u;
+    if (key_up == g_frame) g_keys[key_vk & 255] = false;
+    if (!path) return;
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    std::string taken = std::string(path) + ".taken";
+    fclose(f);
+    if (rename(path, taken.c_str()) != 0) return;
+    f = fopen(taken.c_str(), "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        std::string l = line;
+        while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+        float x, y;
+        int vk;
+        if (sscanf(l.c_str(), "click %f %f", &x, &y) == 2) {
+            g_mouse.abs = true; g_mouse.ax = x; g_mouse.ay = y; g_mouse.buttons |= 1u; click_up = g_frame + 3;
+        } else if (sscanf(l.c_str(), "key %d", &vk) == 1) {
+            g_keys[vk & 255] = true; key_vk = vk; key_up = g_frame + 3;
+        } else if (l.rfind("type ", 0) == 0) {
+            for (size_t k = 5; k < l.size(); ++k) g_typed.push_back((unsigned char)l[k]);
+        } else if (sscanf(l.c_str(), "tap %d", &vk) == 1) {   // a key tapped through the typing queue (13 = Enter)
+            g_typed.push_back(0x80000000u | (uint32_t)vk);
+        } else if (l == "shot") {
+            g_shot_now = true;
+        } else if (l == "report" && k64_report_threads) {
+            std::thread([] { k64_report_threads(); }).detach();
+        }
+        fprintf(stderr, "[host] control: %s\n", l.c_str());
+    }
+    fclose(f);
+    remove(taken.c_str());
+}
 void poll() {
+    poll_control();
     for (auto& e : g_events) {
         if (e.frame != g_frame) continue;
         static const struct { const char* n; uint16_t bit; } map[] = {
@@ -160,7 +206,12 @@ void poll() {
 Pad pad() { return g_pad; }
 Mouse mouse_take() { Mouse m = g_mouse; g_mouse.dx = g_mouse.dy = g_mouse.wheel = 0; g_mouse.abs = false; return m; }
 bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
-uint32_t text_take() { return 0; }
+uint32_t text_take() {
+    if (g_typed.empty()) return 0;
+    uint32_t c = g_typed.front();
+    g_typed.pop_front();
+    return c;
+}
 bool quit_requested() {
     static const int at = getenv("KILN_QUIT_FRAME") ? atoi(getenv("KILN_QUIT_FRAME")) : 0;
     return at > 0 && g_frame >= at;
@@ -240,14 +291,16 @@ void on_frame(int idx) {
     static const int prof_from = getenv("KILN_PROF_FROM") ? atoi(getenv("KILN_PROF_FROM")) : 0;
     if (prof_from && &kiln_prof_enabled) kiln_prof_enabled = idx >= prof_from;
     if (idx % 60 == 0) fprintf(stderr, "[host] frame %d (%.1f fps avg)\n", idx, idx / std::max(1e-3, now() - t0));
-    if (every > 0 && idx % every == 0) {
+    if ((every > 0 && idx % every == 0) || g_shot_now) {
         mkdir(dir.c_str(), 0755);
         std::vector<uint8_t> px((size_t)g_w * g_h * 4), flip(px.size());
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glReadPixels(0, 0, g_w, g_h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         for (int y = 0; y < g_h; ++y) memcpy(&flip[(size_t)y * g_w * 4], &px[(size_t)(g_h - 1 - y) * g_w * 4], (size_t)g_w * 4);
         char name[512];
-        snprintf(name, sizeof name, "%s/frame_%05d.png", dir.c_str(), idx);
+        if (g_shot_now) snprintf(name, sizeof name, "%s/now.png", dir.c_str());
+        else snprintf(name, sizeof name, "%s/frame_%05d.png", dir.c_str(), idx);
+        g_shot_now = false;
         stbi_write_png(name, g_w, g_h, 4, flip.data(), g_w * 4);
     }
     if (maxf && idx >= maxf) { fprintf(stderr, "[host] reached %d frames, exiting\n", maxf); fflush(stderr); if (kiln_prof_dump) kiln_prof_dump(); _exit(0); }
