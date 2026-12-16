@@ -22,6 +22,7 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
+#include <ucontext.h>
 #include <unwind.h>
 #include <chrono>
 #include <cstring>
@@ -207,6 +208,7 @@ struct ThreadInfo {
     char name[64] = {};              // its name (SetThreadDescription), such as Unity's "Loading.AsyncRead"
     std::atomic<int> os_tid{0};      // its Linux thread id, for its CPU time in thread reports
     uintptr_t bt[32] = {};           // its native call stack, taken for the stall report
+    std::atomic<uintptr_t> nstack_lo{0}, nstack_hi{0};   // its native stack, so walking it never reads outside
     int bt_n = 0;
     std::atomic<int> bt_done{0};
 };
@@ -305,20 +307,47 @@ extern "C" void k64_crash_threads(void (*line)(const char*)) {
 static std::string module_addr(uint64_t va);   // "UnityPlayer.dll+0x1234" for a game address, "" otherwise
 void frame_shown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
 static int stack_signal() { return SIGRTMIN + 7; }
-struct BtState { uintptr_t* pcs; int n, max; };
-static _Unwind_Reason_Code bt_step(_Unwind_Context* ctx, void* arg) {
-    auto* s = (BtState*)arg;
-    uintptr_t pc = _Unwind_GetIP(ctx);
-    if (pc && s->n < s->max) s->pcs[s->n++] = pc;
-    return s->n < s->max ? _URC_NO_REASON : _URC_END_OF_STACK;
+// The thread's native call stack, from inside a signal on it: by following frame pointers from the interrupted
+// registers, only within its own stack. (_Unwind_Backtrace here crashed the game when taken many times in a row: the
+// unwinder isn't safe to run on a thread stopped anywhere, inside libc's pthread_mutex_unlock for one.)
+static void note_native_stack() {
+    if (!t_self) return;
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) != 0) return;
+    void* lo = nullptr;
+    size_t size = 0;
+    if (pthread_attr_getstack(&a, &lo, &size) == 0 && lo) {
+        t_self->nstack_lo.store((uintptr_t)lo);
+        t_self->nstack_hi.store((uintptr_t)lo + size);
+    }
+    pthread_attr_destroy(&a);
 }
-static void stack_handler(int) {
+static void stack_handler(int, siginfo_t*, void* ucv) {
     ThreadInfo* t = t_self;
     if (!t) return;
     int saved = errno;
-    BtState st{t->bt, 0, (int)(sizeof t->bt / sizeof t->bt[0])};
-    _Unwind_Backtrace(bt_step, &st);
-    t->bt_n = st.n;
+    auto* uc = (ucontext_t*)ucv;
+    uintptr_t pc = 0, fp = 0, lr = 0;
+#if defined(__aarch64__)
+    pc = uc->uc_mcontext.pc;
+    fp = uc->uc_mcontext.regs[29];
+    lr = uc->uc_mcontext.regs[30];
+#elif defined(__x86_64__)
+    pc = uc->uc_mcontext.gregs[REG_RIP];
+    fp = uc->uc_mcontext.gregs[REG_RBP];
+#endif
+    const int max = (int)(sizeof t->bt / sizeof t->bt[0]);
+    int n = 0;
+    if (pc) t->bt[n++] = pc;
+    if (lr && n < max) t->bt[n++] = lr;   // a leaf function may not have saved it in a frame yet
+    uintptr_t lo = t->nstack_lo.load(), hi = t->nstack_hi.load();
+    while (lo && n < max && fp >= lo && fp + 16 <= hi && (fp & 7) == 0) {
+        uintptr_t next = ((uintptr_t*)fp)[0], ret = ((uintptr_t*)fp)[1];
+        if (ret && ret != t->bt[n - 1]) t->bt[n++] = ret;
+        if (next <= fp) break;
+        fp = next;
+    }
+    t->bt_n = n;
     t->bt_done.store(1);
     errno = saved;
 }
@@ -679,6 +708,7 @@ static void* thread_main(void* p) {
     auto* s = (ThreadStart*)p;
     t_self = s->t;
     t_self->os_tid.store((int)gettid());
+    note_native_stack();
     threads_add(s->t);
     thread_wait_resume(s->obj);
     thread_attach();
@@ -711,6 +741,7 @@ static void* host_thread_main(void* p) {
     auto* s = (HostStart*)p;
     t_self = s->t;
     t_self->os_tid.store((int)gettid());
+    note_native_stack();
     threads_add(s->t);
     s->body();
     threads_remove(s->t);
@@ -1075,6 +1106,7 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     ThreadInfo* t = new_thread_info(16 << 20);
     t_self = t;
     t_self->os_tid.store((int)gettid());
+    note_native_stack();
     threads_add(t);
     g_main_tid = t->tid;
     {
@@ -1084,9 +1116,9 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
         sa.sa_flags = SA_RESTART;
         sigaction(SUSPEND_SIGNAL, &sa, nullptr);
         struct sigaction sb{};
-        sb.sa_handler = stack_handler;
+        sb.sa_sigaction = stack_handler;
         sigemptyset(&sb.sa_mask);
-        sb.sa_flags = SA_RESTART;
+        sb.sa_flags = SA_RESTART | SA_SIGINFO;
         sigaction(stack_signal(), &sb, nullptr);
         std::thread(watchdog).detach();
     }
