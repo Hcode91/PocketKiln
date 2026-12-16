@@ -15,6 +15,13 @@ struct DxvkKilnWsi {
     // the instance extensions that surface needs
     const char* const* extensions;
     uint32_t extension_count;
+    // the Vulkan driver to use, already loaded by PocketKiln (null: the system's libvulkan.so)
+    PFN_vkGetInstanceProcAddr vulkan_gipa;
+    void* vulkan_library;
+    // DXVK's error and warning lines, for PocketKiln's game log (may be null)
+    void (*log)(void* user, const char* line);
 };
 
 extern "C" DXVK_KILN_EXPORT void dxvk_kiln_set_wsi(const DxvkKilnWsi* wsi);
+// inside the library: what dxvk_kiln_set_wsi was given
+const DxvkKilnWsi* dxvk_kiln_wsi();

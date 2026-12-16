@@ -1,6 +1,9 @@
 #include <tuple>
 
 #include "vulkan_loader.h"
+#if defined(DXVK_WSI_KILN)
+#include "../../../../kiln/dxvk/dxvk_kiln.h"   // PocketKiln
+#endif
 
 #include "../util/log/log.h"
 
@@ -12,21 +15,10 @@ namespace dxvk::vk {
 
   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
 #if defined(DXVK_WSI_KILN)
-    // PocketKiln: DXVK_KILN_VULKAN names a Vulkan driver to use instead of the system's (a Turnip driver's .so,
-    // used directly through its vk_icdGetInstanceProcAddr)
-    std::string driver = env::getEnvVar("DXVK_KILN_VULKAN");
-    if (!driver.empty()) {
-      HMODULE library = LoadLibraryA(driver.c_str());
-      if (library) {
-        auto proc = GetProcAddress(library, "vk_icdGetInstanceProcAddr");
-        if (!proc) proc = GetProcAddress(library, "vkGetInstanceProcAddr");
-        if (proc) {
-          Logger::info(str::format("Vulkan: using the driver ", driver));
-          return std::make_pair(library, reinterpret_cast<PFN_vkGetInstanceProcAddr>(proc));
-        }
-        FreeLibrary(library);
-      }
-      Logger::err(str::format("Vulkan: couldn't use the driver ", driver, "; using the system's"));
+    // PocketKiln: the driver PocketKiln loaded (a custom one, through libadrenotools on Android), if any
+    if (dxvk_kiln_wsi()->vulkan_gipa) {
+      Logger::info("Vulkan: using the driver PocketKiln loaded");
+      return std::make_pair(reinterpret_cast<HMODULE>(dxvk_kiln_wsi()->vulkan_library), dxvk_kiln_wsi()->vulkan_gipa);
     }
 #endif
     static const std::array dllNames = {

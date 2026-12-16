@@ -17,6 +17,9 @@
 #include "../dxvk/dxvk_kiln.h"
 
 #include <dlfcn.h>
+#ifdef KILN_ADRENOTOOLS
+#include <adrenotools/driver.h>
+#endif
 #include <link.h>
 #include <cstdlib>
 #include <cstring>
@@ -71,6 +74,74 @@ static const char* const g_exts[] = {"VK_KHR_surface", "VK_KHR_android_surface"}
 static const char* const g_exts[] = {"VK_KHR_surface", "VK_EXT_headless_surface"};
 #endif
 
+// DXVK's warnings and errors, into the game log
+static void dxvk_log_line(void*, const char* line) {
+    std::string l(line);
+    while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+    static int n = 0;
+    if (n++ < 200) log("DXVK says: %s", l.c_str());
+}
+
+// The custom Vulkan driver chosen on the game's page (KILN_VK_DRIVER_DIR / KILN_VK_DRIVER_NAME): on Android, loaded
+// under the system's Vulkan loader with libadrenotools, so a Turnip build or Qualcomm's own driver works the way it
+// does in emulators; on the desktop, the .so's vk_icdGetInstanceProcAddr. Null: the system's driver.
+static PFN_vkGetInstanceProcAddr load_custom_driver() {
+    const char* dir = std::getenv("KILN_VK_DRIVER_DIR");
+    const char* name = std::getenv("KILN_VK_DRIVER_NAME");
+    if (!dir || !*dir || !name || !*name) return nullptr;
+    std::string d(dir);
+    if (d.back() != '/') d += '/';
+#ifdef KILN_ADRENOTOOLS
+    const char* hooks = std::getenv("KILN_NATIVE_LIB_DIR");
+    std::string h = hooks ? hooks : "";
+    if (!h.empty() && h.back() != '/') h += '/';
+    void* lib = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, h.c_str(), d.c_str(), name, nullptr, nullptr);
+    if (!lib) {
+        log("Vulkan driver %s: couldn't load it (libadrenotools: %s); using the phone's own driver", name, dlerror());
+        return nullptr;
+    }
+    auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+#else
+    void* lib = dlopen((d + name).c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        log("Vulkan driver %s: couldn't load it (%s); using the system's driver", name, dlerror());
+        return nullptr;
+    }
+    auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
+    if (!gipa) gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+#endif
+    if (!gipa) {
+        log("Vulkan driver %s: no vkGetInstanceProcAddr in it; using the system's driver", name);
+        return nullptr;
+    }
+    // what the driver says it is
+    auto create = (PFN_vkCreateInstance)gipa(nullptr, "vkCreateInstance");
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ci.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    if (create && create(&ci, nullptr, &inst) == VK_SUCCESS) {
+        auto enumerate = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
+        auto props = (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
+        uint32_t count = 1;
+        VkPhysicalDevice pd = VK_NULL_HANDLE;
+        if (enumerate && props && enumerate(inst, &count, &pd) >= 0 && count && pd) {
+            VkPhysicalDeviceProperties p{};
+            props(pd, &p);
+            log("Vulkan driver %s: loaded: %s, Vulkan %u.%u.%u, driver version %#x", name, p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion),
+                VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion);
+        } else {
+            log("Vulkan driver %s: loaded, but it shows no GPU", name);
+        }
+        auto destroy = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
+        if (destroy) destroy(inst, nullptr);
+    } else {
+        log("Vulkan driver %s: loaded, but couldn't make a Vulkan instance", name);
+    }
+    return gipa;
+}
+
 // Whether this game draws with DXVK: KILN_RENDERER=dxvk, and the library loads. Decided once.
 bool dxvk_enabled() {
     static std::once_flag once;
@@ -83,7 +154,8 @@ bool dxvk_enabled() {
         if (!g_lib) { log("DXVK: couldn't load the library (%s): using OpenGL", dlerror()); return; }
         auto set_wsi = (void (*)(const DxvkKilnWsi*))dlsym(g_lib, "dxvk_kiln_set_wsi");
         if (!set_wsi) { log("DXVK: the library has no dxvk_kiln_set_wsi: using OpenGL"); return; }
-        DxvkKilnWsi w{nullptr, wsi_size, wsi_surface, g_exts, (uint32_t)(sizeof g_exts / sizeof g_exts[0])};
+        DxvkKilnWsi w{nullptr, wsi_size, wsi_surface, g_exts, (uint32_t)(sizeof g_exts / sizeof g_exts[0]), load_custom_driver(),
+                      nullptr, dxvk_log_line};
         set_wsi(&w);
         // a test device first: DXVK needs Vulkan features some drivers lack, and then the game uses OpenGL ES
         using CreateDev = int32_t (*)(void*, uint32_t, void*, uint32_t, const void*, uint32_t, uint32_t, void**, uint32_t*, void**);
@@ -92,8 +164,9 @@ bool dxvk_enabled() {
         uint32_t level = 0;
         int32_t hr = create ? create(nullptr, 1, nullptr, 0, nullptr, 0, 7, &dev, &level, &ctx) : -1;
         if (hr < 0 || !dev) {
-            log("DXVK: couldn't make a Direct3D 11 device (%#x): this Vulkan driver lacks what DXVK needs; using OpenGL ES."
-                " (A Turnip driver may work: see the game page's Vulkan driver setting.)", (uint32_t)hr);
+            log("DXVK: couldn't make a Direct3D 11 device (%#x): %s lacks what DXVK needs (see DXVK's lines above); using OpenGL ES.%s", (uint32_t)hr,
+                w.vulkan_gipa ? "the custom Vulkan driver" : "the phone's own Vulkan driver",
+                w.vulkan_gipa ? "" : " (A Turnip driver may work: see the game page's Vulkan driver setting.)");
             return;
         }
         auto release = [](void* o) { if (o) ((uint32_t (*)(void*))(*(void***)o)[2])(o); };
@@ -102,8 +175,7 @@ bool dxvk_enabled() {
         log("DXVK: test device made (feature level %#x)", level);
         dl_iterate_phdr(find_ranges, (void*)"libkilndxvk");
         g_state = 1;
-        log("DXVK renderer: Direct3D 11 and DXGI from DXVK (Vulkan)%s%s", std::getenv("DXVK_KILN_VULKAN") ? ", driver " : "",
-            std::getenv("DXVK_KILN_VULKAN") ? std::getenv("DXVK_KILN_VULKAN") : "");
+        log("DXVK renderer: Direct3D 11 and DXGI from DXVK (Vulkan), %s", w.vulkan_gipa ? "custom Vulkan driver" : "the phone's own Vulkan driver");
     });
     return g_state == 1;
 }

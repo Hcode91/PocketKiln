@@ -10,6 +10,7 @@
 static DxvkKilnWsi g_wsi{};
 
 extern "C" DXVK_KILN_EXPORT void dxvk_kiln_set_wsi(const DxvkKilnWsi* wsi) { g_wsi = *wsi; }
+const DxvkKilnWsi* dxvk_kiln_wsi() { return &g_wsi; }
 
 namespace dxvk::wsi {
 

@@ -1,6 +1,9 @@
 #include <utility>
 
 #include "log.h"
+#if defined(DXVK_WSI_KILN)
+#include "../../../../../kiln/dxvk/dxvk_kiln.h"   // PocketKiln
+#endif
 
 #include "../util_env.h"
 
@@ -116,6 +119,11 @@ namespace dxvk {
           m_fileStream << adjusted;
           m_fileStream.flush();
         }
+#if defined(DXVK_WSI_KILN)
+        // PocketKiln: errors and warnings also go to PocketKiln's game log
+        if (level >= LogLevel::Warn && dxvk_kiln_wsi()->log)
+          dxvk_kiln_wsi()->log(dxvk_kiln_wsi()->user, adjusted.c_str());
+#endif
       }
     }
   }

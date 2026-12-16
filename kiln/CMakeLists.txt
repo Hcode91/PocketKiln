@@ -134,6 +134,13 @@ if(KILN_BUILD_RUNTIME)
         target_include_directories(kiln_runtime64 PUBLIC ${KILN_GL_INCLUDE})
     endif()
     target_link_libraries(kiln_runtime64 PUBLIC kiln_core Zydis)
+    # Android: custom Vulkan drivers (Turnip, Qualcomm's own) for DXVK are loaded under the system's Vulkan loader with
+    # libadrenotools, as emulators do; its hook libraries go into the APK beside libpocketkiln.so
+    if(ANDROID AND KILN_DXVK AND ANDROID_ABI STREQUAL "arm64-v8a")
+        add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../third_party/libadrenotools ${CMAKE_BINARY_DIR}/libadrenotools)
+        target_link_libraries(kiln_runtime64 PRIVATE adrenotools)
+        target_compile_definitions(kiln_runtime64 PRIVATE KILN_ADRENOTOOLS=1)
+    endif()
     set(KILN_GAME64_LIB "" CACHE FILEPATH "Static library with a recompiled 64-bit game (k64_*.o)")
     if(KILN_GAME64_LIB AND NOT ANDROID)
         find_library(EGL_LIB64 NAMES EGL libEGL.so.1 PATHS /usr/lib/x86_64-linux-gnu)

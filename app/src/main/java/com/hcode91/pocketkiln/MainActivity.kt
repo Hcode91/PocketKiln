@@ -855,21 +855,34 @@ class MainActivity : Activity() {
             p.addView(Ui.text(this, "Auto picks DXVK for demanding 3D games and OpenGL ES for lighter ones. DXVK runs Direct3D 11 on " +
                 "Vulkan, and needs a driver with the features it uses: if the phone's own driver lacks them, the game uses OpenGL ES " +
                 "and says so in its log. A Turnip driver (such as PocketTurnip) usually has them.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
-            val driver = VulkanDriver.installed(this)
-            if (driver != null) {
-                p.addView(toggle("Use the custom Vulkan driver (${driver.name}) for DXVK", prefs.getBoolean("vkdriver_${cfg.id}", true)) {
-                    prefs.edit().putBoolean("vkdriver_${cfg.id}", it).apply()
-                })
-                p.addView(Ui.button(this, "Remove the Vulkan driver", R.drawable.ic_close, false) {
-                    VulkanDriver.remove(this); d.dismiss(); showSheet(cfg)
-                }, gap())
-            } else {
-                p.addView(Ui.button(this, "Add a Vulkan driver (.zip or .so)", R.drawable.ic_download, false) {
-                    driverTarget = cfg
-                    d.dismiss()
-                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_VK_DRIVER)
+            val drivers = VulkanDriver.list(this)
+            val using = VulkanDriver.forGame(this, prefs, cfg.id)
+            p.addView(Ui.button(this, "Vulkan driver: ${using?.label ?: "the phone's own"}", R.drawable.ic_build, false) {
+                val labels = listOf("The phone's own driver") + drivers.map { it.label }
+                val at = if (using == null) 0 else drivers.indexOfFirst { it.id == using.id } + 1
+                AlertDialog.Builder(this).setTitle("Vulkan driver for DXVK")
+                    .setSingleChoiceItems(labels.toTypedArray(), at) { dd, which ->
+                        prefs.edit().putString("vkdrv_${cfg.id}", if (which == 0) "" else drivers[which - 1].id).apply()
+                        dd.dismiss(); d.dismiss(); showSheet(cfg)
+                    }.setNegativeButton("Cancel", null).show()
+            }, gap())
+            p.addView(Ui.button(this, "Add a Vulkan driver (.zip or .so)", R.drawable.ic_download, false) {
+                driverTarget = cfg
+                d.dismiss()
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_VK_DRIVER)
+            }, gap())
+            if (drivers.isNotEmpty()) {
+                p.addView(Ui.button(this, "Remove a Vulkan driver", R.drawable.ic_close, false) {
+                    AlertDialog.Builder(this).setTitle("Remove a Vulkan driver")
+                        .setItems(drivers.map { it.label }.toTypedArray()) { _, which ->
+                            VulkanDriver.remove(this, drivers[which].id); d.dismiss(); showSheet(cfg)
+                        }.setNegativeButton("Cancel", null).show()
                 }, gap())
             }
+            p.addView(Ui.text(this, "Drivers are shared by all games, and each game picks its own. Turnip builds (such as PocketTurnip) " +
+                "and Qualcomm's own Adreno drivers work, in the driver package format emulators use (a .zip with meta.json) or as a " +
+                "bare .so. The game's log says which driver loaded, and what's missing if DXVK can't use it.", 12f, Ui.TEXT_DIM)
+                .apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
         }
         if (s == State.READY && !cfg.fromFile && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -1332,8 +1345,10 @@ class MainActivity : Activity() {
             REQ_VK_DRIVER -> {
                 val r = runCatching { VulkanDriver.install(this, uri) }
                 AlertDialog.Builder(this).setTitle("Vulkan driver")
-                    .setMessage(r.fold({ "Added ${it.name}. DXVK games use it unless you switch it off on their page." }, { "Couldn't add it: ${it.message}" }))
+                    .setMessage(r.fold({ "Added ${it.label}." + (driverTarget?.let { _ -> " This game uses it now; other games pick theirs on their page." } ?: "") },
+                        { "Couldn't add it: ${it.message}" }))
                     .setPositiveButton("OK") { _, _ -> driverTarget?.let { showSheet(it) } }.show()
+                r.getOrNull()?.let { drv -> driverTarget?.let { t -> getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("vkdrv_${t.id}", drv.id).apply() } }
             }
             REQ_GOG -> installFromGog(uri)
             REQ_MOD_FILE -> documentPath(uri)?.let { addMod(File(it)) } ?: modPickFailed()
@@ -2525,7 +2540,8 @@ class MainActivity : Activity() {
             .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true))
             .putExtra("limit60", !cfg.isWin64 && prefs.getBoolean("fps60_${cfg.id}", cfg.limit60))
             .putExtra("renderer", rendererFor(cfg))
-            .putExtra("vulkanDriver", VulkanDriver.installed(this)?.takeIf { prefs.getBoolean("vkdriver_${cfg.id}", true) }?.path ?: "")
+            .putExtra("vulkanDriverDir", VulkanDriver.forGame(this, prefs, cfg.id)?.dir?.path ?: "")
+            .putExtra("vulkanDriverName", VulkanDriver.forGame(this, prefs, cfg.id)?.library ?: "")
             .putExtra("perfFlags", perfFlags(cfg)))
     }
 

@@ -180,8 +180,17 @@ class GameActivity : Activity() {
                 val renderer = i.getStringExtra("renderer") ?: "opengl"
                 runCatching {
                     android.system.Os.setenv("KILN_RENDERER", renderer, true)
-                    val drv = i.getStringExtra("vulkanDriver") ?: ""
-                    if (drv.isNotEmpty()) android.system.Os.setenv("DXVK_KILN_VULKAN", drv, true) else android.system.Os.unsetenv("DXVK_KILN_VULKAN")
+                    val drvDir = i.getStringExtra("vulkanDriverDir") ?: ""
+                    val drvName = i.getStringExtra("vulkanDriverName") ?: ""
+                    if (drvDir.isNotEmpty() && drvName.isNotEmpty()) {
+                        android.system.Os.setenv("KILN_VK_DRIVER_DIR", drvDir, true)
+                        android.system.Os.setenv("KILN_VK_DRIVER_NAME", drvName, true)
+                    } else {
+                        android.system.Os.unsetenv("KILN_VK_DRIVER_DIR")
+                        android.system.Os.unsetenv("KILN_VK_DRIVER_NAME")
+                    }
+                    // libadrenotools' hook libraries are packaged beside PocketKiln's own
+                    android.system.Os.setenv("KILN_NATIVE_LIB_DIR", applicationInfo.nativeLibraryDir, true)
                     i.getStringExtra("logDir")?.takeIf { it.isNotEmpty() }?.let { android.system.Os.setenv("DXVK_LOG_PATH", it, true) }
                     i.getStringExtra("saveDir")?.let { s ->
                         val cache = File(File(s).parentFile, "dxvk_cache").apply { mkdirs() }

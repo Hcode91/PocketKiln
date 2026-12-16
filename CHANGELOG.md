@@ -8,8 +8,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   page has a GRAPHICS section: Renderer Auto / OpenGL ES / DXVK, where Auto takes the game's own setting (DXVK for
   demanding games, OpenGL ES otherwise). DXVK needs a recent Vulkan driver (Vulkan 1.3); if the phone's own driver
   can't run it, the game starts on OpenGL ES and the log says why. "Add a Vulkan driver (.zip or .so)" installs a
-  custom Turnip driver (such as PocketTurnip), and "Use custom Vulkan driver" switches it on per game. DXVK's shader
-  cache is kept in the game's folder. Tested with Plants vs. Zombies: Replanted
+  custom driver, and each game's page picks its **Vulkan driver**: the phone's own, or any driver added. Several drivers
+  can be kept: Turnip builds (such as PocketTurnip) and Qualcomm's own Adreno drivers, as a bare .so or in the driver
+  package format emulators use (.zip with meta.json). They're loaded under Android's Vulkan loader with libadrenotools,
+  as in emulators. The game's log says which driver loaded (GPU, Vulkan version) and includes DXVK's own warnings and
+  errors, so a driver DXVK can't use says what it lacks. DXVK's shader cache is kept in the game's folder. Tested with
+  Plants vs. Zombies: Replanted
 
 ## 0.18.0
 
