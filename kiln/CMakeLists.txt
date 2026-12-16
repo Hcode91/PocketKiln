@@ -106,6 +106,12 @@ if(KILN_BUILD_RUNTIME)
     endif()
     target_link_libraries(kiln_runtime PUBLIC kiln_core Zydis)
 
+    # DXVK (Direct3D 11 on Vulkan) for 64-bit games' DXVK renderer: libkilndxvk.so, loaded at run time when chosen
+    option(KILN_DXVK "Build DXVK (libkilndxvk.so)" ON)
+    if(KILN_DXVK)
+        include(${CMAKE_CURRENT_LIST_DIR}/dxvk/CMakeLists.txt)
+    endif()
+
     # 64-bit Windows games: the runtime the recompiled x86-64 code runs on
     add_library(kiln_runtime64 STATIC
         runtime64/k64_core.cpp
@@ -119,8 +125,11 @@ if(KILN_BUILD_RUNTIME)
         runtime64/k64_steam.cpp
         runtime64/k64_winmore.cpp
         runtime64/k64_seh.cpp
+        runtime64/k64_dxvk.cpp
     )
     target_include_directories(kiln_runtime64 PUBLIC runtime64 runtime include)
+    # Vulkan headers for the DXVK renderer's window surface (DXVK's copy)
+    target_include_directories(kiln_runtime64 PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../third_party/dxvk/include/vulkan/include)
     if(KILN_GL_INCLUDE)
         target_include_directories(kiln_runtime64 PUBLIC ${KILN_GL_INCLUDE})
     endif()
@@ -132,7 +141,7 @@ if(KILN_BUILD_RUNTIME)
         add_executable(kiln-run64 host/kiln_run64.cpp host/platform_host.cpp)
         # the whole game library: a game split over DLLs has k64_modules.c (its DLLs' tables), referenced only weakly
         target_link_libraries(kiln-run64 PRIVATE -Wl,--start-group kiln_runtime64 kiln_core Zydis Zycore
-                              -Wl,--whole-archive ${KILN_GAME64_LIB} -Wl,--no-whole-archive -Wl,--end-group ${EGL_LIB64} ${GLES_LIB64} pthread m)
+                              -Wl,--whole-archive ${KILN_GAME64_LIB} -Wl,--no-whole-archive -Wl,--end-group ${EGL_LIB64} ${GLES_LIB64} pthread m atomic dl)
     endif()
 
     # Desktop test runner: links a game library produced by kiln-recomp + clang

@@ -25,6 +25,15 @@ static void screen_init() {
     if (g_sw) return;
     int w = 1280, h = 720;
     if (const char* s = std::getenv("KILN_SCREEN")) std::sscanf(s, "%dx%d", &w, &h);
+    if (dxvk_enabled()) {
+        // DXVK draws to the window with Vulkan: no OpenGL ES surface on it (a window can't have both)
+        int a = 0, b = 0;
+        if (kplat::display_size(&a, &b) && a > 0 && b > 0) { w = a; h = b; }
+        g_sw = w;
+        g_sh = h;
+        log("screen %dx%d (DXVK)", g_sw, g_sh);
+        return;
+    }
     if (!kplat::gl_init(w, h)) fatal("couldn't create the OpenGL ES context");
     g_sw = kplat::surface_width();
     g_sh = kplat::surface_height();

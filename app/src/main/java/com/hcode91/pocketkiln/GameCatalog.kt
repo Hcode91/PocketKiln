@@ -69,6 +69,8 @@ data class GameConfig(
     val padKeys: Map<String, String> = emptyMap(),
     /** "Limit to 60 fps" starts on: a game that runs one step per frame shown and would run fast on a 120 Hz screen. */
     val limit60: Boolean = false,
+    /** 64-bit PC games: the renderer Auto picks, "dxvk" for heavy 3D games, "opengl" (the default) for light ones */
+    val rendererAuto: String = "opengl",
     /** RPG Maker games: 1 XP, 2 VX, 3 VX Ace (0: the player works it out). */
     val rgssVersion: Int = 0,
     /** Mods: folders a mod can come as on their own that live inside one of the game's folders, lower-case name ->
@@ -174,6 +176,7 @@ object GameCatalog {
             } ?: emptyList(),
             bundleId = j.optString("bundle_id"),
             touchLayout = j.optString("touch_layout", "sadx"),
+            rendererAuto = j.optString("renderer_auto", "opengl"),
             buildRev = j.optInt("build_rev", 0),
             requires = j.optJSONArray("requires")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
             controls = j.optJSONArray("controls")?.let { a ->

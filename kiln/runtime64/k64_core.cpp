@@ -181,6 +181,7 @@ static constexpr uint64_t RET_MAGIC = 0xFEEDFACEDEADBEEFull;   // return address
 static void dispatch(K64* c, uint64_t t, const char* how) {
     if (is_thunk(t)) { run_thunk(c, t); return; }
     if (K64Func f = find_func(t)) { f(c); return; }
+    if (dxvk_owns(t)) { dxvk_call(c, t); c->r[4] += 8; return; }   // a DXVK object's method: as a host function
     fatal("%s to %#llx, which isn't a known function (return address %#llx)", how, (unsigned long long)t,
           (unsigned long long)m64(c->r[4]));
 }

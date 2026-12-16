@@ -40,6 +40,9 @@ the sources linked below.
 | apksig (signs converted games) | Apache-2.0 | https://android.googlesource.com/platform/tools/apksig |
 | smali / dexlib2 (reads and rewrites converted games' code) and Guava | BSD-3-Clause, Apache-2.0 | https://github.com/JesusFreke/smali, https://github.com/google/guava |
 | bcdec 0.985 (`third_party/bcdec`), to decode BC6H and BC7 textures when the GPU doesn't take them | MIT or Unlicense | https://github.com/iOrange/bcdec |
+| DXVK 3.2.1 (`third_party/dxvk`: its Direct3D 11, DXGI and Vulkan core, built natively as `libkilndxvk.so` for 64-bit PC games' DXVK renderer). Changed for PocketKiln, each marked "PocketKiln": a window system of its own (`kiln/dxvk/wsi_kiln.cpp`), a custom Vulkan driver option in its loader, 2-byte WCHAR, one logger for both libraries, no EDID parsing; the other window systems, D3D8/9/10-only parts and OpenVR/OpenXR left out; its internal shaders compiled ahead of time (`third_party/dxvk/generated`) | zlib (licenses/DXVK-zlib.txt) | https://github.com/doitsujin/dxvk |
+| dxbc-spirv (`third_party/dxvk/subprojects/dxbc-spirv`, DXVK's shader compiler) | MIT (licenses/dxbc-spirv-LICENSE.txt) | https://github.com/doitsujin/dxbc-spirv |
+| Vulkan and SPIR-V headers (`third_party/dxvk/include/vulkan`, `third_party/dxvk/include/spirv`, as DXVK ships them) | Apache-2.0 or MIT | https://github.com/KhronosGroup |
 | dx (dalvik-dx 16.0.1, repackaged by Jake Wharton): converts J2ME games' Java classes to Android code on the phone | Apache-2.0 | https://github.com/JakeWharton/dalvik-dx |
 | Shizuku API (optional virtual controller and log capture) | Apache-2.0 | https://github.com/RikkaApps/Shizuku-API |
 | dynarmic (32-bit ARM translator in the GameMaker engine) with {fmt}, mcl, oaknut, robin-map and Boost headers | 0BSD, MIT, MIT, MIT, MIT, BSL-1.0 | https://github.com/azahar-emu/dynarmic |

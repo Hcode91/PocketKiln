@@ -136,6 +136,11 @@ void register_steam(const std::string& save_dir);
 void steam_unlocked(const std::string& api);
 std::string describe_handle(uint64_t h);   // for the stall report
 void frame_shown();   // a frame went to the screen (for the stall report)
+// The DXVK renderer (k64_dxvk.cpp): on when KILN_RENDERER=dxvk and libkilndxvk.so loads
+bool dxvk_enabled();
+bool dxvk_owns(uint64_t addr);            // a DXVK function (a method the game called through a DXVK object)
+void dxvk_call(K64* c, uint64_t fn);      // calls it with the game's arguments (the caller pops the return address)
+void* dxvk_symbol(const char* name);
 
 // Runs the game: maps the exe, sets up the process and the main thread, calls its entry point.
 // GameMaker games: recognising what's under a touch (k64_d3d11.cpp)

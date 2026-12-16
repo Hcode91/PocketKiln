@@ -3187,7 +3187,17 @@ static void setup() {
     g_output = wrap(new Output, vt_out);
 }
 
+// The DXVK renderer (k64_dxvk.cpp): the game's device, factory and everything made from them come from DXVK instead
+static bool to_dxvk(K64* c, const char* name) {
+    if (!dxvk_enabled()) return false;
+    void* fn = dxvk_symbol(name);
+    if (!fn) { log("DXVK has no %s", name); ret(c, E_FAIL); return true; }
+    dxvk_call(c, (uint64_t)(uintptr_t)fn);
+    log("%s (DXVK): %#x", name, (uint32_t)c->r[0]);
+    return true;
+}
 FN(D3D11CreateDevice) {
+    if (to_dxvk(c, "D3D11CreateDevice")) return;
     screen_width();   // the GL context exists once the window does; make sure of it
     {
         std::lock_guard<std::mutex> lk(g_gl_ctx_mu);
@@ -3207,7 +3217,13 @@ FN(D3D11CreateDevice) {
     if (!checked) { checked = true; check_bc_support(); }
     ret(c, S_OK);
 }
+FN(D3D11CreateDeviceAndSwapChain) {
+    if (to_dxvk(c, "D3D11CreateDeviceAndSwapChain")) return;
+    log("D3D11CreateDeviceAndSwapChain is only supported with the DXVK renderer");
+    ret(c, E_FAIL);
+}
 FN(CreateDXGIFactory) {
+    if (to_dxvk(c, "CreateDXGIFactory1")) return;
     screen_width();
     setup();
     uint64_t q = com_host<D3DObj>(g_factory)->query(m32(A(0)));
@@ -3218,6 +3234,7 @@ FN(CreateDXGIFactory) {
 }
 FN(CreateDXGIFactory2) {
     // (flags, riid, out)
+    if (to_dxvk(c, "CreateDXGIFactory2")) return;
     screen_width();
     setup();
     addref(g_factory);
@@ -3227,6 +3244,7 @@ FN(CreateDXGIFactory2) {
 
 void register_d3d11() {
     reg_import("d3d11.dll", "D3D11CreateDevice", D3D11CreateDevice);
+    reg_import("d3d11.dll", "D3D11CreateDeviceAndSwapChain", D3D11CreateDeviceAndSwapChain);
     reg_import("dxgi.dll", "CreateDXGIFactory", CreateDXGIFactory);
     reg_import("dxgi.dll", "CreateDXGIFactory1", CreateDXGIFactory);
     reg_import("dxgi.dll", "CreateDXGIFactory2", CreateDXGIFactory2);

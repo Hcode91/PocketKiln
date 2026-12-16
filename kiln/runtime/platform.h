@@ -52,5 +52,9 @@ bool draw_enabled();
 
 // Frame hook (screenshots / test harness); called after each Present
 void on_frame(int frame_index);
+// The window to draw in, for a Vulkan surface (DXVK): the Android window (waits for it), or null on the desktop
+void* native_window();
+// The test harness asked for a screenshot (its "shot" command); true once per request. Always false on the phone.
+bool take_shot_request();
 
 } // namespace kplat

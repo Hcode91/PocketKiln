@@ -209,6 +209,8 @@ void poll() {
 Pad pad() { return g_pad; }
 Mouse mouse_take() { Mouse m = g_mouse; g_mouse.dx = g_mouse.dy = g_mouse.wheel = 0; g_mouse.abs = false; return m; }
 bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
+void* native_window() { return nullptr; }
+bool take_shot_request() { bool s = g_shot_now; g_shot_now = false; return s; }
 uint32_t text_take() {
     if (g_typed.empty()) return 0;
     uint32_t c = g_typed.front();

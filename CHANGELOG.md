@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- 64-bit PC games: a **DXVK renderer** (DXVK 3.2.1, Direct3D 11 on Vulkan) beside the OpenGL ES one. Each PC game's
+  page has a GRAPHICS section: Renderer Auto / OpenGL ES / DXVK, where Auto takes the game's own setting (DXVK for
+  demanding games, OpenGL ES otherwise). DXVK needs a recent Vulkan driver (Vulkan 1.3); if the phone's own driver
+  can't run it, the game starts on OpenGL ES and the log says why. "Add a Vulkan driver (.zip or .so)" installs a
+  custom Turnip driver (such as PocketTurnip), and "Use custom Vulkan driver" switches it on per game. DXVK's shader
+  cache is kept in the game's folder. Tested with Plants vs. Zombies: Replanted
+
 ## 0.18.0
 
 - PS Vita games: **downloadable content**. Add DLC (.zip) on the game's page installs the decrypted DLC folders

@@ -191,6 +191,12 @@ Mouse mouse_take() {
     return m;
 }
 bool quit_requested() { return g_quit; }
+void* native_window() {
+    std::unique_lock<std::mutex> lk(g_win_mu);
+    g_win_cv.wait(lk, [] { return g_window != nullptr || g_quit; });
+    return g_window;
+}
+bool take_shot_request() { return false; }
 bool paused() { return g_paused; }
 bool display_size(int* w, int* h) {
     std::unique_lock<std::mutex> lk(g_win_mu);

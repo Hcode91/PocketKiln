@@ -175,6 +175,21 @@ class GameActivity : Activity() {
                 Kiln.setTouchUi64(c.touchPrompts.toTypedArray(), c.controlsScreen, c.controls.map { "${it.first}\t${it.second}" }.toTypedArray())
                 setTouchMode(true)
             }
+            if (win64) {
+                // the renderer (k64_dxvk.cpp reads these): DXVK, its Vulkan driver, and where DXVK keeps its log and caches
+                val renderer = i.getStringExtra("renderer") ?: "opengl"
+                runCatching {
+                    android.system.Os.setenv("KILN_RENDERER", renderer, true)
+                    val drv = i.getStringExtra("vulkanDriver") ?: ""
+                    if (drv.isNotEmpty()) android.system.Os.setenv("DXVK_KILN_VULKAN", drv, true) else android.system.Os.unsetenv("DXVK_KILN_VULKAN")
+                    i.getStringExtra("logDir")?.takeIf { it.isNotEmpty() }?.let { android.system.Os.setenv("DXVK_LOG_PATH", it, true) }
+                    i.getStringExtra("saveDir")?.let { s ->
+                        val cache = File(File(s).parentFile, "dxvk_cache").apply { mkdirs() }
+                        android.system.Os.setenv("DXVK_STATE_CACHE_PATH", cache.path, true)
+                    }
+                    android.system.Os.setenv("DXVK_LOG_LEVEL", "info", true)
+                }
+            }
             if (win64) Kiln.startGame64(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "", (cfg?.modules ?: emptyList()).toTypedArray(),

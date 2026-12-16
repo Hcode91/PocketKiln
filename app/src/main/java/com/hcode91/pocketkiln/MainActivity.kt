@@ -837,6 +837,40 @@ class MainActivity : Activity() {
                 "the controls below. On, it plays sideways, with the screen in the middle and the controls either side.",
                 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
         }
+        // 64-bit PC games: OpenGL ES (PocketKiln's own Direct3D 11) or DXVK (Direct3D 11 on Vulkan), and which Vulkan driver
+        if (s == State.READY && cfg.isWin64) {
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            p.addView(Ui.text(this, "GRAPHICS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            val choices = listOf("auto", "opengl", "dxvk")
+            val auto = if (cfg.rendererAuto == "dxvk") "DXVK" else "OpenGL ES"
+            val labels = listOf("Auto ($auto)", "OpenGL ES", "DXVK (Vulkan)")
+            val cur = prefs.getString("renderer_${cfg.id}", "auto") ?: "auto"
+            p.addView(Ui.button(this, "Renderer: ${labels[choices.indexOf(cur).coerceAtLeast(0)]}", R.drawable.ic_build, false) {
+                AlertDialog.Builder(this).setTitle("Renderer")
+                    .setSingleChoiceItems(labels.toTypedArray(), choices.indexOf(cur).coerceAtLeast(0)) { dd, which ->
+                        prefs.edit().putString("renderer_${cfg.id}", choices[which]).apply()
+                        dd.dismiss(); d.dismiss(); showSheet(cfg)
+                    }.setNegativeButton("Cancel", null).show()
+            }, gap())
+            p.addView(Ui.text(this, "Auto picks DXVK for demanding 3D games and OpenGL ES for lighter ones. DXVK runs Direct3D 11 on " +
+                "Vulkan, and needs a driver with the features it uses: if the phone's own driver lacks them, the game uses OpenGL ES " +
+                "and says so in its log. A Turnip driver (such as PocketTurnip) usually has them.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            val driver = VulkanDriver.installed(this)
+            if (driver != null) {
+                p.addView(toggle("Use the custom Vulkan driver (${driver.name}) for DXVK", prefs.getBoolean("vkdriver_${cfg.id}", true)) {
+                    prefs.edit().putBoolean("vkdriver_${cfg.id}", it).apply()
+                })
+                p.addView(Ui.button(this, "Remove the Vulkan driver", R.drawable.ic_close, false) {
+                    VulkanDriver.remove(this); d.dismiss(); showSheet(cfg)
+                }, gap())
+            } else {
+                p.addView(Ui.button(this, "Add a Vulkan driver (.zip or .so)", R.drawable.ic_download, false) {
+                    driverTarget = cfg
+                    d.dismiss()
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_VK_DRIVER)
+                }, gap())
+            }
+        }
         if (s == State.READY && !cfg.fromFile && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
@@ -1295,12 +1329,29 @@ class MainActivity : Activity() {
             REQ_IPA -> importIpa(uri)
             REQ_JAR -> importJar(uri)
             REQ_VITA_DLC -> dlcTarget?.let { installVitaDlc(it, uri) }
+            REQ_VK_DRIVER -> {
+                val r = runCatching { VulkanDriver.install(this, uri) }
+                AlertDialog.Builder(this).setTitle("Vulkan driver")
+                    .setMessage(r.fold({ "Added ${it.name}. DXVK games use it unless you switch it off on their page." }, { "Couldn't add it: ${it.message}" }))
+                    .setPositiveButton("OK") { _, _ -> driverTarget?.let { showSheet(it) } }.show()
+            }
             REQ_GOG -> installFromGog(uri)
             REQ_MOD_FILE -> documentPath(uri)?.let { addMod(File(it)) } ?: modPickFailed()
             REQ_MOD_DIR -> DocumentFile.fromTreeUri(this, uri)?.let { treePath(uri, it) }?.takeIf { it.isNotEmpty() }?.let { addMod(File(it)) } ?: modPickFailed()
             REQ_SAVE_BACKUP -> backupSaves(uri)
             REQ_SAVE_IMPORT -> importSaves(uri)
         }
+    }
+
+    // ---------------------------------------------------------------- 64-bit PC games' renderer
+
+    private var driverTarget: GameConfig? = null
+
+    /** "dxvk" or "opengl": the game page's choice, or for Auto the game's catalogue default. */
+    private fun rendererFor(cfg: GameConfig): String {
+        if (!cfg.isWin64) return "opengl"
+        val p = getSharedPreferences(PREFS, MODE_PRIVATE).getString("renderer_${cfg.id}", "auto") ?: "auto"
+        return if (p == "auto") (if (cfg.rendererAuto == "dxvk") "dxvk" else "opengl") else p
     }
 
     // ---------------------------------------------------------------- Vita games' downloadable content
@@ -2473,6 +2524,8 @@ class MainActivity : Activity() {
             .putExtra("cheats", cfg.cheats.keys.filter { prefs.getBoolean("cheat_${cfg.id}_$it", false) }.joinToString(","))
             .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true))
             .putExtra("limit60", !cfg.isWin64 && prefs.getBoolean("fps60_${cfg.id}", cfg.limit60))
+            .putExtra("renderer", rendererFor(cfg))
+            .putExtra("vulkanDriver", VulkanDriver.installed(this)?.takeIf { prefs.getBoolean("vkdriver_${cfg.id}", true) }?.path ?: "")
             .putExtra("perfFlags", perfFlags(cfg)))
     }
 
@@ -2577,6 +2630,7 @@ class MainActivity : Activity() {
         private const val REQ_CONTROLS_IMPORT = 11
         private const val REQ_JAR = 12
         private const val REQ_VITA_DLC = 13
+        private const val REQ_VK_DRIVER = 14
         const val PREFS = "library"
     }
 }

@@ -2,6 +2,7 @@
   "id": "king-of-retail-gog",
   "title": "King of Retail (GOG)",
   "platform": "win64-x64",
+  "renderer_auto": "dxvk",
   "exe": "KingOfRetail/Binaries/Win64/KingOfRetail-Win64-Shipping.exe",
   "sha1": "02a48f6d847f6e4b8179e9d41e3d1b24f2999749",
   "version": "the GOG version (Unreal Engine 4.22.3)",
