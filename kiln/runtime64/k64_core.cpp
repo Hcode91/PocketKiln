@@ -410,7 +410,12 @@ static void watchdog() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         uint64_t now = g_frames_shown.load();
-        if (++tick % 30 == 0) { log("running: %llu frames shown, %llu in the last 30 s", (unsigned long long)now, (unsigned long long)(now - at30)); at30 = now; }
+        if (++tick % 30 == 0) {
+            std::string where = d3d_perf_take();
+            log("running: %llu frames shown, %llu in the last 30 s%s%s", (unsigned long long)now, (unsigned long long)(now - at30),
+                where.empty() ? "" : "; time in ", where.c_str());
+            at30 = now;
+        }
         if (tick == 15 && now == 0) { log("still starting after 15 s (0 frames); the game's threads:"); report_threads(); }
         if (now != last || kplat::paused() || now == 0) {
             if (told && now != last) log("frames are being shown again (%llu)", (unsigned long long)now);

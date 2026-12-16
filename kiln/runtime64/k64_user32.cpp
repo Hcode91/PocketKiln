@@ -345,7 +345,22 @@ static int vk_char(int vk) {   // MAPVK_VK_TO_CHAR: the unshifted character a ke
 static bool g_key_msgs = false;
 void set_key_messages(bool on) { g_key_msgs = on; }
 static void key_messages() {   // keys the platform reports pressed or released, as the window messages Windows sends
-    if (!g_key_msgs || !g_main) return;
+    if (!g_main) return;
+    // the on-screen keyboard (for every game that has a window, Unity's included): characters as WM_CHAR, and
+    // Backspace / Enter tapped as down, character, up
+    for (uint32_t v; (v = kplat::text_take()) != 0;) {
+        if (v & kplat::TEXT_KEY) {
+            int vk = (int)(v & 0xff);
+            uint32_t sc = vk_scan(vk);
+            uint64_t lp = 1u | ((sc & 0xff) << 16);
+            post(g_main, 0x100, (uint64_t)vk, lp);
+            if (vk == 0x08 || vk == 0x0d || vk == 0x09) post(g_main, 0x102, (uint64_t)vk, lp);
+            post(g_main, 0x101, (uint64_t)vk, lp | 0xc0000000u);
+        } else {
+            post(g_main, 0x102, (uint64_t)(v & 0xffff), 1);
+        }
+    }
+    if (!g_key_msgs) return;
     static bool down[256];
     for (int vk = 8; vk < 0xff; ++vk) {
         if (vk == 0x10 || vk == 0x11 || vk == 0x12) continue;   // sent as their left-hand keys

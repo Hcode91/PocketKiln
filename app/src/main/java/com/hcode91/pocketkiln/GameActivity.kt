@@ -105,6 +105,25 @@ class GameActivity : Activity() {
             { vk, down -> Kiln.setKey(vk, down) }, cfg?.touchLayout ?: "sadx")
         root.addView(surface)
         root.addView(controls)
+        // the phone's keyboard, for typing into the game (a name, a save's title): from the Paused menu, and a button
+        // of its own in the mouse layout (games played by tapping, which are the ones that ask for text)
+        typing = TypingView(this)
+        root.addView(typing, FrameLayout.LayoutParams(1, 1))
+        if (cfg?.touchLayout == "mouse") {
+            val d = resources.displayMetrics.density
+            val key = TextView(this).apply {
+                text = "⌨"
+                textSize = 20f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply { cornerRadius = 22 * d; setColor(Color.argb(110, 20, 20, 24)) }
+                alpha = 0.7f
+                setOnClickListener { toggleKeyboard() }
+            }
+            root.addView(key, FrameLayout.LayoutParams((44 * d).toInt(), (44 * d).toInt()).apply {
+                gravity = Gravity.TOP or Gravity.END; topMargin = (10 * d).toInt(); rightMargin = (10 * d).toInt()
+            })
+        }
         layer = ProfileLayer(this, runner, root, controls)
         gestures = GestureWatcher(this) { g -> profile.gestures[g]?.let { runner.once(it) } }
         intent.getStringExtra("gameId")?.let { id ->
@@ -166,6 +185,16 @@ class GameActivity : Activity() {
                 i.getStringExtra("cheats") ?: "", i.getBooleanExtra("perfOverlay", true),
             )
         }
+    }
+
+    private lateinit var typing: TypingView
+    private var typingShown = false
+
+    private fun toggleKeyboard() {
+        // shown or not as the keyboard really is (it can also be closed with Back)
+        val open = window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) ?: typingShown
+        typingShown = !open
+        if (typingShown) typing.show() else { typing.hide(); hideSystemUi() }
     }
 
     private fun hideSystemUi() {
@@ -311,6 +340,7 @@ class GameActivity : Activity() {
         lastBack = 0L
         val items = mutableListOf<Pair<String, () -> Unit>>("Back to the game" to {})
         menu?.let { m -> items += "Controls (${profile.name})" to { m.show() } }
+        items += "Keyboard (type into the game)" to { toggleKeyboard() }
         items += "Capture a frame" to { captureFrame() }
         items += "Quit" to { quitGame() }
         AlertDialog.Builder(this)

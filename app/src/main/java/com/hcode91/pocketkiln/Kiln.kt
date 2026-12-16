@@ -94,6 +94,9 @@ object Kiln {
 
     @JvmStatic
     external fun setKey(vk: Int, down: Boolean)
+    /** Text from the on-screen keyboard: a character (UTF-16 unit), or [TEXT_KEY] or a Windows key code to tap it. */
+    external fun typeText(v: Int)
+    const val TEXT_KEY = 0x80000000.toInt()
 
     /** Mouse motion in screen pixels (added up until the game reads it). */
     @JvmStatic

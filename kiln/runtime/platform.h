@@ -28,6 +28,10 @@ int surface_height();
 void poll();                  // pump OS events (called from PeekMessage)
 Pad pad();
 bool key_down(int vk);        // Windows virtual key
+// Typed text, oldest first: a character (a UTF-16 unit), or TEXT_KEY | vk for a key tapped (pressed and released, for
+// Backspace and Enter); 0 when there's none. From the phone's on-screen keyboard.
+constexpr uint32_t TEXT_KEY = 0x80000000u;
+uint32_t text_take();
 // Mouse: motion since the last call (screen pixels; touch drags on the phone), wheel clicks (+ = up) and the
 // buttons held (bit 0 left, 1 right, 2 middle)
 // A touch can also put the cursor at a point of the screen (abs: ax, ay in screen pixels), for tapping menus.

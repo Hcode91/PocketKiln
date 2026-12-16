@@ -15,6 +15,7 @@ namespace kplat {
 void android_set_window(ANativeWindow* w);
 void android_set_pad(uint32_t buttons, int lx, int ly, int rx, int ry, int lt, int rt);
 void android_set_key(int vk, bool down);
+void android_type(uint32_t v);
 void android_mouse_move(int dx, int dy);
 void android_mouse_to(float x, float y);
 void android_mouse_button(int i, bool down);
@@ -98,6 +99,8 @@ Java_com_hcode91_pocketkiln_Kiln_setPad(JNIEnv*, jclass, jint buttons, jint lx, 
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setKey(JNIEnv*, jclass, jint vk, jboolean down) { kplat::android_set_key(vk, down); }
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_typeText(JNIEnv*, jclass, jint v) { kplat::android_type((uint32_t)v); }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_mouseMove(JNIEnv*, jclass, jint dx, jint dy) { kplat::android_mouse_move(dx, dy); }

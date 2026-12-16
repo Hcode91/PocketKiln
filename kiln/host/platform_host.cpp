@@ -160,6 +160,7 @@ void poll() {
 Pad pad() { return g_pad; }
 Mouse mouse_take() { Mouse m = g_mouse; g_mouse.dx = g_mouse.dy = g_mouse.wheel = 0; g_mouse.abs = false; return m; }
 bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
+uint32_t text_take() { return 0; }
 bool quit_requested() {
     static const int at = getenv("KILN_QUIT_FRAME") ? atoi(getenv("KILN_QUIT_FRAME")) : 0;
     return at > 0 && g_frame >= at;

@@ -52,6 +52,36 @@ static void gl_check(const char* what) {
     }
 }
 
+// Where the time goes, for the "running:" line every 30 seconds (k64_core.cpp's watchdog): time spent in each kind of
+// Direct3D work, across all threads. Scopes nest (a draw that links a shader counts in both).
+enum PerfKind { PK_DRAW, PK_DISPATCH, PK_SHADER, PK_CREATE, PK_UPLOAD, PK_UPDATE, PK_MAP, PK_COPY, PK_READBACK, PK_PRESENT, PK_N };
+static const char* const kPerfName[PK_N] = {"draws", "compute", "shaders", "creating", "uploads", "UpdateSubresource",
+                                            "Map/Unmap", "copies", "readbacks", "Present"};
+static std::atomic<uint64_t> g_perf_ns[PK_N], g_perf_calls[PK_N];
+struct PerfScope {
+    PerfKind k;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit PerfScope(PerfKind kind) : k(kind) {}
+    ~PerfScope() {
+        g_perf_ns[k].fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                               std::memory_order_relaxed);
+        g_perf_calls[k].fetch_add(1, std::memory_order_relaxed);
+    }
+};
+#define PERF(kind) PerfScope perf_scope_(kind)
+std::string d3d_perf_take() {
+    std::string out;
+    char buf[96];
+    for (int k = 0; k < PK_N; ++k) {
+        uint64_t ns = g_perf_ns[k].exchange(0), n = g_perf_calls[k].exchange(0);
+        if (ns < 50000000ull && n < 1000) continue;   // under 50 ms and few calls: not worth a mention
+        std::snprintf(buf, sizeof buf, "%s%s %llu ms (%llu)", out.empty() ? "" : ", ", kPerfName[k],
+                      (unsigned long long)(ns / 1000000), (unsigned long long)n);
+        out += buf;
+    }
+    return out;
+}
+
 // Multi-thread GL context handoff: engines like UE4 create the D3D11 device and swap chain on the main thread, then
 // render on a dedicated RenderThread while other threads may still create textures/buffers. After swap chain creation,
 // the main context is detached so the rendering thread claims it permanently (zero per-draw overhead); any other
@@ -606,6 +636,7 @@ static char g_last_upload[256];
 extern "C" const char* k64_last_upload() { return g_last_upload; }
 
 static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const uint8_t* src, uint32_t pitch, uint32_t layer = 0) {
+    PERF(PK_UPLOAD);
     std::snprintf(g_last_upload, sizeof g_last_upload, "texture %ux%u (mip %u %dx%d at %d,%d, layer %u) DXGI %u, data %p pitch %u",
                   t->w, t->h, mip, w, h, x, y, layer, t->format, (const void*)src, pitch);
     glBindTexture(t->target, t->gl);
@@ -926,7 +957,7 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
         pr->gl = glCreateProgram();
         glAttachShader(pr->gl, a);
         glAttachShader(pr->gl, b);
-        glLinkProgram(pr->gl);
+        { PERF(PK_SHADER); glLinkProgram(pr->gl); }
         glDeleteShader(a);
         glDeleteShader(b);
         GLint ok;
@@ -1627,7 +1658,7 @@ static void dump_shown(int frame) {
     }
 }
 
-FN(Ctx_Draw) {
+FN(Ctx_Draw) { PERF(PK_DRAW);
     ensure_gl(true);
     uint32_t n = (uint32_t)A(1), s = (uint32_t)A(2);
     if (n && prepare(s, n, 0, 1)) {
@@ -1639,8 +1670,8 @@ FN(Ctx_Draw) {
         gl_check("Draw");
     }
 }
-FN(Ctx_DrawIndexed) { draw_indexed((uint32_t)A(1), (uint32_t)A(2), (int32_t)A(3), 1); }
-FN(Ctx_DrawInstanced) {
+FN(Ctx_DrawIndexed) { PERF(PK_DRAW); draw_indexed((uint32_t)A(1), (uint32_t)A(2), (int32_t)A(3), 1); }
+FN(Ctx_DrawInstanced) { PERF(PK_DRAW);
     ensure_gl(true);
     uint32_t n = (uint32_t)A(1), inst = (uint32_t)A(2), s = (uint32_t)A(3);
     if (n && inst && prepare(s, n, 0, inst)) {
@@ -1731,7 +1762,7 @@ static ComputeProgram* compute_program(Shader* sh, const std::string& defs) {
     if (!s) return pr;
     pr->gl = glCreateProgram();
     glAttachShader(pr->gl, s);
-    glLinkProgram(pr->gl);
+    { PERF(PK_SHADER); glLinkProgram(pr->gl); }
     glDeleteShader(s);
     GLint ok;
     glGetProgramiv(pr->gl, GL_LINK_STATUS, &ok);
@@ -1756,7 +1787,7 @@ static ComputeProgram* compute_program(Shader* sh, const std::string& defs) {
     return pr;
 }
 
-FN(Ctx_Dispatch) {
+FN(Ctx_Dispatch) { PERF(PK_DISPATCH);
     ensure_gl(true);
     uint32_t x = (uint32_t)A(1), y = (uint32_t)A(2), z = (uint32_t)A(3);
     Shader* sh = host<Shader>(g_st.cs);
@@ -1895,7 +1926,7 @@ template <bool Float> static void clear_uav(K64* c) {
 }
 FN(Ctx_ClearUnorderedAccessViewUint) { clear_uav<false>(c); }
 FN(Ctx_ClearUnorderedAccessViewFloat) { clear_uav<true>(c); }
-FN(Ctx_DrawIndexedInstanced) { draw_indexed((uint32_t)A(1), (uint32_t)A(3), (int32_t)A(4), (uint32_t)A(2)); }
+FN(Ctx_DrawIndexedInstanced) { PERF(PK_DRAW); draw_indexed((uint32_t)A(1), (uint32_t)A(3), (int32_t)A(4), (uint32_t)A(2)); }
 
 static void set_shader(uint64_t& slot, uint64_t s) { if (s) addref(s); if (slot) com_release(slot); slot = s; }
 FN(Ctx_VSSetShader) { set_shader(g_st.vs, A(1)); }
@@ -2016,7 +2047,7 @@ FN(Ctx_ClearDepthStencilView) {
 }
 
 // Map / Unmap
-FN(Ctx_Map) {
+FN(Ctx_Map) { PERF(PK_MAP);
     uint64_t res = A(1);
     uint32_t sub = (uint32_t)A(2), type = (uint32_t)A(3);
     uint64_t out = A(5);
@@ -2033,7 +2064,7 @@ FN(Ctx_Map) {
     w32(out + 8, t->w * t->f.bpp); w32(out + 12, t->w * t->h * t->f.bpp);
     ret(c, S_OK);
 }
-FN(Ctx_Unmap) {
+FN(Ctx_Unmap) { PERF(PK_MAP);
     uint64_t res = A(1);
     if (Buffer* b = host<Buffer>(res)) { b->changed(false); return; }
     Texture* t = host<Texture>(res);
@@ -2043,7 +2074,7 @@ FN(Ctx_Unmap) {
         flush_if_shared();
     }
 }
-FN(Ctx_UpdateSubresource) {
+FN(Ctx_UpdateSubresource) { PERF(PK_UPDATE);
     uint64_t res = A(1), box = A(3), src = A(4);
     uint32_t sub = (uint32_t)A(2), pitch = (uint32_t)A(5);
     if (Buffer* b = host<Buffer>(res)) {
@@ -2073,7 +2104,7 @@ FN(Ctx_UpdateSubresource) {
             std::memcpy(&t->staging[((size_t)(y + r) * t->w + x) * t->f.bpp], (const uint8_t*)(uintptr_t)src + (size_t)r * pitch, (size_t)w * t->f.bpp);
 }
 // reads a texture back into a CPU copy (row 0 at the top, like the texture)
-static void read_back(Texture* src, int sx, int sy, int w, int h, uint8_t* dst, size_t pitch, bool to_bgra) {
+static void read_back(Texture* src, int sx, int sy, int w, int h, uint8_t* dst, size_t pitch, bool to_bgra) { PERF(PK_READBACK);
     if (src->f.gpu_bc) return;   // a compressed texture can't be read back as pixels
     if (kplat::perf(kplat::PERF_SKIP_READBACK)) return;   // "Skip reading pixels back": the game keeps its last copy
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(src, nullptr));
@@ -2129,7 +2160,7 @@ static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, 
             std::memcpy(&d->staging[((size_t)(dy + r) * d->w + dx) * d->f.bpp], &s->staging[((size_t)(sy + r) * s->w + sx) * s->f.bpp], (size_t)w * s->f.bpp);
     }
 }
-FN(Ctx_CopyResource) {
+FN(Ctx_CopyResource) { PERF(PK_COPY);
     Buffer* bd = host<Buffer>(A(1)); Buffer* bs = host<Buffer>(A(2));
     if (bd && bs) { std::memcpy(bd->data.data(), bs->data.data(), std::min(bd->size, bs->size)); bd->changed(true); return; }
     Texture* d = host<Texture>(A(1)); Texture* s = host<Texture>(A(2));
@@ -2140,7 +2171,7 @@ FN(Ctx_CopyResource) {
         copy_region(d, 0, 0, s, 0, 0, std::min(d->mw(m), s->mw(m)), std::min(d->mh(m), s->mh(m)), m, m, 0, 0, layers);
     }
 }
-FN(Ctx_CopySubresourceRegion) {
+FN(Ctx_CopySubresourceRegion) { PERF(PK_COPY);
     Texture* d = host<Texture>(A(1));
     uint32_t dx = (uint32_t)A(3), dy = (uint32_t)A(4);
     Texture* s = host<Texture>(A(6));
@@ -2161,7 +2192,7 @@ FN(Ctx_CopySubresourceRegion) {
     if (box) { sx = (int)m32(box); sy = (int)m32(box + 4); w = (int)m32(box + 12) - sx; h = (int)m32(box + 16) - sy; }
     copy_region(d, (int)dx, (int)dy, s, sx, sy, w, h, A32(2), A32(7), A32(5), sz, depth);
 }
-FN(Ctx_GenerateMips) {
+FN(Ctx_GenerateMips) { PERF(PK_COPY);
     SRV* v = host<SRV>(A(1));
     ensure_gl(false);
     if (v && v->tex() && v->tex()->gl) { glBindTexture(v->tex()->target, v->tex()->gl); glGenerateMipmap(v->tex()->target); }
@@ -2189,7 +2220,7 @@ FN(Ctx_OMGetRenderTargets) {
 FN(Ctx_GetDevice) { addref(g_device); w64(A(1), g_device); }
 
 // ================================================================ ID3D11Device
-FN(Dev_CreateBuffer) {
+FN(Dev_CreateBuffer) { PERF(PK_CREATE);
     uint64_t desc = A(1), init = A(2), out = A(3);
     auto* b = new Buffer;
     b->is_buffer = true;
@@ -2208,7 +2239,7 @@ FN(Dev_CreateBuffer) {
     if (out) w64(out, wrap(b, vt_buffer));
     ret(c, S_OK);
 }
-FN(Dev_CreateTexture2D) {
+FN(Dev_CreateTexture2D) { PERF(PK_CREATE);
     uint64_t desc = A(1), init = A(2), out = A(3);
     uint64_t t = new_texture(m32(desc), m32(desc + 4), m32(desc + 16), m32(desc + 32), m32(desc + 28), m32(desc + 8), m32(desc + 12), m32(desc + 40));
     if (!t) { ret(c, E_INVALIDARG); return; }
@@ -2229,7 +2260,7 @@ FN(Dev_CreateTexture2D) {
     if (out) w64(out, t); else com_release(t);
     ret(c, S_OK);
 }
-FN(Dev_CreateTexture1D) {
+FN(Dev_CreateTexture1D) { PERF(PK_CREATE);
     uint64_t desc = A(1), init = A(2), out = A(3);
     // D3D11_TEXTURE1D_DESC: Width(+0), MipLevels(+4), ArraySize(+8), Format(+12), Usage(+16), BindFlags(+20), CPU(+24)
     uint64_t t = new_texture(m32(desc), 1, m32(desc + 12), m32(desc + 20), m32(desc + 16), m32(desc + 4));
@@ -2243,7 +2274,7 @@ FN(Dev_CreateTexture1D) {
     if (out) w64(out, t); else com_release(t);
     ret(c, S_OK);
 }
-FN(Dev_CreateTexture3D) {
+FN(Dev_CreateTexture3D) { PERF(PK_CREATE);
     uint64_t desc = A(1), init = A(2), out = A(3);
     // D3D11_TEXTURE3D_DESC: Width(+0), Height(+4), Depth(+8), MipLevels(+12), Format(+16), Usage(+20), BindFlags(+24), CPU(+28)
     uint64_t t = new_texture(m32(desc), m32(desc + 4), m32(desc + 16), m32(desc + 24), m32(desc + 20), m32(desc + 12), m32(desc + 8), m32(desc + 32), true);
@@ -2318,7 +2349,7 @@ FN(Dev_CreateInputLayout) {
     if (out) w64(out, wrap(il, vt_layout));
     ret(c, S_OK);
 }
-static void make_shader(K64* c, bool vertex) {
+static void make_shader(K64* c, bool vertex) { PERF(PK_SHADER);
     uint64_t code = A(1), len = A(2), out = A(4);
     auto* s = new Shader;
     s->vertex = vertex;
@@ -2340,7 +2371,7 @@ static void make_shader(K64* c, bool vertex) {
 FN(Dev_CreateVertexShader) { make_shader(c, true); }
 FN(Dev_CreatePixelShader) { make_shader(c, false); }
 FN(Dev_CreateDummyShader) { if (A(4)) w64(A(4), wrap(new D3DObj, vt_ps)); ret(c, S_OK); }
-FN(Dev_CreateComputeShader) {
+FN(Dev_CreateComputeShader) { PERF(PK_SHADER);
     uint64_t code = A(1), len = A(2), out = A(4);
     auto* s = new Shader;
     s->id = g_next_shader_id++;
@@ -2688,7 +2719,7 @@ static void draw_touch_overlay(Texture* bb) {
     gl_check("touch overlay");
 }
 
-FN(Sc_Present) {
+FN(Sc_Present) { PERF(PK_PRESENT);
     ensure_gl(true);
     SwapChain* sc = host<SwapChain>(A(0));
     Texture* bb = sc ? host<Texture>(sc->buffer) : nullptr;

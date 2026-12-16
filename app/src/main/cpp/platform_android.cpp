@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -45,6 +46,10 @@ void android_set_pad(uint32_t buttons, int lx, int ly, int rx, int ry, int lt, i
     g_pad_buttons = buttons; g_lx = lx; g_ly = ly; g_rx = rx; g_ry = ry; g_lt = lt; g_rt = rt;
 }
 void android_set_key(int vk, bool down) { if (vk >= 0 && vk < 256) g_keys[vk] = down; }
+// the on-screen keyboard's text, waiting for the game's message loop (see platform.h: text_take)
+static std::mutex g_text_mu;
+static std::deque<uint32_t> g_text;
+void android_type(uint32_t v) { std::lock_guard<std::mutex> lk(g_text_mu); if (g_text.size() < 4096) g_text.push_back(v); }
 void android_mouse_move(int dx, int dy) { g_mdx += dx; g_mdy += dy; }
 static std::atomic<bool> g_mabs{false};
 static std::atomic<float> g_max{0}, g_may{0};
@@ -169,6 +174,13 @@ Pad pad() {
     return p;
 }
 bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
+uint32_t text_take() {
+    std::lock_guard<std::mutex> lk(g_text_mu);
+    if (g_text.empty()) return 0;
+    uint32_t v = g_text.front();
+    g_text.pop_front();
+    return v;
+}
 Mouse mouse_take() {
     Mouse m;
     m.dx = g_mdx.exchange(0);

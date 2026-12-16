@@ -120,7 +120,8 @@ void register_user32();
 void register_misc();
 void register_d3d11();
 void register_winmore();
-HostFn steam_api_function(const std::string& name);   // steam_api64.dll functions made on request (k64_winmore.cpp)
+HostFn steam_api_function(const std::string& name);
+std::string d3d_perf_take();   // time spent in Direct3D work since the last call, for the log (k64_d3d11.cpp)   // steam_api64.dll functions made on request (k64_winmore.cpp)
 void register_seh();              // k64_seh.cpp: RaiseException, RtlUnwindEx and stack unwinding
 void seh_enable(bool on);         // exceptions are dispatched (games built with resume points: those split over DLLs)
 void set_key_messages(bool on);     // user32: platform keys as WM_KEYDOWN/WM_KEYUP/WM_CHAR (Unreal Engine 4)
