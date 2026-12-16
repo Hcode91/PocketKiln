@@ -141,6 +141,9 @@ HostFn find_import(const std::string& dll, const std::string& name) {
     } else if (dl.rfind("api-ms-win-security-", 0) == 0) {
         it = g_imports.find("advapi32.dll!" + name);
         if (it != g_imports.end()) return it->second;
+    } else if (dl == "steam_api64.dll") {
+        // imported directly (IL2CPP's Steamworks), the same as what GetProcAddress hands out for the name
+        if (HostFn f = steam_api_function(name)) return f;
     }
     return nullptr;
 }

@@ -490,6 +490,22 @@ FN(Stats_ClearAchievement) { std::lock_guard<std::mutex> lk(g_stats_mu); stats_l
 FN(Stats_Store) { std::lock_guard<std::mutex> lk(g_stats_mu); stats_load(); stats_save(); ret(c, 1); }
 FN(Stats_Request) { ret(c, 1); }
 
+// Who's signed in and in what language: the newer flat interface functions games call directly. A game reading
+// "no language" (0) fails to load its text (PvZ Replanted: ArgumentNullException for a dictionary key).
+static uint64_t steam_str(const char* text) {
+    size_t n = std::strlen(text) + 1;
+    uint64_t p = local_alloc(n, true);
+    std::memcpy((void*)(uintptr_t)p, text, n);
+    return p;
+}
+// SteamInternal_SteamAPI_Init: ESteamAPIInitResult, 0 = OK
+FN(SteamInitResult) { ret(c, steam_on() ? 0 : 1); }
+FN(SteamLanguage) { static uint64_t s = steam_str("english"); ret(c, s); }
+FN(SteamPersonaName) { static uint64_t s = steam_str("Player"); ret(c, s); }
+// a CSteamID for an individual account in the public universe (76561197960265729)
+FN(SteamUserID) { ret(c, 0x0110000100000001ull); }
+FN(SteamTrue) { ret(c, steam_on() ? 1 : 0); }
+
 // what steam_api64.dll hands out for a name GetProcAddress asks for and nothing above implements: an interface
 // object for the functions that make them, otherwise nothing (the call returns 0)
 HostFn steam_api_function(const std::string& n) {
@@ -502,7 +518,13 @@ HostFn steam_api_function(const std::string& n) {
         {"SteamAPI_ISteamUserStats_GetStatFloat", Stats_GetFloat}, {"SteamAPI_ISteamUserStats_SetStatFloat", Stats_SetFloat},
         {"SteamAPI_ISteamUserStats_GetAchievement", Stats_GetAchievement}, {"SteamAPI_ISteamUserStats_SetAchievement", Stats_SetAchievement},
         {"SteamAPI_ISteamUserStats_ClearAchievement", Stats_ClearAchievement}, {"SteamAPI_ISteamUserStats_StoreStats", Stats_Store},
-        {"SteamAPI_ISteamUserStats_RequestCurrentStats", Stats_Request}};
+        {"SteamAPI_ISteamUserStats_RequestCurrentStats", Stats_Request},
+        {"SteamInternal_SteamAPI_Init", SteamInitResult}, {"SteamAPI_InitFlat", SteamInitResult},
+        {"SteamAPI_ISteamApps_GetCurrentGameLanguage", SteamLanguage}, {"SteamAPI_ISteamApps_GetAvailableGameLanguages", SteamLanguage},
+        {"SteamAPI_ISteamUtils_GetSteamUILanguage", SteamLanguage}, {"SteamAPI_ISteamFriends_GetPersonaName", SteamPersonaName},
+        {"SteamAPI_ISteamUser_GetSteamID", SteamUserID}, {"SteamAPI_ISteamUser_BLoggedOn", SteamTrue},
+        {"SteamAPI_ISteamApps_BIsSubscribed", SteamTrue}, {"SteamAPI_ISteamApps_BIsSubscribedApp", SteamTrue},
+        {"SteamAPI_ISteamApps_BIsAppInstalled", SteamTrue}};
     auto it = stats.find(n);
     return it == stats.end() ? nullptr : it->second;
 }
@@ -621,6 +643,11 @@ void register_winmore() {
     reg_import("oleaut32.dll", "#8", VariantInit);
     reg_import("oleaut32.dll", "#9", VariantClear);
     reg_import("steam_api64.dll", "SteamAPI_RestartAppIfNecessary", SteamFalse);
+    for (const char* n : {"SteamInternal_SteamAPI_Init", "SteamAPI_InitFlat", "SteamAPI_ISteamApps_GetCurrentGameLanguage",
+                          "SteamAPI_ISteamApps_GetAvailableGameLanguages", "SteamAPI_ISteamUtils_GetSteamUILanguage",
+                          "SteamAPI_ISteamFriends_GetPersonaName", "SteamAPI_ISteamUser_GetSteamID", "SteamAPI_ISteamUser_BLoggedOn",
+                          "SteamAPI_ISteamApps_BIsSubscribed", "SteamAPI_ISteamApps_BIsSubscribedApp", "SteamAPI_ISteamApps_BIsAppInstalled"})
+        reg_import("steam_api64.dll", n, steam_api_function(n));
     for (const char* n : {"SteamAPI_Init", "SteamAPI_InitSafe", "SteamAPI_IsSteamRunning"}) reg_import("steam_api64.dll", n, SteamInit);
     for (const char* n : {"SteamAPI_GetHSteamPipe", "SteamAPI_GetHSteamUser"}) reg_import("steam_api64.dll", n, SteamPipe);
     for (const char* n : {"SteamAPI_Shutdown", "SteamAPI_RunCallbacks", "SteamAPI_ReleaseCurrentThreadMemory",
