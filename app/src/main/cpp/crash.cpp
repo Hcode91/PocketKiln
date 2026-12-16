@@ -75,6 +75,10 @@ const char* signame(int s) {
     }
 }
 
+} // namespace
+extern "C" void k64_crash_threads(void (*line)(const char*));   // the 64-bit runtime's game threads (k64_core.cpp)
+namespace {
+
 void handler(int sig, siginfo_t* si, void* uc_) {
     if (!g_in_handler) {
         g_in_handler = 1;
@@ -101,6 +105,7 @@ void handler(int sig, siginfo_t* si, void* uc_) {
         out("backtrace:\n");
         BtState st{0};
         _Unwind_Backtrace(bt_step, &st);
+        k64_crash_threads([](const char* l) { out("%s", l); });
         out("=== end ===\n");
         if (g_fd >= 0) { fsync(g_fd); close(g_fd); g_fd = -1; }
     }

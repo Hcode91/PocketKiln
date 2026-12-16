@@ -2094,7 +2094,8 @@ FN(Ctx_GenerateMips) {
     if (v && v->tex() && v->tex()->gl) { glBindTexture(v->tex()->target, v->tex()->gl); glGenerateMipmap(v->tex()->target); }
 }
 FN(Ctx_ClearState) { g_st = State(); }
-FN(Ctx_Flush) { if (!kplat::perf(kplat::PERF_SKIP_FLUSH)) glFlush(); }   // "Skip Flush calls": Present still sends the work
+// a thread with no GL context has nothing of its own to send (and a GL call there only makes the driver complain)
+FN(Ctx_Flush) { if (t_has_gl && !kplat::perf(kplat::PERF_SKIP_FLUSH)) glFlush(); }   // "Skip Flush calls": Present still sends the work
 FN(Ctx_Begin) {}
 FN(Ctx_End) {}
 FN(Ctx_GetData) {

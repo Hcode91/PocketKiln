@@ -269,6 +269,22 @@ K64* thread_cpu(uint32_t tid) {
 // named by the game function it's in. A frame count goes in the log every 30 seconds too.
 static std::atomic<uint64_t> g_frames_shown{0};
 static uint32_t g_main_tid = 0;
+// For the crash report: what each game thread was doing when the app crashed (the host function it was in, such as a
+// Direct3D call), even when the crash itself is on another thread (a graphics driver's own worker, say). Called from a
+// signal handler, so it never waits for the lock.
+extern "C" void k64_crash_threads(void (*line)(const char*)) {
+    std::unique_lock<std::mutex> lk(g_threads_mu, std::try_to_lock);
+    if (!lk.owns_lock()) { line("game threads: (busy, not listed)\n"); return; }
+    if (g_threads.empty()) return;
+    line("game threads (Windows thread id: what it was in):\n");
+    char buf[200];
+    for (auto& [tid, t] : g_threads) {
+        int i = t->in_import.load(std::memory_order_relaxed);
+        const char* what = i >= 0 && (size_t)i < g_thunk_name.size() ? g_thunk_name[i].c_str() : "game code";
+        std::snprintf(buf, sizeof buf, "  %u%s: %s\n", tid, tid == g_main_tid ? " (main)" : "", what);
+        line(buf);
+    }
+}
 static std::string module_addr(uint64_t va);   // "UnityPlayer.dll+0x1234" for a game address, "" otherwise
 void frame_shown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
 static int stack_signal() { return SIGRTMIN + 7; }
