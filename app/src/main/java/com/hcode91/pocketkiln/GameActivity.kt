@@ -342,6 +342,10 @@ class GameActivity : Activity() {
         menu?.let { m -> items += "Controls (${profile.name})" to { m.show() } }
         items += "Keyboard (type into the game)" to { toggleKeyboard() }
         items += "Capture a frame" to { captureFrame() }
+        if (cfg?.isWin64 == true) items += "Stuck? Write what the game is doing to the log" to {
+            Thread { Kiln.reportThreads64() }.start()
+            android.widget.Toast.makeText(this, "Written to the log: share it from PocketKiln's menu", android.widget.Toast.LENGTH_LONG).show()
+        }
         items += "Quit" to { quitGame() }
         AlertDialog.Builder(this)
             .setTitle("Paused")

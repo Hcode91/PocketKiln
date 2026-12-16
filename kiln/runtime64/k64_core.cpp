@@ -203,12 +203,21 @@ struct ThreadInfo {
     std::atomic<int> suspends{0};    // SuspendThread count
     std::atomic<int> parked{0};      // 1 while the thread waits in the suspend signal handler
     std::atomic<int> in_import{-1};  // the host function (thunk index) it's in, for the stall report
+    std::atomic<int64_t> import_since{0};   // when it went in (steady clock, ms), for how long it's been waiting
+    char name[64] = {};              // its name (SetThreadDescription), such as Unity's "Loading.AsyncRead"
     uintptr_t bt[32] = {};           // its native call stack, taken for the stall report
     int bt_n = 0;
     std::atomic<int> bt_done{0};
 };
 static thread_local ThreadInfo* t_self;
-static int import_enter(int i) { return t_self ? t_self->in_import.exchange(i, std::memory_order_relaxed) : -1; }
+static int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static int import_enter(int i) {
+    if (!t_self) return -1;
+    t_self->import_since.store(steady_ms(), std::memory_order_relaxed);
+    return t_self->in_import.exchange(i, std::memory_order_relaxed);
+}
 static void import_leave(int prev) { if (t_self) t_self->in_import.store(prev, std::memory_order_relaxed); }
 
 // ---------------------------------------------------------------- suspending threads (SuspendThread / GetThreadContext)
@@ -400,8 +409,28 @@ static void report_threads() {
             }
             if (!game.empty()) line += "; recompiled code: " + game;
         }
-        log("  thread %#x%s %s", t->tid, t->tid == g_main_tid ? " (main)" : "", line.c_str());
+        if (!name.empty()) {
+            int64_t secs = (steady_ms() - t->import_since.load()) / 1000;
+            if (secs >= 1) line += " (" + std::to_string(secs) + " s in this call)";
+        }
+        log("  thread %#x%s%s%s %s", t->tid, t->tid == g_main_tid ? " (main)" : "", t->name[0] ? " " : "", t->name, line.c_str());
     }
+}
+// Names a game thread (SetThreadDescription), for the thread reports
+void set_thread_name(uint32_t tid, const std::string& name) {
+    std::lock_guard<std::mutex> lk(g_threads_mu);
+    auto it = g_threads.find(tid);
+    if (it == g_threads.end()) return;
+    std::snprintf(it->second->name, sizeof it->second->name, "\"%s\"", name.c_str());
+}
+// On request (the Paused menu): every game thread, its name, what it's in and for how long, into the log
+extern "C" void k64_report_threads() {
+    {
+        std::lock_guard<std::mutex> lk(g_threads_mu);
+        if (g_threads.empty()) return;
+    }
+    log("what the game's threads are doing (asked for from the Paused menu):");
+    report_threads();
 }
 static void watchdog() {
     uint64_t last = g_frames_shown.load(), at30 = last;

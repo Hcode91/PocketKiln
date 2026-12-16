@@ -137,6 +137,10 @@ static std::string runtime64_id(const std::string& header) {
     std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)h);
     return buf;
 }
+extern "C" void k64_report_threads();
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_reportThreads64(JNIEnv*, jclass) { k64_report_threads(); }
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_hcode91_pocketkiln_Kiln_runtime64Id(JNIEnv* env, jclass) {
     return env->NewStringUTF(runtime64_id(kiln_k64_header).c_str());

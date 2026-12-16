@@ -131,6 +131,8 @@ object Kiln {
     /** 1 on title screens, menus and movies, 0 in gameplay, -1 if the game's config doesn't say. */
     @JvmStatic
     external fun inMenu(): Int
+    /** Writes what each of a 64-bit game's threads is doing (and for how long) to the log. */
+    external fun reportThreads64()
 
     /** A tap at screen pixel (x, y) in a menu: true if it was on a menu item (the game is steered there). */
     @JvmStatic

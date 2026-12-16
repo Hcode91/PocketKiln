@@ -1920,6 +1920,18 @@ FN(DuplicateHandle) {
     if (A32(6) & 1) handle_close(src);    // DUPLICATE_CLOSE_SOURCE
     ret(c, 1);
 }
+// Thread names, for Kiln's thread reports (a game's loading thread stuck, say)
+FN(SetThreadDescription) {
+    uint64_t h = A(0);
+    uint32_t tid = 0;
+    if (h == CURRENT_THREAD) tid = current_tid();
+    else if (auto* t = handle_as<ThreadObj>(h)) tid = t->tid;
+    else if (auto* t = handle_as<LiveThreadObj>(h)) tid = t->tid;
+    if (tid && A(1)) set_thread_name(tid, gwstr8(A(1)));
+    ret(c, 0);   // S_OK
+}
+FN(GetThreadDescription) { if (A(1)) w64(A(1), 0); ret(c, 0x80004001u); }   // E_NOTIMPL
+
 FN(GetThreadId) {
     uint64_t h = A(0);
     if (h == CURRENT_THREAD) { ret(c, current_tid()); return; }
@@ -2082,7 +2094,7 @@ void register_kernel32() {
     R(InterlockedPopEntrySList); R(QueryDepthSList); R(GetTickCount); R(GetSystemTime); R(GetLocalTime); R(SystemTimeToFileTime);
     R(SleepEx); R(GetEnvironmentVariableW); R(GetModuleFileNameA); R(CreateFileA); R(GetFileAttributesA); R(LocalAlloc);
     R(UnmapViewOfFile); R(GetLogicalProcessorInformation); R(GetLogicalProcessorInformationEx); R(GetProcessAffinityMask);
-    R(SetThreadAffinityMask); R(GetThreadPriority); R(DuplicateHandle); R(GetThreadId); R(OpenThread); R(SuspendThread);
+    R(SetThreadAffinityMask); R(GetThreadPriority); R(DuplicateHandle); R(GetThreadId); R(SetThreadDescription); R(GetThreadDescription); R(OpenThread); R(SuspendThread);
     R(GetThreadContext); R(GetThreadTimes); R(GetSystemDirectoryW); R(GetSystemDirectoryA); R(GetWindowsDirectoryW);
     R(GetLongPathNameW); R(GetDiskFreeSpaceExW); R(GetUserDefaultLocaleName); R(GetThreadLocale); R(GetComputerNameW);
     R(GetDynamicTimeZoneInformation); R(GetErrorMode); R(SetThreadErrorMode); R(SetDllDirectoryW); R(GetStartupInfoA);
