@@ -22,6 +22,9 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#define BCDEC_STATIC
+#define BCDEC_IMPLEMENTATION
+#include "../../third_party/bcdec/bcdec.h"   // BC6H and BC7 decoding (MIT / Unlicense)
 #include "perf_flags.h"
 #include "gl_state_cache.h"   // last: its macros apply to every GL state call below
 
@@ -196,11 +199,12 @@ static uint64_t vtable(const char* iface, std::initializer_list<const char*> nam
 }
 
 // ---------------------------------------------------------------- formats
-// bc: a block-compressed format (1 BC1, 2 BC2, 3 BC3, 4 BC4, 5 BC5), decoded to RGBA8 when uploaded
+// bc: a block-compressed format (1 BC1, 2 BC2, 3 BC3, 4 BC4, 5 BC5, 6 BC6H, 7 BC7), decoded when uploaded (to RGBA8;
+// BC6H to RGB16F)
 struct Fmt { GLenum internal, format, type; int bpp; bool bgra, depth, stencil, alpha_only; int bc; bool gpu_bc; };
 // block-compressed textures go to the GPU as they are when the driver takes them (S3TC: BC1-BC3, RGTC: BC4-BC5);
 // otherwise they are decoded to RGBA8 on the CPU. Set once the GL context exists.
-static bool g_has_s3tc = false, g_has_rgtc = false;
+static bool g_has_s3tc = false, g_has_rgtc = false, g_has_bptc = false;
 static void check_bc_support() {
     GLint n = 0;
     glGetIntegerv(GL_NUM_EXTENSIONS, &n);
@@ -209,9 +213,10 @@ static void check_bc_support() {
         if (!e) continue;
         if (!std::strcmp(e, "GL_EXT_texture_compression_s3tc")) g_has_s3tc = true;
         if (!std::strcmp(e, "GL_EXT_texture_compression_rgtc")) g_has_rgtc = true;
+        if (!std::strcmp(e, "GL_EXT_texture_compression_bptc")) g_has_bptc = true;
     }
-    log("block-compressed textures: BC1-3 %s, BC4-5 %s", g_has_s3tc ? "on the GPU" : "decoded on the CPU",
-        g_has_rgtc ? "on the GPU" : "decoded on the CPU");
+    log("block-compressed textures: BC1-3 %s, BC4-5 %s, BC6H-7 %s", g_has_s3tc ? "on the GPU" : "decoded on the CPU",
+        g_has_rgtc ? "on the GPU" : "decoded on the CPU", g_has_bptc ? "on the GPU" : "decoded on the CPU");
 }
 // the GL compressed format for a D3D BC format, when the driver has it
 static GLenum gpu_bc_format(uint32_t f) {
@@ -225,6 +230,12 @@ static GLenum gpu_bc_format(uint32_t f) {
         if (f == 81) return 0x8DBC;              // COMPRESSED_SIGNED_RED_RGTC1_EXT
         if (f == 82 || f == 83) return 0x8DBD;   // COMPRESSED_RED_GREEN_RGTC2_EXT
         if (f == 84) return 0x8DBE;              // COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT
+    }
+    if (g_has_bptc) {
+        if (f == 94 || f == 95) return 0x8E8F;   // COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT (BC6H_UF16)
+        if (f == 96) return 0x8E8E;              // COMPRESSED_RGB_BPTC_SIGNED_FLOAT_EXT (BC6H_SF16)
+        if (f == 97 || f == 98) return 0x8E8C;   // COMPRESSED_RGBA_BPTC_UNORM_EXT (BC7)
+        if (f == 99) return 0x8E8D;              // COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT (BC7_UNORM_SRGB)
     }
     return 0;
 }
@@ -254,8 +265,9 @@ static bool format_of(uint32_t f, Fmt& o) {
     case 76: case 77: case 78: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 3; return true;
     case 79: case 80: case 81: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 4; return true;
     case 82: case 83: case 84: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 5; return true;
-    case 94: case 95: case 96: o = {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8}; return true;   // BC6H placeholder
-    case 97: case 98: case 99: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; return true;  // BC7 placeholder
+    // BC6H: decoded to RGB half floats (alpha reads 1, as D3D's does); BC7: decoded to RGBA8
+    case 94: case 95: case 96: o = {GL_RGB16F, GL_RGB, GL_HALF_FLOAT, 6}; o.bc = 6; return true;
+    case 97: case 98: case 99: o = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4}; o.bc = 7; return true;
     default: return false;
     }
 }
@@ -516,7 +528,24 @@ static void bc_block(int bc, const uint8_t* b, uint8_t out[16][4]) {
     }
 }
 // decodes block rows [by0, by1) of a w x h pixel area (pitch: bytes per row of blocks) into tightly packed RGBA8
+// BC6H and BC7 (bcdec, MIT / Unlicense: third_party/bcdec)
+static void bc_decode_rows_bptc(int bc, bool is_signed, int w, int h, const uint8_t* src, uint32_t pitch, uint8_t* out, int by0, int by1) {
+    int bw = (w + 3) / 4;
+    const int px_size = bc == 6 ? 6 : 4;
+    uint8_t block[16 * 6];
+    for (int by = by0; by < by1; ++by)
+        for (int bx = 0; bx < bw; ++bx) {
+            const uint8_t* b = src + (size_t)by * pitch + (size_t)bx * 16;
+            if (bc == 6) bcdec_bc6h_half(b, block, 4 * 3, is_signed ? 1 : 0);   // pitch in halves
+            else bcdec_bc7(b, block, 4 * 4);                                     // pitch in bytes
+            for (int p = 0; p < 16; ++p) {
+                int x = bx * 4 + (p & 3), y = by * 4 + (p >> 2);
+                if (x < w && y < h) std::memcpy(&out[((size_t)y * w + x) * px_size], &block[p * px_size], px_size);
+            }
+        }
+}
 static void bc_decode_rows(int bc, int w, int h, const uint8_t* src, uint32_t pitch, uint8_t* out, int by0, int by1) {
+    if (bc >= 6) { bc_decode_rows_bptc(bc & 7, (bc & 8) != 0, w, h, src, pitch, out, by0, by1); return; }
     int bw = (w + 3) / 4, bsize = bc == 1 || bc == 4 ? 8 : 16;
     uint8_t px[16][4];
     for (int by = by0; by < by1; ++by)
@@ -529,9 +558,10 @@ static void bc_decode_rows(int bc, int w, int h, const uint8_t* src, uint32_t pi
         }
 }
 // big textures are decoded on several threads: scene loads upload hundreds of them
+// [bc] 6 and 7 are BC6H and BC7; BC6H's signed form is 6 | 8. BC6H comes out as 6-byte pixels (RGB halves).
 static std::vector<uint8_t> bc_decode(int bc, int w, int h, const uint8_t* src, uint32_t pitch) {
     int bh = (h + 3) / 4;
-    std::vector<uint8_t> out((size_t)w * h * 4);
+    std::vector<uint8_t> out((size_t)w * h * ((bc & 7) == 6 ? 6 : 4));
     unsigned n = (size_t)w * h >= 256 * 256 ? std::min(4u, std::max(1u, std::thread::hardware_concurrency())) : 1;
     if (n <= 1 || bh < (int)n) { bc_decode_rows(bc, w, h, src, pitch, out.data(), 0, bh); return out; }
     std::vector<std::thread> th;
@@ -603,9 +633,11 @@ static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const u
         return;
     }
     if (t->f.bc) {
-        std::vector<uint8_t> px = bc_decode(t->f.bc, w, h, src, pitch);
+        bool bc6 = t->f.bc == 6;
+        std::vector<uint8_t> px = bc_decode(bc6 && t->format == 96 ? 6 | 8 : t->f.bc, w, h, src, pitch);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        sub(GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        if (bc6) sub(GL_RGB, GL_HALF_FLOAT, px.data());
+        else sub(GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         return;
     }
     if (t->f.bgra && !t->swizzled_bgra) {
