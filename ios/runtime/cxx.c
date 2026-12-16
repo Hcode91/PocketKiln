@@ -262,7 +262,9 @@ IMP(__ZSt9terminatev) { rt_fatal(c, "std::terminate (from %08x)", c->r[14]); }
 IMP(__ZNSt3__120__get_collation_nameEPKc) { RET(c, 0); }
 
 /* typeinfo objects {vtable, name} and vtables for the standard exceptions (thrown types get reported by name) */
+void stdcxx_setup(void);   /* stdcxx.c: GNU libstdc++, for games from the iOS 3 SDK */
 void cxx_setup(void) {
+    stdcxx_setup();
     static const char *const ti[][2] = {{"__ZTISt12length_error", "St12length_error"}, {"__ZTISt13bad_exception", "St13bad_exception"},
         {"__ZTISt13runtime_error", "St13runtime_error"}, {"__ZTISt9bad_alloc", "St9bad_alloc"}, {"__ZTISt9exception", "St9exception"},
         {"__ZTISt12out_of_range", "St12out_of_range"}, {"__ZTISt11logic_error", "St11logic_error"}};

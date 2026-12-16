@@ -67,6 +67,29 @@ void platform_gl_thread_detach(void) {
     if (platform_gl_is_main_thread() || thread_ctx == EGL_NO_CONTEXT) return;
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 }
+/* A game that draws from a thread of its own (Gameloft's do: the main thread only runs the UI) takes the window's
+   context over: the thread that had it lets it go at its next pump, then the drawing thread makes it current and is
+   the GL thread from then on, also making the surface again after a pause (see platform_frame). */
+static pthread_mutex_t hand_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t hand_cond = PTHREAD_COND_INITIALIZER;
+static volatile int hand_req, hand_done, gl_moved;
+int platform_gl_take_over(void) {
+    if (platform_gl_is_main_thread()) return 1;
+    pthread_mutex_lock(&hand_lock);
+    hand_req = 1; hand_done = 0;
+    while (!hand_done) pthread_cond_wait(&hand_cond, &hand_lock);
+    hand_req = 0;
+    pthread_mutex_unlock(&hand_lock);
+    if (!eglMakeCurrent(dpy, surf, surf, ctx)) { rt_log("[gl] taking the context over: eglMakeCurrent %#x", eglGetError()); return 0; }
+    gl_thread = pthread_self(); gl_moved = 1;
+    rt_log("[gl] the game draws from its own thread: the context moved there");
+    return 1;
+}
+static void hand_over_if_asked(void) {
+    if (!hand_req || !platform_gl_is_main_thread()) return;
+    pthread_mutex_lock(&hand_lock);
+    if (hand_req && !hand_done) { eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); hand_done = 1; pthread_cond_broadcast(&hand_cond); }
+    pthread_mutex_unlock(&hand_lock);
+}
 static void make_surface(void) {
     if (surf != EGL_NO_SURFACE) { eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroySurface(dpy, surf); surf = EGL_NO_SURFACE; }
     if (!window) return;
@@ -103,6 +126,10 @@ static void egl_init(void) {
 static void wait_for_surface(void) {
     pthread_mutex_lock(&lock);
     while ((paused || !pending_window) && !quitting) pthread_cond_wait(&cond, &lock);
+    if (surface_changed && gl_moved && !platform_gl_is_main_thread()) {   /* the drawing thread makes it */
+        pthread_mutex_unlock(&lock);
+        return;
+    }
     if (surface_changed) {
         surface_changed = 0;
         window = pending_window;
@@ -115,6 +142,7 @@ static void wait_for_surface(void) {
 
 int platform_frame(void) {
     eglSwapBuffers(dpy, surf);
+    if (gl_moved) wait_for_surface();   /* the drawing thread: waits while paused, makes a new window's surface */
     /* black bars: the game clears only its own area */
     glDisable(GL_SCISSOR_TEST);
     GLfloat old[4]; glGetFloatv(GL_COLOR_CLEAR_VALUE, old);
@@ -124,6 +152,7 @@ int platform_frame(void) {
 }
 
 int platform_pump(void) {
+    hand_over_if_asked();
     wait_for_surface();
     return !quitting;
 }
@@ -164,8 +193,8 @@ static char so_path[1024], exe_path[1024], bundle_path[1024], docs_path[1024];
 
 static void *game_thread(void *p) {
     (void)p;
-    extern int gl_es2; extern int game_uses_es2(const char *);
-    gl_es2 = game_uses_es2(so_path);
+    extern int gl_es2; extern int game_uses_es2_exe(const char *, const char *);
+    gl_es2 = game_uses_es2_exe(so_path, exe_path);
     egl_init();
     game_start(so_path, exe_path, bundle_path, docs_path);
     return NULL;

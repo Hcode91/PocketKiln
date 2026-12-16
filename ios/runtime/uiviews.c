@@ -828,6 +828,24 @@ NM(ca_no) { c->r[0] = 0; }
 
 static NClass *K;
 #define DEF(sel, fn) native_method(K, sel, fn)
+/* MPMoviePlayerController {isa, url}: intro and cut-scene movies aren't played yet; play() reports the movie finished
+ * at once (MPMoviePlayerPlaybackDidFinishNotification), so games that wait for the end carry on */
+NM(mp_init_url) { uint32_t self = SELF; ST32(self + 4, c->r[2]); obj_retain(c->r[2]); }
+NM(mp_finished) {
+    uint32_t self = SELF;
+    uint32_t nc = objc_send(c, objc_class("NSNotificationCenter"), S("defaultCenter"), 0);
+    objc_send(c, nc, S("postNotificationName:object:"), 2, ns_string("MPMoviePlayerPlaybackDidFinishNotification"), self);
+}
+NM(mp_play) {   /* the end is reported from the run loop a moment later, after the game has noted that it's playing */
+    uint32_t self = SELF;
+    rt_log("[media] movie skipped (playing movies isn't supported yet)");
+    double iv = 0.1; uint32_t w[2]; memcpy(w, &iv, 8);
+    objc_send(c, objc_class("NSTimer"), S("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"), 6,
+              w[0], w[1], self, S("kilnMovieFinished"), 0, 0);
+    c->r[0] = self;
+}
+NM(mp_nothing) { c->r[0] = 0; }
+
 void uiviews_setup(void) {
     cls_view = objc_class("UIView");
     K = native_class("UIColor", "NSObject", 20); cls_color = native_class_addr(K);
@@ -897,6 +915,13 @@ void uiviews_setup(void) {
     DEF("+systemFontOfSize:", fn_system); DEF("+boldSystemFontOfSize:", fn_system); DEF("+italicSystemFontOfSize:", fn_system);
     DEF("+fontWithName:size:", fn_named); DEF("pointSize", fn_size); DEF("fontWithSize:", fn_with_size); DEF("initWithCoder:", fn_decode);
     DEF("lineHeight", fn_line_height);
+
+    K = native_class("MPMoviePlayerController", "NSObject", 8);
+    DEF("initWithContentURL:", mp_init_url); DEF("play", mp_play); DEF("kilnMovieFinished", mp_finished); DEF("stop", mp_nothing); DEF("pause", mp_nothing);
+    DEF("prepareToPlay", mp_nothing); DEF("setMovieControlMode:", mp_nothing); DEF("setScalingMode:", mp_nothing);
+    DEF("setControlStyle:", mp_nothing); DEF("setShouldAutoplay:", mp_nothing); DEF("setFullscreen:", mp_nothing);
+    DEF("setFullscreen:animated:", mp_nothing); DEF("setBackgroundColor:", mp_nothing); DEF("setUseApplicationAudioSession:", mp_nothing);
+    DEF("view", mp_nothing); DEF("backgroundView", mp_nothing); DEF("setContentURL:", mp_init_url);
 
     K = native_class("CATransaction", "NSObject", 4);
     DEF("+begin", ca_nothing); DEF("+commit", ca_nothing); DEF("+flush", ca_nothing); DEF("+setValue:forKey:", ca_nothing);

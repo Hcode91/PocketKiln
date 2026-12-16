@@ -205,7 +205,16 @@ static int wanted(int n) {
     return 0;
 }
 
+/* a present waits for the next 60 Hz tick, as on the phone (a game drawing from its own thread presents as fast
+   as it can otherwise) */
+static void pace(void) {
+    static double next;
+    double t = platform_time();
+    if (next > t) { struct timespec ts = {0, (long)((next - t) * 1e9)}; nanosleep(&ts, NULL); }
+    next = (next > t ? next : t) + 1.0 / 60;
+}
 int platform_frame(void) {
+    pace();
     if (gl_es2) {   /* gl2.c has drawn the game's picture into the window framebuffer */
         if (wanted(frames_presented)) { GLint was = 0; void (*gi)(GLenum, GLint *) = platform_gl_proc("glGetIntegerv");
             gi(0x8CA6 /* FRAMEBUFFER_BINDING */, &was); d_bindfb(0x8D40, fbo); save_frame(frames_presented); d_bindfb(0x8D40, (GLuint)was); }
@@ -257,7 +266,9 @@ static void script_input(void) {
     (void)next_touch_t;
 }
 
+static void hand_over_if_asked(void);
 int platform_pump(void) {
+    hand_over_if_asked();
     script_input();
     return platform_time() < quit_at;
 }
@@ -272,6 +283,7 @@ int platform_gl_is_main_thread(void) { return !gl_thread_set || pthread_equal(pt
 int platform_gl_thread_attach(void) {
     if (platform_gl_is_main_thread() || !ctx) return 1;
     if (thread_ctx == EGL_NO_CONTEXT) {
+        eglBindAPI(ctx_attrs_plain ? EGL_OPENGL_API : EGL_OPENGL_ES_API);   /* (the API is chosen per thread) */
         thread_ctx = eglCreateContext(dpy, ctx_cfg, ctx, ctx_attrs_plain ? ctx_attrs + 2 : ctx_attrs);
         if (thread_ctx == EGL_NO_CONTEXT) { rt_log("[gl] a context for another thread: eglCreateContext %#x", eglGetError()); return 0; }
     }
@@ -282,6 +294,30 @@ int platform_gl_thread_attach(void) {
 void platform_gl_thread_detach(void) {
     if (platform_gl_is_main_thread() || thread_ctx == EGL_NO_CONTEXT) return;
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
+/* A game that draws from a thread of its own (Gameloft's do: the main thread only runs the UI) takes the window's
+   context over: the thread that had it lets it go at its next pump, then the drawing thread makes it current and is
+   the GL thread from then on. */
+static pthread_mutex_t hand_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t hand_cond = PTHREAD_COND_INITIALIZER;
+static volatile int hand_req, hand_done;
+int platform_gl_take_over(void) {
+    if (platform_gl_is_main_thread()) return 1;
+    pthread_mutex_lock(&hand_lock);
+    hand_req = 1; hand_done = 0;
+    while (!hand_done) pthread_cond_wait(&hand_cond, &hand_lock);
+    hand_req = 0;
+    pthread_mutex_unlock(&hand_lock);
+    eglBindAPI(es1 || gl_es2 ? EGL_OPENGL_ES_API : EGL_OPENGL_API);
+    if (!eglMakeCurrent(dpy, surf, surf, ctx)) { rt_log("[gl] taking the context over: eglMakeCurrent %#x", eglGetError()); return 0; }
+    gl_thread = pthread_self();
+    rt_log("[gl] the game draws from its own thread: the context moved there");
+    return 1;
+}
+static void hand_over_if_asked(void) {
+    if (!hand_req || !platform_gl_is_main_thread()) return;
+    pthread_mutex_lock(&hand_lock);
+    if (hand_req && !hand_done) { eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); hand_done = 1; pthread_cond_broadcast(&hand_cond); }
+    pthread_mutex_unlock(&hand_lock);
 }
 void platform_init(int w, int h) {
     W = w; H = h;
@@ -339,7 +375,7 @@ int main(int argc, char **argv) {
     if (getenv("NATIVE_TOUCH")) snprintf(touch_spec, sizeof touch_spec, "%s", getenv("NATIVE_TOUCH"));
     if (getenv("NATIVE_TILT")) snprintf(tilt_spec, sizeof tilt_spec, "%s", getenv("NATIVE_TILT"));
     touch_p = touch_spec;
-    extern int game_uses_es2(const char *); gl_es2 = game_uses_es2(argv[1]);
+    extern int game_uses_es2_exe(const char *, const char *); gl_es2 = game_uses_es2_exe(argv[1], argv[2]);
     platform_init(W, H);
     mkdir(argv[4], 0755);
     return game_start(argv[1], argv[2], argv[3], argv[4]);

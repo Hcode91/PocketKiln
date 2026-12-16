@@ -69,6 +69,10 @@ v glBlendColor f f f f
 v glBlendEquation i
 v glCompressedTexSubImage2D i i i i i i i i p
 v glCopyTexSubImage2D i i i i i i i i
+v glCopyTexImage2D i i i i i i i i
+v glColor4ub i i i i
+v glPointParameterf i f
+v glGetFramebufferAttachmentParameterivOES i i i p
 i glCreateProgram
 i glCreateShader i
 v glDeleteProgram i

@@ -14,7 +14,7 @@ val recompilerVersion = 2
 // The ARM recompiler (iPhone and PS Vita games):
 // 2: ARMv7 / Thumb-2 and NEON support (Dec 2026)
 // 3: "add pc, pc, #n" (a computed jump, Sonic Spinball's New Game) (Dec 2026)
-val armRecompilerVersion = 3
+val armRecompilerVersion = 4
 
 android {
     namespace = "com.hcode91.pocketkiln"

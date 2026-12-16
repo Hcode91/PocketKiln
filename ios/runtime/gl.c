@@ -272,7 +272,8 @@ void gl_tex_storage(CPU *c) {
     gl_virtual_end();
 }
 
-void gl_before_draw(void) { }
+static unsigned draws_since;   /* KILN_GL_COUNT: draw calls per frame, logged every 2 seconds */
+void gl_before_draw(void) { draws_since++; }
 
 int frames_presented;
 void gl_log_driver(void);
@@ -282,6 +283,9 @@ int gl_present(void) {
     if (!frames_presented) gl_log_driver();
     gl_check_errors(NULL);
     if (gl_es2) gl2_present();
+    { static int on = -1; if (on < 0) on = getenv("KILN_GL_COUNT") != NULL;
+      if (on && frames_presented % 120 == 0) rt_log("[gl] frame %d: %u draw calls", frames_presented, draws_since);
+      draws_since = 0; }
     frames_presented++; int r = platform_frame(); gl_flush_deleted(); return r;
 }
 

@@ -678,3 +678,55 @@ int extras_selftest(void) {
     return bad;
 }
 #endif
+
+/* ------------------------------------------------------------------ iOS 3 games (N.O.V.A.): a few more imports */
+IMP(_CFArrayRemoveAllValues) { if (ARG(c, 0)) objc_send(c, ARG(c, 0), objc_sel("removeAllObjects"), 0); }
+/* NSNumber here holds an int (at +4); the CFNumber types it's read as */
+IMP(_CFNumberGetValue) {
+    uint32_t n = ARG(c, 0), type = ARG(c, 1), out = ARG(c, 2);
+    if (!n || !out) { RET(c, 0); return; }
+    int32_t v = (int32_t)LD32(n + 4);
+    switch (type) {
+    case 1: case 7: ST8(out, (uint32_t)v); break;                          /* SInt8, Char */
+    case 2: case 8: ST16(out, (uint32_t)v); break;                         /* SInt16, Short */
+    case 4: case 11: ST32(out, (uint32_t)v); ST32(out + 4, v < 0 ? 0xFFFFFFFFu : 0); break;   /* SInt64, LongLong */
+    case 5: case 12: case 16: ST32(out, f2u((float)v)); break;             /* Float32, Float, CGFloat */
+    case 6: case 13: { double d = v; uint64_t u; memcpy(&u, &d, 8); ST32(out, (uint32_t)u); ST32(out + 4, (uint32_t)(u >> 32)); break; }
+    default: ST32(out, (uint32_t)v); break;                                /* SInt32, Int, Long, CFIndex, NSInteger */
+    }
+    RET(c, 1);
+}
+/* CGAffineTransformConcat(t1, t2): t1 then t2; the result through the hidden pointer, the transforms' floats after it */
+IMP(_CGAffineTransformConcat) {
+    float a[6], b[6];
+    for (int i = 0; i < 6; i++) { a[i] = ARGF(c, 1 + i); b[i] = ARGF(c, 7 + i); }
+    float r[6] = {a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3],
+                  a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]};
+    for (int i = 0; i < 6; i++) ST32(c->r[0] + 4 * i, f2u(r[i]));
+}
+/* thread cancellation: games use it to stop their own worker threads at exit; nothing is cancelled here */
+IMP(_pthread_cancel) { RET(c, 0); }
+IMP(_pthread_setcanceltype) { if (ARG(c, 1)) ST32(ARG(c, 1), 0); RET(c, 0); }
+IMP(_pthread_testcancel) { (void)c; }
+/* struct protoent { char *p_name; char **p_aliases; int p_proto; } for tcp and udp */
+IMP(_getprotobyname) {
+    static uint32_t tcp, udp;
+    const char *n = STR(ARG(c, 0));
+    if (!tcp) {
+        tcp = gcalloc(1, 16); ST32(tcp, gstrdup("tcp")); ST32(tcp + 4, tcp + 12); ST32(tcp + 8, 6);
+        udp = gcalloc(1, 16); ST32(udp, gstrdup("udp")); ST32(udp + 4, udp + 12); ST32(udp + 8, 17);
+    }
+    RET(c, n && !strcmp(n, "tcp") ? tcp : n && !strcmp(n, "udp") ? udp : 0);
+}
+/* realpath$DARWIN_EXTSN: the path as given, made absolute (guest paths are already canonical here) */
+IMP(_realpath_DARWIN_EXTSN) {
+    const char *p = STR(ARG(c, 0));
+    uint32_t out = ARG(c, 1);
+    if (!p) { RET(c, 0); return; }
+    if (!out) out = gmalloc(1024);
+    size_t n = strlen(p);
+    if (n > 1023) n = 1023;
+    memcpy(M + out, p, n);
+    M[out + n] = 0;
+    RET(c, out);
+}

@@ -4,6 +4,20 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **N.O.V.A. Near Orbit Vanguard Alliance** (Gameloft, 2010, version 1.2.8). Runs on the desktop through the
+  title screen, menus and the opening cut-scene. What it needed:
+  - the recompiler finds the routines of games shipped without any symbols (no list of function starts): routines whose
+    addresses are stored in the game's data or loaded in its code, ARM switch helpers recognised by their code, and
+    jump tables whose size is loaded from a literal pool
+  - the runtime has the parts of the GNU C++ library that games built with the iPhone OS 3 SDK call (strings, string
+    streams, lists, maps and sets, dynamic_cast)
+  - a game that draws from a thread of its own (Gameloft's do) takes the OpenGL context over to that thread; presents
+    wait for the next 60 Hz tick on the desktop as on the phone
+  - an ARMv6-only game runs as on an iPhone 3G, without OpenGL ES 2, so games with both renderers use their ES 1 one
+  - movies (MPMoviePlayerController) are skipped: the game is told each one finished
+  - also AppleLanguages in the defaults, sizeWithFont:, initWithCString:, OpenAL buffer queues, CFNumberGetValue,
+    CGAffineTransformConcat and a few more calls
+
 - 32-bit PC games: the **DXVK renderer** too, for games drawing with Direct3D 9 (DXVK's Direct3D 9 on Vulkan). The game's
   page has the same GRAPHICS section (Renderer, Vulkan driver) as 64-bit games. A 32-bit game can't use DXVK's objects
   directly, so each Direct3D 9 call is carried across: its 32-bit arguments, the structures with pointers in them, and

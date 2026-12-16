@@ -44,6 +44,7 @@ F(alGetSourcef, V_i_i_p) F(alGetSourcefv, V_i_i_p) F(alGetSourcei, V_i_i_p) F(al
 F(alIsBuffer, I_i) F(alListener3f, V_i_f_f_f) F(alListenerf, V_i_f) F(alListenerfv, V_i_p)
 F(alSource3f, V_i_i_f_f_f) F(alSourcePause, V_i) F(alSourcePlay, V_i) F(alSourceStop, V_i)
 F(alSourcef, V_i_i_f) F(alSourcefv, V_i_i_p) F(alSourcei, V_i_i_i)
+F(alSourceQueueBuffers, V_i_i_p) F(alSourceUnqueueBuffers, V_i_i_p)
 F(alcOpenDevice, P_p) F(alcCloseDevice, I_p) F(alcCreateContext, P_p_p) F(alcDestroyContext, V_p)
 F(alcGetCurrentContext, P_v) F(alcMakeContextCurrent, I_p)
 
@@ -85,6 +86,9 @@ IMP(_alListenerf) { if (get_alListenerf()) get_alListenerf()(ARG(c, 0), ARGF(c, 
 IMP(_alListenerfv) { if (get_alListenerfv()) get_alListenerfv()(ARG(c, 0), PTR(ARG(c, 1))); }
 IMP(_alSource3f) { if (get_alSource3f()) get_alSource3f()(ARG(c, 0), ARG(c, 1), ARGF(c, 2), ARGF(c, 3), ARGF(c, 4)); }
 IMP(_alSourcePause) { if (get_alSourcePause()) get_alSourcePause()(ARG(c, 0)); }
+/* streamed sound: buffers queued on a source. Without a device, unqueueing hands the same names back */
+IMP(_alSourceQueueBuffers) { if (get_alSourceQueueBuffers()) get_alSourceQueueBuffers()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2))); }
+IMP(_alSourceUnqueueBuffers) { if (get_alSourceUnqueueBuffers()) get_alSourceUnqueueBuffers()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2))); }
 IMP(_alSourcePlay) { if (get_alSourcePlay()) get_alSourcePlay()(ARG(c, 0)); }
 IMP(_alSourceStop) { if (get_alSourceStop()) get_alSourceStop()(ARG(c, 0)); }
 IMP(_alSourcef) { if (get_alSourcef()) get_alSourcef()(ARG(c, 0), ARG(c, 1), ARGF(c, 2)); }

@@ -154,6 +154,20 @@ GuestFn import_function(const char *name) { (void)name; return NULL; }
 
 #include <dlfcn.h>
 /* whether a compiled game draws with OpenGL ES 2 (it imports glCreateShader): decides the GL context */
+/* an ARMv6-only game runs as on an iPhone 3G (see hw.machine), which has no OpenGL ES 2: a game with both renderers
+ * that asks for an ES 2 context there is told no and draws with ES 1, as it did on that phone */
+static int exe_is_armv6_only(const char *exe) {
+    FILE *f = exe ? fopen(exe, "rb") : NULL;
+    uint32_t h[3] = {0};
+    if (!f) return 0;
+    size_t n = fread(h, 4, 3, f);
+    fclose(f);
+    return n == 3 && h[0] == 0xfeedfaceu && h[1] == 12 && h[2] < 9;   /* thin 32-bit ARM, cpusubtype below ARMv7 */
+}
+int game_uses_es2_exe(const char *game_so, const char *exe) {
+    extern int game_uses_es2(const char *);
+    return !exe_is_armv6_only(exe) && game_uses_es2(game_so);
+}
 int game_uses_es2(const char *game_so) {
     void *lib = dlopen(game_so, RTLD_NOW);
     const GameTables *g = lib ? dlsym(lib, "ppn_game") : NULL;

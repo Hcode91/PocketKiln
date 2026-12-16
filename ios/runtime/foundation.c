@@ -146,6 +146,17 @@ NM(s_init_chars) {   /* initWithCharacters:length: — UTF-16 units to UTF-8 */
 NM(s_init_cstring) { uint32_t self = SELF; const char *s = STR(c->r[2]); size_t n = strlen(s);
     uint32_t buf = gmalloc((uint32_t)n + 1); memcpy(M + buf, s, n + 1);
     ST32(self + 4, 0x7c8); ST32(self + 8, buf); ST32(self + 12, (uint32_t)n); }
+/* -sizeWithFont: (and its forms with a width or line breaks): the text's size, estimated from the font's point size
+ * (UIFont {isa, point size}); a CGSize, so returned through the hidden pointer in r0, self in r1, the font in r3 */
+NM(s_size_with_font) {
+    uint32_t out = c->r[0], self = c->r[1], font = c->r[3];
+    float pt = font ? u2f(LD32(font + 4)) : 17.0f;
+    if (!(pt > 0 && pt < 500)) pt = 17.0f;
+    uint32_t n = 0, len = LD32(self + 12), p = LD32(self + 8);
+    for (uint32_t i = 0; i < len; i++) if ((M[p + i] & 0xc0) != 0x80) n++;
+    ST32(out, f2u(n * pt * 0.55f));
+    ST32(out + 4, f2u(pt * 1.2f));
+}
 NM(s_init) { uint32_t self = SELF; ST32(self + 8, gcalloc(1, 1)); ST32(self + 12, 0); }
 NM(s_utf8) { c->r[0] = LD32(SELF + 8); }
 NM(s_cstring_enc) {   /* cStringUsingEncoding: UTF-16 for NSUnicodeStringEncoding (10), else the bytes */
@@ -740,6 +751,10 @@ NM(ud_standard) {
 }
 NM(ud_object) {
     Pref *q = pref_find(c->r[2], 0);
+    const char *k = c->r[2] ? ns_cstr(c->r[2]) : "";
+    /* the system's own settings, read through the game's defaults (NSGlobalDomain) */
+    if ((!q || !q->type) && !strcmp(k, "AppleLanguages")) { uint32_t en = ns_string("en"); c->r[0] = ns_array(&en, 1); return; }
+    if ((!q || !q->type) && !strcmp(k, "AppleLocale")) { c->r[0] = ns_string("en_GB"); return; }
     if (!q || !q->type) c->r[0] = 0;
     else if (q->type == 's') c->r[0] = ns_string(q->text);
     else if (q->type == 'n') c->r[0] = ns_number_int((int)q->num);
@@ -813,7 +828,9 @@ void foundation_setup(void) {
     DEF("+stringWithFileSystemRepresentation:length:", s_with_fsrep);
     DEF("initWithBytesNoCopy:length:encoding:freeWhenDone:", s_init_bytes);
     DEF("initWithBytes:length:encoding:", s_init_bytes_copy); DEF("initWithCharacters:length:", s_init_chars);
-    DEF("initWithUTF8String:", s_init_cstring); DEF("initWithCString:encoding:", s_init_cstring); DEF("init", s_init);
+    DEF("initWithUTF8String:", s_init_cstring); DEF("initWithCString:encoding:", s_init_cstring); DEF("initWithCString:", s_init_cstring);
+    DEF("sizeWithFont:", s_size_with_font); DEF("sizeWithFont:forWidth:lineBreakMode:", s_size_with_font);
+    DEF("sizeWithFont:constrainedToSize:", s_size_with_font); DEF("sizeWithFont:constrainedToSize:lineBreakMode:", s_size_with_font); DEF("init", s_init);
     DEF("UTF8String", s_utf8); DEF("lengthOfBytesUsingEncoding:", s_bytes_len); DEF("maximumLengthOfBytesUsingEncoding:", s_bytes_len);
     DEF("+defaultCStringEncoding", s_default_cenc); DEF("dataUsingEncoding:", s_data_enc); DEF("dataUsingEncoding:allowLossyConversion:", s_data_enc); DEF("cStringUsingEncoding:", s_cstring_enc); DEF("cString", s_utf8);
     DEF("fileSystemRepresentation", s_utf8);

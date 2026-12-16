@@ -265,15 +265,24 @@ struct MachO {
         // older games (iOS 5 and before) start at crt1's "start" (LC_UNIXTHREAD), which sets up argc/argv
         // and calls main with the first bl: that bl's target is main
         if (!lc_main && unixthread_pc && !(*unixthread_pc & 1)) {
+            auto word = [&](uint32_t a, uint32_t* w) {
+                for (auto& sg : segments)
+                    if (sg.va <= a && a + 4 <= sg.va + sg.fs) { *w = rd32(data, sg.fo + (a - sg.va)); return true; }
+                return false;
+            };
+            // some crt1s (iOS 3) call main through a pointer: ldr ip, =off; add ip, pc, ip; ldr ip, [ip]; blx ip
+            uint32_t ip = 0;
+            bool ip_known = false;
             for (uint32_t k = 0; k < 24; ++k) {
                 uint32_t a = *unixthread_pc + 4 * k, w = 0;
-                bool found = false;
-                for (auto& sg : segments)
-                    if (sg.va <= a && a + 4 <= sg.va + sg.fs) { w = rd32(data, sg.fo + (a - sg.va)); found = true; }
-                if (!found) break;
+                if (!word(a, &w)) break;
                 int32_t off = (int32_t)(w << 8) >> 6;
                 if ((w & 0xff000000u) == 0xeb000000u) { lc_main = a + 8 + off; break; }                      // bl
                 if ((w & 0xfe000000u) == 0xfa000000u) { lc_main = (a + 8 + off + ((w >> 23) & 2)) | 1; break; }   // blx
+                if ((w & 0xfffff000u) == 0xe59fc000u) ip_known = word(a + 8 + (w & 0xfff), &ip);   // ldr ip, [pc, #imm]
+                else if (w == 0xe08fc00cu && ip_known) ip += a + 8;                              // add ip, pc, ip
+                else if (w == 0xe59cc000u && ip_known) ip_known = word(ip, &ip);                  // ldr ip, [ip]
+                else if (w == 0xe12fff3cu && ip_known && ip) { lc_main = ip; break; }             // blx ip
             }
         }        read_symbols();
     }
@@ -1274,6 +1283,112 @@ public:
                 symbol_set.insert(symbol_starts.begin(), symbol_starts.end());
             }
         }
+        // A stripped game from before LC_FUNCTION_STARTS (iOS 3, ARMv6): its symbols name only what it exports, and
+        // the rest is reached through Objective-C methods, C++ vtables and callback tables. So: the entry point, and
+        // every word in its data that points into __text (odd: a Thumb function)
+        if (m.function_starts.empty() && !m.vita && m.lc_main && m.has_dysymtab && m.dysymtab[1] <= 1) {
+            auto add = [&](uint32_t v) {
+                uint32_t a = v & ~1u;
+                if (!(text_lo <= a && a < text_hi) || (!(v & 1) && (a & 3))) return false;
+                if (funcs.count(a)) return false;
+                // an odd word that lands in ARM code is a number, not a Thumb routine (ARM instructions here start
+                // with the "always" condition; Thumb code rarely has a branch there)
+                if (v & 1) { auto w = m.u32(a & ~3u); if (w && (*w >> 28) == 0xe) return false; }
+                funcs.emplace(a, "sub_" + hxn(a));
+                if (v & 1) thumb.insert(a);
+                return true;
+            };
+            uint32_t e = *m.lc_main & ~1u;
+            if (!funcs.count(e)) funcs.emplace(e, "_main");
+            if (*m.lc_main & 1) thumb.insert(e);
+            size_t before = funcs.size();
+            for (auto& sec : m.all_sections)                                       // the constructors first: certain
+                if (sec.name == "__mod_init_func")
+                    for (uint32_t off = 0; off + 4 <= sec.size; off += 4)
+                        if (auto v = m.u32((int64_t)sec.addr + off)) add(*v);
+            for (auto& sec : m.all_sections) {
+                if (sec.type() == 1 || sec.type() == 0xc) continue;                 // zero-fill: nothing stored
+                if (sec.seg == "__TEXT" && sec.name != "__const") continue;         // code, strings, unwind tables
+                if (sec.seg == "__PAGEZERO" || sec.seg == "__LINKEDIT") continue;
+                for (uint32_t off = 0; off + 4 <= sec.size; off += 4)
+                    if (auto v = m.u32((int64_t)sec.addr + off)) add(*v);
+            }
+            // literal-pool words that ARM code loads (ldr rd,[pc,#]): unlike jump tables, a code address there is a routine
+            std::unordered_set<uint32_t> loaded_literals;
+            for (uint32_t a = text_lo; a + 4 <= text_hi; a += 4) {
+                auto w = m.u32(a);
+                if (!w || (*w & 0x0f7f0000u) != 0x051f0000u || (*w >> 28) == 0xf) continue;   // ldr rd, [pc, #+-imm]
+                loaded_literals.insert(a + 8 + ((*w & (1u << 23)) ? (*w & 0xfff) : -(*w & 0xfff)));
+            }
+            auto prologue = [&](uint32_t v, bool leaf_ok = false) {
+                uint32_t t = v & ~1u;
+                if (!(text_lo <= t && t < text_hi) || funcs.count(t)) return false;
+                auto w = m.u32(t & ~3u);
+                if (!w) return false;
+                if (v & 1) return (((t & 2) ? (*w >> 16) : (*w & 0xffff)) & 0xff00) == 0xb500;
+                if (t & 3) return false;
+                if ((*w & 0xffffc000u) == 0xe92d4000u) return true;
+                // a leaf routine (an ARM instruction, no push) right after the end of another: a return, a pop of pc,
+                // or a literal-pool word
+                auto pw = m.u32(t - 4);
+                if (!leaf_ok || !pw || (*w >> 28) != 0xe) return false;
+                return *pw == 0xe12fff1eu || (*pw & 0xffff8000u) == 0xe8bd8000u || loaded_literals.count(t - 4);
+            };
+            // routines whose address is only loaded from a literal pool in the code (thread entries, callbacks):
+            // a word in __text pointing at a routine's opening push of lr (ARM stmfd sp!,{..,lr}; Thumb push {..,lr}).
+            // (instructions themselves never look like such an address: ARM ones start with a condition nibble)
+            for (uint32_t a = text_lo; a + 4 <= text_hi; a += 4) {
+                auto v = m.u32(a);
+                if (!v) continue;
+                if (prologue(*v, loaded_literals.count(a) != 0)) add(*v);
+            }
+            // and position-independent ones: an offset from a literal pool added to pc (Thumb ldr rd,[pc,#]; add rd,pc
+            // / ARM ldr rd,[pc,#]; add rd,pc,rd), again only where it lands on an opening push of lr
+
+            auto half = [&](uint32_t a) -> std::optional<uint32_t> {
+                auto w = m.u32(a & ~3u);
+                if (!w) return std::nullopt;
+                return (a & 2) ? (*w >> 16) : (*w & 0xffff);
+            };
+            for (uint32_t a = text_lo; a + 2 <= text_hi; a += 2) {
+                auto h = half(a);
+                if (!h || (*h & 0xf800) != 0x4800) continue;                                    // ldr rd, [pc, #imm]
+                uint32_t rd = (*h >> 8) & 7, lit = ((a + 4) & ~3u) + (*h & 0xff) * 4;
+                auto off = m.u32(lit);
+                if (!off) continue;
+                for (uint32_t b = a + 2; b < a + 12 && b + 2 <= text_hi; b += 2) {
+                    auto g = half(b);
+                    if (!g) break;
+                    if (*g == (0x4478u | rd)) {                                               // add rd, pc
+                        uint32_t v = *off + b + 4;
+                        if (prologue(v)) add(v);
+                        break;
+                    }
+                    if ((*g & 7) == rd && (*g & 0xfc00) != 0x4400) break;                     // rd changed
+                }
+            }
+            for (uint32_t a = text_lo; a + 4 <= text_hi; a += 4) {
+                auto w = m.u32(a);
+                if (!w || (*w & 0xffff0000u) != 0xe59f0000u) continue;                          // ldr rd, [pc, #imm]
+                uint32_t rd = (*w >> 12) & 15, lit = a + 8 + (*w & 0xfff);
+                auto off = m.u32(lit);
+                if (!off) continue;
+                for (uint32_t b = a + 4; b < a + 16 && b + 4 <= text_hi; b += 4) {
+                    auto g = m.u32(b);
+                    if (!g) break;
+                    if (*g == (0xe08f0000u | (rd << 12) | rd)) {                               // add rd, pc, rd
+                        uint32_t v = *off + b + 8;
+                        if (prologue(v)) add(v);
+                        break;
+                    }
+                }
+            }
+            if (funcs.size() != before) {
+                symbol_starts.clear();
+                for (auto& [a, n] : funcs) symbol_starts.push_back(a);
+                symbol_set.insert(symbol_starts.begin(), symbol_starts.end());
+            }
+        }
         // routines in the other code sections are reached through address tables: every word in the image
         // that points (4-aligned, ARM) into one of them is taken as a routine
         if (!extra_code.empty()) {
@@ -1302,6 +1417,24 @@ public:
             if (isl != std::string::npos) k.erase(isl, 7);
             if (k == "___switch8" || k == "___switchu8" || k == "___switch16" || k == "___switch32") switch_helpers[a] = k.substr(9);
         }
+        // a stripped game: the helpers known by their code (ARM; the table's size read from just before lr)
+        if (m.function_starts.empty() && !m.vita && switch_helpers.empty())
+            for (uint32_t a = text_lo; a + 12 <= text_hi; a += 4) {
+                auto w0 = m.u32(a), w1 = m.u32(a + 4), w2 = m.u32(a + 8);
+                if (!w0 || !w1 || !w2 || *w1 != 0xe150000cu) continue;                  // cmp r0, ip
+                const char* kind = nullptr;
+                if (*w0 == 0xe55ec001u && *w2 == 0x319e00d0u) kind = "8";               // ldrb ip,[lr,#-1]; ldrsbcc r0,[lr,r0]
+                else if (*w0 == 0xe55ec001u && *w2 == 0x37de0000u) kind = "u8";         // ldrbcc r0,[lr,r0]
+                else if (*w0 == 0xe15ec0b1u) kind = "16";                               // ldrh ip,[lr,#-1]
+                if (!kind) continue;
+                switch_helpers[a] = kind;
+                if (!funcs.count(a)) {
+                    funcs.emplace(a, "sub_" + hxn(a));
+                    symbol_starts.clear();
+                    for (auto& [f, n] : funcs) symbol_starts.push_back(f);
+                    symbol_set.insert(a);
+                }
+            }
         if (!m.bind_addends.empty()) problems["bound pointer with an addend (left unbound)"] += m.bind_addends.size();
     }
 
@@ -1515,6 +1648,19 @@ public:
             auto p = insn((int64_t)i.addr - 4 * back);
             if (!p) break;
             if (p->kind == K_DP && p->op == OP_CMP && p->rn == rx && p->has_imm) { n = p->imm + 1; break; }
+            // a bound too big for an immediate: cmp rx, ry with ry loaded from the literal pool just before
+            if (p->kind == K_DP && p->op == OP_CMP && p->rn == rx && p->has_rm && !p->has_rs && (!p->has_sh || p->sh == 0)) {
+                for (int b2 = back + 1; b2 < back + 8; ++b2) {
+                    auto q = insn((int64_t)i.addr - 4 * b2);
+                    if (!q) break;
+                    if (q->kind == K_LDR && q->rn == 15 && q->rd == p->rm && q->has_imm && !q->has_rm) {
+                        if (auto v = word((int64_t)q->addr + 8 + (q->u ? (int64_t)q->imm : -(int64_t)q->imm))) n = (int64_t)*v + 1;
+                        break;
+                    }
+                    if (q->has_rd && q->rd == p->rm && q->kind != K_STR) break;
+                }
+                break;
+            }
         }
         if (!n || *n > 4096) { problems["jump table without a bound"]++; return std::nullopt; }
         int64_t base = (int64_t)i.addr + 8;

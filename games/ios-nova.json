@@ -1,0 +1,10 @@
+{
+  "id": "ios-nova",
+  "title": "N.O.V.A. Near Orbit Vanguard Alliance",
+  "platform": "iphone-armv6",
+  "bundle_id": "com.gameloft.NOVA",
+  "exe": "NOVA",
+  "sha1": "547d6070232e2a2651bf38df22a0f46e90424a15",
+  "version": "version 1.2.8 (2010)",
+  "notes": "Version 1.2.8 (2010, ARMv6). The game draws its own touch controls (move stick, look, fire, jump, grenade, weapons) and menus, so touches go straight to it. The two intro movies are skipped."
+}
