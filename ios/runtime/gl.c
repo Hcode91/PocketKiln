@@ -147,7 +147,7 @@ void IMP__glGetString(CPU *c) {
             if (name == 0x8B8C) s = "OpenGL ES GLSL ES 1.00";
         } else if (name == GL_EXTENSIONS) s = "GL_OES_framebuffer_object GL_IMG_texture_compression_pvrtc GL_OES_blend_subtract "
                                     "GL_OES_matrix_palette GL_IMG_read_format GL_IMG_texture_format_BGRA8888";
-        if (name == GL_RENDERER) s = "PowerVR MBX";
+        else if (name == GL_RENDERER) s = "PowerVR MBX";   /* OpenGL ES 1 games: the original iPhone's GPU */
         gl_strings[k] = gstrdup(s ? s : "");
     }
     RET(c, gl_strings[k]);

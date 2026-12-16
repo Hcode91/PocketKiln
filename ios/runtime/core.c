@@ -103,6 +103,14 @@ static void missing_data(CPU *c) { rt_fatal(c, "called an imported data symbol")
 
 /* ------------------------------------------------------------------ dispatch */
 uint32_t import_address(const char *name);
+/* Indirect calls (virtual methods, Objective-C messages, function pointers) go through here, often many
+ * thousands of times a frame. Each thread keeps a small direct-mapped cache of target -> function, in
+ * front of the binary search over the game's function table (which never changes once the game is loaded). */
+#define DCACHE_SIZE 2048u
+typedef struct { uint32_t addr; GuestFn fn; } DCacheEntry;
+static __thread DCacheEntry dcache[DCACHE_SIZE];
+static inline unsigned dcache_slot(uint32_t t) { return ((t >> 1) ^ (t >> 12)) & (DCACHE_SIZE - 1u); }
+
 void dispatch(CPU *c, uint32_t t) {
     t &= ~1u;
     if (t >= NATIVE_BASE) {
@@ -110,17 +118,31 @@ void dispatch(CPU *c, uint32_t t) {
         if (k < native_count) { natives[k].fn(c); return; }
         rt_fatal(c, "call to a bad native address %08x", t);
     }
+    unsigned slot = dcache_slot(t);
+    if (dcache[slot].addr == t && dcache[slot].fn) { dcache[slot].fn(c); return; }
     unsigned lo = 0, hi = G->function_count;
     while (lo < hi) {
         unsigned mid = (lo + hi) / 2;
         if (G->functions[mid].addr < t) lo = mid + 1; else hi = mid;
     }
-    if (lo < G->function_count && G->functions[lo].addr == t) { G->functions[lo].fn(c); return; }
+    if (lo < G->function_count && G->functions[lo].addr == t) {
+        dcache[slot].addr = t; dcache[slot].fn = G->functions[lo].fn;
+        G->functions[lo].fn(c);
+        return;
+    }
     /* an import stub reached by a jump or a function pointer rather than a direct call */
     for (unsigned i = 0; i < G->import_count; i++)
         if (G->imports[i].is_stub && G->imports[i].addr == t) {
-            uint32_t imp = import_address(G->imports[i].name);
-            if ((imp & ~1u) != t) { dispatch(c, imp); return; }
+            uint32_t imp = import_address(G->imports[i].name) & ~1u;
+            if (imp == t) break;
+            if (imp >= NATIVE_BASE && (imp - NATIVE_BASE) / 8 < native_count) {
+                GuestFn fn = natives[(imp - NATIVE_BASE) / 8].fn;
+                dcache[slot].addr = t; dcache[slot].fn = fn;
+                fn(c);
+                return;
+            }
+            dispatch(c, imp);
+            return;
         }
     rt_fatal(c, "call to %08x, which is not the start of a function (lr=%08x)", t, c->r[14]);
 }
