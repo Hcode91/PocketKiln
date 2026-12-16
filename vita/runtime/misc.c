@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <semaphore.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <strings.h>
 
 /* ------------------------------------------------------------------ input */
 /* SceCtrlData (32 bytes): timeStamp (8), buttons, lx, ly, rx, ry, then pressure bytes */
@@ -149,8 +151,51 @@ HLE(sceAppUtilSystemParamGetString) {
 }
 HLE(sceAppUtilAppParamGetInt) { ST32(ARG(c, 1), 0); RET(c, 0); }
 HLE(sceAppUtilReceiveAppEvent) { if (ARG(c, 0)) memset(M + ARG(c, 0), 0, 64); RET(c, 0); }
-HLE(sceAppUtilDrmOpen) { RET(c, 0); }
-HLE(sceAppUtilDrmClose) { RET(c, 0); }
+/* Downloadable content: sceAppUtilDrmOpen(dirName, mountPoint) makes addcont0:<dirName> readable on a Vita (its
+   files are decrypted as they're read); here the items are already plain files in the save folder's addcont (Add DLC
+   in the app). dirName: SceAppUtilDrmAddcontId, the item's folder name (16 characters and a 0). It's there if its
+   folder has something in it, as on Vita3K. */
+#define APPUTIL_ERROR_PARAMETER 0x80100600u
+#define APPUTIL_ERROR_NOT_MOUNTED 0x80100605u
+#define ERROR_ENOENT 0x80010002u
+static int addcont_present(uint32_t dir_name, char *name, size_t n) {
+    snprintf(name, n, "%.16s", STR(dir_name));
+    char g[64], h[1200];
+    snprintf(g, sizeof g, "addcont0:%s", name);
+    host_path(g, h, sizeof h);
+    DIR *d = opendir(h);
+    if (!d) {   /* the folder's case may differ */
+        char base[1100];
+        host_path("addcont0:", base, sizeof base);
+        DIR *b = opendir(base);
+        struct dirent *e;
+        while (b && (e = readdir(b))) if (!strcasecmp(e->d_name, name)) { snprintf(name, n, "%s", e->d_name); break; }
+        if (b) closedir(b);
+        snprintf(g, sizeof g, "addcont0:%s", name);
+        host_path(g, h, sizeof h);
+        d = opendir(h);
+    }
+    if (!d) return 0;
+    int any = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { any = 1; break; }
+    closedir(d);
+    return any;
+}
+HLE(sceAppUtilDrmOpen) {
+    if (!ARG(c, 0)) { RET(c, APPUTIL_ERROR_PARAMETER); return; }
+    char name[64];
+    int ok = addcont_present(ARG(c, 0), name, sizeof name);
+    rt_log("[dlc] the game asks for %s: %s", name, ok ? "installed" : "not installed");
+    RET(c, ok ? 0 : ERROR_ENOENT);
+}
+HLE(sceAppUtilDrmClose) {
+    if (!ARG(c, 0)) { RET(c, APPUTIL_ERROR_PARAMETER); return; }
+    char name[64];
+    RET(c, addcont_present(ARG(c, 0), name, sizeof name) ? 0 : APPUTIL_ERROR_NOT_MOUNTED);
+}
+HLE(sceAppUtilAddcontMount) { RET(c, 0); }
+HLE(sceAppUtilAddcontUmount) { RET(c, 0); }
 HLE(sceAppUtilStoreBrowse) { RET(c, 0); }
 HLE(sceAppUtilBgdlGetStatus) { if (ARG(c, 0)) memset(M + ARG(c, 0), 0, 16); RET(c, 0); }
 HLE(sceAppUtilPhotoMount) { RET(c, 0); }

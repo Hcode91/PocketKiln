@@ -13,7 +13,9 @@
 #include <time.h>
 
 /* ------------------------------------------------------------------ paths */
-/* app0:x, /app0/x -> the game folder; ux0:/savedata0:/cache0: -> under the save folder */
+/* app0:x, /app0/x -> the game folder; ux0:/savedata0:/cache0: -> under the save folder; addcont0: (the game's
+ * downloadable content, one folder per item such as 00DLC00200000000) -> the save folder's addcont, where the app's
+ * Add DLC puts it */
 const char *host_path(const char *g, char *buf, size_t n) {
     if (!g) { snprintf(buf, n, "%s", vrt_game_path); return buf; }
     const char *rest = NULL, *root = vrt_game_path;
@@ -23,6 +25,8 @@ const char *host_path(const char *g, char *buf, size_t n) {
     else if (!strncmp(g, "savedata0:", 10)) { rest = g + 10; root = vrt_save_path; snprintf(sub, sizeof sub, "/savedata"); }
     else if (!strncmp(g, "/savedata0/", 11)) { rest = g + 10; root = vrt_save_path; snprintf(sub, sizeof sub, "/savedata"); }
     else if (!strncmp(g, "cache0:", 7)) { rest = g + 7; root = vrt_save_path; snprintf(sub, sizeof sub, "/cache"); }
+    else if (!strncmp(g, "addcont0:", 9)) { rest = g + 9; root = vrt_save_path; snprintf(sub, sizeof sub, "/addcont"); }
+    else if (!strncmp(g, "/addcont0/", 10) || !strcmp(g, "/addcont0")) { rest = g + 9; root = vrt_save_path; snprintf(sub, sizeof sub, "/addcont"); }
     else if (!strncmp(g, "ux0:", 4)) { rest = g + 4; root = vrt_save_path; snprintf(sub, sizeof sub, "/ux0"); }
     else if (!strncmp(g, "photo0:", 7)) { rest = g + 7; root = vrt_save_path; snprintf(sub, sizeof sub, "/photo"); }
     else if (g[0] != '/' && !strchr(g, ':')) rest = g;           /* relative: the game folder */

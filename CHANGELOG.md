@@ -4,6 +4,14 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PS Vita games: **downloadable content**. Add DLC (.zip) on the game's page installs the decrypted DLC folders
+  (00DLC…, each with its sce_sys) for that game; the game sees them as addcont0: and they're listed there with a
+  Remove button. First use: Dead or Alive Xtreme 3's swimsuit DLC
+- 64-bit PC games: Direct3D 11 vertex shaders get SV_VertexID and SV_InstanceID from the GPU's own counters. Unity's
+  final copy of each frame to the screen draws a triangle from the vertex number alone, and it drew nothing before, so
+  **Plants vs. Zombies: Replanted** stayed on "Loading…" while the level ran behind it. It now plays. Also for PvZ:
+  thread names and per-thread CPU time in the "Stuck?" report, typing into the game (⌨), the Steam calls it makes,
+  BC6H/BC7 textures, and much faster streaming of Unity's vertex data
 - 64-bit PC games: Unity 6 support work for **Plants vs. Zombies: Replanted**. Shadow-stack instructions (in Unity 6's
   setjmp) now do nothing, as on a PC without shadow stacks, instead of stopping the game; WaitOnAddress /
   WakeByAddress (so Unity's threads sleep instead of spinning) and InitOnceBeginInitialize / InitOnceComplete are

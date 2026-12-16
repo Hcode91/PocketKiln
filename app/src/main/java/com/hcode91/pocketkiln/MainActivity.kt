@@ -789,6 +789,26 @@ class MainActivity : Activity() {
                     .setNegativeButton("Cancel", null).show()
             }, gap())
         }
+        // Vita games: downloadable content (VitaDlc.kt), from a .zip with the decrypted item folders
+        if (s == State.READY && cfg.isVita) {
+            p.addView(Ui.text(this, "DOWNLOADABLE CONTENT", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            val items = VitaDlc.list(saveDir(cfg))
+            p.addView(Ui.text(this, if (items.isEmpty()) "None added. Add a .zip with the DLC's decrypted folders (named like 00DLC00200000000, each with its sce_sys folder)."
+                else "The game sees these the next time it starts:", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            for (it in items) {
+                p.addView(Ui.button(this, "${it.title}  (${it.dir})", R.drawable.ic_close, false) {
+                    AlertDialog.Builder(this).setTitle("Remove ${it.title}?")
+                        .setMessage("The game won't see this DLC any more. Anything you unlocked with it may go missing from your save.")
+                        .setPositiveButton("Remove") { _, _ -> VitaDlc.remove(saveDir(cfg), it.dir); d.dismiss(); showSheet(cfg) }
+                        .setNegativeButton("Cancel", null).show()
+                }, gap())
+            }
+            p.addView(Ui.button(this, "Add DLC (.zip)", R.drawable.ic_download, false) {
+                dlcTarget = cfg
+                d.dismiss()
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_VITA_DLC)
+            }, gap())
+        }
         // Vita games: which of the two renderers draws them
         if (s == State.READY && cfg.isVita) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -1274,11 +1294,33 @@ class MainActivity : Activity() {
             }
             REQ_IPA -> importIpa(uri)
             REQ_JAR -> importJar(uri)
+            REQ_VITA_DLC -> dlcTarget?.let { installVitaDlc(it, uri) }
             REQ_GOG -> installFromGog(uri)
             REQ_MOD_FILE -> documentPath(uri)?.let { addMod(File(it)) } ?: modPickFailed()
             REQ_MOD_DIR -> DocumentFile.fromTreeUri(this, uri)?.let { treePath(uri, it) }?.takeIf { it.isNotEmpty() }?.let { addMod(File(it)) } ?: modPickFailed()
             REQ_SAVE_BACKUP -> backupSaves(uri)
             REQ_SAVE_IMPORT -> importSaves(uri)
+        }
+    }
+
+    // ---------------------------------------------------------------- Vita games' downloadable content
+
+    private var dlcTarget: GameConfig? = null
+
+    private fun installVitaDlc(cfg: GameConfig, uri: Uri) {
+        setBusy("Adding DLC…")
+        io.execute {
+            val r = runCatching { VitaDlc.installZip(this, uri, saveDir(cfg).apply { mkdirs() }) }
+            ui.post {
+                setIdle()
+                val msg = r.fold({ (installed, skipped) ->
+                    val other = installed.map { it.titleId }.filter { it.isNotEmpty() && !cfg.version.contains(it) }.distinct()
+                    (if (installed.isEmpty()) "No DLC folders found in that file." else "Added:\n" + installed.joinToString("\n") { "• ${it.title}" }) +
+                        (if (skipped.isNotEmpty()) "\n\nLeft out (not add-on content): ${skipped.joinToString()}" else "") +
+                        (if (other.isNotEmpty()) "\n\nThis DLC is for ${other.joinToString()}. If that isn't your copy's version, the game may not show it." else "")
+                }, { "Couldn't add the DLC: ${it.message}" })
+                AlertDialog.Builder(this).setTitle("DLC").setMessage(msg).setPositiveButton("OK") { _, _ -> showSheet(cfg) }.show()
+            }
         }
     }
 
@@ -2534,6 +2576,7 @@ class MainActivity : Activity() {
         private const val REQ_CONTROLS_EXPORT = 10
         private const val REQ_CONTROLS_IMPORT = 11
         private const val REQ_JAR = 12
+        private const val REQ_VITA_DLC = 13
         const val PREFS = "library"
     }
 }
