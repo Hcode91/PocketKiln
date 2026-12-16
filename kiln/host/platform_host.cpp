@@ -161,6 +161,9 @@ static void poll_control() {
             g_typed.push_back(0x80000000u | (uint32_t)vk);
         } else if (l == "shot") {
             g_shot_now = true;
+        } else if (l.rfind("env ", 0) == 0 && l.find(' ', 4) != std::string::npos) {   // env NAME VALUE
+            size_t sp = l.find(' ', 4);
+            setenv(l.substr(4, sp - 4).c_str(), l.substr(sp + 1).c_str(), 1);
         } else if (l == "report" && k64_report_threads) {
             std::thread([] { k64_report_threads(); }).detach();
         }

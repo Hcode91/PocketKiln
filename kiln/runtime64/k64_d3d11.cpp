@@ -46,6 +46,22 @@ static constexpr uint64_t DXGI_ERROR_NOT_FOUND = 0x887A0002u;
 // The first GL errors, with the call that raised them, and a frame summary for the first frames: enough to tell a
 // driver that rejects something from one that draws fine but presents nothing.
 static int g_gl_errors = 0, g_draws = 0, g_frame_no = 0;
+static int g_trace_draws = 0;   // draws since the last traced event (KILN_D3D_TRACE)
+// KILN_D3D_TRACE=<frame>[,<count>]: logs what those frames draw into (targets, clears, copies, draws, dispatches)
+// (read again each frame, so a test harness can set it while the game runs; "next" means the next frame)
+static bool d3d_tracing() {
+    static int from = -1, count = 1, checked = -1;
+    if (checked != g_frame_no) {
+        checked = g_frame_no;
+        if (const char* e = std::getenv("KILN_D3D_TRACE")) {
+            int f = std::strncmp(e, "next", 4) == 0 ? g_frame_no + 1 : std::atoi(e);
+            int n = std::strchr(e, ',') ? std::atoi(std::strchr(e, ',') + 1) : 1;
+            if (std::strncmp(e, "next", 4) != 0 || from < 0 || g_frame_no >= from + count) { from = f; count = n; }
+            if (std::strncmp(e, "next", 4) == 0) unsetenv("KILN_D3D_TRACE");
+        }
+    }
+    return from >= 0 && g_frame_no >= from && g_frame_no < from + count;
+}
 static void gl_check(const char* what) {
     if (g_gl_errors >= 25) return;
     for (GLenum e; (e = glGetError()) != GL_NO_ERROR;) {
@@ -381,6 +397,12 @@ struct View : D3DObj {
     ~View() override { if (res && ((ComObj*)(uintptr_t)res)->host) com_release(res); }
     Texture* tex() const { return host<Texture>(res); }
 };
+static std::string trace_tex(Texture* t) {
+    if (!t) return "none";
+    char b[96];
+    std::snprintf(b, sizeof b, "#%llu %ux%u fmt %u%s", (unsigned long long)t->serial, t->w, t->h, t->format, t->backbuffer ? " (back buffer)" : "");
+    return b;
+}
 struct SRV : View {
     uint32_t format = 0, first = 0, count = 0;
     GLuint buffer_tex = 0;
@@ -423,6 +445,7 @@ struct Program {
     uint32_t cb_offset[2][16] = {};
     GLuint ubo[2][16] = {};   // only for programs that exceeded ordinary uniform space
     GLint layer_loc = -1;     // k_layer: the pixel shader reads SV_RenderTargetArrayIndex
+    GLint vid_loc = -1;       // k_vid_base: the vertex shader reads SV_VertexID (the streaming offset to add back)
     struct Binding { int slot, sampler, dim, unit; };
     std::vector<Binding> tex[2];   // (texture slot, sampler slot) per texture unit
 };
@@ -967,6 +990,12 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
         }
     }
     std::string fsrc = kplat::perf_fs(f.glsl);
+    // KILN_DUMP_SHADERS=<folder>: each program's GLSL, as vs<id>_ps<id>.glsl (for debugging on the desktop runner)
+    if (const char* dir = std::getenv("KILN_DUMP_SHADERS")) {
+        char name[512];
+        std::snprintf(name, sizeof name, "%s/vs%llu_ps%llu.glsl", dir, (unsigned long long)vs->id, ps ? (unsigned long long)ps->id : 0ull);
+        if (FILE* fp = std::fopen(name, "w")) { std::fprintf(fp, "%s\n// ----- fragment -----\n%s", vsrc.c_str(), fsrc.c_str()); std::fclose(fp); }
+    }
     {
         static int warned = 0;
         if ((!v.warning.empty() || !f.warning.empty()) && warned++ < 6) log("shader approximated: %s%s", v.warning.c_str(), f.warning.c_str());
@@ -1001,6 +1030,7 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
     }
     glUseProgram(pr->gl);
     pr->layer_loc = glGetUniformLocation(pr->gl, "k_layer");
+    pr->vid_loc = glGetUniformLocation(pr->gl, "k_vid_base");
     for (int s = 0; s < 2; ++s) {
         DxbcShader& d = s == 0 ? v : f;
         const char* pre = s == 0 ? "v" : "p";
@@ -1202,6 +1232,19 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
     Shader* ps = host<Shader>(g_st.ps);
     InputLayout* il = host<InputLayout>(g_st.layout);
     if (!vs) return false;
+    if (d3d_tracing()) {
+        ++g_trace_draws;
+        View* s0 = host<View>(g_st.srv[1][0]);
+        BlendState* bs = host<BlendState>(g_st.blend);
+        DepthState* ds = host<DepthState>(g_st.depth);
+        log("trace %d:   draw %zu verts x%u: vp %.0f,%.0f %.0fx%.0f, vs %llu ps %llu, ps texture 0 %s, blend %s write mask %#x, depth test %s, scissor %d,%d-%d,%d",
+            g_frame_no, vertex_count, instances, g_st.vp[0], g_st.vp[1], g_st.vp[2], g_st.vp[3], (unsigned long long)vs->id,
+            ps ? (unsigned long long)ps->id : 0ull, trace_tex(s0 ? s0->tex() : nullptr).c_str(), bs ? (bs->d[8] ? "on" : "off") : "default",
+            bs ? bs->d[8 + 28] : 0xf, ds ? (ds->d[0] ? "on" : "off") : "default", g_st.scissor[0], g_st.scissor[1], g_st.scissor[2], g_st.scissor[3]);
+        RasterState* rs = host<RasterState>(g_st.raster);
+        if (ds || rs) log("trace %d:     depth func %u write %u stencil %u, cull %u", g_frame_no, ds ? ds->d[8] : 0, ds ? ds->d[4] : 0,
+                          ds ? ds->d[12] : 0, rs ? rs->d[4] : 0);
+    }
     Program* pr = program_for(vs, ps, bgra_mask(vs, il));
     if (!pr->ok) {
         static int n = 0;
@@ -1275,6 +1318,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             if (b && b->usage == 2 && !e.instance && g_st.vb_stride[e.slot] && input_reg(vs, e) >= 0) streaming = true;
         }
     g_vshift = streaming ? first_vertex : 0;
+    if (pr->vid_loc >= 0) glUniform1i(pr->vid_loc, (GLint)g_vshift);
     GLuint streamed[16] = {};   // a slot's streamed buffer, shared by its inputs
     if (il)
         for (auto& e : il->elems) {
@@ -1884,6 +1928,7 @@ static ComputeProgram* compute_program(Shader* sh, const std::string& defs) {
 FN(Ctx_Dispatch) { PERF(PK_DISPATCH);
     ensure_gl(true);
     uint32_t x = (uint32_t)A(1), y = (uint32_t)A(2), z = (uint32_t)A(3);
+    if (d3d_tracing()) log("trace %d: dispatch %u x %u x %u", g_frame_no, x, y, z);
     Shader* sh = host<Shader>(g_st.cs);
     auto skip = [&](const std::string& why) {
         static int reports = 0;
@@ -2080,6 +2125,31 @@ FN(Ctx_OMSetRenderTargets) {
     uint64_t arr = A(2);
     for (uint32_t k = 0; k < 8; ++k) g_st.rtv[k] = (arr && k < n) ? m64(arr + 8 * k) : 0;
     g_st.dsv = A(3);
+    if (d3d_tracing()) {
+        // what the target that was being drawn to holds now (five points)
+        static Texture* prev = nullptr;
+        if (prev && prev->gl && !prev->f.gpu_bc) {
+            ensure_gl(true);
+            GLint old = 0;
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(prev, nullptr));
+            uint8_t px[5][4] = {};
+            int xs[5] = {(int)prev->w / 2, (int)prev->w / 4, (int)prev->w * 3 / 4, (int)prev->w / 4, (int)prev->w * 3 / 4};
+            int ys[5] = {(int)prev->h / 2, (int)prev->h / 4, (int)prev->h / 4, (int)prev->h * 3 / 4, (int)prev->h * 3 / 4};
+            for (int k = 0; k < 5; ++k) glReadPixels(xs[k], ys[k], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[k]);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, old);
+            log("trace %d:   %s holds %02x%02x%02x %02x%02x%02x %02x%02x%02x %02x%02x%02x %02x%02x%02x", g_frame_no, trace_tex(prev).c_str(),
+                px[0][0], px[0][1], px[0][2], px[1][0], px[1][1], px[1][2], px[2][0], px[2][1], px[2][2], px[3][0], px[3][1], px[3][2],
+                px[4][0], px[4][1], px[4][2]);
+            while (glGetError() != GL_NO_ERROR) {}
+        }
+        View* v = host<View>(g_st.rtv[0]);
+        View* d = host<View>(g_st.dsv);
+        prev = v ? v->tex() : nullptr;
+        log("trace %d: %d draws; targets now %s (+%u more), depth %s", g_frame_no, g_trace_draws, trace_tex(v ? v->tex() : nullptr).c_str(),
+            n ? n - 1 : 0, trace_tex(d ? d->tex() : nullptr).c_str());
+        g_trace_draws = 0;
+    }
 }
 FN(Ctx_OMSetBlendState) {
     g_st.blend = A(1);
@@ -2103,6 +2173,7 @@ FN(Ctx_ClearRenderTargetView) {
     OffscreenCommand command;
     RTV* v = host<RTV>(A(1));
     if (!v || !v->tex()) return;
+    if (d3d_tracing()) log("trace %d: clear %s", g_frame_no, trace_tex(v->tex()).c_str());
     float col[4];
     std::memcpy(col, (void*)(uintptr_t)A(2), 16);
     // "Tile-based GPU (Mali) help": the view being drawn to is cleared in the draws' own framebuffer, so the GPU
@@ -2261,6 +2332,7 @@ FN(Ctx_CopyResource) { PERF(PK_COPY);
     if (bd && bs) { std::memcpy(bd->data.data(), bs->data.data(), std::min(bd->size, bs->size)); bd->changed(true); return; }
     Texture* d = host<Texture>(A(1)); Texture* s = host<Texture>(A(2));
     if (!d || !s) return;
+    if (d3d_tracing()) log("trace %d: copy %s -> %s", g_frame_no, trace_tex(s).c_str(), trace_tex(d).c_str());
     for (uint32_t m = 0; m < std::min(d->mips, s->mips); ++m) {
         uint32_t layers = std::min(s->array, d->array);
         if (s->dim == 3) layers = std::max(1u, layers >> m);
@@ -2272,6 +2344,7 @@ FN(Ctx_CopySubresourceRegion) { PERF(PK_COPY);
     uint32_t dx = (uint32_t)A(3), dy = (uint32_t)A(4);
     Texture* s = host<Texture>(A(6));
     uint64_t box = A(8);
+    if (d3d_tracing() && d && s) log("trace %d: copy region %s -> %s", g_frame_no, trace_tex(s).c_str(), trace_tex(d).c_str());
     if (!d || !s) {
         Buffer* bd = host<Buffer>(A(1)); Buffer* bs = host<Buffer>(A(6));
         if (bd && bs) {
@@ -2819,6 +2892,7 @@ FN(Sc_Present) { PERF(PK_PRESENT);
     ensure_gl(true);
     SwapChain* sc = host<SwapChain>(A(0));
     Texture* bb = sc ? host<Texture>(sc->buffer) : nullptr;
+    if (d3d_tracing()) { log("trace %d: %d draws; Present %s", g_frame_no, g_trace_draws, trace_tex(bb).c_str()); g_trace_draws = 0; }
     if (bb) {
         if (!g_frame_no) log("Present: %s context, EGL draw surface %s", t_is_main_gl ? "window" : "shared",
                              eglGetCurrentSurface(EGL_DRAW) == EGL_NO_SURFACE ? "missing" : "bound");

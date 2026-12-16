@@ -21,8 +21,6 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
-#include <sys/uio.h>
-#include <fcntl.h>
 #include <dlfcn.h>
 #include <ucontext.h>
 #include <unwind.h>
@@ -529,8 +527,6 @@ void set_thread_name(uint32_t tid, const std::string& name) {
 }
 // On request (the Paused menu): every game thread, its name, what it's in and for how long, into the log
 static std::string unity_splash_describe();   // Unity's splash screen state, for the thread report
-static void il2cpp_loading_probe();
-static void unity_splash_watch(uint64_t frames);
 extern "C" void k64_report_threads() {
     {
         std::lock_guard<std::mutex> lk(g_threads_mu);
@@ -539,7 +535,6 @@ extern "C" void k64_report_threads() {
     log("what the game's threads are doing (asked for from the Paused menu):");
     std::string splash = unity_splash_describe();
     if (!splash.empty()) log("%s", splash.c_str());
-    il2cpp_loading_probe();
     report_threads();
     sample_main_thread();
 }
@@ -550,7 +545,6 @@ static void watchdog() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         uint64_t now = g_frames_shown.load();
-        unity_splash_watch(now);
         if (++tick % 30 == 0) {
             std::string where = d3d_perf_take();
             uint64_t ex = g_exceptions_raised.exchange(0);
@@ -646,160 +640,6 @@ static std::string unity_splash_describe() {
     std::snprintf(b, sizeof b, "Unity splash screen: state %u (3 = finished), flags %u %u, stage length %.2f s", m32(o + 8), m8(o + 0x60),
                   m8(o + 0x61), *(double*)(uintptr_t)(o + 0x20));
     return b;
-}
-// ---------------------------------------------------------------- IL2CPP loading probe (diagnostic, temporary)
-// For PvZ Replanted's endless "Loading...": finds the game's LoadingDataModel object on the IL2CPP heap and logs
-// what its loading screen waits for (its timer, the preloading service's queue, and for each queued operation the
-// Addressables operation under it and that operation's dependencies, with their status). Every read goes through
-// safe_read, so a wrong guess about the game's layout logs nonsense instead of crashing. Class layouts are this
-// build's (from its metadata); nothing here runs for games without these classes.
-// A read that can't crash: the kernel copies through a pipe and answers EFAULT for memory that isn't readable.
-// (process_vm_readv, used first, isn't allowed for Android apps: every read failed.)
-static bool safe_read(uint64_t a, void* out, size_t n) {
-    static int fds[2] = {-1, -1};
-    static std::mutex mu;
-    if (!a || n > 4096) return false;
-    std::lock_guard<std::mutex> lk(mu);
-    if (fds[0] < 0 && pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) { fds[0] = fds[1] = -1; return false; }
-    ssize_t w = write(fds[1], (const void*)(uintptr_t)a, n);
-    if (w <= 0) return false;
-    ssize_t r = read(fds[0], out, (size_t)w);   // always drain what went in
-    return w == (ssize_t)n && r == w;
-}
-static uint64_t sr64(uint64_t a) { uint64_t v = 0; return safe_read(a, &v, 8) ? v : 0; }
-static uint32_t sr32(uint64_t a) { uint32_t v = 0; return safe_read(a, &v, 4) ? v : 0; }
-static std::string sr_cstr(uint64_t a) {
-    char b[96] = {};
-    if (!a) return "";
-    if (!safe_read(a, b, sizeof b - 1))   // near the end of readable memory: a byte at a time
-        for (size_t k = 0; k + 1 < sizeof b; ++k) { if (!safe_read(a + k, &b[k], 1) || !b[k]) break; }
-    b[sizeof b - 1] = 0;
-    return b;
-}
-static std::string il2_class_name(uint64_t obj) {   // Il2CppClass: name at +0x10, namespace at +0x18
-    uint64_t k = sr64(obj);
-    if (!k) return "?";
-    std::string ns = sr_cstr(sr64(k + 0x18)), n = sr_cstr(sr64(k + 0x10));
-    return ns.empty() ? n : ns + "." + n;
-}
-static std::string il2_string(uint64_t s) {   // System.String: length at +0x10, UTF-16 at +0x14
-    if (!s) return "null";
-    uint32_t n = sr32(s + 0x10);
-    std::string r;
-    for (uint32_t k = 0; k < n && k < 80; ++k) { uint16_t ch = 0; safe_read(s + 0x14 + 2 * k, &ch, 2); r += ch < 128 ? (char)ch : '?'; }
-    return r;
-}
-static const char* ao_status(uint32_t s) { return s == 0 ? "running" : s == 1 ? "succeeded" : s == 2 ? "failed" : "?"; }
-// an Addressables operation (AsyncOperationBase: status at +0x18), and its dependencies when it has them
-static void describe_ao(uint64_t op, const std::string& indent, int depth) {
-    if (!op) { log("%s(no operation)", indent.c_str()); return; }
-    std::string cls = il2_class_name(op);
-    log("%s%s: %s", indent.c_str(), cls.c_str(), ao_status(sr32(op + 0x18)));
-    if (depth > 2) return;
-    if (cls.find("SceneOp") != std::string::npos) {
-        log("%s  Unity scene load started: %s", indent.c_str(), sr64(op + 0xB0) ? "yes" : "no (still waiting for its dependencies)");
-        describe_ao(sr64(op + 0xD0), indent + "  dependencies: ", depth + 1);
-    }
-    if (cls.find("GroupOperation") != std::string::npos) {
-        uint64_t list = sr64(op + 0x10);   // Result: IList<AsyncOperationHandle>
-        uint64_t items = sr64(list + 0x10);
-        uint32_t n = sr32(list + 0x18);
-        int running = 0;
-        for (uint32_t k = 0; k < n && k < 400; ++k) {
-            uint64_t sub = sr64(items + 0x20 + 24ull * k);   // AsyncOperationHandle: op, version, location name
-            if (sub && sr32(sub + 0x18) == 0) {
-                if (running++ < 8) {
-                    log("%s  still running: %s \"%s\"", indent.c_str(), il2_class_name(sub).c_str(), il2_string(sr64(items + 0x20 + 24ull * k + 16)).c_str());
-                }
-            }
-        }
-        log("%s  %u parts, %d still running", indent.c_str(), n, running);
-    }
-}
-static void il2cpp_loading_probe() {
-    GuestModule* ga = nullptr;
-    for (GuestModule* m : g_mods) if (m->name == "gameassembly.dll") ga = m;
-    if (!ga) return;
-    { uint64_t probe = 0; if (!safe_read(ga->base, &probe, 8)) { log("loading probe: memory can't be read safely here"); return; } }
-    // LoadingDataModel's class: a TypeInfo slot in GameAssembly's writable data points at it
-    static uint64_t klass = 0;
-    if (!klass) {
-        uint32_t lfanew = m32(ga->base + 0x3C);
-        uint16_t nsec = m16(ga->base + lfanew + 6), opt = m16(ga->base + lfanew + 20);
-        uint64_t sec = ga->base + lfanew + 24 + opt;
-        std::unordered_map<uint64_t, bool> tried;
-        size_t named = 0;
-        for (uint16_t s = 0; s < nsec && !klass; ++s, sec += 40) {
-            if (!(m32(sec + 36) & 0x80000000u)) continue;   // writable sections only
-            uint64_t a = ga->base + m32(sec + 12), end = a + m32(sec + 8);
-            for (; a + 8 <= end && !klass; a += 8) {
-                uint64_t v = m64(a);
-                if (!v || (v & 7) || (v >= ga->base && v < ga->base + ga->size)) continue;
-                auto [it, fresh] = tried.emplace(v, false);
-                if (!fresh) continue;
-                std::string n = sr_cstr(sr64(v + 0x10));
-                if (!n.empty()) ++named;
-                if (n == "LoadingDataModel" && sr_cstr(sr64(v + 0x18)) == "Source.DataModels") klass = v;
-            }
-        }
-        if (!klass) {
-            log("loading probe: LoadingDataModel's class not found (%zu pointers tried, %zu had a readable name)", tried.size(), named);
-            return;
-        }
-    }
-    std::vector<uint64_t> objs;
-    static uint64_t page[512];
-    for (auto [lo, hi] : k64_committed_ranges())
-        for (uint64_t a = lo; a < hi && objs.size() < 4; a += sizeof page) {
-            if (!safe_read(a, page, sizeof page)) continue;   // decommitted meanwhile
-            for (int k = 0; k < 512; ++k) if (page[k] == klass) objs.push_back(a + 8 * k);
-        }
-    if (objs.empty()) { log("loading probe: no LoadingDataModel object found in VirtualAlloc'd memory"); return; }
-    for (uint64_t o : objs) {
-        float minT = 0, curT = 0;
-        safe_read(o + 0x84, &minT, 4);
-        safe_read(o + 0x88, &curT, 4);
-        uint8_t clicked = 0;
-        safe_read(o + 0x80, &clicked, 1);
-        uint64_t ps = sr64(o + 0x38), ds = sr64(o + 0x40);
-        log("loading probe: LoadingDataModel %#llx: timer %.2f of %.2f s, button clicked %u; preloading service %s, data service %s",
-            (unsigned long long)o, curT, minT, clicked, il2_class_name(ps).c_str(), il2_class_name(ds).c_str());
-        uint64_t q = sr64(ps + 0x20);   // PreloadingService.m_preloadQueue (List)
-        uint64_t items = sr64(q + 0x10);
-        uint32_t n = sr32(q + 0x18);
-        log("loading probe:   preload queue: %u operation(s)", n);
-        for (uint32_t k = 0; k < n && k < 6; ++k) {
-            uint64_t op = sr64(items + 0x20 + 8ull * k);
-            uint8_t started = 0;
-            safe_read(op + 0x18, &started, 1);
-            std::string cls = il2_class_name(op);
-            std::string key = cls.find("ScenePreload") != std::string::npos ? " \"" + il2_string(sr64(op + 0x38)) + "\"" : "";
-            log("loading probe:   [%u] %s%s, started %u", k, cls.c_str(), key.c_str(), started);
-            describe_ao(sr64(op + 0x20), "loading probe:     ", 0);
-        }
-    }
-}
-// If Unity's splash state stays short of finished long after the game is showing frames, finish it: under Kiln it has
-// been seen stuck, and a game waiting for SplashScreen.isFinished then waits forever (PvZ Replanted's endless
-// "Loading..."). A real splash lasts a few seconds; this only acts after 20 s of frames with the state unchanged for 10.
-static void unity_splash_watch(uint64_t frames) {
-    static uint32_t last_state = ~0u;
-    static int same = 0;
-    static bool done = false;
-    if (done || frames < 300) return;
-    uint64_t g = unity_splash_global();
-    if (!g || !m64(g)) return;
-    uint64_t o = m64(g);
-    uint32_t st = m32(o + 8);
-    if (st == 3) { done = true; return; }
-    same = st == last_state ? same + 1 : 0;
-    last_state = st;
-    static int seconds = 0;
-    if (++seconds < 20 || same < 10) return;
-    log("%s; still not finished after %d s of frames: marking it finished", unity_splash_describe().c_str(), seconds);
-    w8(o + 0x60, 0);
-    w32(o + 8, 3);
-    done = true;
 }
 static std::string module_addr(uint64_t va) {
     for (GuestModule* m : g_mods)

@@ -1057,6 +1057,26 @@ float k_word(highp usampler2D b, int i) {
             uint32_t ct = 3;
             for (auto& e : out.inputs) if ((int)e.reg == r && e.sysval == 0) ct = e.ctype;
             std::string R = std::to_string(r);
+            // SV_VertexID (6) and SV_InstanceID (8) aren't vertex attributes: they come from GL's own counters. (Read as
+            // an attribute, every vertex of a full-screen triangle drawn without a vertex buffer got id 0, so the
+            // triangle had no area: Unity's final blit drew nothing.) k_vid_base: the runtime's offset when it streams
+            // a draw's vertices from a different first vertex, so the id stays the one Direct3D would give.
+            bool sys_only = false, attr = false;
+            for (auto& e : out.inputs) {
+                if ((int)e.reg != r) continue;
+                if (e.sysval == 6 || e.sysval == 8) sys_only = true; else attr = true;
+            }
+            if (sys_only && !attr) {
+                pre += "    vec4 v" + R + " = vec4(0.0);\n";
+                for (auto& e : out.inputs) {
+                    if ((int)e.reg != r) continue;
+                    std::string val = e.sysval == 6 ? "(gl_VertexID + k_vid_base)" : "gl_InstanceID";
+                    if (e.sysval == 6 && s.find("uniform int k_vid_base;") == std::string::npos) s += "uniform int k_vid_base;\n";
+                    for (int k = 0; k < 4; ++k)
+                        if (e.mask >> k & 1) pre += "    v" + R + "." + "xyzw"[k] + " = intBitsToFloat(" + val + ");\n";
+                }
+                continue;
+            }
             if (ct == 1) {
                 s += "layout(location = " + R + ") in uvec4 k_in" + R + ";\n";
                 pre += "    vec4 v" + R + " = uintBitsToFloat(k_in" + R + ");\n";
