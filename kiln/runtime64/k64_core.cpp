@@ -205,6 +205,7 @@ struct ThreadInfo {
     std::atomic<int> in_import{-1};  // the host function (thunk index) it's in, for the stall report
     std::atomic<int64_t> import_since{0};   // when it went in (steady clock, ms), for how long it's been waiting
     char name[64] = {};              // its name (SetThreadDescription), such as Unity's "Loading.AsyncRead"
+    std::atomic<int> os_tid{0};      // its Linux thread id, for its CPU time in thread reports
     uintptr_t bt[32] = {};           // its native call stack, taken for the stall report
     int bt_n = 0;
     std::atomic<int> bt_done{0};
@@ -409,6 +410,22 @@ static void report_threads() {
             }
             if (!game.empty()) line += "; recompiled code: " + game;
         }
+        // how much CPU it has used in all (a thread busy in game code the whole time shows here)
+        if (int ot = t->os_tid.load()) {
+            char path[64], buf[512];
+            std::snprintf(path, sizeof path, "/proc/self/task/%d/stat", ot);
+            if (FILE* f = std::fopen(path, "r")) {
+                size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+                std::fclose(f);
+                buf[n] = 0;
+                if (const char* p = std::strrchr(buf, ')')) {
+                    unsigned long long ut = 0, st = 0;
+                    // after the name: state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime
+                    if (std::sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) == 2)
+                        line += ", " + std::to_string((ut + st) / (unsigned long long)sysconf(_SC_CLK_TCK)) + " s of CPU so far";
+                }
+            }
+        }
         if (!name.empty()) {
             int64_t secs = (steady_ms() - t->import_since.load()) / 1000;
             if (secs >= 1) line += " (" + std::to_string(secs) + " s in this call)";
@@ -441,8 +458,10 @@ static void watchdog() {
         uint64_t now = g_frames_shown.load();
         if (++tick % 30 == 0) {
             std::string where = d3d_perf_take();
-            log("running: %llu frames shown, %llu in the last 30 s%s%s", (unsigned long long)now, (unsigned long long)(now - at30),
-                where.empty() ? "" : "; time in ", where.c_str());
+            uint64_t ex = g_exceptions_raised.exchange(0);
+            std::string thrown = ex ? "; " + std::to_string(ex) + " exceptions raised" : "";
+            log("running: %llu frames shown, %llu in the last 30 s%s%s%s", (unsigned long long)now, (unsigned long long)(now - at30),
+                where.empty() ? "" : "; time in ", where.c_str(), thrown.c_str());
             at30 = now;
         }
         if (tick == 15 && now == 0) { log("still starting after 15 s (0 frames); the game's threads:"); report_threads(); }
@@ -602,6 +621,7 @@ static thread_local uint32_t t_exit_code = 0;
 static void* thread_main(void* p) {
     auto* s = (ThreadStart*)p;
     t_self = s->t;
+    t_self->os_tid.store((int)gettid());
     threads_add(s->t);
     thread_wait_resume(s->obj);
     thread_attach();
@@ -633,6 +653,7 @@ struct HostStart { ThreadInfo* t; std::function<void()> body; };
 static void* host_thread_main(void* p) {
     auto* s = (HostStart*)p;
     t_self = s->t;
+    t_self->os_tid.store((int)gettid());
     threads_add(s->t);
     s->body();
     threads_remove(s->t);
@@ -996,6 +1017,7 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     // the main thread runs on this host thread
     ThreadInfo* t = new_thread_info(16 << 20);
     t_self = t;
+    t_self->os_tid.store((int)gettid());
     threads_add(t);
     g_main_tid = t->tid;
     {

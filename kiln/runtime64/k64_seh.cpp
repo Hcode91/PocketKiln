@@ -238,11 +238,21 @@ static uint64_t call_here(K64* c, uint64_t fn, std::initializer_list<uint64_t> a
 }
 
 // ---------------------------------------------------------------- RaiseException
+std::atomic<uint64_t> g_exceptions_raised{0};   // for the log's "running:" line
 FN(RaiseException) {
+    g_exceptions_raised.fetch_add(1, std::memory_order_relaxed);
     uint32_t code = (uint32_t)A(0), flags = (uint32_t)A(1), n = (uint32_t)std::min<uint64_t>(A32(2), 15);
     uint64_t params = A(3);
     // MS_VC_EXCEPTION: naming a thread for the debugger; the game's own handler around it only skips past the raise
-    if (code == 0x406D1388u) { ret(c, 0); return; }
+    // (its THREADNAME_INFO names the thread for Kiln's thread reports too: type 0x1000, the name, the thread id or -1)
+    if (code == 0x406D1388u) {
+        if (params && n >= 3 && m32(params) == 0x1000 && m64(params + 8)) {
+            uint32_t tid = (uint32_t)m64(params + 16);
+            set_thread_name(tid == 0xFFFFFFFFu ? current_tid() : tid, gstr(m64(params + 8)));
+        }
+        ret(c, 0);
+        return;
+    }
     if (!g_on) {
         log("RaiseException(code %#x, flags %#x, %u args) from %#llx: exceptions aren't supported in this game", code, flags, n,
             (unsigned long long)m64(c->r[4]));
