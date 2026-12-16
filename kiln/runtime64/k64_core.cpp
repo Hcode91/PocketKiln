@@ -22,6 +22,7 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
+#include <fcntl.h>
 #include <dlfcn.h>
 #include <ucontext.h>
 #include <unwind.h>
@@ -652,10 +653,18 @@ static std::string unity_splash_describe() {
 // Addressables operation under it and that operation's dependencies, with their status). Every read goes through
 // safe_read, so a wrong guess about the game's layout logs nonsense instead of crashing. Class layouts are this
 // build's (from its metadata); nothing here runs for games without these classes.
+// A read that can't crash: the kernel copies through a pipe and answers EFAULT for memory that isn't readable.
+// (process_vm_readv, used first, isn't allowed for Android apps: every read failed.)
 static bool safe_read(uint64_t a, void* out, size_t n) {
-    if (!a) return false;
-    iovec l{out, n}, r{(void*)(uintptr_t)a, n};
-    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+    static int fds[2] = {-1, -1};
+    static std::mutex mu;
+    if (!a || n > 4096) return false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (fds[0] < 0 && pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) { fds[0] = fds[1] = -1; return false; }
+    ssize_t w = write(fds[1], (const void*)(uintptr_t)a, n);
+    if (w <= 0) return false;
+    ssize_t r = read(fds[0], out, (size_t)w);   // always drain what went in
+    return w == (ssize_t)n && r == w;
 }
 static uint64_t sr64(uint64_t a) { uint64_t v = 0; return safe_read(a, &v, 8) ? v : 0; }
 static uint32_t sr32(uint64_t a) { uint32_t v = 0; return safe_read(a, &v, 4) ? v : 0; }
@@ -711,6 +720,7 @@ static void il2cpp_loading_probe() {
     GuestModule* ga = nullptr;
     for (GuestModule* m : g_mods) if (m->name == "gameassembly.dll") ga = m;
     if (!ga) return;
+    { uint64_t probe = 0; if (!safe_read(ga->base, &probe, 8)) { log("loading probe: memory can't be read safely here"); return; } }
     // LoadingDataModel's class: a TypeInfo slot in GameAssembly's writable data points at it
     static uint64_t klass = 0;
     if (!klass) {
@@ -718,6 +728,7 @@ static void il2cpp_loading_probe() {
         uint16_t nsec = m16(ga->base + lfanew + 6), opt = m16(ga->base + lfanew + 20);
         uint64_t sec = ga->base + lfanew + 24 + opt;
         std::unordered_map<uint64_t, bool> tried;
+        size_t named = 0;
         for (uint16_t s = 0; s < nsec && !klass; ++s, sec += 40) {
             if (!(m32(sec + 36) & 0x80000000u)) continue;   // writable sections only
             uint64_t a = ga->base + m32(sec + 12), end = a + m32(sec + 8);
@@ -726,10 +737,15 @@ static void il2cpp_loading_probe() {
                 if (!v || (v & 7) || (v >= ga->base && v < ga->base + ga->size)) continue;
                 auto [it, fresh] = tried.emplace(v, false);
                 if (!fresh) continue;
-                if (sr_cstr(sr64(v + 0x10)) == "LoadingDataModel" && sr_cstr(sr64(v + 0x18)) == "Source.DataModels") klass = v;
+                std::string n = sr_cstr(sr64(v + 0x10));
+                if (!n.empty()) ++named;
+                if (n == "LoadingDataModel" && sr_cstr(sr64(v + 0x18)) == "Source.DataModels") klass = v;
             }
         }
-        if (!klass) { log("loading probe: LoadingDataModel's class not found"); return; }
+        if (!klass) {
+            log("loading probe: LoadingDataModel's class not found (%zu pointers tried, %zu had a readable name)", tried.size(), named);
+            return;
+        }
     }
     std::vector<uint64_t> objs;
     static uint64_t page[512];
