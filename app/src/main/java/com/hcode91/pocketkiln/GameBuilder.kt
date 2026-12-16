@@ -76,7 +76,8 @@ object GameBuilder {
     /** A library built here exists but for an older runtime: the game needs building again. */
     fun needsRebuild(gameDir: File, cfg: GameConfig) = File(gameDir, LIB_NAME).exists() && builtFor(gameDir, cfg) == null
 
-    class Failed(message: String) : Exception(message)
+    /** A build step failed; [exitCode] is the tool's exit code when a tool failed (128 + a signal when it crashed), else 0. */
+    class Failed(message: String, val exitCode: Int = 0) : Exception(message)
 
     @Volatile private var cancelled = false
     @Volatile private var pausing = false
@@ -404,7 +405,18 @@ object GameBuilder {
         link += objs.map { it.path }
         link += linkWith.map { File(native, it).path }
         if (system) listOf("/system/lib64/libm.so", "/system/lib64/libc.so").filter { File(it).exists() }.forEach { link += it }
-        run(link, env, tmp, "Linking")
+        try {
+            run(link, env, tmp, "Linking")
+        } catch (e: Failed) {
+            // lld crashed (killed by a signal: 128 + its number) rather than reporting a problem with the game's files:
+            // seen once on PvZ Replanted's ~900-file link, a bad pointer in one of its worker threads. Linking again on
+            // one thread avoids its threaded passes; slower, but only after a crash.
+            if (e.exitCode < 128) throw e
+            Log.w(TAG, "build: lld crashed (${e.exitCode}), linking again on one thread")
+            progress("Linking again (one thread)", 97)
+            out.delete()
+            run(link + "--threads=1", env, tmp, "Linking")
+        }
         if (!out.renameTo(File(gameDir, LIB_NAME))) throw Failed("Couldn't save the built game.")
         val secs = (System.currentTimeMillis() - t0) / 1000
         File(gameDir, "build.json").writeText(JSONObject()
@@ -620,7 +632,7 @@ object GameBuilder {
                 Log.e(TAG, "build: command was: ${args.joinToString(" ")}")
                 diagnose(args, env, dir)
             }
-            throw Failed("$what failed:\n${output.takeLast(1500).ifBlank { "exit code $code" }}")
+            throw Failed("$what failed:\n${output.takeLast(1500).ifBlank { "exit code $code" }}", code)
         }
     }
 }
