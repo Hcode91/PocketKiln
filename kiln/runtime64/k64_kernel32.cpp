@@ -1622,6 +1622,21 @@ static uint64_t vreserve(uint64_t want, uint64_t size) {
     g_vregions[r.base] = std::move(r);
     return (uint64_t)p;
 }
+// The committed ranges of every VirtualAlloc region (a copy), for the diagnostic heap scan in thread reports
+std::vector<std::pair<uint64_t, uint64_t>> k64_committed_ranges() {
+    std::vector<std::pair<uint64_t, uint64_t>> out;
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    for (auto& [b, r] : g_vregions) {
+        uint64_t start = 0;
+        bool in = false;
+        for (size_t k = 0; k <= r.committed.size(); ++k) {
+            bool c = k < r.committed.size() && r.committed[k];
+            if (c && !in) { start = r.base + k * VPAGE; in = true; }
+            if (!c && in) { out.push_back({start, r.base + k * VPAGE}); in = false; }
+        }
+    }
+    return out;
+}
 static bool vcommit(VRegion* r, uint64_t a, uint64_t size) {
     uint64_t lo = a & ~(VPAGE - 1), hi = (a + size + VPAGE - 1) & ~(VPAGE - 1);
     if (lo < r->base || hi > r->base + r->size) return false;
