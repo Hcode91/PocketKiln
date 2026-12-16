@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <optional>
 #include <unordered_map>
 #define BCDEC_STATIC
 #define BCDEC_IMPLEMENTATION
@@ -54,9 +55,11 @@ static void gl_check(const char* what) {
 
 // Where the time goes, for the "running:" line every 30 seconds (k64_core.cpp's watchdog): time spent in each kind of
 // Direct3D work, across all threads. Scopes nest (a draw that links a shader counts in both).
-enum PerfKind { PK_DRAW, PK_DISPATCH, PK_SHADER, PK_CREATE, PK_UPLOAD, PK_UPDATE, PK_MAP, PK_COPY, PK_READBACK, PK_PRESENT, PK_N };
+enum PerfKind { PK_DRAW, PK_DISPATCH, PK_SHADER, PK_CREATE, PK_UPLOAD, PK_UPDATE, PK_MAP, PK_COPY, PK_READBACK, PK_PRESENT,
+                PK_CB, PK_VB, PK_TEXBIND, PK_TARGETS, PK_N };
 static const char* const kPerfName[PK_N] = {"draws", "compute", "shaders", "creating", "uploads", "UpdateSubresource",
-                                            "Map/Unmap", "copies", "readbacks", "Present"};
+                                            "Map/Unmap", "copies", "readbacks", "Present",
+                                            "draw: constants", "draw: vertex/index data", "draw: textures", "draw: targets/state"};
 static std::atomic<uint64_t> g_perf_ns[PK_N], g_perf_calls[PK_N];
 struct PerfScope {
     PerfKind k;
@@ -317,6 +320,12 @@ struct Buffer : Resource {
     GLuint gl = 0;
     uint64_t version = 1;
     size_t valid_lo = 0, valid_hi = 0;   // byte range already uploaded since the data last changed
+    // Mapped with WRITE_DISCARD since the last upload: the GPU copy gets fresh storage (orphaned) before the next
+    // write, so a draw still reading the old contents isn't waited for.
+    bool orphan_next = false;
+    // Last written through Map with DISCARD or NO_OVERWRITE: the game promises not to touch data a draw in flight
+    // reads, so writes needn't wait for the GPU (unsynchronized). UpdateSubresource and plain writes clear it.
+    bool unsync_ok = false;
     ~Buffer() override { if (gl) { ensure_gl(false); glDeleteBuffers(1, &gl); } }
     uint64_t query(uint32_t d1) override { return d1 == IID_IUnknown || d1 == IID_ID3D11Buffer || d1 == IID_ID3D11Resource ? com : 0; }
     void ensure(size_t lo, size_t hi) {
@@ -324,7 +333,23 @@ struct Buffer : Resource {
         hi = std::min<size_t>(hi, size);
         if (lo >= hi || (lo >= valid_lo && hi <= valid_hi)) return;
         glBindBuffer(GL_ARRAY_BUFFER, gl);
-        glBufferSubData(GL_ARRAY_BUFFER, lo, hi - lo, data.data() + lo);
+        // A write into a buffer that queued draws still read makes the driver wait for the GPU to finish them (each
+        // draw of a UI waiting on the last: about 2 ms a draw in PvZ Replanted's menu). Discarded data gets new
+        // storage instead; data the game promised not to overwrite is written without waiting.
+        if (orphan_next) {
+            glBufferData(GL_ARRAY_BUFFER, size, nullptr, usage == 2 ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+            orphan_next = false;
+            valid_lo = valid_hi = 0;
+        }
+        bool written = false;
+        if (unsync_ok) {
+            if (void* m = glMapBufferRange(GL_ARRAY_BUFFER, (GLintptr)lo, (GLsizeiptr)(hi - lo),
+                                           GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT)) {
+                std::memcpy(m, data.data() + lo, hi - lo);
+                written = glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE;
+            }
+        }
+        if (!written) glBufferSubData(GL_ARRAY_BUFFER, lo, hi - lo, data.data() + lo);
         if (hi >= valid_lo && lo <= valid_hi && valid_hi > valid_lo) { valid_lo = std::min(valid_lo, lo); valid_hi = std::max(valid_hi, hi); }
         else { valid_lo = lo; valid_hi = hi; }
     }
@@ -1159,10 +1184,11 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
     glUseProgram(pr->gl);
     g_cur_prog = pr;
     if (!g_frame_no) gl_check("program setup or earlier commands");
-    bind_targets();
-    apply_state();
+    { PERF(PK_TARGETS); bind_targets(); apply_state(); }
     if (!g_frame_no) gl_check("targets and fixed state");
     // constant buffers
+    std::optional<PerfScope> part;
+    part.emplace(PK_CB);
     for (int s = 0; s < 2; ++s)
         for (int k = 0; k < 16; ++k) {
             if (pr->cb_loc[s][k] < 0) continue;
@@ -1190,14 +1216,18 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
             pr->cb_version[s][k] = version;
             pr->cb_offset[s][k] = first;
         }
+    part.reset();
     // textures
+    part.emplace(PK_TEXBIND);
     for (int s = 0; s < 2; ++s)
         for (auto& [t, smp, dim, unit] : pr->tex[s])
             bind_srv_unit(unit, t, dim, unsigned(t) < 128 ? g_st.srv[s][t] : 0, unsigned(smp) < 16 ? g_st.sampler[s][smp] : 0,
                           s == ST_VS ? "VS" : "PS");
     glActiveTexture(GL_TEXTURE0);
+    part.reset();
     if (!g_frame_no) gl_check("constants and textures");
     // vertex attributes
+    PERF(PK_VB);
     auto& state = g_vertex_states[eglGetCurrentContext()];
     if (!state.vao) {
         glGenVertexArrays(1, &state.vao);
@@ -1294,7 +1324,7 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     static std::vector<uint32_t> skip;
     skip.clear();
     if (instances <= 1) track_draw(0, count, ix, isz, base, &skip);
-    ib->ensure(off, off + count * isz);
+    { PERF(PK_VB); ib->ensure(off, off + count * isz); }
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl);
     if (!g_frame_no) gl_check("vertex and index setup");
     GLenum t = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
@@ -2054,7 +2084,8 @@ FN(Ctx_Map) { PERF(PK_MAP);
     if (Buffer* b = host<Buffer>(res)) {
         w64(out, (uint64_t)(uintptr_t)b->data.data());
         w32(out + 8, b->size); w32(out + 12, b->size);
-        if (type == 4) b->changed(true);   // WRITE_DISCARD
+        if (type == 4) { b->changed(true); b->orphan_next = true; }   // WRITE_DISCARD
+        b->unsync_ok = type == 4 || type == 5;                               // WRITE_DISCARD, WRITE_NO_OVERWRITE
         ret(c, S_OK);
         return;
     }
@@ -2082,6 +2113,7 @@ FN(Ctx_UpdateSubresource) { PERF(PK_UPDATE);
         hi = std::min(hi, b->size);
         if (lo < hi) std::memcpy(b->data.data() + lo, (void*)(uintptr_t)src, hi - lo);
         b->changed(true);
+        b->unsync_ok = false;   // no promise about draws in flight
         return;
     }
     Texture* t = host<Texture>(res);
