@@ -77,6 +77,7 @@ const char* signame(int s) {
 
 } // namespace
 extern "C" void k64_crash_threads(void (*line)(const char*));   // the 64-bit runtime's game threads (k64_core.cpp)
+extern "C" const char* k64_last_upload();                       // its last texture upload (k64_d3d11.cpp)
 namespace {
 
 void handler(int sig, siginfo_t* si, void* uc_) {
@@ -106,6 +107,7 @@ void handler(int sig, siginfo_t* si, void* uc_) {
         BtState st{0};
         _Unwind_Backtrace(bt_step, &st);
         k64_crash_threads([](const char* l) { out("%s", l); });
+        if (const char* u = k64_last_upload(); u && *u) out("last texture upload: %s\n", u);
         out("=== end ===\n");
         if (g_fd >= 0) { fsync(g_fd); close(g_fd); g_fd = -1; }
     }

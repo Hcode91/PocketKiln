@@ -546,7 +546,38 @@ static std::vector<uint8_t> bc_decode(int bc, int w, int h, const uint8_t* src, 
 }
 
 // converts BGRA rows to RGBA when the texture stores real RGBA (render targets)
+// The size of one pixel as GL reads it for a (format, type) pair: what an upload's rows really take.
+static uint32_t gl_pixel_size(GLenum format, GLenum type) {
+    switch (type) {
+    case GL_UNSIGNED_SHORT_5_6_5: case GL_UNSIGNED_SHORT_4_4_4_4: case GL_UNSIGNED_SHORT_5_5_5_1: return 2;
+    case GL_UNSIGNED_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_10F_11F_11F_REV: case GL_UNSIGNED_INT_5_9_9_9_REV:
+    case GL_UNSIGNED_INT_24_8: return 4;
+    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV: return 8;
+    default: break;
+    }
+    uint32_t comp = 4;
+    switch (format) {
+    case GL_RED: case GL_RED_INTEGER: case GL_DEPTH_COMPONENT: case GL_ALPHA: case GL_LUMINANCE: comp = 1; break;
+    case GL_RG: case GL_RG_INTEGER: case GL_LUMINANCE_ALPHA: comp = 2; break;
+    case GL_RGB: case GL_RGB_INTEGER: comp = 3; break;
+    default: comp = 4; break;
+    }
+    uint32_t size = 1;
+    switch (type) {
+    case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT: size = 2; break;
+    case GL_INT: case GL_UNSIGNED_INT: case GL_FLOAT: size = 4; break;
+    default: size = 1; break;
+    }
+    return comp * size;
+}
+
+// The last texture upload, for the crash report: the driver may read the data later on a thread of its own.
+static char g_last_upload[256];
+extern "C" const char* k64_last_upload() { return g_last_upload; }
+
 static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const uint8_t* src, uint32_t pitch, uint32_t layer = 0) {
+    std::snprintf(g_last_upload, sizeof g_last_upload, "texture %ux%u (mip %u %dx%d at %d,%d, layer %u) DXGI %u, data %p pitch %u",
+                  t->w, t->h, mip, w, h, x, y, layer, t->format, (const void*)src, pitch);
     glBindTexture(t->target, t->gl);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     auto sub = [&](GLenum fmt, GLenum type, const void* p) {
@@ -560,11 +591,11 @@ static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const u
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         std::vector<uint8_t> tmp;
         const uint8_t* p = src;
-        if (pitch != row) {
-            tmp.resize(row * bh);
-            for (int r = 0; r < bh; ++r) std::memcpy(&tmp[r * row], src + (size_t)r * pitch, row);
-            p = tmp.data();
-        }
+        // always from a copy of our own (with room to spare): the driver may read it on its own thread, and past the
+        // end of the game's memory would be a page it can't read
+        tmp.assign(row * bh + 64, 0);
+        for (int r = 0; r < bh; ++r) std::memcpy(&tmp[r * row], src + (size_t)r * pitch, std::min<size_t>(row, pitch));
+        p = tmp.data();
         GLsizei n = (GLsizei)(row * bh);
         if (t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_3D) glCompressedTexSubImage3D(t->target, mip, x, y, (GLint)layer, w, h, 1, t->f.internal, n, p);
         else if (t->target == GL_TEXTURE_CUBE_MAP) glCompressedTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer, mip, x, y, w, h, t->f.internal, n, p);
@@ -589,9 +620,19 @@ static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const u
         sub(t->f.format, t->f.type, tmp.data());
         return;
     }
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, t->f.bpp ? (GLint)(pitch / t->f.bpp) : 0);
-    sub(t->f.format, t->f.type, src);
+    // From a tightly packed copy of our own, sized by what GL will read (with room to spare), not straight from the
+    // game's memory: the driver may read it later on a thread of its own, and a read past the end of the game's data
+    // lands on a page it can't read (PvZ Replanted crashed the Adreno driver that way in CreateTexture2D).
+    uint32_t px = gl_pixel_size(t->f.format, t->f.type);
+    if (t->f.bpp && px != t->f.bpp) {
+        static int warned = 0;
+        if (warned++ < 5) log("texture DXGI %u: %u bytes a pixel in the game's data, %u in GL's", t->format, t->f.bpp, px);
+    }
+    size_t row = (size_t)w * px, have = std::min<size_t>(row, pitch);
+    std::vector<uint8_t> tmp(row * h + 64, 0);
+    for (int r = 0; r < h; ++r) std::memcpy(&tmp[(size_t)r * row], src + (size_t)r * pitch, have);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    sub(t->f.format, t->f.type, tmp.data());
 }
 static bool make_texture(Texture* t) {
     // R16_TYPELESS can back either an ordinary texture or a D16_UNORM depth view.
