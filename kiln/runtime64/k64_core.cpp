@@ -220,6 +220,10 @@ static int import_enter(int i) {
     return t_self->in_import.exchange(i, std::memory_order_relaxed);
 }
 static void import_leave(int prev) { if (t_self) t_self->in_import.store(prev, std::memory_order_relaxed); }
+// RtlUnwindEx doesn't return: it jumps back into the game's code (a catch block's continuation), so the thread is no
+// longer in it. Without this the thread report kept showing the main thread "in RtlUnwindEx" long after the last
+// exception, hiding what it was really doing.
+void k64_import_jumped_out() { if (t_self) t_self->in_import.store(-1, std::memory_order_relaxed); }
 
 // ---------------------------------------------------------------- suspending threads (SuspendThread / GetThreadContext)
 // A garbage collector (Unity's IL2CPP) stops the other threads to read their registers and stacks. A suspended thread
@@ -404,7 +408,7 @@ static void report_threads() {
         if (name.empty() && t->bt_done.load()) {
             std::string game;
             int shown = 0;
-            for (int k = 0; k < t->bt_n && shown < 6; ++k) {
+            for (int k = 0; k < t->bt_n && shown < 12; ++k) {
                 std::string n = code_name(t->bt[k] - (k ? 1 : 0));
                 if (n.rfind("f_", 0) == 0) game += (shown++ ? " <- " : "") + n;
             }
@@ -433,6 +437,58 @@ static void report_threads() {
         log("  thread %#x%s%s%s %s", t->tid, t->tid == g_main_tid ? " (main)" : "", t->name[0] ? " " : "", t->name, line.c_str());
     }
 }
+// A snapshot of a busy thread is one moment of a frame. For the main thread, take its stack 150 times over about three
+// seconds and count, for each game function, how many samples it was on the stack for (and how many it was the
+// innermost game function in): a loading screen that waits for something shows what it checks every frame.
+static void sample_main_thread() {
+    ThreadInfo* m = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_threads_mu);
+        auto it = g_threads.find(g_main_tid);
+        if (it != g_threads.end()) m = it->second;
+    }
+    if (!m) return;
+    std::unordered_map<uint64_t, int> on_stack, innermost;
+    int samples = 0, in_host = 0;
+    timespec ts1{0, 1000000}, ts20{0, 20000000};
+    for (int s = 0; s < 150; ++s) {
+        m->bt_done.store(0);
+        m->bt_n = 0;
+        pthread_kill(m->pt, stack_signal());
+        for (int k = 0; k < 100 && !m->bt_done.load(); ++k) nanosleep(&ts1, nullptr);
+        if (m->bt_done.load()) {
+            ++samples;
+            if (m->in_import.load() >= 0) ++in_host;
+            std::vector<uint64_t> seen;
+            for (int k = 0; k < m->bt_n; ++k) {
+                std::string n = code_name(m->bt[k] - (k ? 1 : 0));
+                if (n.rfind("f_", 0) != 0) continue;
+                uint64_t va = std::strtoull(n.c_str() + 2, nullptr, 16);
+                if (seen.empty()) ++innermost[va];
+                if (std::find(seen.begin(), seen.end(), va) == seen.end()) { seen.push_back(va); ++on_stack[va]; }
+            }
+        }
+        nanosleep(&ts20, nullptr);
+    }
+    if (!samples) return;
+    log("main thread, %d samples (%d of them inside a host function such as a Direct3D call):", samples, in_host);
+    auto top = [&](std::unordered_map<uint64_t, int>& h, const char* what, size_t n) {
+        std::vector<std::pair<int, uint64_t>> v;
+        for (auto& [va, k] : h) v.push_back({k, va});
+        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        std::string line;
+        for (size_t k = 0; k < v.size() && k < n; ++k) {
+            std::string ma = module_addr(v[k].second);
+            char b[96];
+            std::snprintf(b, sizeof b, "%s%s %d", k ? ", " : "", ma.empty() ? "?" : ma.c_str(), v[k].first);
+            line += b;
+            if (k % 6 == 5) { log("  %s %s", what, line.c_str()); line.clear(); }
+        }
+        if (!line.empty()) log("  %s %s", what, line.c_str());
+    };
+    top(innermost, "innermost:", 18);
+    top(on_stack, "on stack:", 60);
+}
 // Names a game thread (SetThreadDescription), for the thread reports
 void set_thread_name(uint32_t tid, const std::string& name) {
     std::lock_guard<std::mutex> lk(g_threads_mu);
@@ -448,6 +504,7 @@ extern "C" void k64_report_threads() {
     }
     log("what the game's threads are doing (asked for from the Paused menu):");
     report_threads();
+    sample_main_thread();
 }
 static void watchdog() {
     uint64_t last = g_frames_shown.load(), at30 = last;

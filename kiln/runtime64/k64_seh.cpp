@@ -424,6 +424,7 @@ FN(RtlUnwindEx) {
     if (!e) fatal("can't carry on at %#llx: the function whose frame is %#llx has no resume point", (unsigned long long)ip,
                   (unsigned long long)target_frame);
     e->resume = ip;
+    k64_import_jumped_out();
     _longjmp(*(jmp_buf*)e->jb, 1);
 }
 FN(RtlUnwind) { RtlUnwindEx(c); }    // the same, without a context and history table (the first four arguments match)

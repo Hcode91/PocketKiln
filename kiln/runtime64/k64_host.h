@@ -123,7 +123,8 @@ void register_winmore();
 HostFn steam_api_function(const std::string& name);
 std::string d3d_perf_take();
 void set_thread_name(uint32_t tid, const std::string& name);
-extern std::atomic<uint64_t> g_exceptions_raised;   // RaiseException calls (C++ throws included), k64_seh.cpp   // for thread reports (k64_core.cpp)   // time spent in Direct3D work since the last call, for the log (k64_d3d11.cpp)   // steam_api64.dll functions made on request (k64_winmore.cpp)
+extern std::atomic<uint64_t> g_exceptions_raised;
+void k64_import_jumped_out();   // RtlUnwindEx is jumping back into game code: the thread is no longer in an import   // RaiseException calls (C++ throws included), k64_seh.cpp   // for thread reports (k64_core.cpp)   // time spent in Direct3D work since the last call, for the log (k64_d3d11.cpp)   // steam_api64.dll functions made on request (k64_winmore.cpp)
 void register_seh();              // k64_seh.cpp: RaiseException, RtlUnwindEx and stack unwinding
 void seh_enable(bool on);         // exceptions are dispatched (games built with resume points: those split over DLLs)
 void set_key_messages(bool on);     // user32: platform keys as WM_KEYDOWN/WM_KEYUP/WM_CHAR (Unreal Engine 4)
