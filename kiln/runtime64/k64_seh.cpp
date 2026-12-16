@@ -16,6 +16,9 @@
 
 #include <cstdlib>
 #include <setjmp.h>
+#include <map>
+#include <mutex>
+#include <string>
 #include <vector>
 
 namespace k64 {
@@ -239,6 +242,58 @@ static uint64_t call_here(K64* c, uint64_t fn, std::initializer_list<uint64_t> a
 
 // ---------------------------------------------------------------- RaiseException
 std::atomic<uint64_t> g_exceptions_raised{0};   // for the log's "running:" line
+
+// What a C++ throw (code 0xE06D7363) throws, for the log: its type from the MSVC throw info (x64: RVAs from the image
+// base in the fourth parameter), and for IL2CPP's managed exceptions (Il2CppExceptionWrapper) the C# exception's class
+// and message. Each distinct one is logged the first few times, then counted, so a game that throws and catches the
+// same exception every frame (a loading screen that never ends) says what it is.
+static std::string guest_utf16(uint64_t p, uint32_t len) {
+    std::u16string s;
+    for (uint32_t k = 0; k < len && k < 300; ++k) s.push_back((char16_t)m16(p + 2 * k));
+    return utf16_to_utf8(s);
+}
+static std::string describe_cpp_throw(uint64_t obj, uint64_t info, uint64_t base) {
+    if (!info || !base) return "";
+    uint32_t cta = m32(info + 12);
+    if (!cta) return "";
+    uint32_t n = m32(base + cta);
+    if (!n) return "";
+    uint32_t ct = m32(base + cta + 4);   // the most derived type first
+    uint32_t td = ct ? m32(base + ct + 4) : 0;
+    std::string type = td ? gstr(base + td + 16, 200) : "?";
+    if (type.find("Il2CppExceptionWrapper") != std::string::npos && obj) {
+        uint64_t ex = m64(obj);   // the wrapper holds the managed exception
+        uint64_t klass = ex ? m64(ex) : 0;
+        if (klass) {
+            std::string ns = m64(klass + 0x18) ? gstr(m64(klass + 0x18), 200) : "";
+            std::string cls = m64(klass + 0x10) ? gstr(m64(klass + 0x10), 200) : "?";
+            std::string msg;
+            if (uint64_t str = m64(ex + 0x18)) {   // System.Exception._message (after _className)
+                uint32_t len = m32(str + 0x10);
+                if (len < 100000) msg = guest_utf16(str + 0x14, len);
+            }
+            return "C# " + (ns.empty() ? "" : ns + ".") + cls + (msg.empty() ? "" : ": " + msg);
+        }
+    }
+    return "C++ " + type;
+}
+static void note_throw(uint32_t code, uint32_t n, uint64_t params) {
+    static std::mutex mu;
+    static std::map<std::string, uint64_t> seen;
+    std::string what;
+    if (code == 0xE06D7363 && n >= 4) {
+        try { what = describe_cpp_throw(m64(params + 8), m64(params + 16), m64(params + 24)); } catch (...) {}
+    }
+    if (what.empty()) { char b[32]; std::snprintf(b, sizeof b, "exception %#x", code); what = b; }
+    uint64_t k;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        k = ++seen[what];
+    }
+    if (k <= 3 || k == 10 || k == 100 || k == 1000 || k % 10000 == 0)
+        log("exception raised on thread %#x (%llu so far): %s", current_tid(), (unsigned long long)k, what.c_str());
+}
+
 FN(RaiseException) {
     g_exceptions_raised.fetch_add(1, std::memory_order_relaxed);
     uint32_t code = (uint32_t)A(0), flags = (uint32_t)A(1), n = (uint32_t)std::min<uint64_t>(A32(2), 15);
@@ -262,6 +317,7 @@ FN(RaiseException) {
     }
     uint64_t rsp0 = c->r[4];
     if (tracing()) log("RaiseException(%#x) from %#llx", code, (unsigned long long)m64(rsp0));
+    if (params) note_throw(code, n, params);
     // the record and contexts live on the guest stack, below the raiser (where the game's collector still sees them)
     uint64_t area = (rsp0 - 0x1000) & ~15ull;
     uint64_t rec = area, ctx = area + 0x100, dc = area + 0x600, dctx = area + 0x680;
