@@ -230,7 +230,13 @@ namespace dxvk {
     pStats->PresentCount          = frameStatistics.PresentCount;
     pStats->PresentRefreshCount   = 0;
     pStats->SyncRefreshCount      = 0;
+#if defined(DXVK_WSI_KILN)
+    // PocketKiln: DXVK's clock counts nanoseconds here, but the game reads this as QueryPerformanceCounter
+    // ticks, which PocketKiln counts at 10 MHz (same monotonic clock): convert, or games timed by it run 100x fast
+    pStats->SyncQPCTime.QuadPart  = frameStatistics.PresentQPCTime / 100;
+#else
     pStats->SyncQPCTime.QuadPart  = frameStatistics.PresentQPCTime;
+#endif
     pStats->SyncGPUTime.QuadPart  = 0;
 
     if (SUCCEEDED(AcquireMonitorData(m_monitor, &monitorData))) {
