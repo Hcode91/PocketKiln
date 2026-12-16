@@ -1,9 +1,9 @@
-# PocketKiln: DXVK (third_party/dxvk, zlib licence) built as libkilndxvk.so: Direct3D 11 and DXGI on Vulkan, for
-# 64-bit PC games' DXVK renderer. Native build (no Wine) with PocketKiln's window system (wsi_kiln.cpp). Its
+# PocketKiln: DXVK (third_party/dxvk, zlib licence) built as libkilndxvk.so: Direct3D 9, Direct3D 11 and DXGI on Vulkan,
+# for PC games' DXVK renderer (32-bit games' Direct3D 9 through rt_dxvk9.cpp). Native build (no Wine) with PocketKiln's window system (wsi_kiln.cpp). Its
 # internal shaders are compiled to SPIR-V headers ahead of time (third_party/dxvk/generated, from glslang).
 set(DXVK ${CMAKE_CURRENT_LIST_DIR}/../../third_party/dxvk)
 file(GLOB_RECURSE DXVK_SRC
-    ${DXVK}/src/dxvk/*.cpp ${DXVK}/src/d3d10/*.cpp ${DXVK}/src/d3d11/*.cpp ${DXVK}/src/dxgi/*.cpp
+    ${DXVK}/src/dxvk/*.cpp ${DXVK}/src/d3d9/*.cpp ${DXVK}/src/d3d10/*.cpp ${DXVK}/src/d3d11/*.cpp ${DXVK}/src/dxgi/*.cpp
     ${DXVK}/src/util/*.cpp ${DXVK}/src/util/*.c ${DXVK}/src/spirv/*.cpp ${DXVK}/src/vulkan/*.cpp ${DXVK}/src/wsi/*.cpp
     ${DXVK}/subprojects/dxbc-spirv/dxbc/*.cpp ${DXVK}/subprojects/dxbc-spirv/ir/*.cpp ${DXVK}/subprojects/dxbc-spirv/sm3/*.cpp
     ${DXVK}/subprojects/dxbc-spirv/spirv/*.cpp ${DXVK}/subprojects/dxbc-spirv/util/*.cpp)

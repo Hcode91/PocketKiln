@@ -139,7 +139,7 @@ static void CT_GetConstantElement(KCpu* c) { ret(c, 3, A(1)); }
 
 // write `n` floats as the constant's registers (respecting class)
 static void put_floats(CTable* t, uint32_t dev, const CConst& k, const float* v, uint32_t n, bool transpose_matrix) {
-    Device* d = d3d9_device_from(dev);
+    uint32_t d = dev;   // the device object (its renderer may be DXVK)
     if (k.regset == 0 || k.regset == 1) { // bool / int registers
         std::vector<int32_t> vals(std::max<uint32_t>(n, 4), 0);
         for (uint32_t i = 0; i < n; ++i) vals[i] = (int32_t)v[i];
@@ -192,7 +192,7 @@ static void CT_SetDefaults(KCpu* c) {
     for (auto& k : t->consts)
         if (k.default_ptr && k.regset == 2) {
             auto v = read_floats(k.default_ptr, 4u * k.count);
-            Device* d = d3d9_device_from(A(1));
+            uint32_t d = A(1);   // the device object (its renderer may be DXVK)
             d3d9_set_constants(d, t->pixel, 0, k.reg, v.data(), k.count);
         }
     ret(c, 2, 0);
@@ -245,7 +245,7 @@ static void D3DX_load_common(KCpu* c, uint32_t dev, uint32_t data, uint32_t size
         uint32_t caps2 = *(const uint32_t*)(p + 112);
         bool cube = (caps2 & 0x200) != 0;
         uint32_t fmt = ddsfmt_to_d3d(pff, fourcc, bits, rmask, amask);
-        Device* d = d3d9_device_from(dev);
+        uint32_t d = dev;   // the device object (its renderer may be DXVK)
         tex = d3d9_create_texture(d, cube ? 1 : 0, w, h, 1, mips, 0, fmt, 1);
         // copy raw level data through the guest LockRect path: call the texture's own methods
         uint32_t off = 128;
@@ -289,7 +289,7 @@ static void D3DX_load_common(KCpu* c, uint32_t dev, uint32_t data, uint32_t size
                 if (argb == colorkey) px[0] = px[1] = px[2] = px[3] = 0;
             }
         }
-        Device* d = d3d9_device_from(dev);
+        uint32_t d = dev;   // the device object (its renderer may be DXVK)
         tex = d3d9_create_texture(d, want_kind, (uint32_t)w, (uint32_t)h, 1, 1, 0, 21, 1);
         d3d9_fill_texture_rgba(tex, 0, 0, img, (uint32_t)w, (uint32_t)h);
         stbi_image_free(img);
@@ -317,12 +317,12 @@ static void D3DXCreateCubeTextureFromFileInMemoryEx(KCpu* c) {
 }
 static void D3DXCreateVolumeTextureFromFileInMemoryEx(KCpu* c) {
     uint32_t dev = A(0), out = A(15);
-    Device* d = d3d9_device_from(dev);
+    uint32_t d = dev;   // the device object (its renderer may be DXVK)
     wr32(out, d3d9_create_texture(d, 2, 4, 4, 4, 1, 0, 21, 1));
     ret(c, 16, 0);
 }
 static void D3DXCreateTexture(KCpu* c) {
-    Device* d = d3d9_device_from(A(0));
+    uint32_t d = A(0);   // the device object (its renderer may be DXVK)
     uint32_t w = A(1) ? A(1) : 256, h = A(2) ? A(2) : 256;
     uint32_t fmt = A(5) ? A(5) : 21;
     if (kiln_switch("KILN_MOVIELOG")) log("D3DXCreateTexture %ux%u levels %u usage %X fmt %u pool %u", w, h, A(3), A(4), fmt, A(6));
@@ -330,12 +330,12 @@ static void D3DXCreateTexture(KCpu* c) {
     ret(c, 8, 0);
 }
 static void D3DXCreateCubeTexture(KCpu* c) {
-    Device* d = d3d9_device_from(A(0));
+    uint32_t d = A(0);   // the device object (its renderer may be DXVK)
     wr32(A(6), d3d9_create_texture(d, 1, A(1), A(1), 1, A(2), A(3), A(4) ? A(4) : 21, A(5)));
     ret(c, 7, 0);
 }
 static void D3DXCreateVolumeTexture(KCpu* c) {
-    Device* d = d3d9_device_from(A(0));
+    uint32_t d = A(0);   // the device object (its renderer may be DXVK)
     wr32(A(8), d3d9_create_texture(d, 2, A(1), A(2), A(3), A(4), A(5), A(6) ? A(6) : 21, A(7)));
     ret(c, 9, 0);
 }

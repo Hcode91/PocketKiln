@@ -88,6 +88,7 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_dsound.cpp
         runtime/rt_winsock.cpp runtime/rt_netstub.cpp
         runtime/rt_d3d9.cpp
+        runtime/rt_dxvk9.cpp
         runtime/rt_d3d10.cpp
         runtime/rt_steam.cpp
         runtime/rt_d3d9_shader.cpp
@@ -101,6 +102,8 @@ if(KILN_BUILD_RUNTIME)
     target_include_directories(kiln_runtime PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../third_party/vkd3d/include)
     # Direct3D 10 (rt_d3d10.cpp) uses the 64-bit runtime's shader translator (runtime64/k64_dxbc.cpp)
     target_include_directories(kiln_runtime PRIVATE runtime64)
+    # Vulkan headers for the DXVK renderer's window surface (DXVK's copy): rt_dxvk9.cpp
+    target_include_directories(kiln_runtime PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../third_party/dxvk/include/vulkan/include)
     if(KILN_GL_INCLUDE)
         target_include_directories(kiln_runtime PUBLIC ${KILN_GL_INCLUDE})
     endif()
@@ -140,6 +143,8 @@ if(KILN_BUILD_RUNTIME)
         add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../third_party/libadrenotools ${CMAKE_BINARY_DIR}/libadrenotools)
         target_link_libraries(kiln_runtime64 PRIVATE adrenotools)
         target_compile_definitions(kiln_runtime64 PRIVATE KILN_ADRENOTOOLS=1)
+        target_link_libraries(kiln_runtime PRIVATE adrenotools)
+        target_compile_definitions(kiln_runtime PRIVATE KILN_ADRENOTOOLS=1)
     endif()
     set(KILN_GAME64_LIB "" CACHE FILEPATH "Static library with a recompiled 64-bit game (k64_*.o)")
     if(KILN_GAME64_LIB AND NOT ANDROID)

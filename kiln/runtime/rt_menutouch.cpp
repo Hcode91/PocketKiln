@@ -73,7 +73,8 @@ bool same(const MenuQuad& a, const MenuQuad& b) { return iou(a, b) > 0.8f; }
 
 // Screen pixel -> 0..1 of the 4:3 menu picture centred in the back buffer.
 bool to_menu(float sx, float sy, float* x, float* y) {
-    float sw = (float)kplat::surface_width(), sh = (float)kplat::surface_height();
+    float sw, sh;
+        screen_size_for_taps(&sw, &sh);   // rt_dxvk9.cpp (the window's, when DXVK draws)
     float bw = (float)g_bb_w.load(), bh = (float)g_bb_h.load();
     if (sw <= 0 || sh <= 0 || bw <= 0 || bh <= 0) return false;
     float s = std::min(sw / bw, sh / bh);

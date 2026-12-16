@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- 32-bit PC games: the **DXVK renderer** too, for games drawing with Direct3D 9 (DXVK's Direct3D 9 on Vulkan). The game's
+  page has the same GRAPHICS section (Renderer, Vulkan driver) as 64-bit games. A 32-bit game can't use DXVK's objects
+  directly, so each Direct3D 9 call is carried across: its 32-bit arguments, the structures with pointers in them, and
+  its objects; locked buffers and textures are copies in the game's memory. The adapter's identity, display modes and
+  capabilities stay PocketKiln's, so saved settings stay valid. Tested on the desktop with GTR2: menus, the car preview,
+  and driving at Imola. Taps map onto the picture correctly with DXVK (they used the OpenGL ES surface's size)
+
 - 64-bit PC games: a **DXVK renderer** (DXVK 3.2.1, Direct3D 11 on Vulkan) beside the OpenGL ES one. Each PC game's
   page has a GRAPHICS section: Renderer Auto / OpenGL ES / DXVK, where Auto takes the game's own setting (DXVK for
   demanding games, OpenGL ES otherwise). DXVK needs a recent Vulkan driver (Vulkan 1.3); if the phone's own driver

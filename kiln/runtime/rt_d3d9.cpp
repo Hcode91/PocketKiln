@@ -3063,7 +3063,17 @@ static void Swap_GetPresentParameters(KCpu* c) { Device* d = H<Device>(A(0)); me
 
 static void unknown_qi(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, 0x80004002u); }
 
+bool dxvk9_enabled();
+uint32_t dxvk9_create(uint32_t sdk);
+bool dxvk9_owns(uint32_t obj);
+void dxvk9_set_constants(uint32_t dev, bool pixel, int kind, uint32_t reg, const void* data, uint32_t count);
+uint32_t dxvk9_create_texture(uint32_t dev, int kind, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool);
+void dxvk9_texture_info(uint32_t tex, uint32_t* w, uint32_t* h, uint32_t* levels, uint32_t* fmt);
+void dxvk9_fill_texture_rgba(uint32_t tex, int face, int level, const uint8_t* rgba, uint32_t w, uint32_t h);
+
 static void Direct3DCreate9(KCpu* c) {
+    // the game's renderer can be DXVK (rt_dxvk9.cpp): its Direct3D 9 objects are then DXVK's, carried across
+    if (dxvk9_enabled()) { ret(c, 1, dxvk9_create(A(0))); return; }
     log("Direct3DCreate9(%u)", A(0));
     ret(c, 1, com_new(c_d3d9, nullptr));
 }
@@ -3087,6 +3097,15 @@ static std::vector<ComMethod> basetex() {
                                 {"GenerateMipSubLevels", 1, Tex_GenerateMipSubLevels}};
     v.insert(v.end(), r.begin(), r.end());
     return v;
+}
+
+// the device capabilities PocketKiln reports (also with the DXVK renderer: the game then takes the paths it was tested on)
+void d3d9_fill_caps(uint32_t p) { fill_caps(p); }
+
+// PocketKiln's own IDirect3D9 methods by name (the DXVK renderer keeps its adapter identity and display modes)
+HostFn d3d9_builtin(const char* method) {
+    for (auto& m : c_d3d9.methods) if (!strcmp(m.name, method)) return m.fn;
+    return nullptr;
 }
 
 void register_d3d9() {
@@ -3193,7 +3212,9 @@ void register_d3d9() {
 } // namespace krt
 
 namespace krt {
-void d3d9_set_constants(Device* d, bool pixel, int kind, uint32_t reg, const void* data, uint32_t count) {
+void d3d9_set_constants(uint32_t dev, bool pixel, int kind, uint32_t reg, const void* data, uint32_t count) {
+    if (dxvk9_owns(dev)) { dxvk9_set_constants(dev, pixel, kind, reg, data, count); return; }
+    Device* d = d3d9_device_from(dev);
     if (!d) return;
     if (kind == 0) {
         if (pixel) { if (reg + count <= 224) memcpy(d->psc[reg], data, 16 * count); }
@@ -3204,8 +3225,9 @@ void d3d9_set_constants(Device* d, bool pixel, int kind, uint32_t reg, const voi
         for (uint32_t k = 0; k < count && reg + k < 16; ++k) (pixel ? d->psb : d->vsb)[reg + k] = ((const uint32_t*)data)[k] ? 1 : 0;
     }
 }
-uint32_t d3d9_create_texture(Device* d, int kind, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool) {
-    return tex_new(d, kind, w, h, depth, levels, usage, fmt, pool);
+uint32_t d3d9_create_texture(uint32_t dev, int kind, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool) {
+    if (dxvk9_owns(dev)) return dxvk9_create_texture(dev, kind, w, h, depth, levels, usage, fmt, pool);
+    return tex_new(d3d9_device_from(dev), kind, w, h, depth, levels, usage, fmt, pool);
 }
 void d3d9_to_rgba(uint32_t f, const uint8_t* src, uint32_t w, uint32_t h, uint32_t pitch, std::vector<uint8_t>& out) {
     to_rgba(f, src, w, h, pitch, out);
@@ -3216,11 +3238,13 @@ bool d3d9_from_rgba(uint32_t f, const uint8_t* rgba, uint32_t w, uint32_t h, uin
 uint32_t d3d9_format_pitch(uint32_t f, uint32_t w) { return pitch_of(f, w); }
 bool d3d9_format_is_dxt(uint32_t f) { return is_dxt(f); }
 void d3d9_texture_info(uint32_t tex, uint32_t* w, uint32_t* h, uint32_t* levels, uint32_t* fmt) {
+    if (dxvk9_owns(tex)) { dxvk9_texture_info(tex, w, h, levels, fmt); return; }
     Tex* t = H<Tex>(tex);
     if (!t) return;
     if (w) *w = t->w; if (h) *h = t->h; if (levels) *levels = t->levels; if (fmt) *fmt = t->fmt;
 }
 void d3d9_fill_texture_rgba(uint32_t tex, int face, int level, const uint8_t* rgba, uint32_t w, uint32_t h) {
+    if (dxvk9_owns(tex)) { dxvk9_fill_texture_rgba(tex, face, level, rgba, w, h); return; }
     Tex* t = H<Tex>(tex);
     if (!t) return;
     // store as A8R8G8B8 in the staging memory, then upload

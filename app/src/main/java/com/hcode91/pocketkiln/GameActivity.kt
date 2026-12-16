@@ -175,8 +175,9 @@ class GameActivity : Activity() {
                 Kiln.setTouchUi64(c.touchPrompts.toTypedArray(), c.controlsScreen, c.controls.map { "${it.first}\t${it.second}" }.toTypedArray())
                 setTouchMode(true)
             }
-            if (win64) {
-                // the renderer (k64_dxvk.cpp reads these): DXVK, its Vulkan driver, and where DXVK keeps its log and caches
+            if (i.hasExtra("renderer")) {
+                // the renderer (k64_dxvk.cpp / rt_dxvk9.cpp read these): DXVK, its Vulkan driver, and where DXVK keeps its
+                // log and caches
                 val renderer = i.getStringExtra("renderer") ?: "opengl"
                 runCatching {
                     android.system.Os.setenv("KILN_RENDERER", renderer, true)

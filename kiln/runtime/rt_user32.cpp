@@ -223,7 +223,8 @@ static void mouse_pump() {
     if (g_cur_x < 0) { g_cur_x = w / 2; g_cur_y = h / 2; }
     if (m.abs) {
         // a tap: the screen point -> the back buffer as it's fitted to the screen -> the window
-        float sw = (float)kplat::surface_width(), sh = (float)kplat::surface_height();
+        float sw, sh;
+        screen_size_for_taps(&sw, &sh);   // rt_dxvk9.cpp (the window's, when DXVK draws)
         float bw = (float)g_bb_w.load(), bh = (float)g_bb_h.load();
         if (sw > 0 && sh > 0 && bw > 0 && bh > 0) {
             float s = std::min(sw / bw, sh / bh);

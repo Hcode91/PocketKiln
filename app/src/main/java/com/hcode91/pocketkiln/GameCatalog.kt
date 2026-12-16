@@ -103,6 +103,7 @@ data class GameConfig(
     val isVita get() = platform == "vita"
     /** A 64-bit Windows game, run on the 64-bit runtime. */
     val isWin64 get() = platform == "win64-x64"
+    val isWin32 get() = platform == "win32-x86"
     /** A Godot game: its data pack, inside its exe, runs on Godot's own Android engine (nothing is compiled). */
     val isGodot get() = platform == "godot"
     /** An OHRRPGCE game: its .rpg file (the "exe") runs on the OHRRPGCE player built into the app (nothing is compiled). */

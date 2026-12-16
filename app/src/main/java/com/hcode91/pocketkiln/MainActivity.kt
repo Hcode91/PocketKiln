@@ -837,8 +837,9 @@ class MainActivity : Activity() {
                 "the controls below. On, it plays sideways, with the screen in the middle and the controls either side.",
                 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
         }
-        // 64-bit PC games: OpenGL ES (PocketKiln's own Direct3D 11) or DXVK (Direct3D 11 on Vulkan), and which Vulkan driver
-        if (s == State.READY && cfg.isWin64) {
+        // PC games: OpenGL ES (PocketKiln's own Direct3D) or DXVK (Direct3D 11, or Direct3D 9 for 32-bit games, on Vulkan),
+        // and which Vulkan driver
+        if (s == State.READY && (cfg.isWin64 || cfg.isWin32)) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "GRAPHICS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             val choices = listOf("auto", "opengl", "dxvk")
@@ -852,7 +853,8 @@ class MainActivity : Activity() {
                         dd.dismiss(); d.dismiss(); showSheet(cfg)
                     }.setNegativeButton("Cancel", null).show()
             }, gap())
-            p.addView(Ui.text(this, "Auto picks DXVK for demanding 3D games and OpenGL ES for lighter ones. DXVK runs Direct3D 11 on " +
+            p.addView(Ui.text(this, "Auto picks DXVK for demanding 3D games and OpenGL ES for lighter ones. DXVK runs " +
+                (if (cfg.isWin64) "Direct3D 11" else "Direct3D 9 (32-bit games drawing with an older Direct3D keep OpenGL ES)") + " on " +
                 "Vulkan, and needs a driver with the features it uses: if the phone's own driver lacks them, the game uses OpenGL ES " +
                 "and says so in its log. A Turnip driver (such as PocketTurnip) usually has them.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
             val drivers = VulkanDriver.list(this)
@@ -1358,13 +1360,13 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- 64-bit PC games' renderer
+    // ---------------------------------------------------------------- PC games' renderer
 
     private var driverTarget: GameConfig? = null
 
     /** "dxvk" or "opengl": the game page's choice, or for Auto the game's catalogue default. */
     private fun rendererFor(cfg: GameConfig): String {
-        if (!cfg.isWin64) return "opengl"
+        if (!cfg.isWin64 && !cfg.isWin32) return "opengl"
         val p = getSharedPreferences(PREFS, MODE_PRIVATE).getString("renderer_${cfg.id}", "auto") ?: "auto"
         return if (p == "auto") (if (cfg.rendererAuto == "dxvk") "dxvk" else "opengl") else p
     }
