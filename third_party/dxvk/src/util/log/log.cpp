@@ -121,7 +121,8 @@ namespace dxvk {
         }
 #if defined(DXVK_WSI_KILN)
         // PocketKiln: errors and warnings also go to PocketKiln's game log
-        if (level >= LogLevel::Warn && dxvk_kiln_wsi()->log)
+        // (and the GPU check's lines: which device, and why it's skipped)
+        if (dxvk_kiln_wsi()->log && (level >= LogLevel::Warn || message.rfind("Found device", 0) == 0 || message.find("Skipping") != std::string::npos))
           dxvk_kiln_wsi()->log(dxvk_kiln_wsi()->user, adjusted.c_str());
 #endif
       }
