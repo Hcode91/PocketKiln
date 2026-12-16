@@ -798,16 +798,19 @@ namespace dxvk {
     if (m_queueMapping.graphics.family == VK_QUEUE_FAMILY_IGNORED)
       return std::string("Device does not have a graphics queue");
 
+    // PocketKiln: every missing feature in one message, not only the first
+    std::string missing;
     for (const auto& f : getFeatureList()) {
       if (f.featureRequired && !(*f.featureEnabled)) {
-        std::string message = str::format("Device does not support required feature '", f.readableName, "'");
+        missing += missing.empty() ? "Device does not support required feature '" : ", '";
+        missing += str::format(f.readableName, "'");
 
         if (f.extensionEnabled)
-          message += str::format(" (extension: ", f.extensionEnabled->extensionName, ")");
-
-        return message;
+          missing += str::format(" (extension: ", f.extensionEnabled->extensionName, ")");
       }
     }
+    if (!missing.empty())
+      return missing;
 
     if (!m_featuresEnabled.extDescriptorHeap.descriptorHeap && m_properties.core.properties.limits.maxPushConstantsSize < MaxTotalPushDataSize)
       return str::format("Device does not support ", MaxTotalPushDataSize, " of push data");
@@ -921,7 +924,7 @@ namespace dxvk {
 
       ENABLE_FEATURE(vk12, bufferDeviceAddress, true),
       ENABLE_FEATURE(vk12, descriptorIndexing, true),
-      ENABLE_FEATURE(vk12, storageBuffer8BitAccess, true),
+      ENABLE_FEATURE(vk12, storageBuffer8BitAccess, false),   // PocketKiln: unused by DXVK and dxbc-spirv; Turnip on Adreno 7xx lacks it
       ENABLE_FEATURE(vk12, storagePushConstant8, false),
       ENABLE_FEATURE(vk12, shaderUniformTexelBufferArrayDynamicIndexing, false),
       ENABLE_FEATURE(vk12, shaderStorageTexelBufferArrayDynamicIndexing, false),
