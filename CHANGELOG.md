@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+## 0.18.0
+
 - PS Vita games: **downloadable content**. Add DLC (.zip) on the game's page installs the decrypted DLC folders
   (00DLC…, each with its sce_sys) for that game; the game sees them as addcont0: and they're listed there with a
   Remove button. First use: Dead or Alive Xtreme 3's swimsuit DLC
