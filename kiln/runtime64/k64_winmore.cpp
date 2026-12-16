@@ -507,6 +507,85 @@ HostFn steam_api_function(const std::string& n) {
     return it == stats.end() ? nullptr : it->second;
 }
 
+// ================================================================ Windows Runtime (WinRT)
+// No WinRT classes here: activation fails with "class not registered", as on a Windows without the class, so Unity
+// falls back to what it uses there (for controllers: XInput and raw input, instead of Windows.Gaming.Input). A failing
+// call must not come back as S_OK (0) with its result unset: Unity would call into the missing object.
+static constexpr uint64_t REGDB_E_CLASSNOTREG = 0x80040154u, E_INVALIDARG = 0x80070057u;
+FN(RoInitialize) { ret(c, S_OK); }
+FN(RoUninitialize) { ret(c, 0); }
+FN(RoSetErrorReportingFlags) { ret(c, S_OK); }
+FN(RoGetActivationFactory) { if (A(2)) w64(A(2), 0); ret(c, REGDB_E_CLASSNOTREG); }
+FN(RoActivateInstance) { if (A(1)) w64(A(1), 0); ret(c, REGDB_E_CLASSNOTREG); }
+FN(RoGetAgileReference) { if (A(3)) w64(A(3), 0); ret(c, E_NOTIMPL); }
+
+// HSTRINGs: a 24-byte record, +0 flags (1 = made by WindowsCreateString, freed by WindowsDeleteString), +4 length in
+// UTF-16 units, +8 the characters. A reference string's record is the caller's HSTRING_HEADER; a null HSTRING is "".
+static uint64_t g_empty_wstr = 0;
+static uint64_t hstring_make(uint64_t src, uint32_t len) {
+    uint64_t h = local_alloc(24 + (uint64_t)(len + 1) * 2, true);
+    w32(h, 1); w32(h + 4, len); w64(h + 8, h + 24);
+    for (uint32_t k = 0; k < len; ++k) w16(h + 24 + k * 2, m16(src + k * 2));
+    w16(h + 24 + (uint64_t)len * 2, 0);
+    return h;
+}
+FN(WindowsCreateString) {
+    uint64_t src = A(0), out = A(2);
+    uint32_t len = (uint32_t)A(1);
+    if (!out || (!src && len)) { ret(c, E_INVALIDARG); return; }
+    w64(out, len ? hstring_make(src, len) : 0);
+    ret(c, S_OK);
+}
+FN(WindowsCreateStringReference) {
+    uint64_t src = A(0), hdr = A(2), out = A(3);
+    uint32_t len = (uint32_t)A(1);
+    if (!out || !hdr || (!src && len)) { ret(c, E_INVALIDARG); return; }
+    if (!len) { w64(out, 0); ret(c, S_OK); return; }
+    w32(hdr, 0); w32(hdr + 4, len); w64(hdr + 8, src);
+    w64(out, hdr);
+    ret(c, S_OK);
+}
+FN(WindowsDeleteString) { ret(c, S_OK); }   // the record is left (it's small); reference strings belong to the caller
+FN(WindowsDuplicateString) {
+    uint64_t h = A(0), out = A(1);
+    if (!out) { ret(c, E_INVALIDARG); return; }
+    w64(out, h ? hstring_make(m64(h + 8), m32(h + 4)) : 0);
+    ret(c, S_OK);
+}
+FN(WindowsGetStringRawBuffer) {
+    uint64_t h = A(0), len = A(1);
+    if (!h) {
+        if (!g_empty_wstr) g_empty_wstr = vmalloc(16);
+        if (len) w32(len, 0);
+        ret(c, g_empty_wstr);
+        return;
+    }
+    if (len) w32(len, m32(h + 4));
+    ret(c, m64(h + 8));
+}
+FN(WindowsGetStringLen) { ret(c, A(0) ? m32(A(0) + 4) : 0); }
+FN(WindowsIsStringEmpty) { ret(c, !A(0) || m32(A(0) + 4) == 0); }
+FN(WindowsCompareStringOrdinal) {
+    uint64_t a = A(0), b = A(1), res = A(2);
+    uint32_t la = a ? m32(a + 4) : 0, lb = b ? m32(b + 4) : 0;
+    uint64_t pa = a ? m64(a + 8) : 0, pb = b ? m64(b + 8) : 0;
+    int r = 0;
+    for (uint32_t k = 0; k < la && k < lb && !r; ++k) {
+        uint16_t x = m16(pa + k * 2), y = m16(pb + k * 2);
+        r = x < y ? -1 : x > y ? 1 : 0;
+    }
+    if (!r) r = la < lb ? -1 : la > lb ? 1 : 0;
+    if (res) w32(res, (uint32_t)r);
+    ret(c, S_OK);
+}
+
+// COM apartments: every thread is in the multithreaded apartment
+FN(CoGetApartmentType) {
+    if (A(0)) w32(A(0), 1);   // APTTYPE_MTA
+    if (A(1)) w32(A(1), 0);   // APTTYPEQUALIFIER_NONE
+    ret(c, S_OK);
+}
+
 // ================================================================ devices and services that aren't there
 FN(NotSupported) { ret(c, ERROR_NOT_SUPPORTED); }
 FN(ReturnZero) { ret(c, 0); }
@@ -524,6 +603,17 @@ void register_winmore() {
     R("shell32.dll", SHGetKnownFolderPath); R("shell32.dll", CommandLineToArgvW);
     R("ole32.dll", CoInitializeEx); R("ole32.dll", CoUninitialize); R("ole32.dll", CoTaskMemAlloc); R("ole32.dll", CoCreateGuid);
     R("ole32.dll", StringFromGUID2); R("ole32.dll", CoGetContextToken); R("ole32.dll", CoSetProxyBlanket); R("ole32.dll", PropVariantCopy);
+    // Windows Runtime (api-ms-win-core-winrt-* resolve to kernel32's table)
+    R("kernel32.dll", RoInitialize); R("kernel32.dll", RoUninitialize); R("kernel32.dll", RoSetErrorReportingFlags);
+    R("kernel32.dll", RoGetActivationFactory); R("kernel32.dll", RoActivateInstance); R("ole32.dll", RoGetAgileReference);
+    R("kernel32.dll", WindowsCreateString); R("kernel32.dll", WindowsCreateStringReference); R("kernel32.dll", WindowsDeleteString);
+    R("kernel32.dll", WindowsDuplicateString); R("kernel32.dll", WindowsGetStringRawBuffer); R("kernel32.dll", WindowsGetStringLen);
+    R("kernel32.dll", WindowsIsStringEmpty); R("kernel32.dll", WindowsCompareStringOrdinal);
+    R("ole32.dll", CoGetApartmentType); R("oleaut32.dll", VariantInit); R("oleaut32.dll", VariantClear);
+    reg_import("oleaut32.dll", "SysAllocString", SysAllocString);
+    reg_import("oleaut32.dll", "SysAllocStringLen", SysAllocStringLen);
+    reg_import("oleaut32.dll", "SysFreeString", SysFreeString);
+    reg_import("oleaut32.dll", "SysStringLen", SysStringLen);
     reg_import("oleaut32.dll", "#2", SysAllocString);
     reg_import("oleaut32.dll", "#4", SysAllocStringLen);
     reg_import("oleaut32.dll", "#6", SysFreeString);
