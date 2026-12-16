@@ -116,7 +116,11 @@ static void *unit_thread(void *arg) {
     (void)arg;
     CPU *c = cpu_new();
     current_cpu = c;
-    if (!al_stream_open()) { unit.running = 0; return NULL; }
+    /* Without a sound device the callback is still called in real time, the sound thrown away: games time
+     * things by it (Gangstar Vegas's opening cutscene waits on its sound engine, which mixes in here) */
+    int silent = !al_stream_open();
+    if (silent) rt_log("[audio] no sound device: the audio unit still runs, silently");
+    struct timespec next; clock_gettime(CLOCK_MONOTONIC, &next);
     const uint32_t frames = 512;
     uint32_t ch = unit.channels ? unit.channels : 2, nonint = (unit.format_flags & 0x20) != 0;
     uint32_t bps = unit.bits / 8 ? unit.bits / 8 : 2;
@@ -149,7 +153,11 @@ static void *unit_thread(void *arg) {
                 if (v > 1) v = 1; if (v < -1) v = -1;
                 pcm[f * (ch > 1 ? 2 : 1) + k] = (int16_t)(v * 32767);
             }
-        al_stream_queue(pcm, (int)frames, ch > 1 ? 2 : 1, (int)unit.rate);
+        if (!silent) { al_stream_queue(pcm, (int)frames, ch > 1 ? 2 : 1, (int)unit.rate); continue; }
+        long step = (long)(frames * 1e9 / (unit.rate > 0 ? unit.rate : 44100));
+        next.tv_nsec += step;
+        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
     }
     free(pcm);
     return NULL;
