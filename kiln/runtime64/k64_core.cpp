@@ -526,12 +526,16 @@ void set_thread_name(uint32_t tid, const std::string& name) {
     std::snprintf(it->second->name, sizeof it->second->name, "\"%s\"", name.c_str());
 }
 // On request (the Paused menu): every game thread, its name, what it's in and for how long, into the log
+static std::string unity_splash_describe();   // Unity's splash screen state, for the thread report
+static void unity_splash_watch(uint64_t frames);
 extern "C" void k64_report_threads() {
     {
         std::lock_guard<std::mutex> lk(g_threads_mu);
         if (g_threads.empty()) return;
     }
     log("what the game's threads are doing (asked for from the Paused menu):");
+    std::string splash = unity_splash_describe();
+    if (!splash.empty()) log("%s", splash.c_str());
     report_threads();
     sample_main_thread();
 }
@@ -542,6 +546,7 @@ static void watchdog() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         uint64_t now = g_frames_shown.load();
+        unity_splash_watch(now);
         if (++tick % 30 == 0) {
             std::string where = d3d_perf_take();
             uint64_t ex = g_exceptions_raised.exchange(0);
@@ -592,6 +597,74 @@ struct GuestModule {
     std::atomic<int> state{0};       // 0 not loaded, 1 loading, 2 loaded
 };
 static std::vector<GuestModule*> g_mods;
+// Unity's splash screen state (Unity games only). SplashScreen.isFinished is true once Unity's splash state reaches 3
+// (finished); some games wait for it before anything else counts (PvZ Replanted's loading screen only starts its
+// minimum-time timer then). Found from the engine's own table of script calls: the name
+// "UnityEngine.Rendering.SplashScreen::get_isFinished" in UnityPlayer.dll, the code pointer at the same index in the
+// table that follows the names, and in that code the global the state hangs off. 0 if this Unity build doesn't match.
+static uint64_t unity_splash_global() {
+    static uint64_t cached = ~0ull;
+    if (cached != ~0ull) return cached;
+    cached = 0;
+    GuestModule* up = nullptr;
+    for (GuestModule* m : g_mods)
+        if (m->name == "unityplayer.dll") up = m;
+    if (!up) return 0;
+    const char want[] = "UnityEngine.Rendering.SplashScreen::get_isFinished";
+    const uint8_t* img = (const uint8_t*)(uintptr_t)up->base;
+    const uint8_t* s = (const uint8_t*)memmem(img, up->size, want, sizeof want);   // with its terminating 0
+    if (!s) return 0;
+    uint64_t sva = (uint64_t)(uintptr_t)s;
+    const uint8_t* p = (const uint8_t*)memmem(img, up->size, &sva, 8);
+    if (!p || ((uintptr_t)p & 7)) return 0;
+    auto is_name = [&](uint64_t v) {
+        if (v < up->base || v >= up->base + up->size - 4) return false;
+        const char* t = (const char*)(uintptr_t)v;
+        return memmem(t, strnlen(t, 256), "::", 2) != nullptr;
+    };
+    uint64_t at = (uint64_t)(uintptr_t)p, end = at;
+    while (end + 8 <= up->base + up->size && is_name(m64(end))) end += 8;
+    uint64_t fn = m64(end + (at - [&] { uint64_t a = at; while (a - 8 >= up->base && is_name(m64(a - 8))) a -= 8; return a; }()));
+    if (fn < up->base || fn >= up->base + up->size) return 0;
+    if (m8(fn) == 0xE9) fn = fn + 5 + (int32_t)m32(fn + 1);   // a jump to the real function
+    // sub rsp, imm8; mov rax, [rip + disp32]
+    if (!(m8(fn) == 0x48 && m8(fn + 1) == 0x83 && m8(fn + 2) == 0xEC && m8(fn + 4) == 0x48 && m8(fn + 5) == 0x8B && m8(fn + 6) == 0x05))
+        return 0;
+    cached = fn + 11 + (int32_t)m32(fn + 7);
+    log("Unity splash screen state found at UnityPlayer.dll+%#llx", (unsigned long long)(cached - up->base));
+    return cached;
+}
+static std::string unity_splash_describe() {
+    uint64_t g = unity_splash_global();
+    if (!g || !m64(g)) return "";
+    uint64_t o = m64(g);
+    char b[160];
+    std::snprintf(b, sizeof b, "Unity splash screen: state %u (3 = finished), flags %u %u, stage length %.2f s", m32(o + 8), m8(o + 0x60),
+                  m8(o + 0x61), *(double*)(uintptr_t)(o + 0x20));
+    return b;
+}
+// If Unity's splash state stays short of finished long after the game is showing frames, finish it: under Kiln it has
+// been seen stuck, and a game waiting for SplashScreen.isFinished then waits forever (PvZ Replanted's endless
+// "Loading..."). A real splash lasts a few seconds; this only acts after 20 s of frames with the state unchanged for 10.
+static void unity_splash_watch(uint64_t frames) {
+    static uint32_t last_state = ~0u;
+    static int same = 0;
+    static bool done = false;
+    if (done || frames < 300) return;
+    uint64_t g = unity_splash_global();
+    if (!g || !m64(g)) return;
+    uint64_t o = m64(g);
+    uint32_t st = m32(o + 8);
+    if (st == 3) { done = true; return; }
+    same = st == last_state ? same + 1 : 0;
+    last_state = st;
+    static int seconds = 0;
+    if (++seconds < 20 || same < 10) return;
+    log("%s; still not finished after %d s of frames: marking it finished", unity_splash_describe().c_str(), seconds);
+    w8(o + 0x60, 0);
+    w32(o + 8, 3);
+    done = true;
+}
 static std::string module_addr(uint64_t va) {
     for (GuestModule* m : g_mods)
         if (va >= m->base && va < m->base + m->size) {
