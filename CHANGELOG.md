@@ -13,12 +13,18 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
     Smooth (bilinear). A game that had Smooth off keeps Off.
   - xBRZ (GPL-3.0) and hqx (LGPL-2.1) are in third_party, listed in NOTICES.md.
 
-- PC: **Cube World (Alpha)** (recompiler version 4: PC games are offered Update). Picroma's 2013 alpha: add the
+- PC: **Cube World (Alpha)** (recompiler version 5: PC games are offered Update). Picroma's 2013 alpha: add the
   whole game folder. It plays from the title screen through making a character and a world into the game, with
   sound, on the desktop test runner. Touch controls follow the game's own: the stick moves, a drag turns the camera,
   a tap attacks, press and hold for the special attack, Attack / Special / Dodge / Jump buttons, and More for
   abilities 1-4, items, interact, light, pet, walk, climb, skills, crafting, inventory, map, chat and zoom. In menus
   a tap clicks where you tap; the keyboard button types character and world names. Added along the way:
+  - PC recompiler: **much smaller builds for some games** (Cube World: 129 MB of C instead of 543 MB, so its build no
+    longer sits on one part for ages). Things that aren't functions are no longer taken as functions, each compiled
+    with a copy of whatever code follows: the cases of a big switch when its function hadn't been walked yet (87
+    copies of a 90 KB function in Cube World); numbers in data that merely look like code addresses, in a game with
+    relocations; and tables and text that Microsoft's DLLs keep among their code (export names, exception tables,
+    error messages).
   - A windowed game whose back buffer has another shape than its window (Cube World: 800x600 and 1920x1080) gets a
     window the back buffer's size, so it fills the screen instead of drawing 4:3 in the middle.
   - Typed text reaches games without their own window list as key presses and WM_CHAR.

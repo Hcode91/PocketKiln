@@ -80,6 +80,7 @@ const char* origin_name(FuncOrigin o) {
 
 void Analyser::queue(uint32_t va, FuncOrigin o) {
     if (!in_code(va) || funcs_.count(va)) return;
+    if (o != FuncOrigin::Entry && mark_at(va) == B_TABLE) return;   // a table (a PE directory, a jump table) isn't code
     Function f;
     f.start = va;
     f.end = va;
@@ -101,6 +102,26 @@ void Analyser::run(const AnalysisOptions& opt) {
     }
     if (code_hi_ <= code_lo_) return;
     map_.assign(code_hi_ - code_lo_, B_NONE);
+    // The tables a linker may put in the code section (Microsoft's DLLs keep their export, import, debug and load
+    // config directories in .text) are data: never walked as code, nor found as functions in the gaps between them
+    // (msvcp110.dll's 118 KB of export names came out as a few 4 MB "functions")
+    if (const uint8_t* img = pe_.mapped()) {
+        uint32_t lfanew;
+        std::memcpy(&lfanew, img + 0x3C, 4);
+        if (lfanew + 24 + 96 + 16 * 8 <= pe_.size_of_image()) {
+            const uint8_t* dirs = img + lfanew + 24 + 96;
+            for (int k : {0, 1, 6, 10, 11, 12, 13}) {
+                uint32_t rva, size;
+                std::memcpy(&rva, dirs + 8 * k, 4);
+                std::memcpy(&size, dirs + 8 * k + 4, 4);
+                if (!rva || !size || k == 11) continue;   // (bound imports: an offset in the headers, not an RVA)
+                for (uint32_t i = 0; i < size; ++i) {
+                    uint32_t va = pe_.image_base() + rva + i;
+                    if (va >= code_lo_ && va < code_hi_) mark(va) = B_TABLE;
+                }
+            }
+        }
+    }
 
     queue(pe_.entry_va(), FuncOrigin::Entry);
     for (uint32_t va : opt.extra_entries) queue(va, FuncOrigin::Config);
@@ -381,19 +402,67 @@ void Analyser::analyse_function(Function& f) {
     f.block_count = (uint32_t)block_starts.size();
 }
 
+// Exception-handling tables kept in the code section (Microsoft's DLLs): a C++ FuncInfo (its magic number) or an
+// SEH4 / SEH3 scope table (-2 or -1 first). The code that sets up a frame's handler holds their address, but they
+// aren't code; walked as code, they lead on into strings and other tables (msvcp110.dll: thousands of "functions").
+static bool eh_table_at(const PeImage& pe, uint32_t va) {
+    uint32_t w;
+    if (!pe.read_u32(va, w)) return false;
+    return w == 0x19930520u || w == 0x19930521u || w == 0x19930522u || w == 0xFFFFFFFEu || w == 0xFFFFFFFFu;
+}
+
+// Text kept in the code section (msvcp110.dll's error messages, pointed to from tables there): a run of at least
+// eight printable characters, half of them letters, ending in a NUL, or four or more as UTF-16. Code doesn't look
+// like that; a short run can (push 0x00402530 is "h0%@" and a NUL: an exception-unwinding funclet's first line).
+static bool text_at(const PeImage& pe, uint32_t va) {
+    const uint8_t* p = pe.ptr_va(va);
+    if (!p || !pe.ptr_va(va + 255)) return false;
+    auto printable = [](uint8_t b) { return (b >= 0x20 && b < 0x7F) || b == '\t' || b == '\n' || b == '\r'; };
+    int n = 0;
+    while (n < 256 && printable(p[n])) ++n;
+    if (n >= 8 && n < 256 && p[n] == 0) {
+        int letters = 0;
+        for (int i = 0; i < n; ++i) letters += (p[i] | 0x20) >= 'a' && (p[i] | 0x20) <= 'z';
+        if (2 * letters >= n) return true;
+    }
+    int w = 0;
+    while (2 * w + 1 < 256 && printable(p[2 * w]) && p[2 * w + 1] == 0) ++w;
+    return w >= 4 && 2 * w + 1 < 256 && p[2 * w] == 0 && p[2 * w + 1] == 0;
+}
+
 size_t Analyser::scan_data_pointers() {
     size_t added = 0;
     // An image with relocations lists every place holding an absolute address: one that points at code nothing has
     // reached yet is a function (C++ static constructors, callbacks, thread entries pushed as constants). Addresses
     // inside known functions (jump tables, exception handlers' labels) are left to the rules below.
-    for (uint32_t rva : pe_.reloc_rvas()) {
-        uint32_t v;
-        if (!pe_.read_u32(pe_.image_base() + rva, v) || !in_code(v) || funcs_.count(v) || mark_at(v) != B_NONE) continue;
-        const uint8_t* p = pe_.ptr_va(v);
-        if (*p == 0xCC || *p == 0x00) continue;
-        queue(v, FuncOrigin::DataPtr);
-        ++added;
+    // In three steps, with the functions found walked in between: addresses held in data (vtables, callbacks), then
+    // ones in instructions (pushed or moved constants), then the rest of the code sections, which is mostly switch
+    // jump tables. A switch's cases are reached by walking its function; taking them as functions of their own
+    // first gives each a copy of the rest of that function (Cube World: one 90 KB function with 87 cases).
+    auto reloc_pass = [&](int step) {
+        for (uint32_t rva : pe_.reloc_rvas()) {
+            uint32_t slot = pe_.image_base() + rva;
+            bool in_code_sec = in_code(slot);
+            int m = in_code_sec ? mark_at(slot) : B_NONE;
+            int want = !in_code_sec ? 0 : (m == B_INSN || m == B_BODY) ? 1 : 2;
+            if (want != step) continue;
+            uint32_t v;
+            if (!pe_.read_u32(slot, v) || !in_code(v) || funcs_.count(v) || mark_at(v) != B_NONE) continue;
+            const uint8_t* p = pe_.ptr_va(v);
+            if (*p == 0xCC || *p == 0x00 || eh_table_at(pe_, v) || text_at(pe_, v)) continue;
+            queue(v, FuncOrigin::DataPtr);
+            ++added;
+        }
+    };
+    for (int step = 0; step < 3; ++step) {
+        reloc_pass(step);
+        drain();
     }
+    // With relocations, every real pointer in data has one, so a value without one that only looks like a code
+    // address (a number or float that happens to fall there: Cube World has dozens) isn't taken as a function
+    std::unordered_set<uint32_t> reloc_slots;
+    if (pe_.has_relocs())
+        for (uint32_t rva : pe_.reloc_rvas()) reloc_slots.insert(pe_.image_base() + rva);
     for (const auto& s : pe_.sections()) {
         if (s.executable()) continue;
         uint32_t lo = pe_.image_base() + s.va;
@@ -401,7 +470,8 @@ size_t Analyser::scan_data_pointers() {
         for (uint32_t off = 0; off + 4 <= len; off += 4) {
             uint32_t v;
             if (!pe_.read_u32(lo + off, v) || !in_code(v)) continue;
-            if (funcs_.count(v)) continue;
+            if (funcs_.count(v) || eh_table_at(pe_, v) || text_at(pe_, v)) continue;
+            if (!reloc_slots.empty() && !reloc_slots.count(lo + off)) continue;
             bool readonly = !s.writable();
             if (kiln_switch("KILN_DBG_PTR") && v == (uint32_t)strtoul(kiln_switch("KILN_DBG_PTR"), nullptr, 16))
                 fprintf(stderr, "dbg ptr at %08X -> %08X mark %d readonly %d sec %s\n", lo + off, v, mark_at(v), readonly, s.name.c_str());
