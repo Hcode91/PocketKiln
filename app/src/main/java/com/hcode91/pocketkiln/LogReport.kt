@@ -84,6 +84,16 @@ object LogReport {
             else w.appendLine("(no game log - the game hasn't been started since installing)")
             w.appendLine()
 
+            // a game's server (ServerService), when one has been run: the end of its log
+            File(ctx.filesDir, "logs-server/game.log").takeIf { it.exists() }?.let { sl ->
+                w.appendLine("################ SERVER LOG (last run) ################")
+                val lines = sl.readLines()
+                if (lines.size > 400) w.appendLine("... (${lines.size - 400} lines left out) ...")
+                lines.takeLast(400).forEach { w.appendLine(it) }
+                File(ctx.filesDir, "logs-server/crash.txt").takeIf { it.exists() }?.let { w.appendLine(it.readText()) }
+                w.appendLine()
+            }
+
             w.appendLine("################ STEAM ACHIEVEMENTS AND STATS ################")
             val steam = File(dir, "steam.txt")
             w.appendLine(if (steam.exists()) steam.readText().trimEnd() else "(nothing yet)")
