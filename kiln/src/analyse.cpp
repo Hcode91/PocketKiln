@@ -439,6 +439,14 @@ size_t Analyser::scan_data_pointers() {
     // ones in instructions (pushed or moved constants), then the rest of the code sections, which is mostly switch
     // jump tables. A switch's cases are reached by walking its function; taking them as functions of their own
     // first gives each a copy of the rest of that function (Cube World: one 90 KB function with 87 cases).
+    // With relocations, every real pointer in data has one, so a value without one that only looks like a code
+    // address (a number or float that happens to fall there: Cube World has dozens) isn't taken as a function
+    std::unordered_set<uint32_t> reloc_slots;
+    if (pe_.has_relocs())
+        for (uint32_t rva : pe_.reloc_rvas()) reloc_slots.insert(pe_.image_base() + rva);
+    // An address that holds a relocated pointer itself is a table (a vtable kept in .text), never an instruction's
+    // start: an instruction's address operand comes after its opcode
+    auto table_at = [&](uint32_t v) { return reloc_slots.count(v) != 0; };
     auto reloc_pass = [&](int step) {
         for (uint32_t rva : pe_.reloc_rvas()) {
             uint32_t slot = pe_.image_base() + rva;
@@ -446,10 +454,19 @@ size_t Analyser::scan_data_pointers() {
             int m = in_code_sec ? mark_at(slot) : B_NONE;
             int want = !in_code_sec ? 0 : (m == B_INSN || m == B_BODY) ? 1 : 2;
             if (want != step) continue;
+            if (m == B_TABLE) continue;   // a switch's jump table: its cases are walked with its function
             uint32_t v;
-            if (!pe_.read_u32(slot, v) || !in_code(v) || funcs_.count(v) || mark_at(v) != B_NONE) continue;
+            if (!pe_.read_u32(slot, v) || !in_code(v) || funcs_.count(v)) continue;
             const uint8_t* p = pe_.ptr_va(v);
-            if (*p == 0xCC || *p == 0x00 || eh_table_at(pe_, v) || text_at(pe_, v)) continue;
+            if (mark_at(v) == B_INSN) {
+                // already walked as part of something else (a vtable kept in .text, msvcr110.dll): a function of its
+                // own if it starts like one, as for pointers in data below
+                bool prologue = (p[0] == 0x8B && p[1] == 0xFF) || p[0] == 0x55 || (p[0] == 0x83 && p[1] == 0xEC) ||
+                                (p[0] == 0x81 && p[1] == 0xEC) || p[0] == 0x56 || p[0] == 0x53 || p[0] == 0x57 || p[0] == 0x6A || p[0] == 0x68;
+                uint8_t prev = *pe_.ptr_va(v - 1);
+                if (!(prologue || prev == 0xC3 || prev == 0xCC || prev == 0x90)) continue;
+            } else if (mark_at(v) != B_NONE) continue;
+            if (*p == 0xCC || *p == 0x00 || eh_table_at(pe_, v) || text_at(pe_, v) || table_at(v)) continue;
             queue(v, FuncOrigin::DataPtr);
             ++added;
         }
@@ -458,11 +475,6 @@ size_t Analyser::scan_data_pointers() {
         reloc_pass(step);
         drain();
     }
-    // With relocations, every real pointer in data has one, so a value without one that only looks like a code
-    // address (a number or float that happens to fall there: Cube World has dozens) isn't taken as a function
-    std::unordered_set<uint32_t> reloc_slots;
-    if (pe_.has_relocs())
-        for (uint32_t rva : pe_.reloc_rvas()) reloc_slots.insert(pe_.image_base() + rva);
     for (const auto& s : pe_.sections()) {
         if (s.executable()) continue;
         uint32_t lo = pe_.image_base() + s.va;
@@ -470,7 +482,7 @@ size_t Analyser::scan_data_pointers() {
         for (uint32_t off = 0; off + 4 <= len; off += 4) {
             uint32_t v;
             if (!pe_.read_u32(lo + off, v) || !in_code(v)) continue;
-            if (funcs_.count(v) || eh_table_at(pe_, v) || text_at(pe_, v)) continue;
+            if (funcs_.count(v) || eh_table_at(pe_, v) || text_at(pe_, v) || table_at(v)) continue;
             if (!reloc_slots.empty() && !reloc_slots.count(lo + off)) continue;
             bool readonly = !s.writable();
             if (kiln_switch("KILN_DBG_PTR") && v == (uint32_t)strtoul(kiln_switch("KILN_DBG_PTR"), nullptr, 16))

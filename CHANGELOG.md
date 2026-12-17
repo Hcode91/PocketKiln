@@ -19,7 +19,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   a tap attacks, press and hold for the special attack, Attack / Special / Dodge / Jump buttons, and More for
   abilities 1-4, items, interact, light, pet, walk, climb, skills, crafting, inventory, map, chat and zoom. In menus
   a tap clicks where you tap; the keyboard button types character and world names. Added along the way:
-  - PC recompiler: **much smaller builds for some games** (Cube World: 129 MB of C instead of 543 MB, so its build no
+  - PC recompiler: **much smaller builds for some games** (Cube World: 130 MB of C instead of 543 MB, so its build no
     longer sits on one part for ages). Things that aren't functions are no longer taken as functions, each compiled
     with a copy of whatever code follows: the cases of a big switch when its function hadn't been walked yet (87
     copies of a 90 KB function in Cube World); numbers in data that merely look like code addresses, in a game with
