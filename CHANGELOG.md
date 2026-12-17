@@ -4,6 +4,14 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC: **host a Cube World server on the phone.** Cube World's page has a Server section: "Build the server" once (it
+  builds Server.exe from the game folder, like the game), then "Start the server" runs it in the background with a
+  notification (Stop is on it). Play the game and Connect to Server with 127.0.0.1; friends on the same Wi-Fi use the
+  phone's Wi-Fi address (shown on the page and in the notification). For friends anywhere else, a private network app
+  such as Tailscale or ZeroTier on both sides gives the phone an address they can reach; mobile data alone can't be
+  reached. Friends on a PC can join with the Windows Cube World alpha. Any game's config can name its own server
+  ("server": its exe and DLLs).
+
 - iPhone: **NEON-heavy games load and run faster** (recompiler version 7: iPhone games are offered Update). The most
   common NEON instructions (loads and stores of whole registers; integer add, subtract, multiply and
   multiply-accumulate; float add, subtract, multiply and multiply-accumulate; bit operations; shifts by an

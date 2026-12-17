@@ -48,6 +48,9 @@ data class GameConfig(
     val otherSha1: List<String> = emptyList(),
     /** A game split over an exe and its own DLLs: the DLLs, read from the exe's folder when it's built. */
     val modules: List<String> = emptyList(),
+    /** The game's own server program in its folder (Cube World's Server.exe), built and run beside it so friends
+     *  can join: its config, as written for the native side ("server" in the game's config); empty if none. */
+    val serverJson: String = "",
     /** DLLs the game needs that come inside a redistributable installer in its folder (see [Redist]). */
     val redist: List<Redist> = emptyList(),
     /** "fps" layout: the buttons, as (label, key): "mouse_l", "mouse_r", a letter, "space"... */
@@ -95,6 +98,15 @@ data class GameConfig(
     val fromFile get() = isIphone || isJ2me
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
+    val hasServer get() = serverJson.isNotEmpty()
+    /** The game's server as a game of its own, for building it (see [serverJson]). */
+    fun serverConfig(): GameConfig? {
+        if (!hasServer) return null
+        val sv = JSONObject(serverJson)
+        return copy(id = sv.getString("id"), title = sv.getString("title"), exe = sv.getString("exe"), sha1 = "",
+            modules = sv.optJSONArray("modules")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+            serverJson = "", achievements = emptyList(), cheats = emptyMap())
+    }
     /** Every supported version of the exe: [sha1] (the latest) first. */
     val sha1s get() = listOf(sha1) + otherSha1
     /** A button of the "pad" layout: what it does ([label]), its controller button (A, B, X, Y, LB, RB, LT, RT, START,
@@ -192,6 +204,14 @@ object GameCatalog {
                 (0 until a.length()).map { k -> a.getJSONObject(k).getString("sha1").lowercase() }
             } ?: emptyList(),
             modules = j.optJSONArray("modules")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+            serverJson = j.optJSONObject("server")?.let { sv ->
+                // the server's own config: its exe and DLLs, with the game's DLL aliases and real sockets
+                JSONObject().put("id", j.getString("id") + "-server").put("title", j.getString("title") + " server")
+                    .put("platform", j.getString("platform")).put("exe", sv.getString("exe"))
+                    .put("modules", sv.optJSONArray("modules") ?: org.json.JSONArray())
+                    .apply { j.optJSONObject("module_aliases")?.let { put("module_aliases", it) } }
+                    .put("ws2_sockets", true).put("port", sv.optInt("port", 0)).toString()
+            } ?: "",
             redist = j.optJSONArray("redist")?.let { a ->
                 (0 until a.length()).map { k ->
                     val r = a.getJSONObject(k)

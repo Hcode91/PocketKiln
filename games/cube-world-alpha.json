@@ -16,6 +16,15 @@
     "msvcrt.dll": "msvcr110.dll"
   },
   "ws2_sockets": true,
+  "server": {
+    "exe": "Server.exe",
+    "modules": [
+      "msvcr110.dll",
+      "msvcp110.dll",
+      "zlib1.dll"
+    ],
+    "port": 12345
+  },
   "menus_by_recentring": true,
   "touch_layout": "fps",
   "fps_buttons": [

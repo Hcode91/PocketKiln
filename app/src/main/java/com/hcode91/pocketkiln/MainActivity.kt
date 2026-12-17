@@ -850,6 +850,32 @@ class MainActivity : Activity() {
                 "Gangstar Vegas); older games keep the original. Takes effect the next time the game starts.",
                 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
         }
+        // a game with a server of its own (Cube World): build it once, then start and stop it for friends to join
+        if (s == State.READY && cfg.hasServer) {
+            val scfg = cfg.serverConfig()!!
+            p.addView(Ui.text(this, "SERVER", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            val built = GameBuilder.builtFor(gameDir(scfg.id), scfg) != null
+            val up = ServerService.running(this)?.first == cfg.id
+            when {
+                !built -> p.addView(Ui.button(this, "Build the server", R.drawable.ic_build, false) {
+                    d.dismiss(); startServerBuild(cfg)
+                }, gap())
+                up -> p.addView(Ui.button(this, "Stop the server", R.drawable.ic_build, false) {
+                    startService(Intent(this, ServerService::class.java).setAction(ServerService.ACTION_STOP))
+                    d.dismiss(); ui.postDelayed({ showSheet(cfg) }, 600)
+                }, gap())
+                else -> p.addView(Ui.button(this, "Start the server", R.drawable.ic_build, false) {
+                    startServer(cfg); d.dismiss(); ui.postDelayed({ showSheet(cfg) }, 800)
+                }, gap())
+            }
+            val where = ServerService.addresses(this)
+            p.addView(Ui.text(this, (if (!built) "The game's own server, built once (like the game) so you can host games for friends. " else "") +
+                "While it runs (with a notification you can stop it from), play the game and use Connect to Server with 127.0.0.1. " +
+                "Friends on the same Wi-Fi connect to " + (where.firstOrNull { "Wi-Fi" in it }?.substringBefore(" ") ?: "this phone's Wi-Fi address") +
+                ". For friends anywhere else, install a private network app such as Tailscale or ZeroTier on both sides and give them " +
+                "this phone's address on it" + (where.firstOrNull { "private network" in it }?.let { " (${it.substringBefore(" ")})" } ?: "") +
+                ". Mobile data alone can't be reached by others.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+        }
         // J2ME games: how the pictures are enlarged
         if (s == State.READY && cfg.isJ2me) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -1230,10 +1256,49 @@ class MainActivity : Activity() {
         if (BuildManager.start(app, cfg.id, name(cfg), task)) showBuildScreen(cfg)
     }
 
+    /** Builds a game's server (see [GameConfig.serverJson]) from the game's own folder, as a build of its own. */
+    private fun startServerBuild(cfg: GameConfig) {
+        val scfg = cfg.serverConfig() ?: return
+        if (BuildManager.busy) { busyAlert(); return }
+        askForNotifications()
+        val app = applicationContext
+        val dir = gameDir(scfg.id)
+        val conf = File(dir, "game.json").apply { writeText(cfg.serverJson) }
+        val folder = getSharedPreferences(PREFS, MODE_PRIVATE).getString("path_${cfg.id}", "") ?: ""
+        val exe = File(folder, scfg.exe)
+        if (!exe.exists()) {
+            AlertDialog.Builder(this).setTitle("Server not found")
+                .setMessage("${scfg.exe} isn't in the game's folder. Add the whole game folder again, with ${scfg.exe} in it.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val task: ((String, Int) -> Unit) -> String = { progress -> GameBuilder.build(app, scfg, dir, conf, progress, exe) }
+        // Play on the finished build starts the server (the game is played from its own page)
+        if (BuildManager.start(app, scfg.id, name(scfg), task)) showBuildScreen(scfg) { startServer(cfg); showSheet(cfg) }
+    }
+
+    /** Starts a game's built server in the background (ServerService, a process of its own). */
+    private fun startServer(cfg: GameConfig) {
+        val scfg = cfg.serverConfig() ?: return
+        val lib = GameBuilder.builtFor(gameDir(scfg.id), scfg) ?: return
+        val folder = getSharedPreferences(PREFS, MODE_PRIVATE).getString("path_${cfg.id}", "") ?: ""
+        val conf = File(gameDir(scfg.id), "game.json").apply { writeText(cfg.serverJson) }
+        askForNotifications()
+        startForegroundService(Intent(this, ServerService::class.java)
+            .putExtra("id", cfg.id)
+            .putExtra("title", name(scfg))
+            .putExtra("port", JSONObject(cfg.serverJson).optInt("port", 0))
+            .putExtra("lib", lib.path)
+            .putExtra("exe", File(folder, scfg.exe).path)
+            .putExtra("gameDir", folder)
+            .putExtra("saveDir", File(gameDir(scfg.id), "save").path)
+            .putExtra("config", conf.path))
+    }
+
     /** The build screen for the build that's running (or just finished); closing it leaves the build running. */
-    private fun showBuildScreen(cfg: GameConfig) {
+    private fun showBuildScreen(cfg: GameConfig, onPlay: () -> Unit = { play(cfg) }) {
         if (buildScreen != null) return
-        val screen = BuildScreen(this, name(cfg), platformName(cfg), onPause = { BuildManager.pause() }, onPlay = { play(cfg) },
+        val screen = BuildScreen(this, name(cfg), platformName(cfg), onPause = { BuildManager.pause() }, onPlay = onPlay,
             onShareLog = { LogReport.share(this, io) })
         buildScreen = screen
         val listener: (BuildManager.Status) -> Unit = { st -> if (st.id == cfg.id) screen.showStatus(st) }

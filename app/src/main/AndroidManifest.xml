@@ -139,6 +139,12 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density"
             android:hardwareAccelerated="true"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+        <!-- a game's own server (Cube World's), in a process of its own so the game can run beside it -->
+        <service
+            android:name=".ServerService"
+            android:exported="false"
+            android:process=":server"
+            android:foregroundServiceType="dataSync" />
         <service
             android:name=".BuildService"
             android:exported="false"
