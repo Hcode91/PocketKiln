@@ -7,6 +7,9 @@
   "version": "the GOG version (2.2.0.5, game version 4.21)",
   "modules": ["msvcr71.dll", "msvcp71.dll", "stlport.5.0.dll"],
   "touch_layout": "strategy",
+  "ini_set": [
+    { "file": "config.ini", "section": "GUI", "key": "BorderScrolling", "value": "0" }
+  ],
   "notes": "Work in progress: tested as far as the main menu, the world settings and character creation. Gamebryo engine (4HEAD Studios / Runeforge). The exe and its C/C++ runtime DLLs (MSVC 7.1, STLport) are recompiled together. Sound: the game's FMOD 3 (fmod.dll, a packed build) is replaced by PocketKiln's own FSOUND, which decodes Ogg, WAV (PCM, IMA ADPCM, MP3) and MP3 and positions 3D sounds. The intro movies (Windows Media) aren't played; the game's config already skips them. Install it from the GOG installer (the .exe with its .bin beside it).",
   "fps_buttons": [
     {"label": "Esc", "key": "esc"},

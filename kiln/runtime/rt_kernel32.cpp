@@ -326,7 +326,10 @@ static uint32_t open_file(const std::string& name, uint32_t access, uint32_t dis
     // disp: 1 CREATE_NEW 2 CREATE_ALWAYS 3 OPEN_EXISTING 4 OPEN_ALWAYS 5 TRUNCATE_EXISTING
     bool write = (access & 0x40000000u) || (access & 0x10000000u);
     bool create = disp == 1 || disp == 2 || disp == 4;
-    {
+    // A plain read (most opens, while a game loads) is looked up once and opened straight away; a folder is found by
+    // fstat after opening it. Each stat of the phone's shared storage is slow, and games open thousands of files.
+    const bool plain_read = !write && !create;
+    if (!plain_read) {
         // an existing folder (FILE_FLAG_BACKUP_SEMANTICS): a handle to it, writable or not, as everything here is
         std::string dir = host_path(name, false);
         struct stat ds;
@@ -365,14 +368,27 @@ static uint32_t open_file(const std::string& name, uint32_t access, uint32_t dis
     if (create) flags |= O_CREAT;
     if (disp == 1) flags |= O_EXCL;
     if (disp == 2 || disp == 5) flags |= O_TRUNC;
-    struct stat st;
-    if (stat(hp.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) { set_last_error(5); return 0xFFFFFFFFu; }
+    struct stat st = {};
+    if (!plain_read && stat(hp.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) { set_last_error(5); return 0xFFFFFFFFu; }
     int fd = ::open(hp.c_str(), flags, 0644);
     if (fd < 0) { set_last_error(errno == ENOENT ? 2 : 5); return 0xFFFFFFFFu; }
+    bool have_st = false;
+    if (plain_read) {
+        have_st = fstat(fd, &st) == 0;
+        if (have_st && S_ISDIR(st.st_mode)) {
+            // a folder opened for reading (FILE_FLAG_BACKUP_SEMANTICS): a handle to it, as above
+            if (disp != 3) { ::close(fd); set_last_error(5); return 0xFFFFFFFFu; }
+            FileObj* d = new FileObj();
+            d->fd = fd;
+            d->path = hp;
+            set_last_error(0);
+            return handle_new(d);
+        }
+    }
     FileObj* f = new FileObj();
     f->fd = fd;
     f->path = hp;
-    if (!write && !create && hp.rfind(g_proc.game_dir, 0) == 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+    if (plain_read && hp.rfind(g_proc.game_dir, 0) == 0 && have_st && S_ISREG(st.st_mode) && st.st_size > 0) {
         void* m = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (m != MAP_FAILED) {
             f->map = (const uint8_t*)m;
@@ -896,7 +912,14 @@ static void GetProcAddress(KCpu* c) {
     // A stand-in that only fails (e.g. DirectDrawCreate, there for games that import it) is reported as missing to
     // a game that looks it up: such games often call it without checking the result (Sonic Adventure DX did).
     uint32_t t = import_is_failing_stub(dll, fn) ? 0 : resolve_import_optional(dll, fn);
-    log("GetProcAddress(%s, %s) -> %08X", dll.c_str(), fn.c_str(), t);
+    {
+        // each name once: D3DX looks up the same functions for every effect it compiles (thousands while loading)
+        static std::mutex mu;
+        static std::unordered_set<std::string> seen;
+        bool first;
+        { std::lock_guard<std::mutex> lk(mu); first = g_trace_imports || (seen.size() < 4096 && seen.insert(dll + "!" + fn).second); }
+        if (first) log("GetProcAddress(%s, %s) -> %08X", dll.c_str(), fn.c_str(), t);
+    }
     if (!t) set_last_error(127);
     ret(c, 2, t);
 }

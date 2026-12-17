@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC: games load a little faster from the phone's storage: a file opened for reading is looked up once and opened
+  straight away (two fewer checks of the shared storage per file), and each function a game looks up is logged once
+  (The Guild 2 looked up the same two thousands of times while loading).
+- The Guild 2: the camera no longer scrolls on by itself after a drag ends near the screen's edge (the game's edge
+  scrolling is turned off; drag to pan instead).
 - PC (Direct3D 9): fixed-function lighting now works for vertices without normals, using the material's emissive
   and ambient colours (and vertex-colour material sources). Gamebryo games drew their dropdowns, list boxes, panels
   and portraits as plain white boxes before. The Guild 2 is now in-game on the desktop with its HUD drawing right.
