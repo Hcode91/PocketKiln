@@ -100,7 +100,7 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_misc.cpp
         runtime/rt_menutouch.cpp
         runtime/rt_achieve.cpp
-        runtime/rt_dsound.cpp runtime/rt_fmod3.cpp
+        runtime/rt_dsound.cpp runtime/rt_fmod3.cpp runtime/rt_xaudio2.cpp runtime/rt_glu.cpp
         runtime/rt_winsock.cpp runtime/rt_netstub.cpp
         runtime/rt_d3d9.cpp
         runtime/rt_dxvk9.cpp
@@ -115,6 +115,11 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_start.cpp
     )
     target_include_directories(kiln_runtime PUBLIC runtime include)
+    # GLU's tessellator (rt_glu.cpp): SGI's, as libtess2
+    set(KILN_TESS ${CMAKE_CURRENT_LIST_DIR}/../third_party/libtess2)
+    target_sources(kiln_runtime PRIVATE ${KILN_TESS}/Source/bucketalloc.c ${KILN_TESS}/Source/dict.c ${KILN_TESS}/Source/geom.c ${KILN_TESS}/Source/mesh.c
+        ${KILN_TESS}/Source/priorityq.c ${KILN_TESS}/Source/sweep.c ${KILN_TESS}/Source/tess.c)
+    target_include_directories(kiln_runtime PRIVATE ${KILN_TESS}/Include)
     target_compile_definitions(kiln_runtime PRIVATE KILN_FONT_DIR="${CMAKE_CURRENT_LIST_DIR}/../third_party/fonts")
     set_source_files_properties(runtime/rt_gui.cpp PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../third_party/fonts/Arimo-Regular.ttf;${CMAKE_CURRENT_LIST_DIR}/../third_party/fonts/Arimo-Bold.ttf")
     target_include_directories(kiln_runtime PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../third_party/vkd3d/include)

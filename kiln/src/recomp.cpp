@@ -216,11 +216,13 @@ private:
     std::map<uint32_t, Insn> insns_;
     std::set<uint32_t> labels_;
     std::set<uint32_t> conts_;
+    std::map<uint32_t, std::vector<uint32_t>> seh_landings_;   // "push scopetable" address -> its __except landings
     const std::map<uint32_t, uint32_t>* imports_ = nullptr;
 };
 
 void FuncEmitter::find_continuations() {
     conts_.clear();
+    seh_landings_.clear();
     for (const auto& sec : pe_.sections()) {
         if (!sec.executable()) continue;
         const uint8_t* p = pe_.ptr_va(pe_.image_base() + sec.va);
@@ -231,6 +233,50 @@ void FuncEmitter::find_continuations() {
             uint32_t t;
             std::memcpy(&t, p + k + 1, 4);
             if (pe_.is_code_va(t)) conts_.insert(t);
+        }
+    }
+    // __except blocks (SEH3 / SEH4 scope tables, pushed by the function's prologue: "push scopetable" before
+    // _except_handler3/4 or __SEH_prolog4): the handler address in each record with a filter is where execution
+    // goes on after the filter accepts the exception. Visual C++'s own catch code (CallCatchBlock) runs every
+    // catch block inside such an __except, so a "throw;" from a catch block lands on one.
+    auto rd = [&](uint32_t va, uint32_t& v) {
+        const uint8_t* q = pe_.ptr_va(va);
+        if (!q || !pe_.ptr_va(va + 3)) return false;
+        std::memcpy(&v, q, 4);
+        return true;
+    };
+    auto scope_records = [&](uint32_t recs, uint32_t first_enclosing) {
+        std::vector<uint32_t> found;
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t enc, filter, handler;
+            if (!rd(recs + 12 * i, enc) || !rd(recs + 12 * i + 4, filter) || !rd(recs + 12 * i + 8, handler)) break;
+            if (!(enc == first_enclosing || enc < i)) break;
+            if (!pe_.is_code_va(handler)) break;
+            if (filter && !pe_.is_code_va(filter) && filter != 1) break;
+            if (filter) found.push_back(handler);
+        }
+        return found;
+    };
+    for (const auto& sec : pe_.sections()) {
+        if (!sec.executable()) continue;
+        const uint8_t* p = pe_.ptr_va(pe_.image_base() + sec.va);
+        if (!p) continue;
+        uint32_t n = std::min(sec.vsize, pe_.size_of_image() - sec.va);
+        for (uint32_t k = 0; k + 5 <= n; ++k) {
+            if (p[k] != 0x68) continue;
+            uint32_t t;
+            std::memcpy(&t, p + k + 1, 4);
+            if (!pe_.ptr_va(t)) continue;   // (Microsoft's own DLLs keep these tables in .text)
+            uint32_t gs, enc;
+            // SEH4: 16 bytes of cookie offsets (GS -2 when there's no GS cookie), then {enclosing -2, filter, handler}
+            std::vector<uint32_t> hs;
+            if (rd(t, gs) && (gs == 0xFFFFFFFEu || (int32_t)gs < 0) && rd(t + 16, enc) && enc == 0xFFFFFFFEu)
+                hs = scope_records(t + 16, 0xFFFFFFFEu);
+            // SEH3: {enclosing -1, filter, handler} records straight away
+            else if (rd(t, enc) && enc == 0xFFFFFFFFu)
+                hs = scope_records(t, 0xFFFFFFFFu);
+            for (uint32_t h : hs) conts_.insert(h);
+            if (!hs.empty()) seh_landings_[pe_.image_base() + sec.va + k] = hs;
         }
     }
     // longjmp lands on the return address of a setjmp call the same way, so those are landing points too
@@ -1055,6 +1101,16 @@ void FuncEmitter::discover(uint32_t start, std::set<uint32_t>& bad) {
     // so the walk above stops short of it. When the code there runs straight back into this body, it belongs to
     // this function: take it in, so the function gets the landing point that the continuation jumps to.
     if (conts_.empty() || insns_.empty()) return;
+    // An __except block is often placed after the end of its function; it belongs to the function that set up its
+    // scope table ("push scopetable" in this body), wherever it lies
+    for (bool more = true; more;) {
+        more = false;
+        for (const auto& [push, hs] : seh_landings_) {
+            if (!insns_.count(push)) continue;
+            for (uint32_t h : hs)
+                if (!insns_.count(h) && pe_.is_code_va(h)) { work.push_back(h); walk(); more = true; }
+        }
+    }
     for (bool more = true; more;) {
         more = false;
         for (uint32_t t : conts_) {

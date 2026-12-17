@@ -752,6 +752,11 @@ static void seh_try_resume(KCpu* c, uint32_t t) {
             siglongjmp(r->jb, 1);
         }
     }
+    if (g_trace_imports) {
+        std::string recs;
+        for (KSehRec* r = kiln_seh_head; r; r = r->prev) { char b[48]; snprintf(b, sizeof b, " [esp %08X, %u]", r->entry_esp, r->n); recs += b; }
+        log("exception continuation %08X (esp=%08X) has no landing point:%s", t, c->esp, recs.c_str());
+    }
 }
 namespace krt { void seh_try_resume_any(KCpu* c, uint32_t t) { seh_try_resume(c, t); } }
 extern "C" void kiln_jump(KCpu* c, uint32_t t) {

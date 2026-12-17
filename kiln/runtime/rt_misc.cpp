@@ -32,7 +32,56 @@ static void timeGetTime(KCpu* c) {
 // ------------------------------------------------------------------ ole32
 static void CoInitialize(KCpu* c) { ret(c, 1, 0); }
 static void CoUninitialize(KCpu* c) { ret(c, 0, 0); }
-static void CoCreateInstance(KCpu* c) { if (A(4)) wr32(A(4), 0); ret(c, 5, 0x80040154u); } // REGDB_E_CLASSNOTREG
+bool xaudio2_create(uint32_t clsid, uint32_t out);   // rt_xaudio2.cpp
+// CommandLineToArgvW (command line, count*): split on spaces, with "quoted" parts; one block holding the pointers
+// and the strings (the game frees it with LocalFree)
+static void CommandLineToArgvW(KCpu* c) {
+    std::u16string line;
+    for (uint32_t p = A(0); p && rd16(p); p += 2) line.push_back((char16_t)rd16(p));
+    std::vector<std::u16string> args;
+    std::u16string cur; bool quoted = false, any = false;
+    for (char16_t ch : line) {
+        if (ch == u'"') { quoted = !quoted; any = true; continue; }
+        if ((ch == u' ' || ch == u'\t') && !quoted) { if (any || !cur.empty()) args.push_back(cur); cur.clear(); any = false; continue; }
+        cur.push_back(ch);
+    }
+    if (any || !cur.empty()) args.push_back(cur);
+    uint32_t bytes = 4 * ((uint32_t)args.size() + 1);
+    for (auto& a : args) bytes += 2 * ((uint32_t)a.size() + 1);
+    uint32_t blk = galloc(bytes, true), str = blk + 4 * ((uint32_t)args.size() + 1);
+    for (size_t i = 0; i < args.size(); ++i) {
+        wr32(blk + 4 * (uint32_t)i, str);
+        for (char16_t ch : args[i]) { wr16(str, ch); str += 2; }
+        wr16(str, 0); str += 2;
+    }
+    if (A(1)) wr32(A(1), (uint32_t)args.size());
+    ret(c, 2, blk);
+}
+// GetAdaptersInfo (IP_ADAPTER_INFO*, size*): one network adapter with a made-up address (a game that names its
+// player or seeds a number from it gets the same one each time)
+static void GetAdaptersInfo(KCpu* c) {
+    const uint32_t need = 640;   // sizeof(IP_ADAPTER_INFO)
+    uint32_t sz = A(1) ? rd32(A(1)) : 0;
+    if (!A(0) || sz < need) { if (A(1)) wr32(A(1), need); ret(c, 2, 111); return; }   // ERROR_BUFFER_OVERFLOW
+    uint32_t a = A(0);
+    memset(KMEM + a, 0, need);
+    wr32(a + 4, 1);                          // ComboIndex
+    gputs(a + 8, "{4B1D5E2A-7C9F-4E3B-9A61-2D8C0F5B7E34}");   // AdapterName[260]
+    gputs(a + 268, "PocketKiln network adapter");             // Description[132]
+    wr32(a + 400, 6);                        // AddressLength
+    static const uint8_t mac[6] = {0x02, 0x50, 0x4B, 0x4C, 0x4E, 0x01};   // locally administered
+    memcpy(KMEM + a + 404, mac, 6);          // Address[8]
+    wr32(a + 412, 1);                        // Index
+    wr32(a + 416, 6);                        // Type: ethernet
+    gputs(a + 428 + 4, "127.0.0.1");         // IpAddressList.IpAddress
+    gputs(a + 428 + 20, "255.0.0.0");        // IpAddressList.IpMask
+    ret(c, 2, 0);
+}
+static void CoCreateInstance(KCpu* c) {
+    if (A(0) && A(4) && xaudio2_create(A(0), A(4))) { ret(c, 5, 0); return; }
+    if (A(4)) wr32(A(4), 0);
+    ret(c, 5, 0x80040154u);   // REGDB_E_CLASSNOTREG
+}
 static void CoSetProxyBlanket(KCpu* c) { ret(c, 8, 0); }
 static void CoTaskMemFree(KCpu* c) { ret(c, 1, 0); }
 
@@ -917,6 +966,8 @@ static void register_misc_gmotor() {
     reg_import("kernel32.dll", "CompareFileTime", CompareFileTime);
     reg_import("kernel32.dll", "GetProfileStringA", GetProfileStringA);
     reg_import("kernel32.dll", "lstrcatA", lstrcatA);
+    reg_import("shell32.dll", "CommandLineToArgvW", CommandLineToArgvW);
+    reg_import("iphlpapi.dll", "GetAdaptersInfo", GetAdaptersInfo);
     reg_import("shell32.dll", "SHGetSpecialFolderPathA", SHGetSpecialFolderPathA);
     reg_import("shell32.dll", "SHGetFolderPathA", SHGetFolderPathA);
     reg_import("ole32.dll", "CoTaskMemAlloc", CoTaskMemAlloc);
@@ -924,6 +975,9 @@ static void register_misc_gmotor() {
     reg_import("rpcrt4.dll", "UuidCreate", UuidCreate);
     reg_import("rpcrt4.dll", "UuidToStringA", UuidToStringA);
     static const struct { const char* d; const char* n; int a; uint32_t v; } stubs[] = {
+        // event tracing (the Concurrency Runtime's): none, so registering fails and nothing is traced
+        {"advapi32.dll", "RegisterTraceGuidsW", 8, 50}, {"advapi32.dll", "UnregisterTraceGuids", 2, 0}, {"advapi32.dll", "TraceEvent", 3, 0},
+        {"advapi32.dll", "GetTraceLoggerHandle", 1, 0}, {"advapi32.dll", "GetTraceEnableLevel", 2, 0}, {"advapi32.dll", "GetTraceEnableFlags", 2, 0},
         {"advapi32.dll", "ImpersonateSelf", 1, 1}, {"advapi32.dll", "RevertToSelf", 0, 1},
         {"advapi32.dll", "FreeSid", 1, 0}, {"advapi32.dll", "InitializeSecurityDescriptor", 2, 1}, {"advapi32.dll", "GetLengthSid", 1, 12},
         {"advapi32.dll", "InitializeAcl", 3, 1}, {"advapi32.dll", "AddAccessAllowedAce", 4, 1},

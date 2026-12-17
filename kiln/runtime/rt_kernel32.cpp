@@ -350,6 +350,21 @@ static uint32_t open_file(const std::string& name, uint32_t access, uint32_t dis
         for (const auto& s : g_proc.skip_files) if (l == s) { set_last_error(2); return 0xFFFFFFFFu; }
     }
     hp = black_border(name, hp, write || create);
+    // A game file opened for writing that isn't in the save folder yet: host_path gives its place there, so the
+    // game's copy is put there first (else a database opened read-write, such as Cube World's data*.db, came up
+    // empty in the save folder)
+    if (write && disp != 2 && disp != 5 && hp.rfind(g_proc.save_dir, 0) == 0 && ::access(hp.c_str(), F_OK) != 0) {
+        std::string src = host_path(name, false);
+        if (!src.empty() && src.rfind(g_proc.save_dir, 0) != 0) {
+            int in = ::open(src.c_str(), O_RDONLY);
+            int out = in >= 0 ? ::open(hp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
+            char buf[65536];
+            ssize_t n;
+            while (in >= 0 && out >= 0 && (n = ::read(in, buf, sizeof buf)) > 0) (void)!::write(out, buf, n);
+            if (in >= 0) ::close(in);
+            if (out >= 0) ::close(out);
+        }
+    }
     if (write && hp.rfind(g_proc.save_dir, 0) != 0) {
         // copy-on-write from the game dir into the save dir
         std::string dst = host_path(name, true);
@@ -534,6 +549,24 @@ static void ReadFile(KCpu* c) {
     FileObj* f = fobj(A(0));
     uint32_t buf = A(1), n = A(2), pread_ = A(3);
     if (!f) { ret(c, 5, 0); return; }
+    // An OVERLAPPED on a file opened without FILE_FLAG_OVERLAPPED reads at its offset and leaves the file pointer
+    // after what was read (SQLite reads its databases this way: Cube World's data*.db)
+    if (uint32_t ovl = A(4); ovl && !f->std_kind) {
+        uint64_t off = rd32(ovl + 8) | (uint64_t)rd32(ovl + 12) << 32, got = 0;
+        if (f->map) {
+            got = off < f->size ? std::min<uint64_t>(n, f->size - off) : 0;
+            memcpy(KMEM + buf, f->map + off, (size_t)got);
+            f->pos = off + got;
+        } else {
+            ssize_t r = ::pread(f->fd, KMEM + buf, n, (off_t)off);
+            got = r > 0 ? (uint64_t)r : 0;
+            lseek(f->fd, (off_t)(off + got), SEEK_SET);
+        }
+        wr32(ovl, 0); wr32(ovl + 4, (uint32_t)got);
+        if (pread_) wr32(pread_, (uint32_t)got);
+        ret(c, 5, 1);
+        return;
+    }
     if (f->map) {
         uint64_t k = f->pos < f->size ? std::min<uint64_t>(n, f->size - f->pos) : 0;
         memcpy(KMEM + buf, f->map + f->pos, (size_t)k);
@@ -557,6 +590,11 @@ static void WriteFile(KCpu* c) {
     if (!f) { ret(c, 5, 0); return; }
     ssize_t r;
     if (f->std_kind) { log("stdout: %.*s", (int)n, (const char*)(KMEM + buf)); r = n; }
+    else if (uint32_t ovl = A(4)) {   // at the OVERLAPPED's offset (see ReadFile)
+        uint64_t off = rd32(ovl + 8) | (uint64_t)rd32(ovl + 12) << 32;
+        r = ::pwrite(f->fd, KMEM + buf, n, (off_t)off);
+        if (r >= 0) { lseek(f->fd, (off_t)(off + (uint64_t)r), SEEK_SET); wr32(ovl, 0); wr32(ovl + 4, (uint32_t)r); }
+    }
     else r = ::write(f->fd, KMEM + buf, n);
     if (pw) wr32(pw, r < 0 ? 0 : (uint32_t)r);
     ret(c, 5, r >= 0);
@@ -1011,6 +1049,9 @@ static void RaiseException(KCpu* c) {
             char b[40]; snprintf(b, sizeof b, " %08X(h=%08X)", r2, rd32(r2 + 4)); chain += b;
         }
         log("RaiseException %08X at %08X esp=%08X chain:%s", code, eip, esp0, chain.c_str());
+        std::string st;
+        for (int k = 0; k < 24; ++k) { char b[12]; snprintf(b, sizeof b, " %08X", rd32(esp0 + 4 * k)); st += b; }
+        log("  stack:%s", st.c_str());
     }
     uint32_t ntframe = rec - 32;   // 8 bytes: next, handler
     c->esp = ntframe - 16;
@@ -1165,6 +1206,16 @@ static void GetStringTypeW(KCpu* c) {
 
 // ------------------------------------------------------------------ time
 static double g_t0 = now_seconds();
+// GetThreadTimes / GetProcessTimes (handle, creation, exit, kernel, user FILETIMEs): the process's CPU time as user time
+static void cpu_times(uint32_t creation, uint32_t exit_, uint32_t kernel, uint32_t user, clockid_t clk) {
+    timespec ts{};
+    clock_gettime(clk, &ts);
+    uint64_t u = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100;
+    for (uint32_t p : {creation, exit_, kernel}) if (p) { wr32(p, 0); wr32(p + 4, 0); }
+    if (user) { wr32(user, (uint32_t)u); wr32(user + 4, (uint32_t)(u >> 32)); }
+}
+static void GetThreadTimes(KCpu* c) { cpu_times(arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), CLOCK_THREAD_CPUTIME_ID); ret(c, 5, 1); }
+static void GetProcessTimes(KCpu* c) { cpu_times(arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), CLOCK_PROCESS_CPUTIME_ID); ret(c, 5, 1); }
 static void GetTickCount(KCpu* c) { ret(c, 0, (uint32_t)((now_seconds() - g_t0) * 1000.0) + 100000); }
 static void QueryPerformanceCounter(KCpu* c) {
     uint64_t v = (uint64_t)((now_seconds() - g_t0) * 10000000.0);
@@ -2089,6 +2140,336 @@ static void AvSetMmThreadCharacteristicsW(KCpu* c) { if (A(1)) wr32(A(1), 0); re
 static void AvRevertMmThreadCharacteristics(KCpu* c) { ret(c, 1, 1); }
 #undef A
 
+#define A(n) arg(c, n)
+// ------------------------------------------------------------------ for the Visual C++ 2012 runtime (Cube World)
+// atoms (the C runtime keeps a process-wide marker in one): names to numbers from 0xC000
+static std::mutex g_atom_mu;
+static std::vector<std::string> g_local_atoms;
+static uint32_t atom_find(const std::string& n) {
+    for (size_t i = 0; i < g_local_atoms.size(); ++i) if (strcasecmp(g_local_atoms[i].c_str(), n.c_str()) == 0) return 0xC000u + (uint32_t)i;
+    return 0;
+}
+static void AddAtomA(KCpu* c) {
+    std::lock_guard<std::mutex> lk(g_atom_mu);
+    if (A(0) < 0x10000) { ret(c, 1, A(0)); return; }   // an integer atom is itself
+    std::string n = gstr(A(0));
+    uint32_t a = atom_find(n);
+    if (!a) { g_local_atoms.push_back(n); a = 0xC000u + (uint32_t)g_local_atoms.size() - 1; }
+    ret(c, 1, a);
+}
+static void FindAtomA(KCpu* c) {
+    std::lock_guard<std::mutex> lk(g_atom_mu);
+    if (A(0) < 0x10000) { ret(c, 1, A(0)); return; }
+    uint32_t a = atom_find(gstr(A(0)));
+    if (!a) set_last_error(2);
+    ret(c, 1, a);
+}
+static void GetAtomNameA(KCpu* c) {   // (atom, buffer, size)
+    std::lock_guard<std::mutex> lk(g_atom_mu);
+    uint32_t i = A(0) - 0xC000u;
+    if (A(0) < 0xC000u || i >= g_local_atoms.size() || !A(2)) { ret(c, 3, 0); return; }
+    std::string n = g_local_atoms[i].substr(0, A(2) - 1);
+    gputs(A(1), n);
+    ret(c, 3, (uint32_t)n.size());
+}
+
+// timer queues and registered waits (the Concurrency Runtime's): each timer or wait is a thread of its own that
+// calls the game's callback (parameter, fired-by-timeout) on a guest CPU of its own
+struct CallbackThread : KObject {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop = false;
+    uint32_t fn = 0, param = 0, due = 0, period = 0, handle = 0, gen = 0;
+    bool once = false;
+    void cancel() { std::lock_guard<std::mutex> lk(mu); stop = true; cv.notify_all(); }
+    void release() override { cancel(); }   // the thread ends by itself (and is never freed: they're few)
+};
+static void run_timer(CallbackThread* t) {
+    KCpu* c = cpu_new(1u << 20);
+    bind_main_thread(c);
+    std::unique_lock<std::mutex> lk(t->mu);
+    uint32_t gen = t->gen, wait = t->due;
+    for (;;) {
+        // waits for the time (forever for a one-shot that fired), or for ChangeTimerQueueTimer / deleting it
+        auto changed = [&] { return t->stop || t->gen != gen; };
+        bool woke = wait == 0xFFFFFFFFu ? (t->cv.wait(lk, changed), true) : t->cv.wait_for(lk, std::chrono::milliseconds(wait), changed);
+        if (t->stop) return;
+        if (woke) { gen = t->gen; wait = t->due; continue; }
+        uint32_t fn = t->fn, param = t->param;
+        lk.unlock();
+        call_guest(c, fn, {param, 1});
+        lk.lock();
+        wait = t->period ? t->period : 0xFFFFFFFFu;
+    }
+}
+static void run_wait(CallbackThread* t) {
+    KCpu* c = cpu_new(1u << 20);
+    bind_main_thread(c);
+    for (;;) {
+        KObject* o = handle_get(t->handle);
+        bool fired = false, timeout = false;
+        uint32_t step = std::min<uint32_t>(t->due, 50);
+        uint32_t waited = 0;
+        while (true) {
+            { std::lock_guard<std::mutex> lk(t->mu); if (t->stop) return; }
+            if (o && o->wait(step)) { fired = true; break; }
+            waited += step;
+            if (t->due != 0xFFFFFFFFu && waited >= t->due) { timeout = true; break; }
+            o = handle_get(t->handle);
+            if (!o) return;
+        }
+        call_guest(c, t->fn, {t->param, timeout ? 1u : 0u});
+        if (t->once || (!fired && !timeout)) return;
+    }
+}
+static void CreateTimerQueue(KCpu* c) { ret(c, 0, handle_new(new EventObj())); }
+static void DeleteTimerQueueEx(KCpu* c) { ret(c, 2, 1); }
+static void CreateTimerQueueTimer(KCpu* c) {   // (out timer, queue, callback, parameter, due ms, period ms, flags)
+    auto* t = new CallbackThread;
+    t->fn = A(2); t->param = A(3); t->due = A(4); t->period = A(5);
+    uint32_t h = handle_new(t);
+    wr32(A(0), h);
+    std::thread(run_timer, t).detach();
+    ret(c, 7, 1);
+}
+static void ChangeTimerQueueTimer(KCpu* c) {   // (queue, timer, due, period): the timer starts again
+    if (auto* t = dynamic_cast<CallbackThread*>(handle_get(A(1)))) {
+        std::lock_guard<std::mutex> lk(t->mu);
+        t->due = A(2); t->period = A(3); t->gen++;
+        t->cv.notify_all();
+    }
+    ret(c, 4, 1);
+}
+static void DeleteTimerQueueTimer(KCpu* c) { if (auto* t = dynamic_cast<CallbackThread*>(handle_get(A(1)))) t->cancel(); ret(c, 3, 1); }
+static void RegisterWaitForSingleObject(KCpu* c) {   // (out wait, object, callback, context, ms, flags)
+    auto* t = new CallbackThread;
+    t->handle = A(1); t->fn = A(2); t->param = A(3); t->due = A(4); t->once = (A(5) & 8) != 0;   // WT_EXECUTEONLYONCE
+    uint32_t h = handle_new(t);
+    wr32(A(0), h);
+    std::thread(run_wait, t).detach();
+    ret(c, 6, 1);
+}
+static void UnregisterWait(KCpu* c) { if (auto* t = dynamic_cast<CallbackThread*>(handle_get(A(0)))) t->cancel(); ret(c, 1, 1); }
+static void UnregisterWaitEx(KCpu* c) { if (auto* t = dynamic_cast<CallbackThread*>(handle_get(A(0)))) t->cancel(); ret(c, 2, 1); }
+
+static void SignalObjectAndWait(KCpu* c) {   // (signal, wait on, ms, alertable)
+    KObject* s = handle_get(A(0));
+    if (auto* e = dynamic_cast<EventObj*>(s)) e->set();
+    else if (auto* sem = dynamic_cast<SemObj*>(s)) { std::lock_guard<std::mutex> lk(sem->mu); sem->count++; sem->cv.notify_one(); }
+    else if (auto* m = dynamic_cast<MutexObj*>(s)) m->unlock();
+    KObject* o = handle_get(A(1));
+    ret(c, 4, o ? (o->wait(A(2)) ? 0 : 0x102) : 0xFFFFFFFFu);
+}
+static void CreateSemaphoreW(KCpu* c) {   // (attributes, initial, maximum, name)
+    auto* s = new SemObj;
+    s->count = (int32_t)A(1);
+    s->max = (int32_t)A(2);
+    ret(c, 4, handle_new(s));
+}
+static void EnumSystemLocalesW(KCpu* c) {   // (callback, flags): English (United States)
+    if (A(0)) { uint32_t b = galloc(32, true); const char* id = "00000409"; for (int i = 0; id[i]; ++i) wr16(b + 2u * i, (uint8_t)id[i]); call_guest(c, A(0), {b}); gfree(b); }
+    ret(c, 2, 1);
+}
+static void date_time_format_w(KCpu* c, bool date) {   // GetDateFormatW / GetTimeFormatW (lcid, flags, time, format, out, n)
+    struct tm v{};
+    if (A(2)) {
+        uint32_t p = A(2);
+        v.tm_year = rd16(p) - 1900; v.tm_mon = rd16(p + 2) - 1; v.tm_mday = rd16(p + 6);
+        v.tm_hour = rd16(p + 8); v.tm_min = rd16(p + 10); v.tm_sec = rd16(p + 12);
+    } else { time_t t = time(nullptr); localtime_r(&t, &v); }
+    char b[64];
+    strftime(b, sizeof b, date ? "%d/%m/%Y" : "%H:%M:%S", &v);
+    uint32_t n = (uint32_t)strlen(b) + 1;
+    if (!A(5)) { ret(c, 6, n); return; }
+    if (n > A(5)) { set_last_error(122); ret(c, 6, 0); return; }
+    for (uint32_t i = 0; i < n; ++i) wr16(A(4) + 2 * i, (uint8_t)b[i]);
+    ret(c, 6, n);
+}
+static void GetDateFormatW(KCpu* c) { date_time_format_w(c, true); }
+static void GetTimeFormatW(KCpu* c) { date_time_format_w(c, false); }
+static void FindFirstFileExA(KCpu* c) {   // (name, info level, data, search op, filter, flags): as FindFirstFileA
+    FindObj* f = find_first(gstr(A(0)));
+    if (!f) { ret(c, 6, 0xFFFFFFFFu); return; }
+    fill_find(A(2), f);
+    ret(c, 6, handle_new(f));
+}
+static void FreeLibraryAndExitThread(KCpu* c) { log("FreeLibraryAndExitThread(%u)", A(1)); pthread_exit(nullptr); }
+static void GetDiskFreeSpaceW(KCpu* c) {
+    if (A(1)) wr32(A(1), 8); if (A(2)) wr32(A(2), 512); if (A(3)) wr32(A(3), 0x100000); if (A(4)) wr32(A(4), 0x200000);
+    ret(c, 5, 1);
+}
+static void GetNumaHighestNodeNumber(KCpu* c) { wr32(A(0), 0); ret(c, 1, 1); }
+static void HeapQueryInformation(KCpu* c) { set_last_error(50); ret(c, 5, 0); }
+static void SystemTimeToTzSpecificLocalTime(KCpu* c) { memcpy(KMEM + A(2), KMEM + A(1), 16); ret(c, 3, 1); }
+static void CreateHardLinkW(KCpu* c) { set_last_error(5); ret(c, 3, 0); }
+
+// processor topology (the Concurrency Runtime's resource manager, on Windows 7 and later): one group, one
+// package, one NUMA node, a core per processor, no caches listed
+static uint32_t all_cpus() { return g_cpu_count >= 32 ? 0xFFFFFFFFu : (1u << g_cpu_count) - 1; }
+static void group_affinity(uint32_t p, uint32_t mask) { memset(KMEM + p, 0, 12); wr32(p, mask); }   // GROUP_AFFINITY
+static void GetThreadGroupAffinity(KCpu* c) { group_affinity(A(1), all_cpus()); ret(c, 2, 1); }
+static void SetThreadGroupAffinity(KCpu* c) { if (A(2)) group_affinity(A(2), all_cpus()); ret(c, 3, 1); }
+static void GetNumaNodeProcessorMaskEx(KCpu* c) { group_affinity(A(1), all_cpus()); ret(c, 2, 1); }
+static void GetNumaNodeProcessorMask(KCpu* c) { wr32(A(1), all_cpus()); wr32(A(1) + 4, 0); ret(c, 2, 1); }
+static void GetCurrentProcessorNumber(KCpu* c) { ret(c, 0, 0); }
+static void GetCurrentProcessorNumberEx(KCpu* c) { wr32(A(0), 0); ret(c, 1, 0); }
+static void GetActiveProcessorCount(KCpu* c) { ret(c, 1, (uint32_t)g_cpu_count); }
+static void GetActiveProcessorGroupCount(KCpu* c) { ret(c, 0, 1); }
+// GetLogicalProcessorInformationEx (relation, buffer, length*): SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records
+static void GetLogicalProcessorInformationEx(KCpu* c) {
+    uint32_t rel = A(0), buf = A(1), lenp = A(2);
+    std::vector<uint8_t> out;
+    auto rec = [&](uint32_t r, uint32_t size) { size_t at = out.size(); out.resize(at + size, 0); memcpy(&out[at], &r, 4); memcpy(&out[at + 4], &size, 4); return at; };
+    auto put32 = [&](size_t at, uint32_t v) { memcpy(&out[at], &v, 4); };
+    auto put16 = [&](size_t at, uint16_t v) { memcpy(&out[at], &v, 2); };
+    bool all = rel == 0xFFFF;
+    if (all || rel == 0)   // RelationProcessorCore: one per processor
+        for (int i = 0; i < g_cpu_count; ++i) { size_t at = rec(0, 44); put16(at + 8 + 22, 1); put32(at + 8 + 24, 1u << i); }
+    if (all || rel == 1) { size_t at = rec(1, 44); put32(at + 8, 0); put32(at + 8 + 24, all_cpus()); }   // RelationNumaNode
+    if (all || rel == 3) { size_t at = rec(3, 44); put16(at + 8 + 22, 1); put32(at + 8 + 24, all_cpus()); }   // RelationProcessorPackage
+    if (all || rel == 4) {   // RelationGroup
+        size_t at = rec(4, 76);
+        put16(at + 8, 1); put16(at + 10, 1);
+        out[at + 8 + 24] = (uint8_t)g_cpu_count; out[at + 8 + 25] = (uint8_t)g_cpu_count;
+        put32(at + 8 + 24 + 40, all_cpus());
+    }
+    uint32_t have = lenp ? rd32(lenp) : 0;
+    if (lenp) wr32(lenp, (uint32_t)out.size());
+    if (!buf || have < out.size()) { set_last_error(122); ret(c, 3, 0); return; }   // ERROR_INSUFFICIENT_BUFFER
+    memcpy(KMEM + buf, out.data(), out.size());
+    ret(c, 3, 1);
+}
+// GetLogicalProcessorInformation (buffer, length*): 24-byte records (mask, relation, 16 bytes)
+static void GetLogicalProcessorInformation(KCpu* c) {
+    uint32_t buf = A(0), lenp = A(1);
+    std::vector<uint32_t> recs;   // 6 words each
+    for (int i = 0; i < g_cpu_count; ++i) recs.insert(recs.end(), {1u << i, 0, 1, 0, 0, 0});   // RelationProcessorCore
+    recs.insert(recs.end(), {all_cpus(), 1, 0, 0, 0, 0});                                       // RelationNumaNode 0
+    recs.insert(recs.end(), {all_cpus(), 3, 0, 0, 0, 0});                                       // RelationProcessorPackage
+    uint32_t bytes = 4 * (uint32_t)recs.size(), have = rd32(lenp);
+    wr32(lenp, bytes);
+    if (!buf || have < bytes) { set_last_error(122); ret(c, 2, 0); return; }
+    memcpy(KMEM + buf, recs.data(), bytes);
+    ret(c, 2, 1);
+}
+
+// Vista's thread pool waits and timers (the Concurrency Runtime's, on Windows 7): each is a thread of its own that
+// waits and then calls the game's callback (instance 0, context, the object, [wait result]) on a guest CPU of its own
+struct TpObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint32_t fn = 0, ctx = 0, obj = 0;
+    bool timer = false, closed = false;
+    uint32_t gen = 0;        // a new Set* starts it again
+    bool armed = false;
+    uint32_t handle = 0;     // a wait's object
+    int64_t due_ms = -1;     // -1: forever
+    uint32_t period = 0;
+    bool started = false;
+};
+static std::mutex g_tp_mu;
+static std::map<uint32_t, TpObj*> g_tp;
+static TpObj* tp(uint32_t o) { std::lock_guard<std::mutex> lk(g_tp_mu); auto it = g_tp.find(o); return it == g_tp.end() ? nullptr : it->second; }
+static void tp_run(TpObj* t) {
+    KCpu* c = cpu_new(1u << 20);
+    bind_main_thread(c);
+    std::unique_lock<std::mutex> lk(t->mu);
+    for (;;) {
+        t->cv.wait(lk, [&] { return t->closed || t->armed; });
+        if (t->closed) return;
+        uint32_t gen = t->gen;
+        auto changed = [&] { return t->closed || t->gen != gen; };
+        uint32_t result = 0;
+        if (t->timer) {
+            bool woke = t->due_ms < 0 ? (t->cv.wait(lk, changed), true) : t->cv.wait_for(lk, std::chrono::milliseconds(t->due_ms), changed);
+            if (woke) continue;
+        } else {
+            // the wait: on the object, a slice at a time so a new SetThreadpoolWait or closing it is seen
+            int64_t left = t->due_ms;
+            bool fired = false;
+            while (!changed()) {
+                uint32_t h = t->handle;
+                lk.unlock();
+                KObject* o = handle_get(h);
+                uint32_t step = left < 0 ? 50 : (uint32_t)std::min<int64_t>(left, 50);
+                bool ok = o ? o->wait(step) : (std::this_thread::sleep_for(std::chrono::milliseconds(step)), false);
+                lk.lock();
+                if (ok) { fired = true; break; }
+                if (left >= 0 && (left -= step) <= 0) break;
+            }
+            if (changed()) continue;
+            result = fired ? 0 : 0x102;   // WAIT_OBJECT_0 / WAIT_TIMEOUT
+        }
+        // fired: a wait is used once; a timer goes on with its period
+        uint32_t fn = t->fn, ctx = t->ctx, obj = t->obj;
+        if (t->timer && t->period) t->due_ms = t->period; else t->armed = false;
+        lk.unlock();
+        if (t->timer) call_guest(c, fn, {0, ctx, obj});
+        else call_guest(c, fn, {0, ctx, obj, result});
+        lk.lock();
+    }
+}
+static uint32_t tp_new(uint32_t fn, uint32_t ctx, bool timer) {
+    auto* t = new TpObj;
+    t->fn = fn; t->ctx = ctx; t->timer = timer;
+    t->obj = galloc(16, true);
+    { std::lock_guard<std::mutex> lk(g_tp_mu); g_tp[t->obj] = t; }
+    std::thread(tp_run, t).detach();
+    return t->obj;
+}
+// a FILETIME* due time: negative is relative (100 ns), positive an absolute time (taken as now); null: none
+static int64_t tp_due(uint32_t p) {
+    if (!p) return -2;
+    int64_t v = (int64_t)rd64(p);
+    return v < 0 ? (-v) / 10000 : 0;
+}
+static void CreateThreadpoolWait(KCpu* c) { ret(c, 3, tp_new(A(0), A(1), false)); }
+static void SetThreadpoolWait(KCpu* c) {   // (wait, handle, timeout*)
+    if (TpObj* t = tp(A(0))) {
+        std::lock_guard<std::mutex> lk(t->mu);
+        t->gen++;
+        t->handle = A(1);
+        t->armed = A(1) != 0;
+        int64_t d = tp_due(A(2));
+        t->due_ms = d == -2 ? -1 : d;
+        t->cv.notify_all();
+    }
+    ret(c, 3, 0);
+}
+static void CreateThreadpoolTimer(KCpu* c) { ret(c, 3, tp_new(A(0), A(1), true)); }
+static void SetThreadpoolTimer(KCpu* c) {   // (timer, due*, period ms, window ms)
+    if (TpObj* t = tp(A(0))) {
+        std::lock_guard<std::mutex> lk(t->mu);
+        t->gen++;
+        int64_t d = tp_due(A(1));
+        t->armed = d != -2;
+        t->due_ms = d < 0 ? 0 : d;
+        t->period = A(2);
+        t->cv.notify_all();
+    }
+    ret(c, 4, 0);
+}
+static void tp_cancel(uint32_t o, bool close) {
+    if (TpObj* t = tp(o)) {
+        std::lock_guard<std::mutex> lk(t->mu);
+        t->gen++;
+        t->armed = false;
+        if (close) t->closed = true;
+        t->cv.notify_all();
+    }
+}
+static void WaitForThreadpoolTimerCallbacks(KCpu* c) { if (A(1)) tp_cancel(A(0), false); ret(c, 2, 0); }
+static void WaitForThreadpoolWaitCallbacks(KCpu* c) { if (A(1)) tp_cancel(A(0), false); ret(c, 2, 0); }
+static void CloseThreadpoolTimer(KCpu* c) { tp_cancel(A(0), true); ret(c, 1, 0); }
+static void CloseThreadpoolWait(KCpu* c) { tp_cancel(A(0), true); ret(c, 1, 0); }
+static void FreeLibraryWhenCallbackReturns(KCpu* c) { ret(c, 2, 0); }
+static void FlushProcessWriteBuffers(KCpu* c) { __atomic_thread_fence(__ATOMIC_SEQ_CST); ret(c, 0, 0); }
+static void InitializeCriticalSectionEx(KCpu* c) { memset(KMEM + A(0), 0, 24); cs_init(A(0)); ret(c, 3, 1); }
+static void SwitchToThread(KCpu* c) { sched_yield(); ret(c, 0, 1); }
+static void SetThreadStackGuarantee(KCpu* c) { if (A(0)) wr32(A(0), 0); ret(c, 1, 1); }
+
+#undef A
+
 void register_kernel32() {
     for (int k = 0; k < 3; ++k) {
         FileObj* f = new FileObj();
@@ -2130,6 +2511,18 @@ void register_kernel32() {
     R(GetEnvironmentStringsW); R(FreeEnvironmentStringsW); R(SetEnvironmentVariableA); R(GetACP); R(GetOEMCP); R(GetCPInfo);
     R(IsValidCodePage); R(GetUserDefaultLCID); R(IsValidLocale); R(EnumSystemLocalesA); R(GetLocaleInfoW);
     R(MultiByteToWideChar); R(WideCharToMultiByte); R(CompareStringW); R(GetStringTypeW);
+    R(GetThreadTimes); R(GetProcessTimes);
+    R(AddAtomA); R(FindAtomA); R(GetAtomNameA); R(CreateTimerQueue); R(DeleteTimerQueueEx); R(CreateTimerQueueTimer);
+    R(ChangeTimerQueueTimer); R(DeleteTimerQueueTimer); R(RegisterWaitForSingleObject); R(UnregisterWait); R(UnregisterWaitEx);
+    R(SignalObjectAndWait); R(CreateSemaphoreW); R(EnumSystemLocalesW); R(GetDateFormatW); R(GetTimeFormatW);
+    R(FindFirstFileExA); R(FreeLibraryAndExitThread); R(GetDiskFreeSpaceW); R(GetNumaHighestNodeNumber);
+    R(HeapQueryInformation); R(SystemTimeToTzSpecificLocalTime); R(CreateHardLinkW);
+    R(GetThreadGroupAffinity); R(SetThreadGroupAffinity); R(GetNumaNodeProcessorMaskEx); R(GetNumaNodeProcessorMask);
+    R(GetCurrentProcessorNumber); R(GetCurrentProcessorNumberEx); R(GetActiveProcessorCount); R(GetActiveProcessorGroupCount);
+    R(GetLogicalProcessorInformationEx); R(GetLogicalProcessorInformation);
+    R(CreateThreadpoolWait); R(SetThreadpoolWait); R(CreateThreadpoolTimer); R(SetThreadpoolTimer);
+    R(WaitForThreadpoolTimerCallbacks); R(WaitForThreadpoolWaitCallbacks); R(CloseThreadpoolTimer); R(CloseThreadpoolWait);
+    R(FreeLibraryWhenCallbackReturns); R(FlushProcessWriteBuffers); R(InitializeCriticalSectionEx); R(SetThreadStackGuarantee); R(SwitchToThread);
     R(GetTickCount); R(QueryPerformanceCounter); R(QueryPerformanceFrequency); R(GetSystemTimeAsFileTime);
     R(GetTimeZoneInformation); R(FileTimeToLocalFileTime); R(FileTimeToSystemTime);
     R(GetLocaleInfoA); R(LCMapStringW); R(SuspendThread); R(GetExitCodeThread); R(RtlUnwind); R(ExitThread);

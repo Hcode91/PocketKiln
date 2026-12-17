@@ -4,6 +4,18 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC: groundwork for **Cube World (Alpha)** (recompiler version 4: PC games are offered Update). The game now reaches
+  its title screen on the desktop test runner; touch controls and the game's file come next. Added along the way:
+  - XAudio2 (2.7) sound: the engine, source/submix/mastering voices and their callbacks.
+  - GLU polygon tessellation (gluNewTess and friends, using libtess2), which Cube World uses for its title lettering.
+  - ReadFile/WriteFile honour an OVERLAPPED offset, so SQLite databases read correctly (Cube World keeps its
+    pictures in them).
+  - A save file that doesn't exist yet is copied from the game's own copy before the game writes to it, instead of
+    starting empty.
+  - The recompiler finds `__except` blocks from SEH scope tables, so an exception caught by one carries on there.
+  - Windows 7 processor topology, thread-pool waits and timers, timer queues, atoms and other kernel32 calls the
+    Visual C++ 2012 runtime needs; GetAdaptersInfo, CommandLineToArgvW and event-trace stubs.
+
 - iPhone: **atomic instructions are really atomic** (recompiler version 6: iPhone games are offered Update). An
   iPhone game's threads run at the same time on the phone, but LDREX/STREX were a plain load and a store that
   always succeeded, and SWP a plain swap, so two threads could both take a lock or lose a reference count. Gangstar

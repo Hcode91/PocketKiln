@@ -583,6 +583,18 @@ static void register_class_ex(KCpu* c, bool wide) {   // WNDCLASSEX
     ret(c, 1, ci.atom);
 }
 static void RegisterClassExA(KCpu* c) { register_class_ex(c, false); }
+static void RegisterClassW(KCpu* c) {   // WNDCLASSW: style, proc, class extra, window extra, instance, ..., name at +36
+    uint32_t wc = A(0);
+    ClassInfo ci;
+    ci.style = rd32(wc); ci.proc = rd32(wc + 4); ci.extra = rd32(wc + 12); ci.inst = rd32(wc + 16);
+    ci.atom = g_next_atom++;
+    std::string key = class_key(rd32(wc + 36), true);
+    g_wclasses[key] = ci;
+    g_wclasses["#" + std::to_string(ci.atom)] = ci;
+    g_classes[key] = ci.proc;
+    log("RegisterClassW(%s) wndproc=%08X", key.c_str(), ci.proc);
+    ret(c, 1, ci.atom);
+}
 static void RegisterClassExW(KCpu* c) { register_class_ex(c, true); }
 static void class_info_ex(KCpu* c, bool wide) {
     std::string key = class_key(A(1), wide);
@@ -912,7 +924,7 @@ void register_user32_more() {
     R(RegisterClassExA); R(RegisterClassExW); R(GetClassInfoExA); R(GetClassInfoExW); R(CreateWindowExW); R(DestroyWindow);
     R(DefWindowProcW); R(IsWindowVisible); R(IsWindow); R(GetWindowLongA); R(GetWindowLongW);
     R(GetPropA); R(GetPropW); R(SetPropA); R(SetPropW); R(RemovePropA); R(RemovePropW); R(PostThreadMessageA);
-    R(GetMessageA); R(GetClientRect); R(GetWindowInfo); R(MoveWindow); R(AdjustWindowRect); R(AdjustWindowRectEx); R(ClientToScreen);
+    R(GetMessageA); R(RegisterClassW); reg_import("user32.dll", "GetMessageW", GetMessageA); R(GetClientRect); R(GetWindowInfo); R(MoveWindow); R(AdjustWindowRect); R(AdjustWindowRectEx); R(ClientToScreen);
     R(ScreenToClient); R(MapWindowPoints); R(GetParent); R(GetWindowThreadProcessId); R(GetAsyncKeyState); R(GetMessageTime);
     R(MessageBoxW); R(BeginPaint); R(GetWindowTextA); R(keybd_event);
 #undef R
