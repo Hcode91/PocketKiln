@@ -589,7 +589,17 @@ static void WriteFile(KCpu* c) {
     uint32_t buf = A(1), n = A(2), pw = A(3);
     if (!f) { ret(c, 5, 0); return; }
     ssize_t r;
-    if (f->std_kind) { log("stdout: %.*s", (int)n, (const char*)(KMEM + buf)); r = n; }
+    if (f->std_kind) {   // a line at a time in the log (a console program may write a character at a time: Cube World's server)
+        static std::mutex mu;
+        static std::string line;
+        std::lock_guard<std::mutex> lk(mu);
+        for (uint32_t k = 0; k < n; ++k) {
+            char ch = (char)KMEM[buf + k];
+            if (ch == '\n' || line.size() >= 400) { if (!line.empty()) log("stdout: %s", line.c_str()); line.clear(); }
+            if (ch != '\n' && ch != '\r') line += ch;
+        }
+        r = n;
+    }
     else if (uint32_t ovl = A(4)) {   // at the OVERLAPPED's offset (see ReadFile)
         uint64_t off = rd32(ovl + 8) | (uint64_t)rd32(ovl + 12) << 32;
         r = ::pwrite(f->fd, KMEM + buf, n, (off_t)off);
