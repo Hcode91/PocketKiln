@@ -260,6 +260,20 @@ NM(a_key_window) { c->r[0] = ui_key_window; }
 NM(scr_main) { static uint32_t s; if (!s) s = objc_alloc(objc_class("UIScreen")); c->r[0] = s; }
 NM(scr_bounds) { float r[4] = {0, 0, (float)ui_width, (float)ui_height}; put_floats(c->r[0], r, 4); }
 NM(scr_app_frame) { float r[4] = {0, 0, (float)ui_width, (float)ui_height}; put_floats(c->r[0], r, 4); }
+/* The render resolution the player picked for an OpenGL ES 2 game (PPN_RENDER_SCALE 2-4, else 1): the window's
+   picture is drawn that many times sharper, without the game knowing (gl2.c: the window's drawable, its depth buffer,
+   and viewports and scissor boxes while it's bound are that many times bigger), as emulators' internal resolution */
+int ios_render_scale(void) {
+    static int s = -1;
+    if (s < 0) {
+        extern int gl_es2;
+        const char *e = getenv("PPN_RENDER_SCALE");
+        s = e && gl_es2 ? atoi(e) : 1;
+        if (s < 1 || s > 4) s = 1;
+        if (s > 1) rt_log("[ui] render resolution %dx", s);
+    }
+    return s;
+}
 NM(scr_scale) { RETF(c, 1.0f); }
 
 NM(dev_current) { static uint32_t d; if (!d) d = objc_alloc(objc_class("UIDevice")); c->r[0] = d; }

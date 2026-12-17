@@ -4,7 +4,7 @@ import javax.microedition.lcdui.Display;
 
 /**
  * The J2ME runtime's settings for the running game: the platform underneath, the phone screen the game was made for
- * (in its own pixels), how many times bigger it's drawn ([scale]), and how pictures are enlarged ([smooth]).
+ * (in its own pixels), how many times bigger it's drawn ([scale]), and how pictures are enlarged ([filter]).
  */
 public final class J2me {
     private J2me() {}
@@ -13,10 +13,10 @@ public final class J2me {
     /** The game's screen: the size of the phone it was made for (God of War: Betrayal's Siemens build: 132 x 176). */
     public static int screenW = 176;
     public static int screenH = 208;
-    /** Every game pixel is drawn as scale x scale pixels: text and lines at full detail, pictures enlarged by [smooth]. */
+    /** Every game pixel is drawn as scale x scale pixels: text and lines at full detail, pictures enlarged by [filter]. */
     public static int scale = 1;
-    /** Pictures enlarged with pixel-art smoothing (Scale2x/Scale3x) rather than as blocks. */
-    public static boolean smooth = true;
+    /** How pictures are enlarged: one of Scaler's FILTER_ values (Scale2x/Scale3x unless the player picks another). */
+    public static int filter = Scaler.FILTER_SCALEX;
 
     /** The class loader the game's classes and files come from. */
     public static volatile ClassLoader gameLoader;

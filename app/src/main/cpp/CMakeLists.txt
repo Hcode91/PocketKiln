@@ -36,12 +36,12 @@ add_library(kilnios SHARED
     ${CMAKE_BINARY_DIR}/gl_gen.c ${IOS_RT}/pvrtc.c ${IOS_RT}/threads.c ${IOS_RT}/al.c ${IOS_RT}/main.c ${IOS_RT}/text.c
     ${IOS_RT}/nib.c ${IOS_RT}/audio.c ${IOS_RT}/cf.c ${IOS_RT}/net.c ${IOS_RT}/foundation2.c ${IOS_RT}/platform_android.c
     ${IOS_RT}/neon.c ${IOS_RT}/gl2.c ${IOS_RT}/objc2.c ${IOS_RT}/blocks.c ${IOS_RT}/cxx.c ${IOS_RT}/stdcxx.c ${IOS_RT}/streams.c
-    ${IOS_RT}/cg.c ${IOS_RT}/uiviews.c ${IOS_RT}/extras.c ${IOS_RT}/alac_glue.cpp
+    ${IOS_RT}/cg.c ${IOS_RT}/uiviews.c ${IOS_RT}/extras.c ${IOS_RT}/alac_glue.cpp ${IOS_RT}/texscale.cpp
     ${ALAC}/ALACDecoder.cpp ${ALAC}/ag_dec.c ${ALAC}/dp_dec.c ${ALAC}/matrix_dec.c ${ALAC}/ALACBitUtilities.c ${ALAC}/EndianPortable.c)
 target_include_directories(kilnios PRIVATE ${IOS_RT} ${IOS_RT}/include)
 target_compile_options(kilnios PRIVATE -w -O2)
 target_link_options(kilnios PRIVATE -Wl,-z,max-page-size=16384)
-target_link_libraries(kilnios PRIVATE EGL GLESv1_CM android log dl m z mediandk)
+target_link_libraries(kilnios PRIVATE EGL GLESv1_CM android log dl m z mediandk pkscalers)
 
 # cpu.h as a string: the header an iPhone game's C is compiled against
 file(READ ${IOS_RT}/cpu.h IOS_CPU_H)
@@ -98,3 +98,15 @@ set_target_properties(godotsteam_stub PROPERTIES OUTPUT_NAME "godotsteam.android
 target_include_directories(godotsteam_stub PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../../../third_party/gdextension)
 target_compile_options(godotsteam_stub PRIVATE -O2 -fvisibility=hidden)
 target_link_options(godotsteam_stub PRIVATE -Wl,-z,max-page-size=16384)
+
+# ---------------------------------------------------------------- pixel-art scalers
+# xBRZ (GPL-3.0, third_party/xbrz) and hqx (LGPL-2.1, third_party/hqx): the J2ME runtime's filters (libpkscale.so,
+# j2me/Scaler.java) and the iPhone player's texture upscaling
+set(SCALERS ${CMAKE_CURRENT_LIST_DIR}/../../../../third_party)
+add_library(pkscalers STATIC ${SCALERS}/xbrz/xbrz.cpp ${SCALERS}/hqx/hq2x.c ${SCALERS}/hqx/hq3x.c ${SCALERS}/hqx/hq4x.c ${SCALERS}/hqx/init.c)
+target_include_directories(pkscalers PUBLIC ${SCALERS}/xbrz ${SCALERS}/hqx)
+target_compile_options(pkscalers PRIVATE -O3 -fPIC -w)
+add_library(pkscale SHARED scale_jni.cpp)
+target_link_libraries(pkscale PRIVATE pkscalers)
+target_compile_options(pkscale PRIVATE -O2 -fvisibility=hidden)
+target_link_options(pkscale PRIVATE -Wl,-z,max-page-size=16384)

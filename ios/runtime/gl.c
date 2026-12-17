@@ -65,7 +65,12 @@ void gl_present_box(int *t, int *x, int *y, int *w, int *h, int *lw, int *lh) {
     *w = (int)((turn ? log_h : log_w) * sc + 0.5f); *h = (int)((turn ? log_w : log_h) * sc + 0.5f);
 }
 static void box_to_window(int x, int y, int w, int h, int out[4]) {
-    if (gl_es2) { out[0] = x; out[1] = y; out[2] = w; out[3] = h; return; }
+    if (gl_es2) {   /* the game's own, made bigger by the render resolution while it draws into the window (gl2.c) */
+        extern int gl2_window_scale(void);
+        int k = gl2_window_scale();
+        out[0] = x * k; out[1] = y * k; out[2] = w * k; out[3] = h * k;
+        return;
+    }
     int bx = x, by = y, bw = w, bh = h;
     if (turn > 0) { bx = log_h - (y + h); by = x; bw = h; bh = w; }
     else if (turn < 0) { bx = y; by = log_w - (x + w); bw = h; bh = w; }
@@ -211,7 +216,7 @@ void IMP__glFramebufferRenderbufferOES(CPU *c) {   /* (target, attachment, rb ta
     fbo_check_depth(r, ARG(c, 1));
 }
 void gl_window_renderbuffer(void) {
-    if (gl_es2) { gl2_window_storage(log_w, log_h); return; }
+    if (gl_es2) { extern int ios_render_scale(void); int k = ios_render_scale(); gl2_window_storage(log_w * k, log_h * k); return; }
     window_rb = bound_rb;
     rt_log("[gl] window renderbuffer %dx%d", log_w, log_h);
 }
@@ -563,6 +568,7 @@ void IMP__glClientActiveTexture(CPU *c) { gl_last_call = "glClientActiveTexture"
     if (u >= 0 && u < 8) client_unit_now = u;
     if (u < units()) q_client(ARG(c, 0));
 }
+uint32_t gl_bound_tex2d(void) { return unit_bound[active_unit]; }   /* texscale.cpp */
 void IMP__glBindTexture(CPU *c) { gl_last_call = "glBindTexture";
     tex_procs();
     if (ARG(c, 0) == GL_TEXTURE_2D) unit_bound[active_unit] = ARG(c, 1);

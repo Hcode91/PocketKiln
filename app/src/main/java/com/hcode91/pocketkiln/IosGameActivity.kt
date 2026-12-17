@@ -64,6 +64,11 @@ class IosGameActivity : Activity(), SurfaceHolder.Callback, SensorEventListener 
         nativeSurface(holder.surface)
         if (!started) {
             started = true
+            // upscaling (MainActivity's iPhone settings), read by the runtime when it starts: texscale.cpp, uikit.c
+            fun scaleEnv(name: String, v: Int) =
+                if (v in 2..4) android.system.Os.setenv(name, v.toString(), true) else android.system.Os.unsetenv(name)
+            scaleEnv("PPN_TEX_UPSCALE", intent.getIntExtra("texUpscale", 1))
+            scaleEnv("PPN_RENDER_SCALE", intent.getIntExtra("renderScale", 1))
             nativeStart(intent.getStringExtra("library")!!, intent.getStringExtra("exe")!!, intent.getStringExtra("bundle")!!,
                 intent.getStringExtra("docs")!!, java.io.File(intent.getStringExtra("logDir")!!, "game.log").absolutePath)
         }

@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **Upscaling for iPhone and J2ME games**, in each game's Graphics settings:
+  - iPhone: **Texture upscaling** (Off / 2x / 3x / 4x): the game's pictures are enlarged with xBRZ as it loads them,
+    so edges and curves stay smooth. **Render resolution** (Original / 2x / 3x / 4x) for games made for OpenGL ES 2
+    (Gangstar Vegas, for one): the 3D is drawn at that many times the iPhone's resolution, then fitted to the screen.
+    The game itself still sees an iPhone's screen.
+  - J2ME: the **Upscaling filter** replaces the Smooth switch: Off (original pixels), Scale2x / Scale3x, xBRZ, HQx or
+    Smooth (bilinear). A game that had Smooth off keeps Off.
+  - xBRZ (GPL-3.0) and hqx (LGPL-2.1) are in third_party, listed in NOTICES.md.
+
 - PC: **Cube World (Alpha)** (recompiler version 4: PC games are offered Update). Picroma's 2013 alpha: add the
   whole game folder. It plays from the title screen through making a character and a world into the game, with
   sound, on the desktop test runner. Touch controls follow the game's own: the stick moves, a drag turns the camera,

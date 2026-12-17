@@ -21,7 +21,7 @@ import javax.imageio.ImageIO;
  * Runs a J2ME game on PocketKiln's J2ME runtime on a desktop, headless, for testing: follows a script of key presses
  * and saves frames as PNGs. Not part of the app.
  *
- *   java DesktopHarness game.jar outDir scale smooth(0|1) script.txt
+ *   java DesktopHarness game.jar outDir scale filter(0 off|1 scaleNx|2 xbrz|3 hqx|4 bilinear) script.txt
  *
  * Script lines: "<ms> tap <keycode>", "<ms> press <keycode>", "<ms> release <keycode>", "<ms> shot <name>", "<ms> end".
  * Times are from the start.
@@ -107,7 +107,7 @@ public class DesktopHarness implements Platform {
         J2me.platform = h;
         J2me.screenW = 132; J2me.screenH = 176;
         J2me.scale = Integer.parseInt(a[2]);
-        J2me.smooth = a[3].equals("1");
+        J2me.filter = Integer.parseInt(a[3]);   // Scaler.FILTER_*: 0 off, 1 Scale2x/3x, 2 xBRZ, 3 HQx, 4 bilinear
         URLClassLoader loader = new URLClassLoader(new URL[]{jar.toURI().toURL()}, DesktopHarness.class.getClassLoader());
         String cls = Runner.midletClass(mf.getMainAttributes().getValue("MIDlet-1"));
         long t0 = System.currentTimeMillis();

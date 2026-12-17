@@ -29,7 +29,7 @@ public class Image {
     }
 
     private static Image fromPixels(int[] argb, int w, int h) {
-        return new Image(w, h, Scaler.scale(argb, w, h, J2me.scale, J2me.smooth), argb, false);
+        return new Image(w, h, Scaler.scale(argb, w, h, J2me.scale, J2me.filter), argb, false);
     }
 
     public static Image createImage(int width, int height) {

@@ -91,7 +91,7 @@ class J2meGameActivity : Activity(), Platform {
         J2me.screenW = sw
         J2me.screenH = sh
         J2me.scale = J2me.pickScale(maxOf(1, fit))
-        J2me.smooth = intent.getBooleanExtra(EXTRA_SMOOTH, true)
+        J2me.filter = intent.getIntExtra(EXTRA_FILTER, com.hcode91.pocketkiln.j2me.Scaler.FILTER_SCALEX)
         MidpCanvas.codeUp = keys.getValue("up"); MidpCanvas.codeDown = keys.getValue("down")
         MidpCanvas.codeLeft = keys.getValue("left"); MidpCanvas.codeRight = keys.getValue("right")
         MidpCanvas.codeFire = keys.getValue("ok")
@@ -309,7 +309,7 @@ class J2meGameActivity : Activity(), Platform {
         const val EXTRA_GAME_ID = "gameId"
         const val EXTRA_DEX_JAR = "dexJar"
         const val EXTRA_SAVE_DIR = "saveDir"
-        const val EXTRA_SMOOTH = "smooth"
+        const val EXTRA_FILTER = "filter"
         const val EXTRA_LANDSCAPE = "landscape"
         const val RUNNING_FILE = "running_j2me"
 

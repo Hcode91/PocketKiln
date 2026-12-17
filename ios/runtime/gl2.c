@@ -82,7 +82,7 @@ P(void, glBindSampler, (GLuint, GLuint))
 #undef P
 
 /* ------------------------------------------------------------------ renderbuffers and the window */
-static uint32_t cur_rb, window_rb, window_fbo;
+static uint32_t cur_rb, window_rb, window_fbo, cur_draw_fb;
 static GLuint win_tex;
 static int win_w, win_h;
 typedef struct { uint32_t name; int w, h; } RbSize;
@@ -112,7 +112,7 @@ void gl2_window_storage(int w, int h) {
     get_glActiveTexture()((GLenum)unit);
     /* the renderbuffer keeps storage too, in case the game reads its size from the driver */
     get_glRenderbufferStorage()(GL_RENDERBUFFER, GL_RGBA8, w, h);
-    note_rb(window_rb, w, h);
+    { extern int ios_render_scale(void); int k = ios_render_scale(); note_rb(window_rb, w / k, h / k); }   /* in points */
     if (window_fbo) {   /* attached before it had storage: put the texture in its place */
         GLuint was = bound_fb(GL_FRAMEBUFFER_BINDING);
         get_glBindFramebuffer()(GL_FRAMEBUFFER, window_fbo);
@@ -124,12 +124,20 @@ void gl2_window_storage(int w, int h) {
 
 void IMP__glBindRenderbuffer(CPU *c) { gl_last_call = "glBindRenderbuffer"; cur_rb = ARG(c, 1); get_glBindRenderbuffer()(ARG(c, 0), ARG(c, 1)); }
 static int fbtrace(void) { static int on = -1; if (on < 0) on = getenv("PPN_GL_TRACE") != NULL; return on; }
+/* with a render resolution, a renderbuffer the size of the window in points (its depth buffer) is made that many
+   times bigger, to match the window's picture; the game is told the size it asked for */
+static int window_sized(uint32_t w, uint32_t h) {
+    extern int ios_render_scale(void);
+    int k = ios_render_scale();
+    return k > 1 && win_w && (int)w * k == win_w && (int)h * k == win_h ? k : 1;
+}
 void IMP__glRenderbufferStorage(CPU *c) {
     gl_last_call = "glRenderbufferStorage";
     uint32_t fmt = ARG(c, 1);
     if (fbtrace()) rt_log("[fbtrace] RenderbufferStorage rb %u fmt %x %ux%u", cur_rb, fmt, ARG(c, 2), ARG(c, 3));
     if (fmt == 0x81A5 /* DEPTH_COMPONENT16 */ || fmt == 0x81A6 /* DEPTH_COMPONENT24_OES */) fmt = 0x88F0;   /* depth24 + stencil8: always renderable */
-    get_glRenderbufferStorage()(ARG(c, 0), fmt, (GLsizei)ARG(c, 2), (GLsizei)ARG(c, 3));
+    int k = window_sized(ARG(c, 2), ARG(c, 3));
+    get_glRenderbufferStorage()(ARG(c, 0), fmt, (GLsizei)(ARG(c, 2) * k), (GLsizei)(ARG(c, 3) * k));
     note_rb(cur_rb, (int)ARG(c, 2), (int)ARG(c, 3));
 }
 void IMP__glRenderbufferStorageMultisample(CPU *c) {
@@ -139,7 +147,8 @@ void IMP__glRenderbufferStorageMultisample(CPU *c) {
     uint32_t fmt = ARG(c, 2);
     if (fbtrace()) rt_log("[fbtrace] RenderbufferStorageMultisample rb %u samples %u fmt %x %ux%u", cur_rb, ARG(c, 1), fmt, ARG(c, 3), ARG(c, 4));
     if (fmt == 0x81A5 || fmt == 0x81A6) fmt = 0x88F0;
-    get_glRenderbufferStorageMultisample()(ARG(c, 0), s, fmt, (GLsizei)ARG(c, 3), (GLsizei)ARG(c, 4));
+    int k = window_sized(ARG(c, 3), ARG(c, 4));
+    get_glRenderbufferStorageMultisample()(ARG(c, 0), s, fmt, (GLsizei)(ARG(c, 3) * k), (GLsizei)(ARG(c, 4) * k));
     note_rb(cur_rb, (int)ARG(c, 3), (int)ARG(c, 4));
 }
 void IMP__glRenderbufferStorageMultisampleAPPLE(CPU *c) { IMP__glRenderbufferStorageMultisample(c); }
@@ -191,6 +200,26 @@ void IMP__glBindFramebuffer(CPU *c) {
     uint32_t fb = ARG(c, 1);
     { static int n; if (fbtrace() && n++ < 400) rt_log("[fbtrace] BindFramebuffer %x %u (window fbo %u)", ARG(c, 0), fb, window_fbo); }
     get_glBindFramebuffer()(ARG(c, 0), fb ? fb : window_fbo);
+    if (ARG(c, 0) != 0x8CA8 /* READ_FRAMEBUFFER */) cur_draw_fb = fb ? fb : window_fbo;
+}
+/* the render resolution (uikit.c): viewports and scissor boxes are that many times bigger while the game draws into
+   the window, whose picture is (gl.c's box_to_window asks) */
+int gl2_window_scale(void) {
+    extern int ios_render_scale(void);
+    int k = ios_render_scale();
+    return k > 1 && window_fbo && cur_draw_fb == window_fbo ? k : 1;
+}
+/* glBlitFramebuffer: the rectangle drawn into is the render resolution's size when that's the window (the read one
+   too when reading from the window, or from its depth buffer's size) */
+void gl2_blit(CPU *c) {
+    int32_t a[8]; for (int i = 0; i < 8; i++) a[i] = (int32_t)ARG(c, i);
+    int kd = gl2_window_scale();
+    GLint rf = 0; get_glGetIntegerv()(0x8CAA /* READ_FRAMEBUFFER_BINDING */, &rf);
+    extern int ios_render_scale(void);
+    int kr = ios_render_scale() > 1 && window_fbo && (uint32_t)rf == window_fbo ? ios_render_scale() : 1;
+    for (int i = 0; i < 4; i++) a[i] *= kr;
+    for (int i = 4; i < 8; i++) a[i] *= kd;
+    get_glBlitFramebuffer()(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], (GLbitfield)ARG(c, 8), (GLenum)ARG(c, 9));
 }
 /* APPLE_framebuffer_multisample: resolve the read framebuffer into the draw one, whole */
 void IMP__glResolveMultisampleFramebufferAPPLE(CPU *c) {

@@ -820,16 +820,53 @@ class MainActivity : Activity() {
                 setPadding(dp(4f), 0, dp(4f), dp(6f))
             })
         }
+        // iPhone games: textures enlarged with xBRZ, and (OpenGL ES 2 games) drawing at a higher resolution
+        if (s == State.READY && cfg.isIphone) {
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            p.addView(Ui.text(this, "GRAPHICS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
+            val texNames = listOf("Off", "2x (xBRZ)", "3x (xBRZ)", "4x (xBRZ)")
+            val curTex = prefs.getInt("ios_tex_upscale_${cfg.id}", 1).coerceIn(1, 4)
+            p.addView(Ui.button(this, "Texture upscaling: ${texNames[curTex - 1]}", R.drawable.ic_build, false) {
+                AlertDialog.Builder(this).setTitle("Texture upscaling")
+                    .setSingleChoiceItems(texNames.toTypedArray(), curTex - 1) { dd, which ->
+                        prefs.edit().putInt("ios_tex_upscale_${cfg.id}", which + 1).apply()
+                        dd.dismiss(); d.dismiss(); showSheet(cfg)
+                    }.setNegativeButton("Cancel", null).show()
+            }, gap())
+            p.addView(Ui.text(this, "The game's pictures are enlarged with xBRZ when it loads them (as emulators do), so edges and " +
+                "curves stay smooth instead of blocky. Needs more memory; 2x is usually enough. Takes effect the next time the game starts.",
+                12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            val resNames = listOf("Original", "2x", "3x", "4x")
+            val curRes = prefs.getInt("ios_render_scale_${cfg.id}", 1).coerceIn(1, 4)
+            p.addView(Ui.button(this, "Render resolution: ${resNames[curRes - 1]}", R.drawable.ic_build, false) {
+                AlertDialog.Builder(this).setTitle("Render resolution")
+                    .setSingleChoiceItems(resNames.toTypedArray(), curRes - 1) { dd, which ->
+                        prefs.edit().putInt("ios_render_scale_${cfg.id}", which + 1).apply()
+                        dd.dismiss(); d.dismiss(); showSheet(cfg)
+                    }.setNegativeButton("Cancel", null).show()
+            }, gap())
+            p.addView(Ui.text(this, "The game draws its 3D at this many times the iPhone's resolution, then it's fitted to your screen: " +
+                "sharper edges and finer detail, at a cost in speed. Only for games made for OpenGL ES 2 (newer ones, such as " +
+                "Gangstar Vegas); older games keep the original. Takes effect the next time the game starts.",
+                12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+        }
         // J2ME games: how the pictures are enlarged
         if (s == State.READY && cfg.isJ2me) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "GRAPHICS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
-            p.addView(toggle("Smooth graphics", prefs.getBoolean("j2me_smooth_${cfg.id}", true)) {
-                prefs.edit().putBoolean("j2me_smooth_${cfg.id}", it).apply()
-            })
-            p.addView(Ui.text(this, "The game is drawn several times bigger, with text and lines sharp at full detail. On, its pictures are " +
-                "enlarged with pixel-art smoothing (rounded edges); off, they keep the original pixels. Takes effect the next time the game starts.",
-                12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            val filters = listOf("Off (original pixels)", "Scale2x / Scale3x", "xBRZ", "HQx", "Smooth (bilinear)")
+            val curFilter = j2meFilter(prefs, cfg.id)
+            p.addView(Ui.button(this, "Upscaling filter: ${filters[curFilter]}", R.drawable.ic_build, false) {
+                AlertDialog.Builder(this).setTitle("Upscaling filter")
+                    .setSingleChoiceItems(filters.toTypedArray(), curFilter) { dd, which ->
+                        prefs.edit().putInt("j2me_filter_${cfg.id}", which).apply()
+                        dd.dismiss(); d.dismiss(); showSheet(cfg)
+                    }.setNegativeButton("Cancel", null).show()
+            }, gap())
+            p.addView(Ui.text(this, "The game is drawn several times bigger, with text and lines sharp at full detail; the filter is how its " +
+                "pictures are enlarged. Scale2x / Scale3x rounds off staircase edges; xBRZ gives smooth curves and clean diagonals " +
+                "(as in PPSSPP and RetroArch); HQx blends edges more softly; Smooth blurs like a scaled photo; Off keeps the original " +
+                "pixels. Takes effect the next time the game starts.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
             p.addView(toggle("Landscape", prefs.getBoolean("j2me_landscape_${cfg.id}", false)) {
                 prefs.edit().putBoolean("j2me_landscape_${cfg.id}", it).apply()
             })
@@ -1045,6 +1082,10 @@ class MainActivity : Activity() {
 
     /** The Online play switch: one for a game and its expansions. */
     private fun onlineKey(cfg: GameConfig) = "online_${cfg.parent.ifEmpty { cfg.id }}"
+
+    /** A J2ME game's upscaling filter (j2me.Scaler's FILTER_ values); the old Smooth graphics switch, off, was "Off". */
+    private fun j2meFilter(prefs: android.content.SharedPreferences, id: String): Int =
+        prefs.getInt("j2me_filter_$id", if (prefs.getBoolean("j2me_smooth_$id", true)) 1 else 0).coerceIn(0, 4)
 
     private fun toggle(label: String, on: Boolean, changed: (Boolean) -> Unit) = Switch(this).apply {
         text = label
@@ -2252,6 +2293,8 @@ class MainActivity : Activity() {
                 .putExtra("exe", File(app, cfg.exe).path)
                 .putExtra("bundle", app.path)
                 .putExtra("docs", File(gameDir(cfg.id), "Documents").path)
+                .putExtra("texUpscale", getSharedPreferences(PREFS, MODE_PRIVATE).getInt("ios_tex_upscale_${cfg.id}", 1))
+                .putExtra("renderScale", getSharedPreferences(PREFS, MODE_PRIVATE).getInt("ios_render_scale_${cfg.id}", 1))
                 .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
             return
         }
@@ -2430,7 +2473,7 @@ class MainActivity : Activity() {
                 .putExtra(J2meGameActivity.EXTRA_GAME_ID, cfg.id)
                 .putExtra(J2meGameActivity.EXTRA_DEX_JAR, built.path)
                 .putExtra(J2meGameActivity.EXTRA_SAVE_DIR, saveDir(cfg).path)
-                .putExtra(J2meGameActivity.EXTRA_SMOOTH, getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("j2me_smooth_${cfg.id}", true))
+                .putExtra(J2meGameActivity.EXTRA_FILTER, j2meFilter(getSharedPreferences(PREFS, MODE_PRIVATE), cfg.id))
                 .putExtra(J2meGameActivity.EXTRA_LANDSCAPE, getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("j2me_landscape_${cfg.id}", false)))
         }
     }
