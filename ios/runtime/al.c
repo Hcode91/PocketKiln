@@ -64,7 +64,12 @@ IMP(_alBufferData) { if (get_alBufferData()) get_alBufferData()(ARG(c, 0), ARG(c
 IMP(_alDistanceModel) { if (get_alDistanceModel()) get_alDistanceModel()(ARG(c, 0)); }
 IMP(_alEnable) { if (get_alEnable()) get_alEnable()(ARG(c, 0)); }
 IMP(_alGetBufferi) { if (get_alGetBufferi()) get_alGetBufferi()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2))); else ST32(ARG(c, 2), 0); }
-IMP(_alGetError) { RET(c, get_alGetError() ? get_alGetError()() : 0); }
+/* with no current context, OpenAL Soft says AL_INVALID_OPERATION where iOS says no error (Asphalt 4 checks
+   alGetError right after alcOpenDevice and gave up on sound) */
+IMP(_alGetError) {
+    if (!get_alGetError() || !get_alcGetCurrentContext() || !get_alcGetCurrentContext()()) { RET(c, 0); return; }
+    RET(c, get_alGetError()());
+}
 IMP(_alGetListener3f) { if (get_alGetListener3f()) get_alGetListener3f()(ARG(c, 0), PTR(ARG(c, 1)), PTR(ARG(c, 2)), PTR(ARG(c, 3))); }
 IMP(_alGetListenerf) { if (get_alGetListenerf()) get_alGetListenerf()(ARG(c, 0), PTR(ARG(c, 1))); else ST32(ARG(c, 1), 0); }
 IMP(_alGetListeneri) { if (get_alGetListeneri()) get_alGetListeneri()(ARG(c, 0), PTR(ARG(c, 1))); else ST32(ARG(c, 1), 0); }
@@ -176,4 +181,62 @@ void al_stream_pause(int paused) {
     if (!stream_dev || !have()) return;
     void (*f)(void *) = (void (*)(void *))dlsym(al, paused ? "alcDevicePauseSOFT" : "alcDeviceResumeSOFT");
     if (f) f(stream_dev);
+}
+
+/* ------------------------------------------------------------------ PCM outputs of their own (audio queues): each is a
+ * source on the stream device and context above, made current on the thread that feeds it */
+typedef struct { uint32_t src, bufs[8]; int nfree; } ALOut;
+static int stream_ctx_ready(void) {
+    if (!have()) return 0;
+    void *(*open_dev)(const char *) = (void *(*)(const char *))dlsym(al, "alcOpenDevice");
+    void *(*create)(void *, const int *) = (void *(*)(void *, const int *))dlsym(al, "alcCreateContext");
+    int (*set_thread)(void *) = (int (*)(void *))dlsym(al, "alcSetThreadContext");
+    if (!open_dev || !create || !set_thread) return 0;
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&m);
+    if (!stream_dev) stream_dev = open_dev(NULL);
+    if (stream_dev && !stream_ctx) stream_ctx = create(stream_dev, NULL);
+    pthread_mutex_unlock(&m);
+    return stream_ctx && set_thread(stream_ctx);
+}
+void *al_out_new(void) {
+    if (!stream_ctx_ready()) return NULL;
+    ALOut *o = calloc(1, sizeof *o);
+    get_alGenSources()(1, &o->src);
+    get_alGenBuffers()(8, o->bufs);
+    o->nfree = 8;
+    return o;
+}
+static void out_reclaim(ALOut *o) {
+    void (*unqueue)(uint32_t, int, uint32_t *) = (void (*)(uint32_t, int, uint32_t *))dlsym(al, "alSourceUnqueueBuffers");
+    int processed = 0; get_alGetSourcei()(o->src, 0x1016, &processed);
+    while (processed-- > 0 && o->nfree < 8) { uint32_t b; unqueue(o->src, 1, &b); o->bufs[o->nfree++] = b; }
+}
+void al_out_queue(void *p, const int16_t *pcm, int frames, int channels, int rate, float gain) {
+    ALOut *o = p;
+    void (*queue)(uint32_t, int, const uint32_t *) = (void (*)(uint32_t, int, const uint32_t *))dlsym(al, "alSourceQueueBuffers");
+    for (;;) {
+        out_reclaim(o);
+        if (o->nfree > 4) break;
+        struct timespec t = {0, 2000000}; nanosleep(&t, NULL);
+    }
+    uint32_t b = o->bufs[--o->nfree];
+    get_alBufferData()(b, channels == 1 ? 0x1101 : 0x1103, (void *)pcm, (uint32_t)(frames * channels * 2), (uint32_t)rate);
+    queue(o->src, 1, &b);
+    get_alSourcef()(o->src, 0x100A /* AL_GAIN */, gain);
+    int state = 0; get_alGetSourcei()(o->src, 0x1010, &state);
+    if (state != 0x1012) get_alSourcePlay()(o->src);
+}
+void al_out_stop(void *p, int flush) {
+    ALOut *o = p;
+    get_alSourceStop()(o->src);
+    if (flush) { get_alSourcei()(o->src, 0x1009 /* AL_BUFFER */, 0); o->nfree = 8; }
+    else out_reclaim(o);
+}
+void al_out_free(void *p) {
+    ALOut *o = p;
+    get_alSourceStop()(o->src);
+    get_alDeleteSources()(1, &o->src);
+    get_alDeleteBuffers()(8, o->bufs);
+    free(o);
 }

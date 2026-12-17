@@ -17,6 +17,7 @@ the sources linked below.
 | Khronos EGL/GLES headers (iPhone player) | MIT | https://github.com/KhronosGroup |
 | ANGLE EGL extension headers (`Platform.h`, `eglext_angle.h`, iPhone player) | BSD-3-Clause | https://chromium.googlesource.com/angle/angle |
 | stb_image, stb_image_write and stb_truetype (Sean Barrett; stb_truetype draws text in the iPhone player) | MIT or Unlicense (public domain) | https://github.com/nothings/stb |
+| Apple Lossless decoder (`third_party/alac`, Apple), playing ALAC music in iPhone games (Asphalt 4) | Apache 2.0 (third_party/alac/LICENSE) | https://github.com/macosforge/alac |
 | Icon shapes based on Google's Material icons | Apache-2.0 | https://github.com/google/material-design-icons |
 | LZMA SDK decoders (Igor Pavlov), for unpacking GOG installers | Public domain | https://www.7-zip.org/sdk.html |
 | libmspack (Stuart Caie), cabinet reader in `third_party/libmspack`, for taking the DLLs a game needs (such as the Visual C++ 2005 runtime) out of the redistributable installer that came with it | LGPL-2.1 | https://github.com/kyz/libmspack |

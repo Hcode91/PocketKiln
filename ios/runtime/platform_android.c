@@ -270,3 +270,71 @@ JNIEXPORT void JNICALL JNIFN(nativeTextResult)(JNIEnv *env, jobject self, jboole
 }
 
 void platform_init(int w, int h) { (void)w; (void)h; }
+
+/* ------------------------------------------------------------------ AAC for audio queues: the phone's decoder
+ * (MediaCodec), fed one packet at a time; the PCM it has ready comes back (it runs a packet or two behind) */
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaFormat.h>
+#include <string.h>
+typedef struct { AMediaCodec *mc; int rate, ch; int64_t pts; } AacDec;
+void *platform_aac_open(const unsigned char *asc, int len, int rate, int channels) {
+    AMediaCodec *mc = AMediaCodec_createDecoderByType("audio/mp4a-latm");
+    if (!mc) return NULL;
+    AMediaFormat *f = AMediaFormat_new();
+    AMediaFormat_setString(f, AMEDIAFORMAT_KEY_MIME, "audio/mp4a-latm");
+    AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_SAMPLE_RATE, rate > 0 ? rate : 44100);
+    AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_CHANNEL_COUNT, channels > 0 ? channels : 2);
+    AMediaFormat_setInt32(f, "is-adts", 0);
+    AMediaFormat_setBuffer(f, "csd-0", (void *)asc, (size_t)len);
+    media_status_t st = AMediaCodec_configure(mc, f, NULL, NULL, 0);
+    AMediaFormat_delete(f);
+    if (st != AMEDIA_OK || AMediaCodec_start(mc) != AMEDIA_OK) { AMediaCodec_delete(mc); return NULL; }
+    AacDec *d = calloc(1, sizeof *d);
+    d->mc = mc; d->rate = rate > 0 ? rate : 44100; d->ch = channels > 0 ? channels : 2;
+    rt_log("[audio] AAC through the phone's decoder (%d Hz, %d channel(s))", d->rate, d->ch);
+    return d;
+}
+int platform_aac_decode(void *p, const unsigned char *pkt, int len, short *out, int max, int *rate, int *ch) {
+    AacDec *d = p;
+    ssize_t i = AMediaCodec_dequeueInputBuffer(d->mc, 20000);
+    if (i >= 0) {
+        size_t cap = 0;
+        uint8_t *b = AMediaCodec_getInputBuffer(d->mc, (size_t)i, &cap);
+        size_t n = (size_t)len < cap ? (size_t)len : cap;
+        if (b) memcpy(b, pkt, n);
+        AMediaCodec_queueInputBuffer(d->mc, (size_t)i, 0, n, (uint64_t)d->pts, 0);
+        d->pts += 1024LL * 1000000 / d->rate;
+    }
+    int got = 0;
+    for (;;) {
+        AMediaCodecBufferInfo info;
+        ssize_t o = AMediaCodec_dequeueOutputBuffer(d->mc, &info, got ? 0 : 3000);
+        if (o >= 0) {
+            size_t sz = 0;
+            uint8_t *b = AMediaCodec_getOutputBuffer(d->mc, (size_t)o, &sz);
+            int n = info.size / 2;
+            if (n > max - got) n = max - got;
+            if (b && n > 0) { memcpy(out + got, b + info.offset, (size_t)n * 2); got += n; }
+            AMediaCodec_releaseOutputBuffer(d->mc, (size_t)o, false);
+            continue;
+        }
+        if (o == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+            AMediaFormat *f = AMediaCodec_getOutputFormat(d->mc);
+            int32_t v;
+            if (AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_SAMPLE_RATE, &v)) d->rate = v;
+            if (AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &v)) d->ch = v;
+            AMediaFormat_delete(f);
+            continue;
+        }
+        if (o == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
+        break;
+    }
+    *rate = d->rate; *ch = d->ch;
+    return got;
+}
+void platform_aac_close(void *p) {
+    AacDec *d = p;
+    AMediaCodec_stop(d->mc);
+    AMediaCodec_delete(d->mc);
+    free(d);
+}

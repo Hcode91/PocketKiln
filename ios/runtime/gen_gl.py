@@ -171,7 +171,10 @@ def main():
         # (Gangstar Vegas's render-state reset). The rest are still checked once a frame (gl_present).
         rare = name.startswith(('glTex', 'glCompressedTex', 'glFramebuffer', 'glRenderbuffer', 'glCheckFramebuffer', 'glGenerateMipmap', 'glBlitFramebuffer', 'glBufferData'))
         check = f' if (frames_presented < 18000) gl_check_errors("{name}");' if rare and name != 'glGetError' else ''
-        out.append(f'void IMP__{name}(CPU *c) {{ gl_last_call = "{name}"; {guard}{hook}{body}{check} }}')
+        trace = ''
+        if rare or name.startswith(('glBind', 'glGen', 'glDelete')):   # PPN_GL_TRACE: these calls with their arguments
+            trace = f'{{ static int tr = -1; if (tr < 0) tr = getenv("PPN_GL_TRACE") != NULL; if (tr) rt_log("[gltrace] {name} %x %x %x %x %x %x", ARG(c, 0), ARG(c, 1), ARG(c, 2), ARG(c, 3), ARG(c, 4), ARG(c, 5)); }} '
+        out.append(f'void IMP__{name}(CPU *c) {{ gl_last_call = "{name}"; {trace}{guard}{hook}{body}{check} }}')
         table.append((name, real))
     out.append('void gl_tex_image(CPU *c);')
     out.append('void gl_before_draw(void);')
@@ -181,12 +184,12 @@ def main():
     out.append('}')
     out.append('void gl_call_tex_image(uint32_t t, uint32_t l, uint32_t f, uint32_t w, uint32_t h, uint32_t b, '
                'uint32_t ff, uint32_t ty, const void *px) { gl_note_level(t, l, w, h); p_glTexImage2D(t, l, f, w, h, b, ff, ty, (void *)px); '
-               'gl_check_errors("glTexImage2D"); }')
+               'gl_tex_image_check(t, l, f, w, h, ff, ty); }')
     # forward declare the before-draw hook before use
     src = '\n'.join(out)
     src = src.replace('#include "rt.h"\n', '#include "rt.h"\n#include <stdlib.h>\nvoid gl_before_draw(void);\nvoid gl_tex_image(CPU *c);\n'
                       'void gl_tex_storage(CPU *c);\nvoid *gl_aptr(uint32_t v);\nvoid *gl_eptr(uint32_t v);\nvoid gl_note_level(uint32_t, uint32_t, uint32_t, uint32_t);\n'
-                      'extern const char *gl_last_call;\nvoid gl_check_errors(const char *where); int gl_has_lod_bias(void); extern int frames_presented;\n'
+                      'extern const char *gl_last_call;\nvoid gl_check_errors(const char *where); void gl_tex_image_check(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t); int gl_has_lod_bias(void); extern int frames_presented;\n'
                       'int gl_server_virtual(void);\nint gl_client_virtual(void);\nvoid gl_virtual_begin(void);\nvoid gl_virtual_end(void);\n', 1)
     open('gl_gen.c', 'w').write(src + '\n')
 

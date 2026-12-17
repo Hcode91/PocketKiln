@@ -4,6 +4,16 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **sound for Asphalt 4**, and for games that play through audio queues and audio files. Audio queues
+  really play now (each on an OpenAL source of its own, buffers handed back to the game as on iOS): linear PCM,
+  Apple Lossless (Apple's open-source decoder, `third_party/alac`) and AAC (the phone's decoder). AudioFileStream
+  parses WAV and MPEG-4 audio (.m4a) into packets, and AudioFile opens, describes and reads them (Asphalt 4's sound
+  effects come through the first, its music, Apple Lossless .m4a, through the second). OpenAL: alGetError with no
+  current context says no error, as iOS does (Asphalt 4 gave up on sound otherwise).
+- iPhone (OpenGL ES 1): framebuffers other than the window's are real ones (render to texture), with real
+  renderbuffers, and the game's own viewport while one is bound. Asphalt 4 attaches a texture to one, which the
+  phone's driver refused when every framebuffer was the window: a black screen. glTexImage2D errors now say what
+  it was given.
 - iPhone: **Asphalt 4: Elite Racing** (Gameloft, 2009, version 1.3.8), new: menus and races run on the desktop (no
   sound yet). The recompiler now finds C++ static constructors kept in __TEXT,__StaticInit (it missed 2,400 of the
   game's functions, and the game crashed at start); libstdc++'s atomic counters and string _Rep::_M_destroy;

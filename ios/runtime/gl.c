@@ -80,7 +80,9 @@ void gl_init(void) {
     gl_load_generated();
 }
 
+static int fb_real_bound;
 void IMP__glViewport(CPU *c) {
+    if (fb_real_bound) { p_glViewport((GLint)ARG(c, 0), (GLint)ARG(c, 1), (GLsizei)ARG(c, 2), (GLsizei)ARG(c, 3)); return; }
     vp[0] = (int)ARG(c, 0); vp[1] = (int)ARG(c, 1); vp[2] = (int)ARG(c, 2); vp[3] = (int)ARG(c, 3);
     int r[4]; box_to_window(vp[0], vp[1], vp[2], vp[3], r);
     p_glViewport(r[0], r[1], r[2], r[3]);
@@ -88,7 +90,7 @@ void IMP__glViewport(CPU *c) {
 
 /* clears fill the whole window, so the bars stay black; the game's clear covers only its area */
 void IMP__glClear(CPU *c) {
-    if (gl_es2) { p_glClear(ARG(c, 0)); return; }
+    if (gl_es2 || fb_real_bound) { p_glClear(ARG(c, 0)); return; }
     int had = p_glIsEnabled(GL_SCISSOR_TEST);
     p_glEnable(GL_SCISSOR_TEST);
     int r[4]; box_to_window(0, 0, log_w, log_h, r);
@@ -97,9 +99,43 @@ void IMP__glClear(CPU *c) {
     if (!had) p_glDisable(GL_SCISSOR_TEST);
 }
 
-/* framebuffers: the game makes one with the window's renderbuffer; binding any framebuffer binds the window */
+/* framebuffers (OpenGL ES 1): the framebuffer the game makes with the window's renderbuffer is the window; any
+ * other (render to texture: Asphalt 4's 512x512 one) is a real framebuffer object, made when the game first binds
+ * it and dropped again if the window's renderbuffer turns up on it. Renderbuffers other than the window's become
+ * real ones when they're attached to a real framebuffer. While a real one is bound, viewports, scissors and clears
+ * are the game's own (no fitting to the window). */
 static uint32_t next_name = 1;
 static void gen_names(CPU *c) { uint32_t n = ARG(c, 0), p = ARG(c, 1); for (uint32_t i = 0; i < n; i++) ST32(p + 4 * i, next_name++); }
+#define NFB 64
+static struct { uint32_t name, real; int window; } fbs[NFB];
+static struct { uint32_t name, real, fmt, w, h; } rbs[NFB];
+static uint32_t bound_fb, bound_rb, window_rb;
+/* fb_real_bound (above): a real framebuffer is bound, the game's viewport as it is */
+static void *glp(const char *a, const char *b) { void *p = platform_gl_proc(a); return p ? p : platform_gl_proc(b); }
+static void (*f_gen_fb)(GLsizei, GLuint *), (*f_del_fb)(GLsizei, const GLuint *), (*f_gen_rb)(GLsizei, GLuint *),
+            (*f_del_rb)(GLsizei, const GLuint *), (*f_bind_rb)(GLenum, GLuint), (*f_rb_storage)(GLenum, GLenum, GLsizei, GLsizei),
+            (*f_fb_rb)(GLenum, GLenum, GLenum, GLuint);
+static GLenum (*f_check)(GLenum);
+static void fb_procs(void) {
+    if (f_gen_fb) return;
+    f_gen_fb = glp("glGenFramebuffersOES", "glGenFramebuffers"); f_del_fb = glp("glDeleteFramebuffersOES", "glDeleteFramebuffers");
+    f_gen_rb = glp("glGenRenderbuffersOES", "glGenRenderbuffers"); f_del_rb = glp("glDeleteRenderbuffersOES", "glDeleteRenderbuffers");
+    f_bind_rb = glp("glBindRenderbufferOES", "glBindRenderbuffer"); f_rb_storage = glp("glRenderbufferStorageOES", "glRenderbufferStorage");
+    f_fb_rb = glp("glFramebufferRenderbufferOES", "glFramebufferRenderbuffer"); f_check = glp("glCheckFramebufferStatusOES", "glCheckFramebufferStatus");
+}
+static int fb_slot(uint32_t name, int make) {
+    for (int i = 0; i < NFB; i++) if (fbs[i].name == name) return i;
+    if (!make) return -1;
+    for (int i = 0; i < NFB; i++) if (!fbs[i].name) { fbs[i].name = name; fbs[i].real = 0; fbs[i].window = 0; return i; }
+    return -1;
+}
+static int rb_slot(uint32_t name, int make) {
+    for (int i = 0; i < NFB; i++) if (rbs[i].name == name) return i;
+    if (!make) return -1;
+    for (int i = 0; i < NFB; i++) if (!rbs[i].name) { memset(&rbs[i], 0, sizeof rbs[i]); rbs[i].name = name; return i; }
+    return -1;
+}
+static void bind_window_fb(void) { fb_real_bound = 0; if (p_glBindFramebufferOES) p_glBindFramebufferOES(GL_FRAMEBUFFER_OES, platform_default_framebuffer()); }
 /* an OpenGL ES 2 game's OES calls are the real thing (gl2.c) */
 void IMP__glGenFramebuffers(CPU *c); void IMP__glGenRenderbuffers(CPU *c); void IMP__glDeleteFramebuffers(CPU *c);
 void IMP__glDeleteRenderbuffers(CPU *c); void IMP__glBindFramebuffer(CPU *c); void IMP__glBindRenderbuffer(CPU *c);
@@ -107,14 +143,73 @@ void IMP__glRenderbufferStorage(CPU *c); void IMP__glFramebufferRenderbuffer(CPU
 void IMP__glGetRenderbufferParameteriv(CPU *c); void IMP__glCheckFramebufferStatus(CPU *c);
 void IMP__glGenFramebuffersOES(CPU *c) { if (gl_es2) { IMP__glGenFramebuffers(c); return; } gen_names(c); }
 void IMP__glGenRenderbuffersOES(CPU *c) { if (gl_es2) { IMP__glGenRenderbuffers(c); return; } gen_names(c); }
-void IMP__glDeleteFramebuffersOES(CPU *c) { if (gl_es2) IMP__glDeleteFramebuffers(c); }
-void IMP__glDeleteRenderbuffersOES(CPU *c) { if (gl_es2) IMP__glDeleteRenderbuffers(c); }
-void IMP__glBindFramebufferOES(CPU *c) { if (gl_es2) { IMP__glBindFramebuffer(c); return; } if (p_glBindFramebufferOES) p_glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0); }
-void IMP__glBindRenderbufferOES(CPU *c) { if (gl_es2) IMP__glBindRenderbuffer(c); }
-void IMP__glRenderbufferStorageOES(CPU *c) { if (gl_es2) { IMP__glRenderbufferStorage(c); return; } rt_log("[gl] renderbuffer storage %ux%u", ARG(c, 2), ARG(c, 3)); }
-void IMP__glFramebufferRenderbufferOES(CPU *c) { if (gl_es2) IMP__glFramebufferRenderbuffer(c); }
+void IMP__glDeleteFramebuffersOES(CPU *c) {
+    if (gl_es2) { IMP__glDeleteFramebuffers(c); return; }
+    fb_procs();
+    for (uint32_t i = 0; i < ARG(c, 0); i++) {
+        int k = fb_slot(LD32(ARG(c, 1) + 4 * i), 0);
+        if (k < 0) continue;
+        if (fbs[k].real && f_del_fb) { GLuint r = fbs[k].real; f_del_fb(1, &r); }
+        if (bound_fb == fbs[k].name) { bound_fb = 0; bind_window_fb(); }
+        fbs[k].name = 0;
+    }
+}
+void IMP__glDeleteRenderbuffersOES(CPU *c) {
+    if (gl_es2) { IMP__glDeleteRenderbuffers(c); return; }
+    fb_procs();
+    for (uint32_t i = 0; i < ARG(c, 0); i++) {
+        int k = rb_slot(LD32(ARG(c, 1) + 4 * i), 0);
+        if (k < 0) continue;
+        if (rbs[k].real && f_del_rb) { GLuint r = rbs[k].real; f_del_rb(1, &r); }
+        rbs[k].name = 0;
+    }
+}
+void IMP__glBindFramebufferOES(CPU *c) {
+    if (gl_es2) { IMP__glBindFramebuffer(c); return; }
+    fb_procs();
+    uint32_t name = ARG(c, 1);
+    bound_fb = name;
+    int k = name ? fb_slot(name, 1) : -1;
+    if (k < 0 || fbs[k].window || !f_gen_fb) { bind_window_fb(); return; }
+    if (!fbs[k].real) { GLuint r = 0; f_gen_fb(1, &r); fbs[k].real = r; }
+    p_glBindFramebufferOES(GL_FRAMEBUFFER_OES, fbs[k].real);
+    fb_real_bound = 1;
+}
+void IMP__glBindRenderbufferOES(CPU *c) { if (gl_es2) { IMP__glBindRenderbuffer(c); return; } bound_rb = ARG(c, 1); }
+void IMP__glRenderbufferStorageOES(CPU *c) {
+    if (gl_es2) { IMP__glRenderbufferStorage(c); return; }
+    rt_log("[gl] renderbuffer storage %ux%u", ARG(c, 2), ARG(c, 3));
+    int k = rb_slot(bound_rb, 1);
+    if (k >= 0) { rbs[k].fmt = ARG(c, 1); rbs[k].w = ARG(c, 2); rbs[k].h = ARG(c, 3); }
+}
+void IMP__glFramebufferRenderbufferOES(CPU *c) {   /* (target, attachment, rb target, renderbuffer) */
+    if (gl_es2) { IMP__glFramebufferRenderbuffer(c); return; }
+    fb_procs();
+    uint32_t rb = ARG(c, 3);
+    int k = bound_fb ? fb_slot(bound_fb, 1) : -1;
+    if (k < 0) return;
+    if (rb && rb == window_rb) {   /* this one is the window */
+        if (fbs[k].real && f_del_fb) { GLuint r = fbs[k].real; f_del_fb(1, &r); fbs[k].real = 0; }
+        fbs[k].window = 1;
+        bind_window_fb();
+        return;
+    }
+    if (fbs[k].window || !fbs[k].real || !f_fb_rb) return;
+    int r = rb_slot(rb, 0);
+    if (r < 0 || !rbs[r].w) return;
+    if (!rbs[r].real) {
+        GLuint n = 0; f_gen_rb(1, &n); rbs[r].real = n;
+        f_bind_rb(GL_RENDERBUFFER_OES, n);
+        uint32_t fmt = rbs[r].fmt;
+        if (fmt == 0x81A6 || fmt == 0x81A7) fmt = 0x81A5;   /* DEPTH_COMPONENT24/32 -> 16 if the driver lacks them */
+        f_rb_storage(GL_RENDERBUFFER_OES, rbs[r].fmt, (GLsizei)rbs[r].w, (GLsizei)rbs[r].h);
+        if (((GLenum (*)(void))platform_gl_proc("glGetError"))() != 0) f_rb_storage(GL_RENDERBUFFER_OES, fmt, (GLsizei)rbs[r].w, (GLsizei)rbs[r].h);
+    }
+    f_fb_rb(GL_FRAMEBUFFER_OES, ARG(c, 1), GL_RENDERBUFFER_OES, rbs[r].real);
+}
 void gl_window_renderbuffer(void) {
     if (gl_es2) { gl2_window_storage(log_w, log_h); return; }
+    window_rb = bound_rb;
     rt_log("[gl] window renderbuffer %dx%d", log_w, log_h);
 }
 
@@ -304,6 +399,7 @@ void *gl_aptr(uint32_t v) { return bound_array ? (void *)(uintptr_t)v : v ? PTR(
 void *gl_eptr(uint32_t v) { return bound_element ? (void *)(uintptr_t)v : v ? PTR(v) : NULL; }
 
 void IMP__glScissor(CPU *c) {
+    if (fb_real_bound) { p_glScissor((GLint)ARG(c, 0), (GLint)ARG(c, 1), (GLsizei)ARG(c, 2), (GLsizei)ARG(c, 3)); return; }
     int r[4]; box_to_window((int)ARG(c, 0), (int)ARG(c, 1), (int)ARG(c, 2), (int)ARG(c, 3), r);
     p_glScissor(r[0], r[1], r[2], r[3]);
 }
@@ -376,7 +472,10 @@ void IMP__glGetRenderbufferParameterivOES(CPU *c) {
     ST32(out, pname == GL_RENDERBUFFER_WIDTH_OES ? (uint32_t)log_w : pname == GL_RENDERBUFFER_HEIGHT_OES ? (uint32_t)log_h
               : pname == GL_RENDERBUFFER_INTERNAL_FORMAT_OES ? GL_RGBA8_OES : pname == 0x8D54 /* depth size */ ? 24 : 8);
 }
-void IMP__glCheckFramebufferStatusOES(CPU *c) { RET(c, GL_FRAMEBUFFER_COMPLETE_OES); }
+void IMP__glCheckFramebufferStatusOES(CPU *c) {
+    if (fb_real_bound && f_check) { RET(c, f_check(GL_FRAMEBUFFER_OES)); return; }
+    RET(c, GL_FRAMEBUFFER_COMPLETE_OES);
+}
 
 /* ------------------------------------------------------------------ incomplete textures
  * OpenGL ES 1.1 says a texture unit whose texture is incomplete (mipmap filtering without every mip
@@ -544,6 +643,14 @@ void IMP__glDrawElements(CPU *c) { gl_last_call = "glDrawElements";
  * Checked once a frame and after every texture upload, with the last GL call the game made, so a
  * driver that refuses something a game relies on shows up by name (the first 40, each kind once). */
 
+/* glTexImage2D's errors with what it was given (formats a phone's GLES 1 driver refuses) */
+void gl_tex_image_check(uint32_t t, uint32_t l, uint32_t f, uint32_t w, uint32_t h, uint32_t ff, uint32_t ty) {
+    static unsigned (*ge)(void); static int told;
+    if (!ge) ge = (unsigned (*)(void))platform_gl_proc("glGetError");
+    unsigned e = ge ? ge() : 0;
+    if (e && told++ < 8) rt_log("[gl] error 0x%x after glTexImage2D(target %x, level %u, internal %x, %ux%u, format %x, type %x)", e, t, l, f, w, h, ff, ty);
+    if (e) gl_check_errors("glTexImage2D");
+}
 void gl_check_errors(const char *where) {
     static unsigned (*ge)(void); static int told; static struct { unsigned e; const char *w; } seen[64]; static int ns;
     if (!ge) ge = (unsigned (*)(void))platform_gl_proc("glGetError");

@@ -380,3 +380,8 @@ int main(int argc, char **argv) {
     mkdir(argv[4], 0755);
     return game_start(argv[1], argv[2], argv[3], argv[4]);
 }
+
+/* AAC (audio queues): the desktop has no decoder here, so such queues play silence */
+void *platform_aac_open(const unsigned char *asc, int len, int rate, int channels) { (void)asc; (void)len; (void)rate; (void)channels; return NULL; }
+int platform_aac_decode(void *d, const unsigned char *pkt, int len, short *out, int max, int *rate, int *ch) { (void)d; (void)pkt; (void)len; (void)out; (void)max; (void)rate; (void)ch; return 0; }
+void platform_aac_close(void *d) { (void)d; }
