@@ -4,6 +4,17 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC: **WWF With Authority! starts and plays offline** on the desktop runner: the "can't reach the server, play
+  offline?" prompt, making a manager and the offline introduction. Fixes found on the way, for every game:
+  - Winsock: wsock32.dll's functions 10-12 are inet_addr, inet_ntoa and ioctlsocket (ws2_32 numbers them 11, 12,
+    10). Since the Cube World fix both DLLs used ws2_32's numbers, so a wsock32 game calling ioctlsocket got
+    inet_ntoa, which takes fewer arguments: its stack and saved registers were thrown off.
+  - Windows with WS_CLIPCHILDREN no longer draw over their child windows (a parent erasing its background wiped the
+    whole game screen).
+  - Edit boxes take typed text (focus on a click, characters and backspace, length limits, password stars, a caret,
+    EN_CHANGE) without each typed letter arriving twice; rich text (RTF) put in an edit box shows as wrapped,
+    scrollable plain text, as the RichEdit box it stands in for would.
+  - Pattern brushes made with CreateBrushIndirect (BS_PATTERN, BS_DIBPATTERNPT).
 - J2ME: **WWE Hardcore (THQ Wireless, the Nokia 176x208 build) runs**, with touch buttons for its keys (punch,
   kick, two specials, block/pin, soft keys, sound). New in the J2ME runtime for it: Nokia's FullCanvas and Sound
   (tones, Smart Messaging ringtones as square waves, WAV), forms with text boxes (shown as a dialog with the

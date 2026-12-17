@@ -633,6 +633,42 @@ struct WClass { uint32_t proc = 0, style = 0, brush = 0, menu = 0, extra = 0, wn
 static std::map<std::string, WClass> g_classes;   // lower-case name, or "#atom"
 static uint32_t g_next_atom = 0xC100;
 enum CtlKind { C_NONE, C_BUTTON, C_STATIC, C_SCROLL, C_EDIT, C_DIALOG };
+// Rich text ("{\rtf1 ...") as plain text: what a RichEdit box would show, for edit boxes given RTF (games that
+// fall back to a plain edit box when riched32.dll isn't there, like WWF With Authority!'s licence)
+static std::string rtf_plain(const std::string& in) {
+    if (in.compare(0, 5, "{\\rtf") != 0) return in;
+    std::string out;
+    int depth = 0, skip_depth = -1;   // groups to leave out (font and colour tables, pictures...)
+    for (size_t i = 0; i < in.size(); ++i) {
+        char ch = in[i];
+        if (ch == '{') { ++depth; continue; }
+        if (ch == '}') { if (depth == skip_depth) skip_depth = -1; --depth; continue; }
+        if (ch == '\\') {
+            if (i + 1 < in.size() && (in[i + 1] == '\\' || in[i + 1] == '{' || in[i + 1] == '}')) { if (skip_depth < 0) out += in[i + 1]; ++i; continue; }
+            if (i + 1 < in.size() && in[i + 1] == '\'') {   // \'hh: a character by its code
+                if (i + 3 < in.size() && skip_depth < 0) out += (char)strtol(in.substr(i + 2, 2).c_str(), nullptr, 16);
+                i += 3; continue;
+            }
+            if (i + 1 < in.size() && in[i + 1] == '*') { if (skip_depth < 0) skip_depth = depth; ++i; continue; }
+            size_t j = i + 1;
+            while (j < in.size() && isalpha((unsigned char)in[j])) ++j;
+            std::string word = in.substr(i + 1, j - i - 1);
+            while (j < in.size() && (isdigit((unsigned char)in[j]) || in[j] == '-')) ++j;
+            if (j < in.size() && in[j] == ' ') ++j;
+            i = j - 1;
+            if (skip_depth < 0) {
+                if (word == "fonttbl" || word == "colortbl" || word == "stylesheet" || word == "info" || word == "pict") skip_depth = depth;
+                else if (word == "par" || word == "line") out += "\r\n";
+                else if (word == "tab") out += '\t';
+            }
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') continue;
+        if (skip_depth < 0 && depth > 0) out += ch;
+    }
+    return out;
+}
+
 struct Win {
     uint32_t hwnd = 0, proc = 0, parent = 0, owner = 0, style = 0, exstyle = 0, id = 0, inst = 0;
     int x = 0, y = 0, w = 0, h = 0;   // a child: in its parent's client area; a top-level window: on the screen
@@ -656,12 +692,19 @@ static std::map<uint32_t, Win> g_wins;
 static std::vector<uint32_t> g_z;     // top-level windows, bottom to top
 static uint32_t g_next_hwnd = 0x00020010;
 static uint32_t g_main = 0, g_focus = 0, g_capture = 0;
+static const uint32_t TYPED_LP = 0x00FF0001;   // a key press made for typed text: its character is sent with it
 static const uint32_t DESKTOP = 0x00010014;
 static int g_sw = 800, g_sh = 600;   // the screen
 static uint32_t g_proc_def = 0, g_proc_dlg = 0, g_proc_ctl = 0;   // thunks of the built-in window procedures
 static bool g_screen_dirty = true;
 
 static Win* win(uint32_t h) { auto it = g_wins.find(h); return it == g_wins.end() ? nullptr : &it->second; }
+// a window's text; rich text given to an edit box makes it what a RichEdit would be: read-only, several lines
+static void set_text(Win* w, const std::string& s) {
+    bool rtf = s.compare(0, 5, "{\\rtf") == 0;
+    w->text = rtf_plain(s);
+    if (rtf && w->ctl == C_EDIT) w->style = (w->style | 0x4 | 0x800) & ~0x80u;   // ES_MULTILINE | ES_READONLY, wrapped
+}
 static bool is_child(const Win& w) { return (w.style & 0x40000000) != 0 && w.parent; }
 static Win* top_of(uint32_t h) {
     Win* w = win(h);
@@ -742,6 +785,15 @@ static bool dc_target(Dc* d, Target& t) {
         }
         r = r & Rc{0, 0, t.b->w, t.b->h};
         t.vis = {r};
+        // WS_CLIPCHILDREN: the window's drawing leaves its visible children alone (WWF With Authority!'s main
+        // window erases itself behind the child that holds the whole screen)
+        if (w->style & 0x02000000) {
+            Rgn kids;
+            for (auto& [kh, k] : g_wins)
+                if (k.parent == h && is_child(k) && (k.style & 0x10000000) && k.w > 0 && k.h > 0)
+                    kids.push_back(Rc{t.ox + k.x, t.oy + k.y, t.ox + k.x + k.w, t.oy + k.y + k.h});
+            if (!kids.empty()) t.vis = rgn_diff(t.vis, kids);
+        }
         if (d->in_paint && !d->paint.empty()) t.vis = rgn_and(t.vis, {d->paint.off(t.ox, t.oy)});
     }
     if (d->has_clip) {
@@ -900,7 +952,17 @@ static void draw_control(uint32_t h, Dc* d) {
     if (w->ctl == C_EDIT) {
         fill_solid(d, r, 0xFFFFFF); edge3d(d, r, true);
         d->text = 0;
-        draw_text(d, w->text, {3, 0, w->w - 3, w->h}, 0x24, nullptr);
+        if (w->style & 4) {   // ES_MULTILINE: wrapped, scrolled by sb_pos pixels (dragged or the wheel)
+            Rc calc{3, 3, w->w - 3, 3};
+            draw_text(d, w->text, calc, 0x10 | 0x400, &calc);   // DT_WORDBREAK | DT_CALCRECT
+            int most = std::max(0, (calc.b - calc.t) - (w->h - 6));
+            w->sb_pos = std::max(0, std::min(w->sb_pos, most));
+            draw_text(d, w->text, {3, 3 - w->sb_pos, w->w - 3, 3 - w->sb_pos + (calc.b - calc.t) + 4}, 0x10, nullptr);
+        } else {
+            std::string shown = (w->style & 0x20) ? std::string(w->text.size(), '*') : w->text;   // ES_PASSWORD
+            if (g_focus == w->hwnd && !(w->style & 0x800)) shown += '|';                         // the caret
+            draw_text(d, shown, {3, 0, w->w - 3, w->h}, 0x24, nullptr);
+        }
         return;
     }
 }
@@ -1219,16 +1281,17 @@ static void pump_input() {
     for (uint32_t ch; (ch = kplat::text_take()) != 0;) {
         uint32_t t = key_target();
         if (!t) continue;
+        // (the key presses carry scan code 0xFF: TranslateMessage leaves them alone, as the character is sent here)
         if (ch & kplat::TEXT_KEY) {
             uint32_t vk = ch & 0xFF;
-            post(t, 0x0100, vk, 1);
+            post(t, 0x0100, vk, TYPED_LP);
             if (vk == 0x08 || vk == 0x0D || vk == 0x1B) post(t, 0x0102, vk, 1);
-            post(t, 0x0101, vk, 0xC0000001u);
+            post(t, 0x0101, vk, 0xC0000000u | TYPED_LP);
         } else {
             uint32_t vk = ch >= 'a' && ch <= 'z' ? ch - 32 : (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ' ? ch : 0;
-            if (vk) post(t, 0x0100, vk, 1);
+            if (vk) post(t, 0x0100, vk, TYPED_LP);
             post(t, 0x0102, ch < 256 ? ch : '?', 1);
-            if (vk) post(t, 0x0101, vk, 0xC0000001u);
+            if (vk) post(t, 0x0101, vk, 0xC0000000u | TYPED_LP);
         }
     }
     if (kplat::quit_requested() && !g_quit) { if (g_main) post(g_main, 0x0010, 0, 0); }
@@ -1308,7 +1371,7 @@ static uint32_t dispatch(const QMsg& m) {
     return send(m.hwnd, m.msg, m.wp, m.lp);
 }
 static void translate(const QMsg& m) {
-    if (m.msg != 0x0100) return;
+    if (m.msg != 0x0100 || (m.lp & 0x00FF0000) == 0x00FF0000) return;
     uint32_t vk = m.wp, ch = 0;
     bool shift = g_keys[0x10], ctrl = g_keys[0x11];
     if (vk >= 'A' && vk <= 'Z') ch = ctrl ? vk - 'A' + 1 : shift ? vk : vk + 32;
@@ -1596,7 +1659,7 @@ static uint32_t def_proc(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) {
     Win* w = win(h);
     switch (m) {
     case 0x0081:   // WM_NCCREATE: the title
-        if (w && lp && rd32(lp + 36) >= 0x10000) w->text = gstr(rd32(lp + 36));
+        if (w && lp && rd32(lp + 36) >= 0x10000) set_text(w, gstr(rd32(lp + 36)));
         return 1;
     case 0x0010: destroy(h); return 0;    // WM_CLOSE
     case 0x0014: {                        // WM_ERASEBKGND: the class's brush
@@ -1619,7 +1682,7 @@ static uint32_t def_proc(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) {
         gfree(ps);
         return 0;
     }
-    case 0x000C: if (w && lp) { w->text = gstr(lp); if (w->ctl != C_NONE) invalidate(h, nullptr, true); } return 1;   // WM_SETTEXT
+    case 0x000C: if (w && lp) { set_text(w, gstr(lp)); if (w->ctl != C_NONE) invalidate(h, nullptr, true); } return 1;   // WM_SETTEXT
     case 0x000D: {                        // WM_GETTEXT
         if (!w || !wp) return 0;
         std::string t = w->text.substr(0, wp - 1);
@@ -1661,6 +1724,41 @@ static uint32_t ctl_proc(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) {
     Win* w = win(h);
     if (!w) return 0;
     int x = (int16_t)(lp & 0xFFFF), y = (int16_t)(lp >> 16);
+    if (w->ctl == C_EDIT && !(w->style & 0x800)) {   // an edit box: focus on a click, typed characters
+        if (m == 0x0201 && g_focus != h) {
+            uint32_t old = g_focus;
+            g_focus = h;
+            if (old && win(old)) invalidate(old, nullptr, false);
+            invalidate(h, nullptr, false);
+            if (w->parent) post(w->parent, 0x0111, (0x0100u << 16) | (w->id & 0xFFFF), h);   // EN_SETFOCUS
+        }
+        if (m == 0x00C5) { w->longs[-200] = (int32_t)(wp ? wp : 0x7FFFFFFE); return 0; }   // EM_LIMITTEXT
+        if (m == 0x0102) {   // WM_CHAR
+            std::string before = w->text;
+            if (wp == 8) { if (!w->text.empty()) w->text.pop_back(); }
+            else if (wp == 0x0D && (w->style & 4)) w->text += "\r\n";
+            else if (wp >= 32 && wp < 256) {
+                uint32_t limit = w->longs.count(-200) ? (uint32_t)w->longs[-200] : 0x7FFFFFFE;
+                if (w->text.size() < limit) {
+                    char ch = (char)wp;
+                    if (w->style & 0x8) ch = (char)toupper((unsigned char)ch);        // ES_UPPERCASE
+                    else if (w->style & 0x10) ch = (char)tolower((unsigned char)ch);  // ES_LOWERCASE
+                    if (!(w->style & 0x2000) || isdigit((unsigned char)ch)) w->text += ch;   // ES_NUMBER
+                }
+            }
+            if (w->text != before) {
+                invalidate(h, nullptr, false);
+                if (w->parent) post(w->parent, 0x0111, (0x0300u << 16) | (w->id & 0xFFFF), h);   // EN_CHANGE
+            }
+            return 0;
+        }
+    }
+    if (w->ctl == C_EDIT && (w->style & 4)) {   // a multi-line box: dragged or wheeled to scroll
+        if (m == 0x0201) { w->sb_drag = 2; w->sb_grab = y; w->sb_trackpos = w->sb_pos; g_capture = h; return 0; }
+        if (m == 0x0200 && w->sb_drag == 2) { w->sb_pos = w->sb_trackpos - (y - w->sb_grab); invalidate(h, nullptr, false); return 0; }
+        if (m == 0x0202 && w->sb_drag == 2) { w->sb_drag = 0; if (g_capture == h) g_capture = 0; return 0; }
+        if (m == 0x020A) { w->sb_pos -= (int16_t)(wp >> 16) / 120 * 42; invalidate(h, nullptr, false); return 0; }
+    }
     switch (m) {
     case 0x000F: {
         uint32_t ps = galloc(64, true);
@@ -2087,7 +2185,7 @@ static void GetWindowTextA_(KCpu* c) {
 static void GetWindowTextLengthA_(KCpu* c) { Win* w = win(A(0)); ret(c, 1, w ? (uint32_t)w->text.size() : 0); }
 static void SetWindowTextA_(KCpu* c) {
     Win* w = win(A(0));
-    if (w) { w->text = A(1) ? gstr(A(1)) : ""; if (w->ctl != C_NONE && w->ctl != C_DIALOG) invalidate(A(0), nullptr, true); }
+    if (w) { if (A(1)) set_text(w, gstr(A(1))); else w->text = ""; if (w->ctl != C_NONE && w->ctl != C_DIALOG) invalidate(A(0), nullptr, true); }
     ret(c, 2, w ? 1 : 0);
 }
 static uint32_t dlg_item(uint32_t dlg, uint32_t id) {
@@ -2105,7 +2203,7 @@ static void GetDlgItemTextA_(KCpu* c) {
 }
 static void SetDlgItemTextA_(KCpu* c) {
     uint32_t h = dlg_item(A(0), A(1));
-    if (Win* w = win(h)) { w->text = A(2) ? gstr(A(2)) : ""; invalidate(h, nullptr, true); }
+    if (Win* w = win(h)) { if (A(2)) set_text(w, gstr(A(2))); else w->text = ""; invalidate(h, nullptr, true); }
     ret(c, 3, h ? 1 : 0);
 }
 static void SendDlgItemMessageA_(KCpu* c) { ret(c, 5, send(dlg_item(A(0), A(1)), A(2), A(3), A(4))); }
@@ -2580,10 +2678,27 @@ static void CreatePatternBrush_(KCpu* c) {
     }
     ret(c, 1, obj_new(o));
 }
-static void CreateBrushIndirect_(KCpu* c) {
+static std::shared_ptr<Bmp> brush_copy(const Bmp& src) {   // a pattern brush keeps its own copy (the bitmap may be deleted)
+    auto b = bmp_make(src.w, src.h, src.bpp == 1 ? 1 : 32, true);
+    for (int y = 0; y < b->h; ++y) for (int x = 0; x < b->w; ++x) px_set(*b, x, y, px_get(src, x, y));
+    return b;
+}
+static void CreateBrushIndirect_(KCpu* c) {   // LOGBRUSH: style, colour, hatch (or the pattern's bitmap)
     Obj o; o.kind = K_BRUSH;
-    uint32_t st = rd32(A(0));
+    uint32_t st = rd32(A(0)), hatch = rd32(A(0) + 8);
     o.brush.style = st == 1 ? 1 : 0; o.brush.color = cref(rd32(A(0) + 4));
+    if (st == 2) { o.brush.style = 2; o.brush.hatch = (int)hatch; }
+    if (st == 3) {   // BS_PATTERN: a bitmap tiled (WWF With Authority!'s screen backgrounds)
+        Obj* bo = obj(hatch, K_BMP);
+        if (bo && bo->bmp) { o.brush.style = 3; o.brush.pat = brush_copy(*bo->bmp); }
+    }
+    if (st == 6 && hatch) {   // BS_DIBPATTERNPT: a packed DIB (header, colours, bits)
+        uint32_t hs = rd32(hatch), bpp = rd16(hatch + 14), colors = hs >= 36 ? rd32(hatch + 32) : 0;
+        if (!colors && bpp <= 8) colors = 1u << bpp;
+        auto b = bmp_make((int32_t)rd32(hatch + 4), std::abs((int32_t)rd32(hatch + 8)), 32, true);
+        set_dib_bits(*b, 0, b->h, hatch + hs + colors * 4, hatch, rd32(A(0) + 4) & 0xFFFF);
+        o.brush.style = 3; o.brush.pat = b;
+    }
     ret(c, 1, obj_new(o));
 }
 static void MoveToEx_(KCpu* c) {

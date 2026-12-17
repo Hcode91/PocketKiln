@@ -500,12 +500,16 @@ void winsock_ws2_sockets(bool on) { g_ws2_real = on; }
 
 void register_winsock() {
     // the games' own networking: real sockets (wsock32 always; ws2_32 when the game's config says so)
+    // the two DLLs number inet_addr, inet_ntoa and ioctlsocket differently: Winsock 1.1's wsock32 10, 11, 12;
+    // ws2_32 11, 12, 10 (games import them by number, and a wrong one pops the wrong number of arguments)
     auto real_sockets = [](const char* d) {
+        bool ws1 = strcmp(d, "wsock32.dll") == 0;
         struct { const char* ord; const char* name; HostFn fn; } fns[] = {
             {"#1", "accept", accept_}, {"#2", "bind", bind_}, {"#3", "closesocket", closesocket_}, {"#4", "connect", connect_},
             {"#5", "getpeername", getpeername_}, {"#6", "getsockname", getsockname_}, {"#7", "getsockopt", getsockopt_},
-            {"#8", "htonl", htonl_}, {"#9", "htons", htons_}, {"#11", "inet_addr", inet_addr_}, {"#12", "inet_ntoa", inet_ntoa_},
-            {"#10", "ioctlsocket", ioctlsocket_}, {"#13", "listen", listen_}, {"#14", "ntohl", htonl_}, {"#15", "ntohs", htons_},
+            {"#8", "htonl", htonl_}, {"#9", "htons", htons_},
+            {ws1 ? "#10" : "#11", "inet_addr", inet_addr_}, {ws1 ? "#11" : "#12", "inet_ntoa", inet_ntoa_},
+            {ws1 ? "#12" : "#10", "ioctlsocket", ioctlsocket_}, {"#13", "listen", listen_}, {"#14", "ntohl", htonl_}, {"#15", "ntohs", htons_},
             {"#16", "recv", recv_}, {"#17", "recvfrom", recvfrom_}, {"#18", "select", select_}, {"#19", "send", send_},
             {"#20", "sendto", sendto_}, {"#21", "setsockopt", setsockopt_}, {"#22", "shutdown", shutdown_}, {"#23", "socket", socket_},
             {"#52", "gethostbyname", gethostbyname_}, {"#57", "gethostname", gethostname_},
