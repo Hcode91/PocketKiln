@@ -217,10 +217,30 @@ class FpsControls(
         info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
         info.imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI
         return object : BaseInputConnection(this, false) {
-            override fun commitText(t: CharSequence, newCursorPosition: Int): Boolean { for (ch in t) typeChar(ch); return true }
-            override fun deleteSurroundingText(before: Int, after: Int): Boolean { repeat(maxOf(1, before)) { typeKey(VK_BACK, false) }; return true }
+            // What the keyboard is still composing (a keyboard that builds words, like Samsung's or Gboard's, sends
+            // each letter as the composing word grows rather than committing it): the game gets each change as it
+            // happens, letters typed and Backspace for any taken back, so the word is right before it's committed.
+            private var composing = ""
+            private fun toward(target: String) {
+                var same = 0
+                while (same < composing.length && same < target.length && composing[same] == target[same]) same++
+                repeat(composing.length - same) { typeKey(VK_BACK, false) }
+                for (ch in target.substring(same)) typeChar(ch)
+                composing = target
+            }
+            override fun commitText(t: CharSequence, newCursorPosition: Int): Boolean {
+                android.util.Log.i("PocketKiln", "keyboard: commit of ${t.length} characters (${composing.length} composing)")
+                toward(t.toString()); composing = ""; return true
+            }
+            override fun setComposingText(t: CharSequence, newCursorPosition: Int): Boolean { toward(t.toString()); return true }
+            override fun finishComposingText(): Boolean { composing = ""; return true }
+            override fun deleteSurroundingText(before: Int, after: Int): Boolean {
+                android.util.Log.i("PocketKiln", "keyboard: delete $before")
+                repeat(maxOf(1, before)) { typeKey(VK_BACK, false) }; return true
+            }
             override fun performEditorAction(action: Int): Boolean { typeKey(VK_RETURN, false); showKeyboard(false); return true }
             override fun sendKeyEvent(ev: KeyEvent): Boolean {
+                if (ev.action == KeyEvent.ACTION_DOWN) android.util.Log.i("PocketKiln", "keyboard: key ${ev.keyCode}")
                 if (ev.action == KeyEvent.ACTION_DOWN) when (ev.keyCode) {
                     KeyEvent.KEYCODE_DEL -> typeKey(VK_BACK, false)
                     KeyEvent.KEYCODE_ENTER -> { typeKey(VK_RETURN, false); showKeyboard(false) }

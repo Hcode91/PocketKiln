@@ -218,6 +218,8 @@ static void TranslateMessage(KCpu* c) {
     else if (vk >= 0x60 && vk <= 0x69) ch = '0' + (vk - 0x60);   // number pad
     else ch = vk_char(vk, shift);
     if (!ch) { ret(c, 1, 0); return; }
+    static std::atomic<int> made{0};
+    if (made++ < 3) log("TranslateMessage: key %02X types a character (WM_CHAR)", vk);   // in the log, once typing works
     {
         std::lock_guard<std::mutex> lk(g_msg_mu);
         queue_msg(rd32(p), 0x0102, ch, rd32(p + 12));

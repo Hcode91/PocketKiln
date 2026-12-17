@@ -36,6 +36,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
     error messages).
   - A windowed game whose back buffer has another shape than its window (Cube World: 800x600 and 1920x1080) gets a
     window the back buffer's size, so it fills the screen instead of drawing 4:3 in the middle.
+  - The keyboard button follows keyboards that build up a word before committing it (Samsung's, Gboard): each
+    letter goes to the game as it's typed, with Backspace for any the keyboard takes back. The log notes what the
+    keyboard sent and the first characters the game was given.
   - TranslateMessage turns a typing key's WM_KEYDOWN into WM_CHAR (US layout), so the keyboard button types into
     games' text boxes (Cube World's character and world names); text from the phone's keyboard arrives as WM_CHAR.
   - `menus_by_recentring` in a game's config: the pointer stops being put back in the middle means a menu is up.
