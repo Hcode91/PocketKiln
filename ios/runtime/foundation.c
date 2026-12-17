@@ -16,6 +16,7 @@ static __thread uint32_t pool_marks[64]; static __thread int pool_depth;
 
 uint32_t autorelease(uint32_t o) {
     if (!o) return 0;
+    { extern uint32_t watch_addr(void); extern void watch_log(const char *, uint32_t); if (watch_addr() && o == watch_addr()) watch_log("autorelease", o); }
     if (pool_n == pool_cap) { pool_cap = pool_cap ? pool_cap * 2 : 256; pool_items = realloc(pool_items, pool_cap * 4); }
     pool_items[pool_n++] = o;
     return o;
@@ -103,10 +104,21 @@ static uint32_t str_len(uint32_t s) { return s ? LD32(s + 12) : 0; }
 static uint32_t quarantine[STRING_QUARANTINE];
 static unsigned quarantine_at;
 static pthread_mutex_t quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
+#define QUARANTINED 0x51a70001u   /* in the block header's free-list word, unused while a block is allocated; never
+                                    a real link (those are 16-byte aligned) */
 NM(s_dealloc) {
     uint32_t self = SELF;
     set_native_state(self, NULL);
     pthread_mutex_lock(&quarantine_lock);
+    /* a string that's released again after its dealloc (a game that kept it past its pool and released it once
+       more) would go into the quarantine twice and be freed twice, the second time freeing whatever had been
+       made in its memory since (Gangstar Vegas: an NSArray, then crashes through freed objects) */
+    if (LD32(self - 16 + 4) != 0x6d656d21u /* not a heap block: a constant string */ || LD32(self - 16 + 8) == QUARANTINED) {
+        pthread_mutex_unlock(&quarantine_lock);
+        static int told; if (LD32(self - 16 + 8) == QUARANTINED && !told++) rt_log("[string] a string released after its dealloc (%08x): ignored", self);
+        return;
+    }
+    ST32(self - 16 + 8, QUARANTINED);
     uint32_t old = quarantine[quarantine_at];
     quarantine[quarantine_at] = self;
     quarantine_at = (quarantine_at + 1) % STRING_QUARANTINE;
@@ -180,11 +192,11 @@ NM(s_bytes_len) {   /* lengthOfBytesUsingEncoding: / maximumLengthOfBytesUsingEn
     c->r[0] = (enc == 10 || enc == 0x94000100u || enc == 0x90000100u) ? 2 * str_len(SELF) : (uint32_t)strlen(ns_cstr(SELF));
 }
 NM(s_data_enc) {   /* dataUsingEncoding: (and ...allowLossyConversion:): the bytes, UTF-16 for NSUnicodeStringEncoding */
-    uint32_t enc = c->r[2], cs = 0, n;
+    uint32_t enc = c->r[2], cs = 0, n, self = SELF;
     if (enc == 10 || enc == 0x94000100u || enc == 0x90000100u) {
-        cs = objc_send(c, SELF, objc_sel("cStringUsingEncoding:"), 1, enc);
-        n = 2 * str_len(SELF);
-    } else { cs = LD32(SELF + 8); n = (uint32_t)strlen(ns_cstr(SELF)); }
+        cs = objc_send(c, self, objc_sel("cStringUsingEncoding:"), 1, enc);
+        n = 2 * str_len(self);
+    } else { cs = LD32(self + 8); n = (uint32_t)strlen(ns_cstr(self)); }
     c->r[0] = objc_send(c, objc_class("NSData"), objc_sel("dataWithBytes:length:"), 2, cs, n);
 }
 NM(s_default_cenc) { c->r[0] = 30; }   /* NSMacOSRomanStringEncoding, as on the iPhone */
@@ -1016,7 +1028,9 @@ static uint32_t cls_enum;
 uint32_t enumerator_over(uint32_t arr) { uint32_t e = objc_alloc(cls_enum); obj_retain(arr); ST32(e + 4, arr); ST32(e + 8, 0); return autorelease(e); }
 NM(en_next) { uint32_t e = SELF, a = LD32(e + 4), i = LD32(e + 8); if (i < arr_n(a)) { ST32(e + 8, i + 1); c->r[0] = arr_at(a, i); } else c->r[0] = 0; }
 NM(en_all) { uint32_t e = SELF, a = LD32(e + 4), i = LD32(e + 8), n = arr_n(a); c->r[0] = autorelease(ns_array(i < n ? (uint32_t *)PTR(LD32(a + 8) + 4 * i) : NULL, i < n ? n - i : 0)); ST32(e + 8, n); }
-NM(en_dealloc) { release_obj(c, LD32(SELF + 4)); gfree(SELF); }
+/* SELF is r0, which a message send overwrites: it's read before (an enumerator freed its array's memory in its own
+   place, a released NSArray, and Gangstar Vegas went on to crash through freed objects) */
+NM(en_dealloc) { uint32_t self = SELF; release_obj(c, LD32(self + 4)); gfree(self); }
 
 /* NSSet / NSMutableSet (an array without duplicates) */
 static uint32_t cls_mset;

@@ -300,8 +300,10 @@ uint32_t objc_alloc(uint32_t cls) {
     return o;
 }
 
+uint32_t watch_addr(void); void watch_log(const char *what, uint32_t o);
 void obj_retain(uint32_t o) {
     if (!o) return;
+    if (watch_addr() && o == watch_addr()) { char b[96]; snprintf(b, sizeof b, "retain (%s, count %u)", class_name(object_class(o)), obj_retain_count(o)); watch_log(b, o); }
     uint64_t v = 0;
     pthread_mutex_lock(&objc_lock);
     hmap_get(&refcounts, o, &v);
@@ -310,6 +312,7 @@ void obj_retain(uint32_t o) {
 }
 int obj_release(uint32_t o) {     /* returns 1 when the object should be deallocated */
     uint64_t v = 0;
+    if (watch_addr() && o == watch_addr()) { char b[96]; snprintf(b, sizeof b, "release (%s, count %u)", class_name(object_class(o)), obj_retain_count(o)); watch_log(b, o); }
     pthread_mutex_lock(&objc_lock);
     int had = hmap_get(&refcounts, o, &v);
     if (had && v > 0) {

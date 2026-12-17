@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **Gangstar Vegas crashing in its opening cutscene** ("call to 00000000/00000248, not the start of a
+  function"). An NSEnumerator's dealloc read its own address after releasing its array, by which time that had been
+  overwritten, so it freed the array a second time; the memory went on to hold other objects that were then freed
+  under the game. The same mistake is fixed in -[NSString dataUsingEncoding:] and -[UILabel setText:]. A string
+  released again after its dealloc is no longer quarantined (and freed) twice. `PPN_WATCH=<address>` logs what happens
+  to one heap block or object (allocations, retains, releases, frees) for tracking such things down.
+
 - iPhone: **Asphalt 4's black screen on the phone, the real cause**. It makes its OpenGL context current on its drawing
   thread before giving that context the window, so the thread got a windowless context of its own and everything was
   drawn off-screen. When the window's storage is given to a context that is current on another thread, that thread

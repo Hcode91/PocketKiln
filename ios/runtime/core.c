@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <signal.h>
 /* Guest memory, loading the image, dispatch of indirect calls, the guest heap. */
 #include "objc.h"
 #include <sys/mman.h>
@@ -246,6 +247,12 @@ static uint32_t take_large(uint32_t *need_io, int exact_fit) {
     return 0;
 }
 
+/* PPN_WATCH=<hex address>: logs what happens to that heap block and object (debugging over-releases) */
+uint32_t watch_addr(void) { static int init; static uint32_t a; if (!init) { const char *e = getenv("PPN_WATCH"); a = e ? (uint32_t)strtoul(e, NULL, 16) : 0; init = 1; } return a; }
+void watch_log(const char *what, uint32_t o) {
+    rt_log("[watch] %s %08x lr %08x pc %08x", what, o, current_cpu ? current_cpu->r[14] : 0, current_cpu ? current_cpu->r[15] : 0);
+    if (getenv("PPN_WATCH_TRAP") && !strcmp(what, getenv("PPN_WATCH_TRAP"))) raise(SIGTRAP);
+}
 uint32_t gmalloc(uint32_t size) {
     uint32_t need = (size + 15) & ~15u;
     if (need == 0) need = 16;
@@ -263,6 +270,7 @@ uint32_t gmalloc(uint32_t size) {
     ST32(b + 4, MAGIC);
     pthread_mutex_unlock(&heap_lock);
     memset(M + b + HDR, 0, need);     /* games written for iOS lean on fresh memory being zero */
+    if (watch_addr() && b + HDR == watch_addr()) watch_log("malloc", b + HDR);
     return b + HDR;
 }
 
@@ -289,8 +297,9 @@ uint32_t gsize(uint32_t p) { return p ? LD32(p - HDR) : 0; }
 void gfree(uint32_t p) {
     if (!p) return;
     uint32_t b = p - HDR;
+    if (watch_addr() && p == watch_addr()) watch_log(LD32(b + 4) == MAGIC ? "free" : "free (already freed)", p);
     if (LD32(b + 4) != MAGIC) {
-        static int n; if (n++ < 4) { rt_log("free of a bad pointer %08x", p); if (current_cpu) print_stack(current_cpu); }
+        static int n; if (n++ < 4) { rt_log("free of a bad pointer %08x", p); if (current_cpu) print_stack(current_cpu); if (getenv("PPN_BADFREE_TRAP")) raise(SIGTRAP); }
         return;
     }
     uint32_t sz = LD32(b);

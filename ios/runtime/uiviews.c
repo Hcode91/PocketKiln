@@ -371,7 +371,7 @@ NM(bt_decode) {
     if (dec_has(c, d, "UISelected")) t->selected = dec_int(c, d, "UISelected") != 0;
     c->r[0] = self;
 }
-NM(lb_set_text) { keep(c, &ctl_of(SELF)->text, c->r[2] ? ns_string_new(ns_cstr(c->r[2])) : 0); if (c->r[2]) objc_send(c, ctl_of(SELF)->text, S("release"), 0); }
+NM(lb_set_text) { uint32_t self = SELF, t = c->r[2]; keep(c, &ctl_of(self)->text, t ? ns_string_new(ns_cstr(t)) : 0); if (t) objc_send(c, ctl_of(self)->text, S("release"), 0); }
 NM(lb_text) { c->r[0] = ctl_of(SELF)->text; }
 NM(lb_set_color) { Ctl *t = ctl_of(SELF); color_get(c->r[2], t->text_color); }
 NM(lb_set_align) { ctl_of(SELF)->align = (int)c->r[2]; }
