@@ -52,7 +52,7 @@ add_library(kiln_archive STATIC
     ${KILN_LA}/archive_entry_stat.c ${KILN_LA}/archive_entry_copy_stat.c ${KILN_LA}/archive_entry_xattr.c
     ${KILN_LA}/archive_acl.c ${KILN_LA}/archive_rb.c ${KILN_LA}/archive_random.c ${KILN_LA}/archive_cryptor.c
     ${KILN_LA}/archive_hmac.c ${KILN_LA}/archive_digest.c ${KILN_LA}/archive_read_support_filter_none.c
-    ${KILN_LA}/archive_entry_strmode.c)
+    ${KILN_LA}/archive_entry_strmode.c ${KILN_LA}/archive_crc32.c)
 target_include_directories(kiln_archive PUBLIC ${KILN_LA})
 target_compile_definitions(kiln_archive PRIVATE HAVE_CONFIG_H)
 target_compile_options(kiln_archive PRIVATE -w)
