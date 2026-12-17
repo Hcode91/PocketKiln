@@ -1,0 +1,10 @@
+{
+  "id": "ios-brothers-in-arms-hour-of-heroes",
+  "title": "Brothers in Arms: Hour of Heroes",
+  "platform": "iphone-armv6",
+  "bundle_id": "com.gameloft.BIA",
+  "exe": "BIA",
+  "sha1": "f882da774929d3819efae0d1aa9368e452fcc261",
+  "version": "version 1.3.5 (2008, ARMv6)",
+  "notes": "Version 1.3.5 (Gameloft, 2008, ARMv6). The game draws its own touch controls (move stick, fire, weapon switch, squad orders) and menus, so touches go straight to it. Saves go in the game's Documents folder (the game finds it beside its .app, as on the iPhone)."
+}

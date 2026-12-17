@@ -142,6 +142,13 @@ NM(dt_with_file) {
     fclose(f);
     c->r[0] = autorelease(o);
 }
+NM(dt_with_url) {   /* +dataWithContentsOfURL: -- files only; nothing is fetched from the network */
+    const char *u = c->r[2] && LD32(c->r[2] + 4) ? ns_cstr(LD32(c->r[2] + 4)) : "";
+    if (strncmp(u, "file://", 7)) { c->r[0] = 0; return; }
+    uint32_t path = ns_string_new(u + 7);
+    c->r[0] = objc_send(c, SELF, objc_sel("dataWithContentsOfFile:"), 1, path);
+    obj_release(path);
+}
 NM(dt_write_file) {
     char p[1024]; FILE *f = c->r[2] ? fopen(host_path(ns_cstr(c->r[2]), p, sizeof p), "wb") : NULL;
     if (!f) { c->r[0] = 0; return; }
@@ -199,6 +206,7 @@ void net_setup(void) {
     DEF("initWithBytes:length:", dt_init_bytes);
     DEF("getBytes:length:", dt_get_bytes); DEF("getBytes:", dt_get_all); DEF("getBytes:range:", dt_get_range); DEF("init", dt_init); DEF("+data", dt_data);
     DEF("+dataWithContentsOfFile:", dt_with_file); DEF("writeToFile:atomically:", dt_write_file);
+    DEF("+dataWithContentsOfURL:", dt_with_url);
     DEF("dealloc", dt_dealloc); DEF("copy", dt_copy);
     K = native_class("NSMutableData", "NSData", 16); cls_mdata = native_class_addr(K);
     DEF("mutableBytes", dt_bytes); DEF("appendBytes:length:", dt_append_bytes); DEF("appendData:", dt_append_data);

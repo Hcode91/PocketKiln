@@ -283,6 +283,13 @@ char rt_bundle_path[1024], rt_documents_path[1024];
 /* Guest paths are host paths: the bundle and Documents folders are given to the game as they are. */
 const char *host_path(const char *guest, char *buf, size_t n) {
     my_strlcpy(buf, guest, n);
+    /* on the iPhone the app's Documents folder sits beside its .app, and some games build the path that way
+       (the bundle path's folder + "/Documents"): that is the game's documents folder here */
+    const char *slash = strrchr(rt_bundle_path, '/');
+    size_t pl = slash ? (size_t)(slash - rt_bundle_path) : 0;
+    if (pl && !strncmp(guest, rt_bundle_path, pl) && !strncmp(guest + pl, "/Documents", 10)
+        && (guest[pl + 10] == '/' || !guest[pl + 10]))
+        snprintf(buf, n, "%s%s", rt_documents_path, guest + pl + 10);
     static int verbose = -1;
     if (verbose < 0) verbose = getenv("PPN_FILES") != NULL;
     if (verbose) rt_log("[file] %s", guest);
@@ -330,6 +337,7 @@ IMP(_fclose) {
 IMP(_fread) { FILE *f = host_file(ARG(c, 3)); RET(c, f ? (uint32_t)fread(PTR(ARG(c, 0)), ARG(c, 1), ARG(c, 2), f) : 0); }
 IMP(_fwrite) { FILE *f = host_file(ARG(c, 3)); RET(c, f ? (uint32_t)fwrite(PTR(ARG(c, 0)), ARG(c, 1), ARG(c, 2), f) : 0); }
 IMP(_fseek) { FILE *f = host_file(ARG(c, 0)); RET(c, f ? (uint32_t)fseek(f, (int32_t)ARG(c, 1), (int)ARG(c, 2)) : (uint32_t)-1); }
+IMP(_rewind) { FILE *f = host_file(ARG(c, 0)); if (f) rewind(f); }
 IMP(_ftell) { FILE *f = host_file(ARG(c, 0)); RET(c, f ? (uint32_t)ftell(f) : (uint32_t)-1); }
 IMP(_feof) { FILE *f = host_file(ARG(c, 0)); RET(c, f ? (uint32_t)feof(f) : 1); }
 IMP(_ferror) { FILE *f = host_file(ARG(c, 0)); RET(c, f ? (uint32_t)ferror(f) : 1); }
@@ -417,12 +425,41 @@ IMP(_closedir) {
     for (int i = 0; i < MAXDIRS; i++) if (dir_handles[i] == g && g) { closedir(dirs[i]); gfree(g); dir_handles[i] = 0; }
     RET(c, 0);
 }
-IMP(_getenv) { RET(c, 0); }
+/* the game's own environment: what it set with setenv (Crash Nitro Kart 2 keeps its save folder there), as
+   strings in game memory; nothing else is set */
+static struct { char name[64]; uint32_t value; } g_env[32];
+static pthread_mutex_t g_env_mu = PTHREAD_MUTEX_INITIALIZER;
+IMP(_getenv) {
+    const char *n = (const char *)PTR(ARG(c, 0));
+    uint32_t r = 0;
+    pthread_mutex_lock(&g_env_mu);
+    for (int i = 0; i < 32; i++) if (g_env[i].value && !strcmp(g_env[i].name, n)) { r = g_env[i].value; break; }
+    pthread_mutex_unlock(&g_env_mu);
+    RET(c, r);
+}
+IMP(_setenv) {   /* (name, value, overwrite) */
+    const char *n = (const char *)PTR(ARG(c, 0)), *v = (const char *)PTR(ARG(c, 1));
+    int slot = -1;
+    pthread_mutex_lock(&g_env_mu);
+    for (int i = 0; i < 32; i++) {
+        if (g_env[i].value && !strcmp(g_env[i].name, n)) { slot = i; break; }
+        if (!g_env[i].value && slot < 0) slot = i;
+    }
+    int found = slot >= 0 && g_env[slot].value;
+    if (slot >= 0 && strlen(n) < sizeof g_env[0].name && (!found || ARG(c, 2))) {
+        snprintf(g_env[slot].name, sizeof g_env[slot].name, "%s", n);
+        g_env[slot].value = gstrdup(v);   /* (an old value is left: a pointer to it may be kept) */
+    }
+    pthread_mutex_unlock(&g_env_mu);
+    RET(c, slot >= 0 ? 0 : (uint32_t)-1);
+}
 
 /* ------------------------------------------------------------------ process */
 IMP(_exit) { exit((int)ARG(c, 0)); }
 IMP(_abort) { rt_fatal(c, "the game called abort() from %08x", c->r[14]); }
 IMP(___cxa_atexit) { RET(c, 0); }
+IMP(_atexit) { RET(c, 0); }   /* the game never exits on its own */
+IMP(___cxa_call_unexpected) { rt_fatal(c, "a C++ exception broke a function's exception specification (from %08x)", c->r[14]); }
 IMP(_rand) { RET(c, (uint32_t)(rand() & 0x7fffffff)); }
 
 /* qsort, calling the guest comparator */

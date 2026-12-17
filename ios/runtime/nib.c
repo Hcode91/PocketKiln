@@ -657,6 +657,14 @@ int app_start_landscape(void) {
     snprintf(path, sizeof path, "%s/Info.plist", rt_bundle_path);
     char *data = read_file(path, &len);
     if (!data) return 0;
+    /* games that draw their landscape picture sideways themselves and don't say so in Info.plist: on the
+       iPhone they were simply held that way */
+    static const char *const self_turned[] = {
+        "com.vgmobile.cnk2",   /* Crash Bandicoot Nitro Kart 2 */
+    };
+    if (plist_string(data, len, "CFBundleIdentifier", v, sizeof v))
+        for (size_t i = 0; i < sizeof self_turned / sizeof *self_turned; i++)
+            if (!strcmp(v, self_turned[i])) { free(data); return 1; }
     int found = plist_string(data, len, "UIInterfaceOrientation~ipad", v, sizeof v)
              || plist_string(data, len, "UIInterfaceOrientation", v, sizeof v);
     free(data);

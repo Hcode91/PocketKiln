@@ -1,0 +1,10 @@
+{
+  "id": "ios-crash-nitro-kart-2",
+  "title": "Crash Bandicoot Nitro Kart 2",
+  "platform": "iphone-armv6",
+  "bundle_id": "com.vgmobile.cnk2",
+  "exe": "iFuse",
+  "sha1": "34ea2a69440506801d2d18d52b91dccc5aacad7c",
+  "version": "version 1.0 (2010, ARMv6)",
+  "notes": "Version 1.0 (Polarbit / Activision, 2010, ARMv6), played sideways as on the iPhone (the game turns its own picture, so it's on the runtime's list of self-turned games). Steer by tilting the phone; the game draws its own pedals, pause button and menus, so touches go straight to it. The intro movie is skipped."
+}

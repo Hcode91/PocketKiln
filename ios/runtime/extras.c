@@ -286,6 +286,11 @@ IMP(_CGFunctionCreate) { RET(c, gcalloc(1, 16)); }
 IMP(_CGFunctionRelease) { (void)c; }
 IMP(_CGGradientCreateWithColors) { RET(c, gcalloc(1, 16)); }
 IMP(_CGGradientRelease) { (void)c; }
+IMP(_CGGradientCreateWithColorComponents) { RET(c, gcalloc(1, 16)); }   /* (drawn as nothing, like the others) */
+/* CFBundleGetVersionNumber: the bundle's version as a number; none here (0, which callers take as unknown) */
+IMP(_CFBundleGetVersionNumber) { RET(c, 0); }
+/* AudioServicesGetProperty: no such property (kAudioServicesUnsupportedPropertyError, 'pty?') */
+IMP(_AudioServicesGetProperty) { RET(c, 0x7074793f); }
 IMP(_CGShadingCreateRadial) { RET(c, gcalloc(1, 16)); }
 IMP(_CGShadingRelease) { (void)c; }
 

@@ -436,6 +436,31 @@ void IMP__glDepthRangex(CPU *c) { get_glDepthRangef()(X(ARG(c, 0)), X(ARG(c, 1))
 /* enum-valued parameters (fog mode, texture modes and filters) are passed unscaled */
 void IMP__glFogx(CPU *c) { uint32_t p = ARG(c, 0); get_glFogf()(p, p == GL_FOG_MODE ? (float)ARG(c, 1) : X(ARG(c, 1))); }
 void IMP__glLightModelx(CPU *c) { get_glLightModelf()(ARG(c, 0), (float)ARG(c, 1)); }
+GLP(void, glMaterialf, (GLenum, GLenum, GLfloat)) GLP(void, glMaterialfv, (GLenum, GLenum, const GLfloat *))
+GLP(void, glTexEnvfv, (GLenum, GLenum, const GLfloat *))
+void IMP__glMaterialx(CPU *c) { get_glMaterialf()(ARG(c, 0), ARG(c, 1), X(ARG(c, 2))); }
+/* shininess is one value, the colours four */
+void IMP__glMaterialxv(CPU *c) {
+    uint32_t p = ARG(c, 1), a = ARG(c, 2);
+    float v[4] = {0, 0, 0, 0};
+    int n = p == 0x1601 ? 1 : 4;   /* GL_SHININESS */
+    for (int i = 0; i < n; i++) v[i] = X(LD32(a + 4 * i));
+    get_glMaterialfv()(ARG(c, 0), p, v);
+}
+void IMP__glTexEnvxv(CPU *c) {
+    if (gl_server_virtual()) return;
+    uint32_t p = ARG(c, 1), a = ARG(c, 2);
+    if (p == 0x2201) {   /* GL_TEXTURE_ENV_COLOR */
+        float v[4];
+        for (int i = 0; i < 4; i++) v[i] = X(LD32(a + 4 * i));
+        get_glTexEnvfv()(ARG(c, 0), p, v);
+    } else {   /* one value, as glTexEnvx takes it */
+        uint32_t v = LD32(a);
+        if (p == GL_TEXTURE_ENV_MODE || p == GL_COMBINE_RGB || p == GL_COMBINE_ALPHA || (p >= GL_SRC0_RGB && p <= GL_OPERAND2_ALPHA))
+            get_glTexEnvi()(ARG(c, 0), p, (GLint)v);
+        else get_glTexEnvf()(ARG(c, 0), p, X(v));
+    }
+}
 static void matrix(uint32_t p, float m[16]) { for (int i = 0; i < 16; i++) m[i] = X(LD32(p + 4 * i)); }
 GLP(void, glMatrixMode, (GLenum)) GLP(void, glLoadIdentity, (void))
 /* loads m into the current matrix, turned when it is the projection */

@@ -221,6 +221,22 @@ NM(s_get_cstring) {   /* getCString:maxLength:encoding: */
     if (l + 1 > n) { c->r[0] = 0; return; }
     memcpy(M + c->r[2], ns_cstr(SELF), l + 1); c->r[0] = 1;
 }
+NM(s_is_absolute) { const char *s = ns_cstr(SELF); c->r[0] = s[0] == '/' || s[0] == '~'; }
+NM(s_write_file) {   /* writeToFile:atomically:(encoding:error:) -- as UTF-8 */
+    char p[1024]; FILE *f = c->r[2] ? fopen(host_path(ns_cstr(c->r[2]), p, sizeof p), "wb") : NULL;
+    if (!f) { c->r[0] = 0; return; }
+    const char *s = ns_cstr(SELF); size_t n = strlen(s);
+    c->r[0] = fwrite(s, 1, n, f) == n;
+    fclose(f);
+}
+static void get_cstring(CPU *c, uint32_t self, uint32_t buf, uint32_t max) {
+    uint32_t l = str_len(self);
+    if (max && l + 1 > max) l = max - 1;
+    memcpy(M + buf, ns_cstr(self), l); M[buf + l] = 0;
+    (void)c;
+}
+NM(s_get_cstring_plain) { get_cstring(c, SELF, c->r[2], 0); }   /* getCString: (deprecated: no length given) */
+NM(s_get_cstring_max) { get_cstring(c, SELF, c->r[2], c->r[3]); }   /* getCString:maxLength: */
 NM(s_append_path) {
     const char *a = ns_cstr(SELF), *b = ns_cstr(c->r[2]);
     size_t la = strlen(a); char *t = malloc(la + strlen(b) + 2);
@@ -850,7 +866,8 @@ void foundation_setup(void) {
     DEF("isEqual:", s_is_equal); DEF("hash", s_hash); DEF("compare:", s_compare); DEF("compare:options:", s_compare_opts);
     DEF("caseInsensitiveCompare:", s_case_compare); DEF("substringToIndex:", s_substring_to);
     DEF("substringFromIndex:", s_substring_from); DEF("copy", s_copy); DEF("description", s_description);
-    DEF("getCString:maxLength:encoding:", s_get_cstring); DEF("stringByAppendingPathComponent:", s_append_path);
+    DEF("getCString:maxLength:encoding:", s_get_cstring); DEF("getCString:", s_get_cstring_plain);
+    DEF("isAbsolutePath", s_is_absolute); DEF("writeToFile:atomically:encoding:error:", s_write_file); DEF("writeToFile:atomically:", s_write_file); DEF("getCString:maxLength:", s_get_cstring_max); DEF("stringByAppendingPathComponent:", s_append_path);
     DEF("stringByAppendingString:", s_append); DEF("intValue", s_int_value);
     DEF("componentsSeparatedByCharactersInSet:", s_components_by_set); DEF("dealloc", s_dealloc);
     K = native_class("NSMutableString", "NSString", 16); cls_mstring = native_class_addr(K);
@@ -1205,6 +1222,10 @@ NM(u_scheme) { const char *s = ns_cstr(LD32(SELF + 4)), *q = strstr(s, "://"); c
 NM(u_host) { const char *s = ns_cstr(LD32(SELF + 4)), *q = strstr(s, "://"); if (!q) { c->r[0] = 0; return; } q += 3; size_t n = strcspn(q, "/:?#"); c->r[0] = str_new(q, n); }
 NM(u_path) { const char *s = ns_cstr(LD32(SELF + 4)), *q = strstr(s, "://"); if (q) { q += 3; q += strcspn(q, "/"); } else q = s; size_t n = strcspn(q, "?#"); c->r[0] = str_new(q, n); }
 NM(u_file_with_path) { char *t = malloc(strlen(ns_cstr(c->r[2])) + 8); sprintf(t, "file://%s", ns_cstr(c->r[2])); c->r[0] = autorelease(url_with(t)); free(t); }
+NM(u_init_file_path) {   /* initFileURLWithPath: (and initFileURLWithPath:isDirectory:) */
+    const char *p = ns_cstr(c->r[2]); char *t = malloc(strlen(p) + 8); sprintf(t, "file://%s", p);
+    ST32(SELF + 4, ns_string_new(t)); free(t); c->r[0] = SELF;
+}
 NM(u_is_file) { c->r[0] = !strncmp(ns_cstr(LD32(SELF + 4)), "file://", 7); }
 NM(u_append_component) { const char *s = ns_cstr(LD32(SELF + 4)), *p = ns_cstr(c->r[2]); char *t = malloc(strlen(s) + strlen(p) + 2); sprintf(t, "%s%s%s", s, s[0] && s[strlen(s) - 1] == '/' ? "" : "/", p); c->r[0] = autorelease(url_with(t)); free(t); }
 
@@ -1265,6 +1286,6 @@ void foundation3_setup(void) {
     DEF("+whitespaceCharacterSet", cs_whitespace); DEF("+whitespaceAndNewlineCharacterSet", cs_whitespace_nl);
     K = native_class("NSURL", "NSObject", 8);
     DEF("absoluteString", u_absolute); DEF("query", u_query); DEF("scheme", u_scheme); DEF("host", u_host); DEF("path", u_path);
-    DEF("+fileURLWithPath:", u_file_with_path); DEF("isFileURL", u_is_file); DEF("URLByAppendingPathComponent:", u_append_component);
+    DEF("+fileURLWithPath:", u_file_with_path); DEF("initFileURLWithPath:", u_init_file_path); DEF("initFileURLWithPath:isDirectory:", u_init_file_path); DEF("isFileURL", u_is_file); DEF("URLByAppendingPathComponent:", u_append_component);
     DEF("description", u_absolute);
 }

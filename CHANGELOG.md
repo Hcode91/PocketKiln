@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **Crash Bandicoot Nitro Kart 2 and Brothers in Arms: Hour of Heroes run** (both 2008-10, ARMv6; neither
+  ever came to Android). Crash plays sideways like on the iPhone (it turns its own picture without saying so in its
+  Info.plist, so the runtime keeps a short list of such games) and steers by tilt. Brothers in Arms saves where the
+  iPhone kept its Documents folder (beside the .app), which now leads to the game's own documents folder. Also new
+  for them: environment variables the game sets for itself (setenv/getenv), -[NSString getCString:],
+  isAbsolutePath and writeToFile:atomically:(encoding:error:), -[NSURL initFileURLWithPath:], +[NSData
+  dataWithContentsOfURL:] for files, glMaterialx/xv, glTexEnvxv, CGImageCreateWithMask, atexit, rewind and a few
+  more.
+
 - PC: **host a Cube World server on the phone.** Cube World's page has a Server section: "Build the server" once (it
   builds Server.exe from the game folder, like the game), then "Start the server" runs it in the background with a
   notification (Stop is on it). Play the game and Connect to Server with 127.0.0.1; friends on the same Wi-Fi use the

@@ -176,6 +176,28 @@ IMP(_CGImageCreateWithImageInRect) {   /* (image, rect) */
     uint32_t o = cg_image_from_rgba(px, w, h); free(px);
     RET(c, o);
 }
+/* CGImageCreateWithMask(image, mask): the mask's samples (its grey level, scaled to the image's size) become the
+   image's alpha: white keeps the image, black leaves it out. An image mask (CGImageMaskCreate) is the other way
+   round, but no game here makes one. */
+IMP(_CGImageCreateWithMask) {
+    CGImg *m = cg_image(ARG(c, 0)), *k = cg_image(ARG(c, 1));
+    if (!m) { RET(c, 0); return; }
+    int iw, ih; const uint8_t *src = cg_image_rgba(m, &iw, &ih);
+    uint8_t *px = malloc((size_t)iw * ih * 4);
+    memcpy(px, src, (size_t)iw * ih * 4);
+    if (k) {
+        int kw, kh; const uint8_t *ks = cg_image_rgba(k, &kw, &kh);
+        for (int y = 0; y < ih; y++)
+            for (int x = 0; x < iw; x++) {
+                const uint8_t *kp = ks + ((size_t)(y * kh / ih) * kw + (size_t)(x * kw / iw)) * 4;
+                unsigned a = kp[0];   /* premultiplied: every channel scales */
+                uint8_t *d = px + ((size_t)y * iw + x) * 4;
+                for (int ch = 0; ch < 4; ch++) d[ch] = (uint8_t)(d[ch] * a / 255);
+            }
+    }
+    uint32_t o = cg_image_from_rgba(px, iw, ih); free(px);
+    RET(c, o);
+}
 IMP(_CGImageGetWidth) { CGImg *m = cg_image(ARG(c, 0)); RET(c, m ? (uint32_t)m->w : 0); }
 IMP(_CGImageGetHeight) { CGImg *m = cg_image(ARG(c, 0)); RET(c, m ? (uint32_t)m->h : 0); }
 IMP(_CGImageGetBytesPerRow) { CGImg *m = cg_image(ARG(c, 0)); RET(c, m ? (uint32_t)m->bpr : 0); }

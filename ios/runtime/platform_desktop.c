@@ -239,8 +239,15 @@ int platform_frame(void) {
 
 /* scripted input */
 static double next_touch_t = -1; static char *touch_p;
+/* a finger lifts a moment after it lands, as a real tap does (games that read touches once a frame miss a
+   tap whose start and end come together) */
+static struct { double at; int id; float x, y; } lifts[16]; static int nlifts;
 static void script_input(void) {
     double t = platform_time();
+    for (int i = 0; i < nlifts;) {
+        if (lifts[i].at <= t) { ui_touch(lifts[i].id, 2, lifts[i].x, lifts[i].y); lifts[i] = lifts[--nlifts]; }
+        else i++;
+    }
     while (touch_p && *touch_p) {
         double at = atof(touch_p);
         if (at > t) break;
@@ -254,7 +261,8 @@ static void script_input(void) {
         }
         ui_touch(id, 0, x, y);
         if (n == 4) for (int k = 1; k <= 8; k++) ui_touch(id, 1, x + (x2 - x) * k / 8, y + (y2 - y) * k / 8);
-        ui_touch(id, 2, n == 4 ? x2 : x, n == 4 ? y2 : y);
+        if (nlifts < 16) lifts[nlifts++] = (typeof(lifts[0])){t + 0.12, id, n == 4 ? x2 : x, n == 4 ? y2 : y};
+        else ui_touch(id, 2, n == 4 ? x2 : x, n == 4 ? y2 : y);
         rt_log("[desktop] touch at %.1f,%.1f", x, y);
         touch_p = strchr(colon, ';'); if (touch_p) touch_p++;
     }
