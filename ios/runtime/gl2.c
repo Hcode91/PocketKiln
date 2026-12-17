@@ -123,9 +123,11 @@ void gl2_window_storage(int w, int h) {
 }
 
 void IMP__glBindRenderbuffer(CPU *c) { gl_last_call = "glBindRenderbuffer"; cur_rb = ARG(c, 1); get_glBindRenderbuffer()(ARG(c, 0), ARG(c, 1)); }
+static int fbtrace(void) { static int on = -1; if (on < 0) on = getenv("PPN_GL_TRACE") != NULL; return on; }
 void IMP__glRenderbufferStorage(CPU *c) {
     gl_last_call = "glRenderbufferStorage";
     uint32_t fmt = ARG(c, 1);
+    if (fbtrace()) rt_log("[fbtrace] RenderbufferStorage rb %u fmt %x %ux%u", cur_rb, fmt, ARG(c, 2), ARG(c, 3));
     if (fmt == 0x81A5 /* DEPTH_COMPONENT16 */ || fmt == 0x81A6 /* DEPTH_COMPONENT24_OES */) fmt = 0x88F0;   /* depth24 + stencil8: always renderable */
     get_glRenderbufferStorage()(ARG(c, 0), fmt, (GLsizei)ARG(c, 2), (GLsizei)ARG(c, 3));
     note_rb(cur_rb, (int)ARG(c, 2), (int)ARG(c, 3));
@@ -135,6 +137,7 @@ void IMP__glRenderbufferStorageMultisample(CPU *c) {
     GLint maxs = 4; get_glGetIntegerv()(GL_MAX_SAMPLES, &maxs);
     GLsizei s = (GLsizei)ARG(c, 1); if (s > maxs) s = maxs;
     uint32_t fmt = ARG(c, 2);
+    if (fbtrace()) rt_log("[fbtrace] RenderbufferStorageMultisample rb %u samples %u fmt %x %ux%u", cur_rb, ARG(c, 1), fmt, ARG(c, 3), ARG(c, 4));
     if (fmt == 0x81A5 || fmt == 0x81A6) fmt = 0x88F0;
     get_glRenderbufferStorageMultisample()(ARG(c, 0), s, fmt, (GLsizei)ARG(c, 3), (GLsizei)ARG(c, 4));
     note_rb(cur_rb, (int)ARG(c, 3), (int)ARG(c, 4));
@@ -143,6 +146,7 @@ void IMP__glRenderbufferStorageMultisampleAPPLE(CPU *c) { IMP__glRenderbufferSto
 void IMP__glFramebufferRenderbuffer(CPU *c) {
     gl_last_call = "glFramebufferRenderbuffer";
     uint32_t target = ARG(c, 0), att = ARG(c, 1), rb = ARG(c, 3);
+    if (fbtrace()) rt_log("[fbtrace] FramebufferRenderbuffer fb %u att %x rb %u (window rb %u)", bound_fb(GL_FRAMEBUFFER_BINDING), att, rb, window_rb);
     if (rb && rb == window_rb && att == GL_COLOR_ATTACHMENT0) {
         window_fbo = bound_fb(target == GL_READ_FRAMEBUFFER ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING);
         if (win_tex) { get_glFramebufferTexture2D()(target, att, GL_TEXTURE_2D, win_tex, 0); return; }
@@ -185,6 +189,7 @@ void IMP__glDeleteFramebuffers(CPU *c) {
 void IMP__glBindFramebuffer(CPU *c) {
     gl_last_call = "glBindFramebuffer";
     uint32_t fb = ARG(c, 1);
+    { static int n; if (fbtrace() && n++ < 400) rt_log("[fbtrace] BindFramebuffer %x %u (window fbo %u)", ARG(c, 0), fb, window_fbo); }
     get_glBindFramebuffer()(ARG(c, 0), fb ? fb : window_fbo);
 }
 /* APPLE_framebuffer_multisample: resolve the read framebuffer into the draw one, whole */

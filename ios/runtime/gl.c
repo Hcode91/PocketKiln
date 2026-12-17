@@ -110,6 +110,7 @@ static void gen_names(CPU *c) { uint32_t n = ARG(c, 0), p = ARG(c, 1); for (uint
 static struct { uint32_t name, real; int window; } fbs[NFB];
 static struct { uint32_t name, real, fmt, w, h; } rbs[NFB];
 static uint32_t bound_fb, bound_rb, window_rb;
+static void fbo_check_depth(int r, uint32_t att);
 /* fb_real_bound (above): a real framebuffer is bound, the game's viewport as it is */
 static void *glp(const char *a, const char *b) { void *p = platform_gl_proc(a); return p ? p : platform_gl_proc(b); }
 static void (*f_gen_fb)(GLsizei, GLuint *), (*f_del_fb)(GLsizei, const GLuint *), (*f_gen_rb)(GLsizei, GLuint *),
@@ -207,6 +208,7 @@ void IMP__glFramebufferRenderbufferOES(CPU *c) {   /* (target, attachment, rb ta
         if (((GLenum (*)(void))platform_gl_proc("glGetError"))() != 0) f_rb_storage(GL_RENDERBUFFER_OES, fmt, (GLsizei)rbs[r].w, (GLsizei)rbs[r].h);
     }
     f_fb_rb(GL_FRAMEBUFFER_OES, ARG(c, 1), GL_RENDERBUFFER_OES, rbs[r].real);
+    fbo_check_depth(r, ARG(c, 1));
 }
 void gl_window_renderbuffer(void) {
     if (gl_es2) { gl2_window_storage(log_w, log_h); return; }
@@ -231,7 +233,7 @@ void IMP__glGetString(CPU *c) {
     if (!gl_strings[k]) {
         const char *s = (const char *)p_glGetString(name);
         if (gl_es2) {   /* what an iPad of the time reported; the shader version and limits are the phone's */
-            if (name == GL_EXTENSIONS) s = "GL_OES_depth24 GL_OES_element_index_uint GL_OES_fbo_render_mipmap GL_OES_mapbuffer "
+            if (name == GL_EXTENSIONS) s = "GL_OES_depth24 GL_OES_depth_texture GL_OES_element_index_uint GL_OES_fbo_render_mipmap GL_OES_mapbuffer "
                 "GL_OES_packed_depth_stencil GL_OES_rgb8_rgba8 GL_OES_standard_derivatives GL_OES_texture_float "
                 "GL_OES_texture_half_float GL_OES_vertex_array_object GL_EXT_blend_minmax GL_EXT_discard_framebuffer "
                 "GL_EXT_map_buffer_range GL_EXT_occlusion_query_boolean GL_EXT_read_format_bgra GL_EXT_texture_filter_anisotropic "
@@ -322,6 +324,10 @@ static void tex_image(CPU *c) {
         gl_call_tex_image(a[0], a[1], GL_RGBA, a[3], a[4], a[5], GL_RGBA, a[7], t);
         free(t);
         return;
+    }
+    if (gl_es2) {   /* OES_depth_texture takes unsized depth formats; GLES 3 needs sized ones */
+        if (a[2] == 0x1902) a[2] = a[7] == 0x1403 ? 0x81A5 : 0x81A6;            /* DEPTH_COMPONENT → 16 / 24 */
+        else if (a[2] == 0x84F9) a[2] = 0x88F0;                                   /* DEPTH_STENCIL → DEPTH24_STENCIL8 */
     }
     gl_call_tex_image(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], PTR(a[8]));
 }
@@ -674,4 +680,46 @@ void gl_log_driver(void) {
     p_glGetIntegerv(0x84E2, &units); p_glGetIntegerv(GL_MAX_TEXTURE_SIZE, &size);
     rt_log("[gl] %s / %s / %s; %d texture units, textures up to %d", gs(GL_VENDOR), gs(GL_RENDERER), gs(GL_VERSION), units, size);
     rt_log("[gl] runtime build 2026-12-08c: texture units above %d are kept by the player; GL errors checked after every call for the first 5 minutes; texture deletes wait for the end of the frame", gl_units_used());
+}
+
+/* A render-to-texture framebuffer that the desktop takes may be refused by a phone's OpenGL ES 1 driver:
+ * Adreno's ES-CM won't render into an unsized GL_RGB / UNSIGNED_BYTE texture (OES_framebuffer_object only
+ * promises 565, 4444 and 5551), so every clear and draw into Asphalt 4's 512x512 target failed with 0x506
+ * and the screen stayed black. When a texture is attached and the framebuffer isn't complete, the texture's
+ * storage is made again (it's a target: nothing in it to keep) as RGBA8, then RGB565, until it is. */
+void gl_fbo_check(uint32_t tex) {
+    if (gl_es2 || !fb_real_bound || !f_check || !tex) return;
+    GLenum st = f_check(GL_FRAMEBUFFER_OES);
+    if (st == GL_FRAMEBUFFER_COMPLETE_OES) return;
+    TexInfo *t = tex_info(tex);
+    int w = t && t->w > 0 ? t->w : 0, h = t && t->h > 0 ? t->h : 0;
+    rt_log("[gl] render-to-texture framebuffer incomplete (0x%x), texture %u %dx%d", st, tex, w, h);
+    if (!w || !h) return;
+    static void (*teximg)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+    static void (*fbtex)(GLenum, GLenum, GLenum, GLuint, GLint);
+    if (!teximg) teximg = platform_gl_proc("glTexImage2D");
+    if (!fbtex) fbtex = glp("glFramebufferTexture2DOES", "glFramebufferTexture2D");
+    tex_procs();
+    GLint was = 0; p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &was);
+    static const GLenum tries[][2] = { { GL_RGBA, GL_UNSIGNED_BYTE }, { GL_RGB, GL_UNSIGNED_SHORT_5_6_5 } };
+    for (int i = 0; i < 2 && st != GL_FRAMEBUFFER_COMPLETE_OES; i++) {
+        q_bind(GL_TEXTURE_2D, tex);
+        teximg(GL_TEXTURE_2D, 0, (GLint)tries[i][0], w, h, 0, tries[i][0], tries[i][1], NULL);
+        fbtex(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, tex, 0);
+        st = f_check(GL_FRAMEBUFFER_OES);
+        rt_log("[gl] texture %u made again as %s: framebuffer 0x%x", tex, i ? "RGB565" : "RGBA8", st);
+    }
+    q_bind(GL_TEXTURE_2D, (GLuint)was);
+}
+/* the same check once a depth renderbuffer is on: a 24-bit depth the driver won't pair goes to 16 */
+static void fbo_check_depth(int r, uint32_t att) {
+    if (!f_check || r < 0) return;
+    GLenum st = f_check(GL_FRAMEBUFFER_OES);
+    if (st == GL_FRAMEBUFFER_COMPLETE_OES || st == 0x8CD7 /* missing attachment: the colour comes next */) return;
+    rt_log("[gl] framebuffer incomplete (0x%x) with renderbuffer format 0x%x %ux%u", st, rbs[r].fmt, rbs[r].w, rbs[r].h);
+    if (att != GL_DEPTH_ATTACHMENT_OES || rbs[r].fmt == 0x81A5) return;
+    f_bind_rb(GL_RENDERBUFFER_OES, rbs[r].real);
+    f_rb_storage(GL_RENDERBUFFER_OES, 0x81A5, (GLsizei)rbs[r].w, (GLsizei)rbs[r].h);
+    f_fb_rb(GL_FRAMEBUFFER_OES, att, GL_RENDERBUFFER_OES, rbs[r].real);
+    rt_log("[gl] depth renderbuffer made 16-bit: framebuffer 0x%x", f_check(GL_FRAMEBUFFER_OES));
 }

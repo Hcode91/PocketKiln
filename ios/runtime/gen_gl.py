@@ -153,6 +153,8 @@ def main():
         tex = name in ('glTexImage2D',)
         if tex:
             body = 'gl_tex_image(c);'
+        if name == 'glFramebufferTexture2DOES':
+            body += ' gl_fbo_check(ARG(c, 3));'   # gl.c: a target the phone's driver won't render into
         if name == 'glTexStorage2DEXT':
             body = 'gl_tex_storage(c);'   # gl.c: formats ES 3's glTexStorage2D refuses
         # texture units the GPU doesn't have (gl.c): their state is kept, not sent
@@ -188,7 +190,7 @@ def main():
     # forward declare the before-draw hook before use
     src = '\n'.join(out)
     src = src.replace('#include "rt.h"\n', '#include "rt.h"\n#include <stdlib.h>\nvoid gl_before_draw(void);\nvoid gl_tex_image(CPU *c);\n'
-                      'void gl_tex_storage(CPU *c);\nvoid *gl_aptr(uint32_t v);\nvoid *gl_eptr(uint32_t v);\nvoid gl_note_level(uint32_t, uint32_t, uint32_t, uint32_t);\n'
+                      'void gl_tex_storage(CPU *c);\nvoid gl_fbo_check(uint32_t tex);\nvoid *gl_aptr(uint32_t v);\nvoid *gl_eptr(uint32_t v);\nvoid gl_note_level(uint32_t, uint32_t, uint32_t, uint32_t);\n'
                       'extern const char *gl_last_call;\nvoid gl_check_errors(const char *where); void gl_tex_image_check(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t); int gl_has_lod_bias(void); extern int frames_presented;\n'
                       'int gl_server_virtual(void);\nint gl_client_virtual(void);\nvoid gl_virtual_begin(void);\nvoid gl_virtual_end(void);\n', 1)
     open('gl_gen.c', 'w').write(src + '\n')

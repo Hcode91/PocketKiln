@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **Asphalt 4's black screen on the phone**. Its 512x512 render target is an unsized GL_RGB texture, which
+  Adreno's OpenGL ES 1 driver won't draw into (every clear and draw failed with 0x506). When a texture attached to a
+  framebuffer leaves it incomplete, the texture is made again as RGBA8 (then RGB565) until the framebuffer is
+  complete; a 24-bit depth renderbuffer the driver won't pair falls back to 16-bit the same way.
+- iPhone: **Gangstar Vegas's 3D scene had no depth buffer**. OpenGL ES 2 games are now told about
+  GL_OES_depth_texture (Gangstar Vegas only attaches a depth buffer to its scene framebuffer when it is there), and
+  unsized depth textures become the sized formats OpenGL ES 3 asks for. Found by Antigravity. `PPN_GL_TRACE` also
+  logs framebuffer and renderbuffer setup for OpenGL ES 2 games.
+
 - iPhone: **sound for Asphalt 4**, and for games that play through audio queues and audio files. Audio queues
   really play now (each on an OpenAL source of its own, buffers handed back to the game as on iOS): linear PCM,
   Apple Lossless (Apple's open-source decoder, `third_party/alac`) and AAC (the phone's decoder). AudioFileStream
