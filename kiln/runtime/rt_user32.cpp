@@ -153,20 +153,16 @@ static void pump_input() {
             queue_msg(g_hwnd, d ? 0x0100u : 0x0101u, (uint32_t)vk, d ? 1u : 0xC0000001u);
         }
     }
-    // typed text (the phone's keyboard) as key presses with their WM_CHAR, as TranslateMessage would make them
-    // (Cube World's name box reads WM_CHAR)
+    // typed text (a character from the phone's keyboard) as its WM_CHAR; a key tapped (Enter, Backspace) as the key,
+    // which TranslateMessage turns into its WM_CHAR
     for (uint32_t ch; (ch = kplat::text_take()) != 0;) {
         std::lock_guard<std::mutex> lk(g_msg_mu);
         if (ch & kplat::TEXT_KEY) {
             uint32_t vk = ch & 0xFF;
             queue_msg(g_hwnd, 0x0100, vk, 1);
-            if (vk == 0x08 || vk == 0x0D || vk == 0x1B) queue_msg(g_hwnd, 0x0102, vk, 1);
             queue_msg(g_hwnd, 0x0101, vk, 0xC0000001u);
         } else {
-            uint32_t vk = ch >= 'a' && ch <= 'z' ? ch - 32 : (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ' ? ch : 0;
-            if (vk) queue_msg(g_hwnd, 0x0100, vk, 1);
             queue_msg(g_hwnd, 0x0102, ch < 0x10000 ? ch : '?', 1);
-            if (vk) queue_msg(g_hwnd, 0x0101, vk, 0xC0000001u);
         }
     }
 }
@@ -206,7 +202,28 @@ static void PeekMessageA(KCpu* c) {
     wr32(pmsg + 16, 0); wr32(pmsg + 20, 0); wr32(pmsg + 24, 0);
     ret(c, 5, 1);
 }
-static void TranslateMessage(KCpu* c) { ret(c, 1, 0); }
+uint32_t vk_char(uint32_t vk, bool shift);
+// WM_KEYDOWN of a typing key -> WM_CHAR, as Windows does with a US keyboard layout. The phone's keyboard button
+// sends the keys that type each character (FpsControls), and a game's text box reads WM_CHAR (Cube World's names).
+static void TranslateMessage(KCpu* c) {
+    uint32_t p = A(0);
+    uint32_t m = p ? rd32(p + 4) : 0, vk = p ? rd32(p + 8) : 0;
+    if (m != 0x0100) { ret(c, 1, 0); return; }
+    bool shift = kplat::key_down(0x10) || kplat::key_down(0xA0) || kplat::key_down(0xA1);
+    bool ctrl = kplat::key_down(0x11);
+    uint32_t ch = 0;
+    if (vk >= 'A' && vk <= 'Z') ch = ctrl ? vk - 'A' + 1 : shift ? vk : vk + 32;
+    else if (vk >= '0' && vk <= '9') ch = shift ? vk_char(vk, true) : vk;
+    else if (vk == 0x20 || vk == 0x08 || vk == 0x0D || vk == 0x1B || vk == 0x09) ch = vk;
+    else if (vk >= 0x60 && vk <= 0x69) ch = '0' + (vk - 0x60);   // number pad
+    else ch = vk_char(vk, shift);
+    if (!ch) { ret(c, 1, 0); return; }
+    {
+        std::lock_guard<std::mutex> lk(g_msg_mu);
+        queue_msg(rd32(p), 0x0102, ch, rd32(p + 12));
+    }
+    ret(c, 1, 1);
+}
 static void DispatchMessageA(KCpu* c) {
     uint32_t p = A(0);
     uint32_t r = call_wndproc(g_wndproc, rd32(p), rd32(p + 4), rd32(p + 8), rd32(p + 12));

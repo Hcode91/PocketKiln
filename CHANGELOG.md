@@ -27,7 +27,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
     error messages).
   - A windowed game whose back buffer has another shape than its window (Cube World: 800x600 and 1920x1080) gets a
     window the back buffer's size, so it fills the screen instead of drawing 4:3 in the middle.
-  - Typed text reaches games without their own window list as key presses and WM_CHAR.
+  - TranslateMessage turns a typing key's WM_KEYDOWN into WM_CHAR (US layout), so the keyboard button types into
+    games' text boxes (Cube World's character and world names); text from the phone's keyboard arrives as WM_CHAR.
   - `menus_by_recentring` in a game's config: the pointer stops being put back in the middle means a menu is up.
   - XAudio2 (2.7) sound: the engine, source/submix/mastering voices and their callbacks.
   - GLU polygon tessellation (gluNewTess and friends, using libtess2), which Cube World uses for its title lettering;
