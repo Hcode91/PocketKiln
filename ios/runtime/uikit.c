@@ -413,6 +413,9 @@ NM(eagl_current) { c->r[0] = current_context; }
 NM(eagl_storage) {   /* renderbufferStorage:fromDrawable: */
     uint32_t layer = c->r[3];
     window_context = SELF;
+    /* the window's context was made current on another thread before it had the window (Asphalt 4 does it in this
+       order): until now that thread drew into a context of its own with no window, so it takes the window's over */
+    if (!platform_gl_is_main_thread() && current_context == SELF) { extern int platform_gl_take_over(void); platform_gl_take_over(); }
     View *v = layer ? view_of(LD32(layer + 8)) : NULL;
     extern void gl_set_logical(int w, int h);
     if (v && v->bounds.w > 0 && v->bounds.h > 0) gl_set_logical((int)v->bounds.w, (int)v->bounds.h);

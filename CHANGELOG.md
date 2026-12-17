@@ -4,7 +4,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
-- iPhone: **Asphalt 4's black screen on the phone**. Its 512x512 render target is an unsized GL_RGB texture, which
+- iPhone: **Asphalt 4's black screen on the phone, the real cause**. It makes its OpenGL context current on its drawing
+  thread before giving that context the window, so the thread got a windowless context of its own and everything was
+  drawn off-screen. When the window's storage is given to a context that is current on another thread, that thread
+  now takes the window's context over (as when the order is the other way round). A surface change is also only
+  handled by the thread that has the context (another thread doing it left the drawing thread with none).
+- iPhone: **Asphalt 4's render target on Adreno**. Its 512x512 render target is an unsized GL_RGB texture, which
   Adreno's OpenGL ES 1 driver won't draw into (every clear and draw failed with 0x506). When a texture attached to a
   framebuffer leaves it incomplete, the texture is made again as RGBA8 (then RGB565) until the framebuffer is
   complete; a 24-bit depth renderbuffer the driver won't pair falls back to 16-bit the same way.

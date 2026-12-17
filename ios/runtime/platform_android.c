@@ -130,7 +130,7 @@ static void wait_for_surface(void) {
         pthread_mutex_unlock(&lock);
         return;
     }
-    if (surface_changed) {
+    if (surface_changed && platform_gl_is_main_thread()) {   /* only the thread that has the context makes it again */
         surface_changed = 0;
         window = pending_window;
         pthread_mutex_unlock(&lock);
