@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **NEON-heavy games load and run faster** (recompiler version 7: iPhone games are offered Update). The most
+  common NEON instructions (loads and stores of whole registers; integer add, subtract, multiply and
+  multiply-accumulate; float add, subtract, multiply and multiply-accumulate; bit operations; shifts by an
+  immediate or a register; duplicating a core register) are written into the game's code with their registers
+  fixed, instead of a call that decodes the instruction every time it runs. Gangstar Vegas runs about 1.5 billion
+  NEON instructions while it loads; 9 in 10 of them now skip the decoding, its hot loop runs about 5 times faster,
+  and on the desktop test runner it reaches its menu in 16 s instead of 26-34 s. Checked against the old path on
+  4,300 random instructions, including NaN and denormal floats.
+
 - **Upscaling for iPhone and J2ME games**, in each game's Graphics settings:
   - iPhone: **Texture upscaling** (Off / 2x / 3x / 4x): the game's pictures are enlarged with xBRZ as it loads them,
     so edges and curves stay smooth. **Render resolution** (Original / 2x / 3x / 4x) for games made for OpenGL ES 2

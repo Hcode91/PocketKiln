@@ -2149,11 +2149,70 @@ public:
             if (i.reg == 1) return {"c->fpscr = c->r[" + dec(i.rt) + "];"};
             return {};
         case K_T2: return emit_t2(f, i);
-        case K_NEON: return {"neon(c, " + hx(i.word) + "u);"};
+        case K_NEON: {
+            std::string fast = neon_fast(i.word);
+            if (!fast.empty()) return {fast};
+            return {"neon(c, " + hx(i.word) + "u);"};
+        }
         default:
             problems[std::string(KIND_NAMES[k]) + " reached"]++;
             return {"trap(c, " + hx(a) + "u);"};
         }
+    }
+
+    // The most common NEON instructions as calls with their registers as constants (cpu.h: NF_*), the rest through
+    // neon(), which decodes the instruction each time it runs. Exactly the cases neon.c handles the same way.
+    static std::string neon_fast(uint32_t w) {
+        auto bf = [&](int hi, int lo) { return (int)((w >> lo) & ((1u << (hi - lo + 1)) - 1)); };
+        auto D = [](int v) { return std::to_string(v); };
+        if ((w & 0xfe000000u) == 0xf2000000u && !bf(23, 23)) {   // three registers of the same length
+            int U = bf(24, 24), op = bf(11, 8), B = bf(4, 4), sz = bf(21, 20), Q = bf(6, 6);
+            int d = (bf(22, 22) << 4) | bf(15, 12), n = (bf(7, 7) << 4) | bf(19, 16), m = (bf(5, 5) << 4) | bf(3, 0);
+            if (Q && ((d | n | m) & 1)) return "";
+            std::string regs = D(Q ? 16 : 8) + ", " + D(d) + ", " + D(n) + ", " + D(m) + ");";
+            int es = 1 << sz;
+            if (op == 1 && B) return "NF_BIT(c, " + D((U << 2) | sz) + ", " + regs;
+            if (op == 8 && !B && es <= 4) return "NF_INT(c, " + D(U ? 1 : 0) + ", " + D(es) + ", " + regs;
+            if (op == 4 && !B && es <= 4) return "NF_SHLR(c, " + D(U) + ", " + D(es) + ", " + regs;
+            if (op == 9 && B && !U && es <= 4) return "NF_INT(c, 2, " + D(es) + ", " + regs;
+            if (op == 9 && !B && es <= 4) return "NF_INT(c, " + D(U ? 4 : 3) + ", " + D(es) + ", " + regs;
+            if (op == 0xd && !(sz & 1)) {
+                int hi = sz >> 1;
+                if (!B && !U) return "NF_FLT(c, " + D(hi ? 1 : 0) + ", " + regs;
+                if (B && U && !hi) return "NF_FLT(c, 2, " + regs;
+                if (B && !U) return "NF_FLT(c, " + D(hi ? 4 : 3) + ", " + regs;
+            }
+            return "";
+        }
+        if ((w & 0xfe000000u) == 0xf2000000u && bf(23, 23) && bf(4, 4) && !bf(7, 7) && bf(21, 16) >= 8) {   // shift by an immediate
+            int U = bf(24, 24), op = bf(11, 8), Q = bf(6, 6), imm6 = bf(21, 16);
+            int d = (bf(22, 22) << 4) | bf(15, 12), m = (bf(5, 5) << 4) | bf(3, 0);
+            if (Q && ((d | m) & 1)) return "";
+            int es = (imm6 & 0x20) ? 4 : (imm6 & 0x10) ? 2 : 1, bits = es * 8;
+            std::string tail = D(es) + ", " + D(Q ? 16 : 8) + ", " + D(d) + ", " + D(m) + ", ";
+            if (op == 5 && !U) return "NF_SHIFT(c, 1, 0, 0, " + tail + D(imm6 - bits) + ");";
+            if (op == 0 || op == 1) return "NF_SHIFT(c, 0, " + D(U) + ", " + D(op) + ", " + tail + D(2 * bits - imm6) + ");";
+            return "";
+        }
+        if ((w & 0xff100000u) == 0xf4000000u && !bf(23, 23)) {   // VLD1 / VST1 of whole registers
+            int regs;
+            switch (bf(11, 8)) {
+            case 7: regs = 1; break;
+            case 10: regs = 2; break;
+            case 6: regs = 3; break;
+            case 2: regs = 4; break;
+            default: return "";
+            }
+            int d = (bf(22, 22) << 4) | bf(15, 12);
+            if (d + regs > 32) return "";
+            return std::string(bf(21, 21) ? "NF_LD1(c, " : "NF_ST1(c, ") + D(d) + ", " + D(regs * 8) + ", " + D(bf(19, 16)) + ", " +
+                   D(bf(3, 0)) + ");";
+        }
+        if ((w & 0x0f000f10u) == 0x0e000b10u && (w >> 28) == 0xe && bf(23, 23) && !bf(20, 20)) {   // VDUP from a core register
+            int be = (bf(22, 22) << 1) | bf(5, 5);
+            return "NF_DUP(c, " + D((bf(7, 7) << 4) | bf(19, 16)) + ", " + D(bf(21, 21)) + ", " + D(be) + ", " + D(bf(15, 12)) + ");";
+        }
+        return "";
     }
 
     // ARMv7 Thumb-2 operations

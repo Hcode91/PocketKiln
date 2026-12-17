@@ -221,6 +221,128 @@ void trace_enter(CPU *c, uint32_t a);
 void trap(CPU *c, uint32_t at);
 /* an Advanced SIMD (NEON) instruction, by its ARM encoding (neon.c) */
 void neon(CPU *c, uint32_t w);
+/* The most common NEON instructions, written out by the recompiler with their registers as constants instead of a
+   call to neon() that decodes them every time (Gangstar Vegas runs a fixed-point vector loop over a billion
+   instructions while it loads). Each does exactly what neon.c does for it. */
+static inline uint8_t *nf_r(CPU *c, int d) { return (uint8_t *)c->f.dw + 8 * d; }
+/* VLD1 / VST1 of 1-4 whole D registers (any element size: memory and registers are both little-endian) */
+static inline void NF_LD1(CPU *c, int d, int nb, int rn, int rm) {
+    uint32_t a = c->r[rn];
+    memcpy(nf_r(c, d), M + a, (size_t)nb);
+    if (rm != 15) c->r[rn] = rm == 13 ? a + (uint32_t)nb : a + c->r[rm];
+}
+static inline void NF_ST1(CPU *c, int d, int nb, int rn, int rm) {
+    uint32_t a = c->r[rn];
+    memcpy(M + a, nf_r(c, d), (size_t)nb);
+    if (rm != 15) c->r[rn] = rm == 13 ? a + (uint32_t)nb : a + c->r[rm];
+}
+/* integer VADD (0) VSUB (1) VMUL (2) VMLA (3) VMLS (4), 1/2/4-byte elements */
+#define NF_INT_LANES(T)                                                                                    \
+    {                                                                                                      \
+        T a[16 / sizeof(T)], b[16 / sizeof(T)], o[16 / sizeof(T)];                                         \
+        memcpy(a, nf_r(c, n), (size_t)bytes); memcpy(b, nf_r(c, m), (size_t)bytes); memcpy(o, nf_r(c, d), (size_t)bytes); \
+        for (int k = 0; k < bytes / (int)sizeof(T); ++k) {                                                 \
+            uint32_t x = a[k], y = b[k];                                                                   \
+            switch (op) {                                                                                  \
+            case 0: o[k] = (T)(x + y); break;                                                              \
+            case 1: o[k] = (T)(x - y); break;                                                              \
+            case 2: o[k] = (T)(x * y); break;                                                              \
+            case 3: o[k] = (T)((uint32_t)o[k] + x * y); break;                                             \
+            default: o[k] = (T)((uint32_t)o[k] - x * y); break;                                            \
+            }                                                                                              \
+        }                                                                                                  \
+        memcpy(nf_r(c, d), o, (size_t)bytes);                                                              \
+    }
+static inline void NF_INT(CPU *c, int op, int es, int bytes, int d, int n, int m) {
+    if (es == 4) NF_INT_LANES(uint32_t)
+    else if (es == 2) NF_INT_LANES(uint16_t)
+    else NF_INT_LANES(uint8_t)
+}
+/* VAND VBIC VORR VORN VEOR VBSL VBIT VBIF (op = U << 2 | size) */
+static inline void NF_BIT(CPU *c, int op, int bytes, int d, int n, int m) {
+    uint64_t a[2], b[2], dd[2], o[2];
+    memcpy(a, nf_r(c, n), (size_t)bytes); memcpy(b, nf_r(c, m), (size_t)bytes); memcpy(dd, nf_r(c, d), (size_t)bytes);
+    for (int k = 0; k < bytes / 8; ++k) {
+        switch (op) {
+        case 0: o[k] = a[k] & b[k]; break;
+        case 1: o[k] = a[k] & ~b[k]; break;
+        case 2: o[k] = a[k] | b[k]; break;
+        case 3: o[k] = a[k] | ~b[k]; break;
+        case 4: o[k] = a[k] ^ b[k]; break;
+        case 5: o[k] = (dd[k] & a[k]) | (~dd[k] & b[k]); break;
+        case 6: o[k] = (b[k] & a[k]) | (~b[k] & dd[k]); break;
+        default: o[k] = (~b[k] & a[k]) | (b[k] & dd[k]); break;
+        }
+    }
+    memcpy(nf_r(c, d), o, (size_t)bytes);
+}
+/* float VADD (0) VSUB (1) VMUL (2) VMLA (3) VMLS (4): NEON flushes denormal inputs and results to zero and gives the
+   default NaN */
+static inline float nf_fz(float f) { uint32_t u; memcpy(&u, &f, 4); if ((u & 0x7f800000u) == 0) { u &= 0x80000000u; memcpy(&f, &u, 4); } return f; }
+static inline float nf_fres(float f) { if (f != f) { uint32_t u = 0x7fc00000u; memcpy(&f, &u, 4); return f; } return nf_fz(f); }
+static inline void NF_FLT(CPU *c, int op, int bytes, int d, int n, int m) {
+    float a[4], b[4], o[4];
+    memcpy(a, nf_r(c, n), (size_t)bytes); memcpy(b, nf_r(c, m), (size_t)bytes); memcpy(o, nf_r(c, d), (size_t)bytes);
+    for (int k = 0; k < bytes / 4; ++k) {
+        float x = nf_fz(a[k]), y = nf_fz(b[k]), dv = nf_fz(o[k]), r;
+        switch (op) {
+        case 0: r = x + y; break;
+        case 1: r = x - y; break;
+        case 2: r = x * y; break;
+        case 3: r = dv + nf_fres(x * y); break;
+        default: r = dv - nf_fres(x * y); break;
+        }
+        o[k] = nf_fres(r);
+    }
+    memcpy(nf_r(c, d), o, (size_t)bytes);
+}
+/* VSHL by an immediate, and VSHR / VSRA (acc) by an immediate (1..element bits), 1/2/4-byte elements */
+#define NF_SHIFT_LANES(T, S)                                                                               \
+    {                                                                                                      \
+        T x[16 / sizeof(T)], o[16 / sizeof(T)];                                                            \
+        memcpy(x, nf_r(c, m), (size_t)bytes); memcpy(o, nf_r(c, d), (size_t)bytes);                         \
+        for (int k = 0; k < bytes / (int)sizeof(T); ++k) {                                                 \
+            T r;                                                                                           \
+            if (left) r = (T)((uint32_t)x[k] << sh);                                                        \
+            else if (U) r = sh >= (int)(8 * sizeof(T)) ? 0 : (T)((uint32_t)x[k] >> sh);                     \
+            else r = (T)((S)x[k] >> (sh >= (int)(8 * sizeof(T)) ? 8 * sizeof(T) - 1 : sh));                \
+            o[k] = acc ? (T)(o[k] + r) : r;                                                                \
+        }                                                                                                  \
+        memcpy(nf_r(c, d), o, (size_t)bytes);                                                              \
+    }
+static inline void NF_SHIFT(CPU *c, int left, int U, int acc, int es, int bytes, int d, int m, int sh) {
+    if (es == 4) NF_SHIFT_LANES(uint32_t, int32_t)
+    else if (es == 2) NF_SHIFT_LANES(uint16_t, int16_t)
+    else NF_SHIFT_LANES(uint8_t, int8_t)
+}
+/* VSHL by a register: each lane of m shifted by the signed low byte of the same lane of n (right if negative) */
+#define NF_SHLR_LANES(T, S)                                                                                \
+    {                                                                                                      \
+        T x[16 / sizeof(T)], s[16 / sizeof(T)], o[16 / sizeof(T)];                                        \
+        const int bits = 8 * (int)sizeof(T);                                                               \
+        memcpy(x, nf_r(c, m), (size_t)bytes); memcpy(s, nf_r(c, n), (size_t)bytes);                       \
+        for (int k = 0; k < bytes / (int)sizeof(T); ++k) {                                                 \
+            int sh = (int8_t)(s[k] & 0xff);                                                                \
+            if (sh >= 0) o[k] = sh >= bits ? 0 : (T)((uint32_t)x[k] << sh);                                \
+            else if (U) o[k] = -sh >= bits ? 0 : (T)((uint32_t)x[k] >> -sh);                               \
+            else o[k] = (T)((S)x[k] >> (-sh >= bits ? bits - 1 : -sh));                                    \
+        }                                                                                                  \
+        memcpy(nf_r(c, d), o, (size_t)bytes);                                                              \
+    }
+static inline void NF_SHLR(CPU *c, int U, int es, int bytes, int d, int n, int m) {
+    if (es == 4) NF_SHLR_LANES(uint32_t, int32_t)
+    else if (es == 2) NF_SHLR_LANES(uint16_t, int16_t)
+    else NF_SHLR_LANES(uint8_t, int8_t)
+}
+/* VDUP from a core register: be = B:E (0: 32-bit, 1: 16-bit, 2: 8-bit) */
+static inline void NF_DUP(CPU *c, int d, int q, int be, int rt) {
+    uint32_t v = c->r[rt];
+    uint64_t dup = be == 2 ? (uint64_t)(v & 0xffu) * 0x0101010101010101ull
+                 : be == 1 ? (uint64_t)(v & 0xffffu) * 0x0001000100010001ull
+                 :           (uint64_t)v * 0x0000000100000001ull;
+    c->f.dw[d] = dup;
+    if (q) c->f.dw[(d + 1) & 31] = dup;
+}
 
 typedef struct { const char *name; uint32_t vmaddr, vmsize, fileoff, filesize; } ImageSegment;
 typedef struct { uint32_t addr; const char *name; } ImportRef;
