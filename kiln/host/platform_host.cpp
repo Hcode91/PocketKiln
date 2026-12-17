@@ -155,6 +155,10 @@ static void poll_control() {
             g_mouse.abs = true; g_mouse.ax = x; g_mouse.ay = y; g_mouse.buttons |= 1u; click_up = g_frame + 3;
         } else if (sscanf(l.c_str(), "key %d", &vk) == 1) {
             g_keys[vk & 255] = true; key_vk = vk; key_up = g_frame + 3;
+        } else if (sscanf(l.c_str(), "hold %d", &vk) == 1) {      // a key held until "release"
+            g_keys[vk & 255] = true;
+        } else if (sscanf(l.c_str(), "release %d", &vk) == 1) {
+            g_keys[vk & 255] = false;
         } else if (l.rfind("type ", 0) == 0) {
             for (size_t k = 5; k < l.size(); ++k) g_typed.push_back((unsigned char)l[k]);
         } else if (sscanf(l.c_str(), "tap %d", &vk) == 1) {   // a key tapped through the typing queue (13 = Enter)

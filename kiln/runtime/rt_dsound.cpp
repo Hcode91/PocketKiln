@@ -131,6 +131,8 @@ static void DS_CreateSoundBuffer(KCpu* c) {
         b->rate = (int)rd32(wfx + 4);
         b->bits = rd16(wfx + 14);
     }
+    // the primary buffer: a block games can lock and write (Avernum 3 does, at the start), never played
+    if (b->primary && !bytes) bytes = 0x8000;
     b->size = bytes;
     if (bytes) b->data = galloc(bytes, true);
     b->obj = com_new(g_dsb, b);

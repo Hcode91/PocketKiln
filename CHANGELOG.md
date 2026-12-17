@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- The Guild 2: dragging one finger now moves the camera anywhere on the map (the game's W A S D camera keys, held
+  in the direction of the drag). It used to hold the right button and move the pointer, which stopped at the edge of
+  the screen.
+- PC (DirectSound): a game can lock the primary buffer (Avernum 3 does).
 - PC: games load a little faster from the phone's storage: a file opened for reading is looked up once and opened
   straight away (two fewer checks of the shared storage per file), and each function a game looks up is logged once
   (The Guild 2 looked up the same two thousands of times while loading).

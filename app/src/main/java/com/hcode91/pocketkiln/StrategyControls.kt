@@ -16,8 +16,9 @@ import kotlin.math.min
 
 /**
  * The "strategy" touch layout, for mouse-driven strategy games with a free camera (The Guild 2):
- *  - one finger: tap to click there (select, act, press buttons); drag to pan the camera (the right button held and
- *    the pointer moved, as the game pans); press and hold to right-click there (hold to inspect, lift to let go)
+ *  - one finger: tap to click there (select, act, press buttons); drag to move the camera over the map (the game's
+ *    camera keys, W A S D, held while the finger moves: the map follows the finger, as far as it goes); press and
+ *    hold to right-click there (hold to inspect, lift to let go)
  *  - two fingers: pinch to zoom and twist to rotate (both buttons held and the pointer moved, as the game does),
  *    slide both up or down together to tilt the camera (the middle button)
  *  - a column of buttons on the right (the game's config "fps_buttons": pause, speed, Esc ...) and "Keys", which opens
@@ -27,7 +28,13 @@ class StrategyControls(
     context: Context,
     buttonSpec: List<Pair<String, String>>,
     moreSpec: List<Pair<String, String>>,
+    /** The "point" layout (Avernum 3): a finger is the mouse with the left button held (tap to click, hold or drag
+     *  to keep walking towards it), with the same buttons; no camera gestures. */
+    private val point: Boolean = false,
 ) : View(context) {
+    private var pointId = -1
+    private var pointDownAt = 0L
+    private val pointRelease = Runnable { Kiln.mouseButton(0, false) }
     private class Btn(val label: String, val key: Int, val rect: RectF = RectF())
 
     private val buttons = buttonSpec.map { (l, k) -> Btn(l, FpsControls.keyCode(k)) }
@@ -138,6 +145,16 @@ class StrategyControls(
                 val b = buttonAt(x, y)
                 if (b != null && free.isEmpty()) { held[id] = b; press(b, true); return true }
                 if (panelOpen && free.isEmpty() && e.actionMasked == MotionEvent.ACTION_DOWN) { panelOpen = false; invalidate() }
+                if (point) {
+                    if (pointId < 0) {
+                        removeCallbacks(pointRelease)
+                        pointId = id
+                        pointDownAt = SystemClock.uptimeMillis()
+                        Kiln.mouseTo(x, y)
+                        Kiln.mouseButton(0, true)
+                    }
+                    return true
+                }
                 free[id] = Finger(x, y)
                 group = maxOf(group, free.size)
                 when (free.size) {
@@ -147,6 +164,11 @@ class StrategyControls(
                 }
             }
             MotionEvent.ACTION_MOVE -> {
+                if (point) {
+                    val i = e.findPointerIndex(pointId)
+                    if (i >= 0) Kiln.mouseTo(e.getX(i), e.getY(i))
+                    return true
+                }
                 for (k in 0 until e.pointerCount) free[e.getPointerId(k)]?.let { it.x = e.getX(k); it.y = e.getY(k) }
                 if (free.size == 1 && group == 1) {
                     val f = free.values.first()
@@ -154,17 +176,26 @@ class StrategyControls(
                         TAP -> if (hypot(f.x - f.x0, f.y - f.y0) > slop) {
                             removeCallbacks(holdRunnable)
                             mode = PAN
-                            Kiln.mouseTo(f.x0, f.y0)
-                            Kiln.mouseButton(1, true)   // the game pans with the right button held
-                            Kiln.mouseTo(f.x, f.y)
+                            panX = f.x0; panY = f.y0
+                            panStep(f.x, f.y)
                         }
-                        PAN, HOLD -> Kiln.mouseTo(f.x, f.y)
+                        PAN -> panStep(f.x, f.y)
+                        HOLD -> Kiln.mouseTo(f.x, f.y)
                     }
                 } else if (free.size == 2 && mode == TWO) moveTwo()
             }
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val id = e.getPointerId(e.actionIndex)
                 held.remove(id)?.let { press(it, false); return true }
+                if (point) {
+                    if (id == pointId) {
+                        pointId = -1
+                        Kiln.mouseTo(e.getX(e.actionIndex), e.getY(e.actionIndex))
+                        val left = CLICK_MS - (SystemClock.uptimeMillis() - pointDownAt)
+                        if (left > 0) postDelayed(pointRelease, left) else Kiln.mouseButton(0, false)
+                    }
+                    return true
+                }
                 val f = free.remove(id)
                 if (f != null) {
                     if (mode == TWO && free.size < 2) endTwo()
@@ -172,7 +203,8 @@ class StrategyControls(
                         removeCallbacks(holdRunnable)
                         when (mode) {
                             TAP -> if (group == 1 && e.actionMasked != MotionEvent.ACTION_CANCEL) click(f.x0, f.y0)
-                            PAN, HOLD -> { Kiln.mouseTo(f.x, f.y); Kiln.mouseButton(1, false) }
+                            PAN -> panKeys(0, 0)
+                            HOLD -> { Kiln.mouseTo(f.x, f.y); Kiln.mouseButton(1, false) }
                         }
                         mode = NONE
                         group = 0
@@ -181,6 +213,36 @@ class StrategyControls(
             }
         }
         return true
+    }
+
+    // ---- one-finger drag: the camera keys held in the direction that makes the map follow the finger
+    private var panX = 0f; private var panY = 0f
+    private var panH = 0; private var panV = 0   // -1 / 0 / 1: the keys held now (left/right, up/down)
+    private val panStop = Runnable { panKeys(0, 0) }
+    private fun panStep(x: Float, y: Float) {
+        val dx = x - panX; val dy = y - panY
+        val d = hypot(dx, dy)
+        if (d < PAN_STEP * unit) return
+        panX = x; panY = y
+        // the finger left: the view goes right (D), and so on; diagonals hold two keys
+        val h = if (kotlin.math.abs(dx) > 0.38f * d) (if (dx < 0) 1 else -1) else 0
+        val v = if (kotlin.math.abs(dy) > 0.38f * d) (if (dy < 0) 1 else -1) else 0
+        panKeys(h, v)
+        removeCallbacks(panStop)
+        postDelayed(panStop, PAN_REST_MS)   // the finger stopped: so does the camera
+    }
+    private fun panKeys(h: Int, v: Int) {
+        if (h != panH) {
+            if (panH == 1) Kiln.setKey(VK_D, false); if (panH == -1) Kiln.setKey(VK_A, false)
+            if (h == 1) Kiln.setKey(VK_D, true); if (h == -1) Kiln.setKey(VK_A, true)
+            panH = h
+        }
+        if (v != panV) {
+            if (panV == 1) Kiln.setKey(VK_S, false); if (panV == -1) Kiln.setKey(VK_W, false)
+            if (v == 1) Kiln.setKey(VK_S, true); if (v == -1) Kiln.setKey(VK_W, true)
+            panV = v
+        }
+        if (h == 0 && v == 0) removeCallbacks(panStop)
     }
 
     private fun click(x: Float, y: Float) {
@@ -196,7 +258,8 @@ class StrategyControls(
     }
     private fun startTwo() {
         removeCallbacks(holdRunnable)
-        if (mode == PAN || mode == HOLD) Kiln.mouseButton(1, false)
+        if (mode == PAN) panKeys(0, 0)
+        if (mode == HOLD) Kiln.mouseButton(1, false)
         mode = TWO
         twoMode = 0
         val (d, a, cy) = two()
@@ -261,5 +324,8 @@ class StrategyControls(
         private const val ZOOM_GAIN = 1.2f
         private const val ROTATE_GAIN = 1.2f
         private const val TILT_GAIN = 1.0f
+        private const val PAN_STEP = 0.08f       // of a tenth of the screen's short side: finger travel per direction check
+        private const val PAN_REST_MS = 140L
+        private const val VK_W = 0x57; private const val VK_A = 0x41; private const val VK_S = 0x53; private const val VK_D = 0x44
     }
 }

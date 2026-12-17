@@ -43,7 +43,7 @@
   ],
   "controls": [
     {"do": "Tap", "does": "Click there: select a character, building or cart, act, press buttons"},
-    {"do": "Drag", "does": "Pan the camera (the right mouse button held)"},
+    {"do": "Drag", "does": "Move the camera over the map: it follows your finger, as far as you like (the W A S D camera keys)"},
     {"do": "Press and hold", "does": "Right-click there: hold to inspect what's under your finger"},
     {"do": "Pinch / twist (two fingers)", "does": "Zoom in and out / rotate the camera (both mouse buttons)"},
     {"do": "Two fingers up or down together", "does": "Tilt the camera (the middle mouse button)"},
