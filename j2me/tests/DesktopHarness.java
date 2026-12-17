@@ -22,6 +22,7 @@ import javax.imageio.ImageIO;
  * and saves frames as PNGs. Not part of the app.
  *
  *   java DesktopHarness game.jar outDir scale filter(0 off|1 scaleNx|2 xbrz|3 hqx|4 bilinear) script.txt
+ *   (KILN_J2ME_SCREEN=176x208 for another phone screen than 132x176, KILN_J2ME_KEYS=nokia for Nokia key codes)
  *
  * Script lines: "<ms> tap <keycode>", "<ms> press <keycode>", "<ms> release <keycode>", "<ms> shot <name>", "<ms> end".
  * Times are from the start.
@@ -105,10 +106,28 @@ public class DesktopHarness implements Platform {
         try (JarFile j = new JarFile(jar)) { mf = j.getManifest(); }
         DesktopHarness h = new DesktopHarness(mf, new File(out, "saves"));
         J2me.platform = h;
+        // the phone screen: KILN_J2ME_SCREEN=176x208 (God of War: Betrayal's 132x176 by default)
+        String sz = System.getenv("KILN_J2ME_SCREEN");
         J2me.screenW = 132; J2me.screenH = 176;
+        if (sz != null && sz.contains("x")) { J2me.screenW = Integer.parseInt(sz.split("x")[0]); J2me.screenH = Integer.parseInt(sz.split("x")[1]); }
+        // the phone's d-pad codes: KILN_J2ME_KEYS=nokia (-1..-5) or motorola; Siemens by default
+        String keys = System.getenv("KILN_J2ME_KEYS");
+        if ("nokia".equals(keys)) { javax.microedition.lcdui.Canvas.codeUp = -1; javax.microedition.lcdui.Canvas.codeDown = -2;
+            javax.microedition.lcdui.Canvas.codeLeft = -3; javax.microedition.lcdui.Canvas.codeRight = -4; javax.microedition.lcdui.Canvas.codeFire = -5; }
+        if ("motorola".equals(keys)) { javax.microedition.lcdui.Canvas.codeUp = -1; javax.microedition.lcdui.Canvas.codeDown = -6;
+            javax.microedition.lcdui.Canvas.codeLeft = -2; javax.microedition.lcdui.Canvas.codeRight = -5; javax.microedition.lcdui.Canvas.codeFire = -20; }
         J2me.scale = Integer.parseInt(a[2]);
         J2me.filter = Integer.parseInt(a[3]);   // Scaler.FILTER_*: 0 off, 1 Scale2x/3x, 2 xBRZ, 3 HQx, 4 bilinear
-        URLClassLoader loader = new URLClassLoader(new URL[]{jar.toURI().toURL()}, DesktopHarness.class.getClassLoader());
+        // the game's classes patched as the app's builder patches them (ClassPatch), its files from the .jar
+        URLClassLoader loader = new URLClassLoader(new URL[]{jar.toURI().toURL()}, DesktopHarness.class.getClassLoader()) {
+            @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+                try (java.io.InputStream in = getResourceAsStream(name.replace('.', '/') + ".class")) {
+                    if (in == null) throw new ClassNotFoundException(name);
+                    byte[] b = com.hcode91.pocketkiln.j2me.ClassPatch.patch(in.readAllBytes());
+                    return defineClass(name, b, 0, b.length);
+                } catch (java.io.IOException e) { throw new ClassNotFoundException(name, e); }
+            }
+        };
         String cls = Runner.midletClass(mf.getMainAttributes().getValue("MIDlet-1"));
         long t0 = System.currentTimeMillis();
         Runner.start(loader, cls, (t, e) -> { System.out.println("GAME CRASHED on " + t.getName()); e.printStackTrace(System.out); System.exit(2); });

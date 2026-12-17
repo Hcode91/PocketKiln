@@ -213,9 +213,97 @@ class J2meGameActivity : Activity(), Platform {
 
     private fun exitNow() {
         controls.releaseAll()
+        synchronized(sounds) { for (t in sounds.values) runCatching { t.stop(); t.release() }; sounds.clear() }
         runCatching { File(filesDir, RUNNING_FILE).delete() }
         finish()
         android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
+    // ---- forms (a game's name entry...) ----
+
+    private var formDialog: AlertDialog? = null
+
+    override fun showForm(form: com.hcode91.pocketkiln.j2me.FormView) {
+        runOnUiThread {
+            formDialog?.dismiss()
+            val pad = (16 * resources.displayMetrics.density).toInt()
+            val box = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, 0) }
+            val edits = ArrayList<android.widget.EditText>()
+            for (part in form.parts) when (part) {
+                is com.hcode91.pocketkiln.j2me.FormView.Picture -> box.addView(android.widget.ImageView(this).apply {
+                    setImageBitmap(Bitmap.createBitmap(part.argb, part.w, part.h, Bitmap.Config.ARGB_8888))
+                    adjustViewBounds = true
+                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                })
+                is com.hcode91.pocketkiln.j2me.FormView.Text -> box.addView(android.widget.TextView(this).apply {
+                    text = listOfNotNull(part.label, part.text).joinToString("\n")
+                })
+                is com.hcode91.pocketkiln.j2me.FormView.Field -> {
+                    part.label?.let { l -> box.addView(android.widget.TextView(this).apply { text = l }) }
+                    val e = android.widget.EditText(this).apply {
+                        setText(part.text)
+                        setSelection(text.length)
+                        isSingleLine = true
+                        filters = arrayOf(android.text.InputFilter.LengthFilter(maxOf(1, part.maxSize)))
+                        inputType = when {
+                            part.numeric() -> android.text.InputType.TYPE_CLASS_NUMBER
+                            part.password() -> android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                            else -> android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                        }
+                    }
+                    edits.add(e); box.addView(e)
+                }
+            }
+            var picked = false
+            fun pick(i: Int) {
+                if (picked) return
+                picked = true
+                form.done?.done(edits.map { it.text.toString() }.toTypedArray(), i)
+            }
+            val b = AlertDialog.Builder(this).setView(android.widget.ScrollView(this).apply { addView(box) }).setCancelable(false)
+            form.title?.let { b.setTitle(it) }
+            // a phone shows two soft keys: the first command, then the second (more go in a list on a phone; here, the third button)
+            val labels = form.commands.ifEmpty { listOf("OK") }
+            b.setPositiveButton(labels[0]) { _, _ -> pick(if (form.commands.isEmpty()) -1 else 0) }
+            if (labels.size > 1) b.setNegativeButton(labels[1]) { _, _ -> pick(1) }
+            if (labels.size > 2) b.setNeutralButton(labels[2]) { _, _ -> pick(2) }
+            formDialog = b.create().apply {
+                setOnDismissListener { hideSystemUi() }
+                window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+                show()
+            }
+            edits.firstOrNull()?.requestFocus()
+        }
+    }
+
+    override fun hideForm() { runOnUiThread { formDialog?.dismiss(); formDialog = null } }
+
+    // ---- sound (Nokia's Sound class: tones and ringtones as PCM) ----
+
+    private val sounds = HashMap<Int, android.media.AudioTrack>()
+
+    override fun playSound(id: Int, pcm: ShortArray, rate: Int, loops: Int) {
+        if (pcm.isEmpty()) return
+        synchronized(sounds) {
+            sounds.remove(id)?.let { runCatching { it.stop() }; it.release() }
+            val t = android.media.AudioTrack.Builder()
+                .setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_GAME)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+                .setAudioFormat(android.media.AudioFormat.Builder().setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate).setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO).build())
+                .setTransferMode(android.media.AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(pcm.size * 2)
+                .build()
+            t.write(pcm, 0, pcm.size)
+            // loops: how many times it plays (0 forever)
+            if (loops != 1) t.setLoopPoints(0, pcm.size, if (loops == 0) -1 else loops - 1)
+            t.play()
+            sounds[id] = t
+        }
+    }
+
+    override fun stopSound(id: Int) {
+        synchronized(sounds) { sounds.remove(id)?.let { runCatching { it.stop() }; it.release() } }
     }
 
     // ---- keys ----

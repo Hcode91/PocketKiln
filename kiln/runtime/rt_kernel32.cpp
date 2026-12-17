@@ -1877,6 +1877,19 @@ static void GetDiskFreeSpaceExA(KCpu* c) {   // (dir, free to caller, total, fre
     ret(c, 4, 1);
 }
 static void lstrcpyA(KCpu* c) { gputs(A(0), gstr(A(1))); ret(c, 2, A(0)); }
+static void lstrcpynA(KCpu* c) {   // (dst, src, n): at most n - 1 characters and the NUL
+    int n = (int32_t)A(2);
+    if (n <= 0 || !A(0)) { ret(c, 3, A(0)); return; }
+    std::string v = A(1) ? gstr(A(1)) : std::string();
+    if ((int)v.size() > n - 1) v.resize((size_t)(n - 1));
+    gputs(A(0), v);
+    ret(c, 3, A(0));
+}
+static void lstrcmpA(KCpu* c) {
+    std::string a = A(0) ? gstr(A(0)) : std::string(), b = A(1) ? gstr(A(1)) : std::string();
+    int r = strcmp(a.c_str(), b.c_str());
+    ret(c, 2, (uint32_t)(r < 0 ? -1 : r > 0));
+}
 static void ExpandEnvironmentStringsA(KCpu* c) {   // (src, dst, size): no variables to expand here
     std::string s = gstr(A(0));
     if (A(1) && A(2) > s.size()) gputs(A(1), s);
@@ -2500,7 +2513,7 @@ void register_kernel32() {
     R(FlushFileBuffers); R(SetEndOfFile); R(SetFileTime); R(CloseHandle); R(DeleteFileA); R(MoveFileA); R(CreateDirectoryA);
     R(GetFileAttributesA); R(FindFirstFileA); R(FindNextFileA); R(FindClose); R(GetFullPathNameA); R(GetCurrentDirectoryA);
     R(SetCurrentDirectoryA); R(GetModuleFileNameA); R(GetModuleFileNameW);
-    R(MoveFileExW); R(GetDiskFreeSpaceExA); R(lstrcpyA); R(ExpandEnvironmentStringsA); R(GetUserDefaultLangID);
+    R(MoveFileExW); R(GetDiskFreeSpaceExA); R(lstrcpyA); R(lstrcpynA); R(lstrcmpA); R(ExpandEnvironmentStringsA); R(GetUserDefaultLangID);
     R(AreFileApisANSI); R(SetFilePointerEx); R(GetModuleHandleExW); R(ReadFileEx); R(InterlockedExchangeAdd);
     R(TryEnterCriticalSection); R(CreateSemaphoreA); R(ReleaseSemaphore); R(VerSetConditionMask); R(VerifyVersionInfoA);
     R(GetPrivateProfileStringA); R(WritePrivateProfileStringA);

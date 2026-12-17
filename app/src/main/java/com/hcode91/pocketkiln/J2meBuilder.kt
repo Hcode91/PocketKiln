@@ -49,7 +49,7 @@ object J2meBuilder {
             val dex = DexFile(dexOptions)
             val context = DxContext()
             classes.forEachIndexed { i, e ->
-                val bytes = zip.getInputStream(e).use { it.readBytes() }
+                val bytes = com.hcode91.pocketkiln.j2me.ClassPatch.patch(zip.getInputStream(e).use { it.readBytes() })
                 val cf = DirectClassFile(bytes, e.name, false)
                 cf.setAttributeFactory(StdAttributeFactory.THE_ONE)
                 dex.add(CfTranslator.translate(context, cf, bytes, cfOptions, dexOptions, dex))

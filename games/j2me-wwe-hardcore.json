@@ -1,0 +1,36 @@
+{
+  "id": "j2me-wwe-hardcore",
+  "title": "WWE Hardcore (J2ME)",
+  "platform": "j2me",
+  "exe": "game.jar",
+  "sha1": "bae3976a05e1f41e883503459fbf8391764470e9",
+  "version": "version 1.1.6, the Nokia 176x208 build (THQ Wireless, MIDP 1.0, about 153 KB)",
+  "notes": "THQ Wireless' Java phone wrestling game (the Nokia Series 60 build), converted from your .jar to Android code and run on PocketKiln's J2ME runtime. Name entry opens your phone's keyboard. The game's online leaderboard is long gone, so its scores stay on the phone.",
+  "j2me": {
+    "screen": [176, 208],
+    "keys": "nokia",
+    "buttons": [
+      { "label": "Punch", "key": "7", "place": "main", "pad": "A" },
+      { "label": "Kick", "key": "4", "place": "main", "pad": "B" },
+      { "label": "Special", "key": "2", "place": "main", "pad": "X" },
+      { "label": "Special 2", "key": "9", "place": "main", "pad": "Y" },
+      { "label": "Block / Pin", "key": "*", "place": "main", "pad": "RB" },
+      { "label": "Select", "key": "soft_left", "place": "top_left", "pad": "START" },
+      { "label": "OK", "key": "ok", "place": "top_left", "pad": "LB" },
+      { "label": "Sound", "key": "#", "place": "top_right" },
+      { "label": "Back", "key": "soft_right", "place": "top_right", "pad": "BACK" }
+    ]
+  },
+  "controls": [
+    { "do": "D-pad", "does": "Move around the ring and the arena; menus" },
+    { "do": "Punch", "does": "The 7 key: punch" },
+    { "do": "Kick", "does": "The 4 key: kick; kick a downed opponent" },
+    { "do": "Special, Special 2", "does": "The 2 and 9 keys: special moves; kick a downed opponent" },
+    { "do": "Block / Pin", "does": "The * key: block; pin a downed opponent; at the ropes, leave the ring" },
+    { "do": "Select", "does": "The left soft key: Select in menus, Pause in a match" },
+    { "do": "Back", "does": "The right soft key: Back and Exit in menus, Help in a match" },
+    { "do": "OK", "does": "The d-pad's centre: 'Press any key' screens" },
+    { "do": "Sound", "does": "The # key: sound on and off" },
+    { "do": "Controller", "does": "D-pad or left stick moves, A punches, B kicks, X and Y are the specials, RB blocks and pins, Start is Select, Back is Back, LB is OK" }
+  ]
+}

@@ -440,11 +440,8 @@ static void SetRect(KCpu* c) {
     ret(c, 5, 1);
 }
 
-// wsprintfA is cdecl with varargs
-static void wsprintfA(KCpu* c) {
-    uint32_t out = A(0);
-    std::string f = gstr(A(1));
-    uint32_t ap = c->esp + 12;
+// wsprintfA (cdecl, varargs) and wvsprintfA (stdcall, a va_list): the same formatting, arguments from [ap]
+static std::string win_sprintf(const std::string& f, uint32_t ap) {
     std::string r;
     for (size_t i = 0; i < f.size(); ++i) {
         if (f[i] != '%') { r += f[i]; continue; }
@@ -466,8 +463,24 @@ static void wsprintfA(KCpu* c) {
         }
         r += buf;
     }
-    gputs(out, r);
+    return r;
+}
+static void wsprintfA(KCpu* c) {
+    std::string r = win_sprintf(gstr(A(1)), c->esp + 12);
+    gputs(A(0), r);
     ret_cdecl(c, (uint32_t)r.size());
+}
+static void wvsprintfA(KCpu* c) {   // (out, format, va_list)
+    std::string r = win_sprintf(gstr(A(1)), A(2));
+    gputs(A(0), r);
+    ret(c, 3, (uint32_t)r.size());
+}
+// CharLowerA: a string (lowered where it is) or, with the high word 0, one character
+static void CharLowerA(KCpu* c) {
+    uint32_t a = A(0);
+    if (a < 0x10000) { ret(c, 1, (uint32_t)tolower((int)(a & 0xFF))); return; }
+    for (uint32_t p = a; rd8(p); ++p) wr8(p, (uint8_t)tolower(rd8(p)));
+    ret(c, 1, a);
 }
 
 // wsprintfW: the same with UTF-16 text (%s is a wide string here, %S a narrow one)
@@ -1041,7 +1054,7 @@ void register_user32() {
     R(UnregisterDeviceNotification); R(ShowCursor); R(ClipCursor); R(SetCapture); R(ReleaseCapture); R(SetCursor);
     R(MapVirtualKeyA); R(MapVirtualKeyW); R(ShowWindow); R(UpdateWindow); R(SetForegroundWindow);
     R(SetWindowPos); R(SystemParametersInfoA); R(GetKeyboardState); R(GetKeyboardLayout); R(GetKeyNameTextW);
-    R(MapVirtualKeyExW); R(MapVirtualKeyExA); R(SetRect); R(wsprintfA); R(GetKeyState); R(GetSystemMetrics); R(SetCursorPos);
+    R(MapVirtualKeyExW); R(MapVirtualKeyExA); R(SetRect); R(wsprintfA); R(wvsprintfA); R(CharLowerA); R(GetKeyState); R(GetSystemMetrics); R(SetCursorPos);
 #undef R
     register_user32_more();   // after the one-window functions: these replace some of them
 }

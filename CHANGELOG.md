@@ -4,6 +4,16 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- J2ME: **WWE Hardcore (THQ Wireless, the Nokia 176x208 build) runs**, with touch buttons for its keys (punch,
+  kick, two specials, block/pin, soft keys, sound). New in the J2ME runtime for it: Nokia's FullCanvas and Sound
+  (tones, Smart Messaging ringtones as square waves, WAV), forms with text boxes (shown as a dialog with the
+  phone's keyboard, for name entry), and javax.microedition.io (no network: a connection fails as on a phone without
+  one). Games that read their files with "".getClass().getResourceAsStream(...) now find them: those calls are
+  redirected to the game's .jar when its classes are converted (ClassPatch).
+- PC: more of Windows for WWF With Authority! (still being brought up): polygon regions, FillRgn, FrameRgn,
+  GetClipRgn, MaskBlt, LoadBitmapA from the program's resources, GetTextExtentExPointA, GetTabbedTextExtentA,
+  GetTextAlign, IsChild, Get/SetWindowPlacement, lstrcpynA, lstrcmpA, CharLowerA, wvsprintfA, mmio (reading WAV
+  files chunk by chunk), and stand-ins for menus, palettes and a few shell calls.
 - iPhone: **Blades of Fury runs** (Gameloft, 2009, ARMv6; it never came to Android, only iPhone and bada) to its
   menus, name entry and tutorial. It needed more of GNU libstdc++ (the C++ library of the iOS 3 SDK): wide strings
   (std::wstring, 4-byte characters), more std::string functions, and string streams (stringstream, ostringstream,

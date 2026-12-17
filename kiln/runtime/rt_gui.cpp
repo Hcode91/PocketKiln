@@ -2765,6 +2765,184 @@ static void GetClipBox_(KCpu* c) {
     wr_rc(A(1), r);
     ret(c, 2, r.empty() ? 1 : 2);
 }
+// more regions (WWF With Authority!)
+static Rgn rgn_polygon(const std::vector<std::pair<int, int>>& pts, bool winding) {
+    // scan lines: the spans inside the polygon on each row, then rows with the same spans joined into one rect
+    Rgn out;
+    if (pts.size() < 3) return out;
+    int top = pts[0].second, bot = pts[0].second;
+    for (auto& p : pts) { top = std::min(top, p.second); bot = std::max(bot, p.second); }
+    std::vector<std::pair<int, int>> prev;   // the last row's spans
+    std::vector<int> prev_start;
+    auto flush = [&](int y) {
+        for (size_t i = 0; i < prev.size(); ++i) out.push_back(Rc{prev[i].first, prev_start[i], prev[i].second, y});
+        prev.clear(); prev_start.clear();
+    };
+    for (int y = top; y < bot; ++y) {
+        double cy = y + 0.5;
+        std::vector<std::pair<double, int>> xs;   // crossings and their directions
+        for (size_t i = 0; i < pts.size(); ++i) {
+            auto a = pts[i], b = pts[(i + 1) % pts.size()];
+            if (a.second == b.second) continue;
+            int dir = b.second > a.second ? 1 : -1;
+            if (dir < 0) std::swap(a, b);
+            if (cy < a.second || cy >= b.second) continue;
+            xs.push_back({a.first + (cy - a.second) * (b.first - a.first) / (double)(b.second - a.second), dir});
+        }
+        std::sort(xs.begin(), xs.end());
+        std::vector<std::pair<int, int>> spans;
+        int wind = 0;
+        for (size_t i = 0; i + 1 <= xs.size(); ++i) {
+            wind = winding ? wind + xs[i].second : wind ^ 1;
+            if (i + 1 < xs.size() && wind != 0) {
+                int l = (int)std::lround(xs[i].first), r = (int)std::lround(xs[i + 1].first);
+                if (r > l) {
+                    if (!spans.empty() && spans.back().second >= l) spans.back().second = std::max(spans.back().second, r);
+                    else spans.push_back({l, r});
+                }
+            }
+        }
+        if (spans != prev) {
+            flush(y);
+            prev = spans; prev_start.assign(spans.size(), y);
+        }
+    }
+    flush(bot);
+    return out;
+}
+static void CreatePolygonRgn_(KCpu* c) {   // (points, count, fill mode: 1 alternate, 2 winding)
+    std::vector<std::pair<int, int>> pts;
+    for (uint32_t i = 0; i < A(1); ++i) pts.push_back({(int32_t)rd32(A(0) + 8 * i), (int32_t)rd32(A(0) + 8 * i + 4)});
+    ret(c, 3, rgn_new(rgn_polygon(pts, A(2) == 2)));
+}
+static void FillRgn_(KCpu* c) {   // (hdc, hrgn, hbrush)
+    Dc* d = dch(A(0));
+    Obj* o = obj(A(1), K_RGN);
+    if (d && o) { Brush b = brush_arg(A(2)); if (b.style != 1) for (const Rc& r : o->rgn) fill_rect_rop(d, r, &b, 0xF0); }
+    ret(c, 3, d && o);
+}
+static void FrameRgn_(KCpu* c) {   // (hdc, hrgn, hbrush, width, height): the region less itself shrunk by the frame's size
+    Dc* d = dch(A(0));
+    Obj* o = obj(A(1), K_RGN);
+    if (d && o) {
+        int fw = std::max(1, (int32_t)A(3)), fh = std::max(1, (int32_t)A(4));
+        Rgn inner = o->rgn;
+        for (int k = 0; k < 4; ++k) {
+            Rgn moved = o->rgn;
+            for (auto& r : moved) r = r.off(k == 0 ? fw : k == 1 ? -fw : 0, k == 2 ? fh : k == 3 ? -fh : 0);
+            inner = rgn_and(inner, moved);
+        }
+        Brush b = brush_arg(A(2));
+        for (const Rc& r : rgn_diff(o->rgn, inner)) fill_rect_rop(d, r, &b, 0xF0);
+    }
+    ret(c, 5, d && o);
+}
+static void GetClipRgn_(KCpu* c) {   // 1 with the DC's own clipping copied, 0 when it has none
+    Dc* d = dch(A(0));
+    Obj* o = obj(A(1), K_RGN);
+    if (!d || !o) { ret(c, 2, (uint32_t)-1); return; }
+    if (!d->has_clip) { ret(c, 2, 0); return; }
+    o->rgn = d->clip_user;
+    ret(c, 2, 1);
+}
+// MaskBlt: where the mask bitmap's bit is 1 the foreground raster operation, else the background one
+// (MAKEROP4(fore, back) = back << 8 in the top byte, fore below)
+static void MaskBlt_(KCpu* c) {
+    Dc* d = dch(A(0));
+    Dc* sd = dch(A(5));
+    int x = (int32_t)A(1), y = (int32_t)A(2), w = (int32_t)A(3), h = (int32_t)A(4), sx = (int32_t)A(6), sy = (int32_t)A(7);
+    Obj* mo = obj(A(8), K_BMP);
+    int mx = (int32_t)A(9), my = (int32_t)A(10);
+    uint32_t rop = A(11), fore = rop & 0xFFFFFF, back = ((rop >> 8) & 0xFF0000) | (rop & 0xFFFF);
+    if (!d) { ret(c, 12, 0); return; }
+    if (!mo || !mo->bmp) { blit(d, x, y, w, h, sd, sx, sy, w, h, fore); ret(c, 12, 1); return; }
+    // row by row: runs of the same mask bit as one blit each
+    const Bmp& m = *mo->bmp;
+    for (int yy = 0; yy < h; ++yy) {
+        int xx = 0;
+        while (xx < w) {
+            auto bit = [&](int px) { int ax = mx + px, ay = my + yy; return ax >= 0 && ay >= 0 && ax < m.w && ay < m.h && px_get(m, ax, ay) != 0; };
+            bool on = bit(xx);
+            int e = xx + 1;
+            while (e < w && bit(e) == on) ++e;
+            uint32_t r = on ? fore : back;
+            if ((r >> 16) != 0xAA) blit(d, x + xx, y + yy, e - xx, 1, sd, sx + xx, sy + yy, e - xx, 1, r);   // (0xAA: the destination kept)
+            xx = e;
+        }
+    }
+    ret(c, 12, 1);
+}
+static void GetTextAlign_(KCpu* c) { Dc* d = dch(A(0)); ret(c, 1, d ? (uint32_t)d->align : 0xFFFFFFFF); }
+static void GetTextExtentExPointA_(KCpu* c) {   // (hdc, str, n, max extent, &fit, widths, &size)
+    Dc* d = dch(A(0));
+    FontFace* f = face_for(d ? dc_font(d) : Font{});
+    const char* s = (const char*)KMEM + A(1);
+    int n = (int32_t)A(2), maxw = (int32_t)A(3), fit = 0;
+    for (int i = 1; i <= n; ++i) {
+        int wi = text_width(f, s, i);
+        if (A(5)) wr32(A(5) + 4 * (uint32_t)(i - 1), (uint32_t)wi);
+        if (wi <= maxw) fit = i;
+    }
+    if (A(4)) wr32(A(4), (uint32_t)fit);
+    if (A(6)) { wr32(A(6), (uint32_t)text_width(f, s, n)); wr32(A(6) + 4, (uint32_t)text_height(f)); }
+    ret(c, 7, 1);
+}
+static void GetTabbedTextExtentA_(KCpu* c) {   // (hdc, str, n, tab count, tab stops) -> height << 16 | width
+    Dc* d = dch(A(0));
+    FontFace* f = face_for(d ? dc_font(d) : Font{});
+    const char* s = (const char*)KMEM + A(1);
+    int n = (int32_t)A(2), tab = 8 * std::max(1, text_width(f, "x", 1)), wsum = 0, start = 0;
+    if (A(3) == 1 && A(4)) tab = std::max(1, (int32_t)rd32(A(4)));
+    for (int i = 0; i <= n; ++i) {
+        if (i == n || s[i] == '\t') {
+            wsum += text_width(f, s + start, i - start);
+            if (i < n) wsum = (wsum / tab + 1) * tab;
+            start = i + 1;
+        }
+    }
+    ret(c, 5, ((uint32_t)text_height(f) << 16) | ((uint32_t)wsum & 0xFFFF));
+}
+static void IsChild_(KCpu* c) {
+    uint32_t parent = A(0);
+    Win* w = win(A(1));
+    while (w && is_child(*w)) { if (w->parent == parent) { ret(c, 2, 1); return; } w = win(w->parent); }
+    ret(c, 2, 0);
+}
+static void GetWindowPlacement_(KCpu* c) {   // WINDOWPLACEMENT: length, flags, show, min, max, normal rect
+    uint32_t p = A(1), h = A(0);
+    Win* w = win(h);
+    if (!w) { ret(c, 2, 0); return; }
+    int sx, sy, tx, ty;
+    origin(h, sx, sy, tx, ty);
+    wr32(p, 44); wr32(p + 4, 0); wr32(p + 8, 1);
+    for (int k = 12; k < 28; k += 4) wr32(p + (uint32_t)k, 0xFFFFFFFF);
+    wr_rc(p + 28, {sx, sy, sx + w->w, sy + w->h});
+    ret(c, 2, 1);
+}
+static void SetWindowPlacement_(KCpu* c) {
+    uint32_t p = A(1);
+    Rc r = rd_rc(p + 28);
+    if (win(A(0))) move(A(0), r.l, r.t, r.r - r.l, r.b - r.t, true, true, true);
+    ret(c, 2, 1);
+}
+// a bitmap from the program's resources (a DIB: header, colours, bits)
+static void LoadBitmapA_(KCpu* c) {
+    uint32_t mod = A(0), name = A(1);
+    if (!mod) { ret(c, 2, 0); return; }   // (the system's own bitmaps: none)
+    uint32_t hr = resource_find(mod, name, 2), size = 0;
+    uint32_t data = hr ? resource_data(mod, hr, &size) : 0;
+    if (!data || size < 40) { ret(c, 2, 0); return; }
+    uint32_t hs = rd32(data);
+    int w = (int32_t)rd32(data + 4), h = (int32_t)rd32(data + 8), bpp = rd16(data + 14);
+    uint32_t colors = hs >= 36 ? rd32(data + 32) : 0;
+    if (!colors && bpp <= 8) colors = 1u << bpp;
+    uint32_t comp = hs >= 20 ? rd32(data + 16) : 0;
+    uint32_t bits = data + hs + colors * 4 + (comp == 3 ? 12 : 0);
+    auto b = bmp_make(w, std::abs(h), 32, true);
+    set_dib_bits(*b, 0, b->h, bits, data, 0);
+    Obj o; o.kind = K_BMP; o.bmp = b;
+    ret(c, 2, obj_new(o));
+}
 // text
 static void TextOutA_(KCpu* c) {
     Dc* d = dch(A(0));
@@ -3009,8 +3187,10 @@ void register_gui(int screen_w, int screen_h) {
     reg_import("user32.dll", "GetForegroundWindow", GetActiveWindow_);
     reg_import("user32.dll", "SetForegroundWindow", SetActiveWindow_);
     reg_import("user32.dll", "GetWindowDC", GetDC_);
+    U(IsChild); U(GetWindowPlacement); U(SetWindowPlacement); U(LoadBitmapA); U(GetTabbedTextExtentA);
 #undef U
 #define G(n) reg_import("gdi32.dll", #n, n##_)
+    G(CreatePolygonRgn); G(FillRgn); G(FrameRgn); G(GetClipRgn); G(MaskBlt); G(GetTextAlign); G(GetTextExtentExPointA);
     G(GetStockObject); G(CreateFontA); G(CreateFontIndirectA); G(GetDeviceCaps); G(GetObjectA); G(DeleteObject);
     G(CreateCompatibleDC); G(DeleteDC); G(SelectObject); G(GetCurrentObject); G(CreateDIBSection); G(CreateBitmap);
     G(CreateCompatibleBitmap); G(CreateDIBitmap); G(SetDIBits); G(GetDIBits); G(StretchDIBits); G(SetDIBitsToDevice);

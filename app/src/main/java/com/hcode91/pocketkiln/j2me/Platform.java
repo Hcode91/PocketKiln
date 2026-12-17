@@ -33,4 +33,23 @@ public interface Platform {
 
     /** The game asked to close. */
     void exit();
+
+    /** A form the game shows (a name entry...): shown over the game until a command is picked or [hideForm]. */
+    default void showForm(FormView form) {
+        if (form.done != null) {   /* (nowhere to show it: its first command, with its fields as they are) */
+            int n = 0;
+            for (Object o : form.parts) if (o instanceof FormView.Field) n++;
+            String[] t = new String[n]; int i = 0;
+            for (Object o : form.parts) if (o instanceof FormView.Field) t[i++] = ((FormView.Field) o).text;
+            form.done.done(t, form.commands.isEmpty() ? -1 : 0);
+        }
+    }
+    default void hideForm() {}
+
+    /**
+     * A sound to play [loops] times (0: forever): 16-bit mono PCM at [rate] Hz. [id] names it for [stopSound]; a new
+     * sound with the same id replaces it.
+     */
+    default void playSound(int id, short[] pcm, int rate, int loops) {}
+    default void stopSound(int id) {}
 }

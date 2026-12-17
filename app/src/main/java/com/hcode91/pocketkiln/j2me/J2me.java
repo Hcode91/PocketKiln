@@ -28,6 +28,22 @@ public final class J2me {
         return l.getResourceAsStream(name.startsWith("/") ? name.substring(1) : name);
     }
 
+    /**
+     * Class.getResourceAsStream as on a phone (calls to it are sent here, see ClassPatch): any class finds the game's
+     * files; a name without "/" is in the class's package.
+     */
+    public static java.io.InputStream classResource(Class<?> c, String name) {
+        if (name == null) throw new NullPointerException();
+        if (!name.startsWith("/") && c != null) {
+            String cn = c.getName();
+            int dot = cn.lastIndexOf('.');
+            if (dot > 0 && !cn.startsWith("java.")) name = cn.substring(0, dot).replace('.', '/') + "/" + name;
+        }
+        java.io.InputStream in = resource(name);
+        if (in == null && c != null && c.getClassLoader() != null) in = c.getResourceAsStream(name.startsWith("/") ? name : "/" + name);
+        return in;
+    }
+
     /** The game's key presses go to the screen it shows: call from any thread. */
     public static void key(int code, boolean down) {
         Display d = Display.current();

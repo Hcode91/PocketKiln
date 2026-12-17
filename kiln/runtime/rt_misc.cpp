@@ -5,7 +5,10 @@
 #include "rt_d3d9.h"   // com_addref_obj
 #include "platform.h"
 
+#include <algorithm>
 #include <atomic>
+#include <map>
+#include <vector>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -620,6 +623,88 @@ static void DIDev_GetCapabilities(KCpu* c) {
 // waveOut: no playback here (games' sound goes through DirectSound or OpenAL), but a device exists. SWAT 4's
 // expansion quits with "No sound device was found" unless it can query and open one. Opening gives a handle,
 // and a buffer written to it counts as played at once (WHDR_DONE), so nothing waits on it.
+// mmio: reading RIFF files (WAV sounds) a chunk at a time; the whole file is read at the start
+struct MmioFile { std::vector<uint8_t> d; size_t pos = 0; };
+static std::map<uint32_t, MmioFile> g_mmio;
+static uint32_t g_mmio_next = 0x7A000001;
+static MmioFile* mmio_of(uint32_t h) { auto it = g_mmio.find(h); return it == g_mmio.end() ? nullptr : &it->second; }
+static void mmioOpenA(KCpu* c) {   // (file name, MMIOINFO, flags)
+    MmioFile f;
+    uint32_t info = A(1);
+    if (A(0)) {
+        if (A(2) & 0x3) { ret(c, 3, 0); return; }   // (writing: not here)
+        FILE* fp = fopen(host_path(gstr(A(0))).c_str(), "rb");
+        if (!fp) { if (info) wr32(info + 12, 257); ret(c, 3, 0); return; }   // MMIOERR_CANNOTOPEN
+        uint8_t buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, fp)) > 0) f.d.insert(f.d.end(), buf, buf + n);
+        fclose(fp);
+    } else if (info && rd32(info + 4) == 0x204D454D && rd32(info + 24)) {   // a memory file ('MEM ')
+        uint32_t n = rd32(info + 20), p = rd32(info + 24);
+        f.d.assign(KMEM + p, KMEM + p + n);
+    } else { ret(c, 3, 0); return; }
+    uint32_t h = g_mmio_next++;
+    g_mmio[h] = std::move(f);
+    ret(c, 3, h);
+}
+static void mmioClose(KCpu* c) { g_mmio.erase(A(0)); ret(c, 2, 0); }
+static void mmioRead(KCpu* c) {   // (h, buffer, bytes) -> bytes read
+    MmioFile* f = mmio_of(A(0));
+    if (!f) { ret(c, 3, (uint32_t)-1); return; }
+    size_t n = std::min((size_t)(int32_t)A(2), f->d.size() - std::min(f->pos, f->d.size()));
+    if (n) memcpy(KMEM + A(1), f->d.data() + f->pos, n);
+    f->pos += n;
+    ret(c, 3, (uint32_t)n);
+}
+static uint32_t mm_rd32(const MmioFile& f, size_t p) { uint32_t v = 0; if (p + 4 <= f.d.size()) memcpy(&v, f.d.data() + p, 4); return v; }
+// MMCKINFO: ckid, cksize, fccType, dwDataOffset, dwFlags
+static void mmioDescend(KCpu* c) {   // (h, chunk, parent, flags)
+    MmioFile* f = mmio_of(A(0));
+    uint32_t ck = A(1), parent = A(2), flags = A(3);
+    if (!f || !ck) { ret(c, 4, 256); return; }
+    size_t end = f->d.size();
+    if (parent) end = std::min(end, (size_t)rd32(parent + 12) + rd32(parent + 4));
+    uint32_t want_id = rd32(ck), want_type = rd32(ck + 8);
+    if (flags & 0x20) want_id = 0x46464952;        // MMIO_FINDRIFF: 'RIFF'
+    else if (flags & 0x40) want_id = 0x5453494C;   // MMIO_FINDLIST: 'LIST'
+    size_t p = f->pos;
+    while (p + 8 <= end) {
+        uint32_t id = mm_rd32(*f, p), size = mm_rd32(*f, p + 4);
+        bool list = id == 0x46464952 || id == 0x5453494C;
+        uint32_t type = list ? mm_rd32(*f, p + 8) : 0;
+        bool match = !(flags & 0x70) || (id == want_id && (!(flags & 0x60) || type == want_type));
+        if (match) {
+            wr32(ck, id); wr32(ck + 4, size); wr32(ck + 8, type); wr32(ck + 12, (uint32_t)(p + 8)); wr32(ck + 16, 0);
+            f->pos = p + 8 + (list ? 4 : 0);
+            ret(c, 4, 0);
+            return;
+        }
+        p += 8 + size + (size & 1);
+    }
+    ret(c, 4, 265);   // MMIOERR_CHUNKNOTFOUND
+}
+static void mmioAscend(KCpu* c) {   // (h, chunk, flags): past the chunk
+    MmioFile* f = mmio_of(A(0));
+    if (!f || !A(1)) { ret(c, 3, 256); return; }
+    uint32_t size = rd32(A(1) + 4);
+    f->pos = (size_t)rd32(A(1) + 12) + size + (size & 1);
+    ret(c, 3, 0);
+}
+static void mmioSeek(KCpu* c) {   // (h, offset, origin) -> the new position
+    MmioFile* f = mmio_of(A(0));
+    if (!f) { ret(c, 3, (uint32_t)-1); return; }
+    int64_t base = A(2) == 1 ? (int64_t)f->pos : A(2) == 2 ? (int64_t)f->d.size() : 0;
+    int64_t np = base + (int32_t)A(1);
+    if (np < 0) np = 0;
+    f->pos = (size_t)np;
+    ret(c, 3, (uint32_t)np);
+}
+static void mmioGetInfo(KCpu* c) {   // the MMIOINFO: no buffer of its own here
+    for (uint32_t k = 0; k < 72; k += 4) wr32(A(1) + k, 0);
+    wr32(A(1) + 64, A(0));
+    ret(c, 3, 0);
+}
+
 static void waveOutOpen(KCpu* c) {
     uint32_t flags = A(5);
     log("waveOutOpen(device %d, flags %X)", (int)A(1), flags);
@@ -1098,6 +1183,14 @@ void register_misc_more() {
         {"comctl32.dll", "#17", 0, 0}, {"comctl32.dll", "_TrackMouseEvent", 1, 1}, {"msimg32.dll", "TransparentBlt", 11, 1},
         {"comdlg32.dll", "GetSaveFileNameA", 1, 0}, {"comdlg32.dll", "ChooseColorA", 1, 0},
         {"ddraw.dll", "DirectDrawCreate", 3, 0x80004005u},
+        // WWF With Authority!: its menus, palettes (the screen has none), its help/browser buttons, a video window
+        {"user32.dll", "AppendMenuA", 4, 1}, {"user32.dll", "CheckMenuItem", 3, 0}, {"user32.dll", "FlashWindow", 2, 0},
+        {"user32.dll", "LockWindowUpdate", 1, 1}, {"gdi32.dll", "RemoveFontResourceA", 1, 1},
+        {"gdi32.dll", "SelectPalette", 3, 0}, {"gdi32.dll", "RealizePalette", 1, 0}, {"gdi32.dll", "GetSystemPaletteEntries", 4, 0},
+        {"gdi32.dll", "SetSystemPaletteUse", 2, 1}, {"winmm.dll", "mciGetDeviceIDA", 1, 0},
+        {"gdi32.dll", "CreatePalette", 1, 0x00080001}, {"gdi32.dll", "SetPaletteEntries", 4, 1}, {"gdi32.dll", "GetPaletteEntries", 4, 0},
+        {"shell32.dll", "FindExecutableA", 3, 31}, {"shell32.dll", "SHBrowseForFolderA", 1, 0}, {"shell32.dll", "SHGetMalloc", 1, 0x80004005u},
+        {"msvfw32.dll", "MCIWndCreateA", 4, 0},
         // Devil May Cry 4 Special Edition: window menus and hot keys, the IME, network adapters
         {"user32.dll", "RegisterHotKey", 4, 1}, {"user32.dll", "FindWindowW", 2, 0}, {"user32.dll", "DeleteMenu", 3, 1},
         {"user32.dll", "EnableMenuItem", 3, 0}, {"user32.dll", "GetSystemMenu", 2, 0x60001}, {"user32.dll", "LoadAcceleratorsA", 2, 0x60002},
@@ -1175,6 +1268,10 @@ void register_misc() {
     }
     reg_import("dinput8.dll", "DirectInput8Create", DirectInput8Create);
     reg_import("winmm.dll", "waveOutOpen", waveOutOpen);
+    reg_import("winmm.dll", "mmioOpenA", mmioOpenA); reg_import("winmm.dll", "mmioClose", mmioClose);
+    reg_import("winmm.dll", "mmioRead", mmioRead); reg_import("winmm.dll", "mmioDescend", mmioDescend);
+    reg_import("winmm.dll", "mmioAscend", mmioAscend); reg_import("winmm.dll", "mmioSeek", mmioSeek);
+    reg_import("winmm.dll", "mmioGetInfo", mmioGetInfo);
     reg_import("winmm.dll", "waveOutPrepareHeader", waveOutPrepareHeader);
     reg_import("winmm.dll", "waveOutUnprepareHeader", waveOutUnprepareHeader);
     reg_import("winmm.dll", "waveOutWrite", waveOutWrite);
