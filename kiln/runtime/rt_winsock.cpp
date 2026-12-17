@@ -504,8 +504,8 @@ void register_winsock() {
         struct { const char* ord; const char* name; HostFn fn; } fns[] = {
             {"#1", "accept", accept_}, {"#2", "bind", bind_}, {"#3", "closesocket", closesocket_}, {"#4", "connect", connect_},
             {"#5", "getpeername", getpeername_}, {"#6", "getsockname", getsockname_}, {"#7", "getsockopt", getsockopt_},
-            {"#8", "htonl", htonl_}, {"#9", "htons", htons_}, {"#10", "inet_addr", inet_addr_}, {"#11", "inet_ntoa", inet_ntoa_},
-            {"#12", "ioctlsocket", ioctlsocket_}, {"#13", "listen", listen_}, {"#14", "ntohl", htonl_}, {"#15", "ntohs", htons_},
+            {"#8", "htonl", htonl_}, {"#9", "htons", htons_}, {"#11", "inet_addr", inet_addr_}, {"#12", "inet_ntoa", inet_ntoa_},
+            {"#10", "ioctlsocket", ioctlsocket_}, {"#13", "listen", listen_}, {"#14", "ntohl", htonl_}, {"#15", "ntohs", htons_},
             {"#16", "recv", recv_}, {"#17", "recvfrom", recvfrom_}, {"#18", "select", select_}, {"#19", "send", send_},
             {"#20", "sendto", sendto_}, {"#21", "setsockopt", setsockopt_}, {"#22", "shutdown", shutdown_}, {"#23", "socket", socket_},
             {"#52", "gethostbyname", gethostbyname_}, {"#57", "gethostname", gethostname_},
@@ -533,7 +533,7 @@ static void register_ws2_offline() {
     for (const char* n : {"#23", "socket"}) reg_import("ws2_32.dll", n, offline_socket);
     for (const char* n : {"#52", "gethostbyname"}) reg_import("ws2_32.dll", n, offline_lookup);
     struct { const char* ord; const char* name; HostFn fn; } ws2[] = {
-        {"#8", "htonl", htonl_}, {"#9", "htons", htons_}, {"#10", "inet_addr", inet_addr_}, {"#11", "inet_ntoa", inet_ntoa_},
+        {"#8", "htonl", htonl_}, {"#9", "htons", htons_}, {"#11", "inet_addr", inet_addr_}, {"#12", "inet_ntoa", inet_ntoa_},
         {"#14", "ntohl", htonl_}, {"#15", "ntohs", htons_}, {"#57", "gethostname", gethostname_},
         {"#111", "WSAGetLastError", WSAGetLastError}, {"#112", "WSASetLastError", WSASetLastError},
         {"#115", "WSAStartup", WSAStartup}, {"#116", "WSACleanup", WSACleanup}, {"#151", "__WSAFDIsSet", WSAFDIsSet},
@@ -543,7 +543,7 @@ static void register_ws2_offline() {
     static const struct { const char* ord; const char* name; int args; uint32_t v; } fails[] = {
         {"#1", "accept", 3, INVALID}, {"#2", "bind", 3, INVALID}, {"#3", "closesocket", 1, 0}, {"#4", "connect", 3, INVALID},
         {"#5", "getpeername", 3, INVALID}, {"#6", "getsockname", 3, INVALID}, {"#7", "getsockopt", 5, INVALID},
-        {"#12", "ioctlsocket", 3, INVALID}, {"#13", "listen", 2, INVALID}, {"#16", "recv", 4, INVALID}, {"#17", "recvfrom", 6, INVALID},
+        {"#10", "ioctlsocket", 3, INVALID}, {"#13", "listen", 2, INVALID}, {"#16", "recv", 4, INVALID}, {"#17", "recvfrom", 6, INVALID},
         {"#18", "select", 5, 0}, {"#19", "send", 4, INVALID}, {"#20", "sendto", 6, INVALID}, {"#21", "setsockopt", 5, INVALID},
         {"#22", "shutdown", 2, INVALID},
     };

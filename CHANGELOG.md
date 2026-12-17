@@ -41,6 +41,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
     keyboard sent and the first characters the game was given.
   - TranslateMessage turns a typing key's WM_KEYDOWN into WM_CHAR (US layout), so the keyboard button types into
     games' text boxes (Cube World's character and world names); text from the phone's keyboard arrives as WM_CHAR.
+  - Multiplayer: **Connect to Server** works (Cube World's config turns on real ws2_32 sockets). Tested on the desktop
+    with the game's own Server.exe, recompiled, at 127.0.0.1: "Player 0 joined" and the game plays on the server's world.
+  - Winsock: ordinals 10-12 were mixed up (10 is ioctlsocket, 11 inet_addr, 12 inet_ntoa), so a game importing
+    inet_addr by ordinal (Cube World) got inet_ntoa and connected to a nonsense address.
   - `menus_by_recentring` in a game's config: the pointer stops being put back in the middle means a menu is up.
   - XAudio2 (2.7) sound: the engine, source/submix/mastering voices and their callbacks.
   - GLU polygon tessellation (gluNewTess and friends, using libtess2), which Cube World uses for its title lettering;

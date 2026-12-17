@@ -15,6 +15,7 @@
   "module_aliases": {
     "msvcrt.dll": "msvcr110.dll"
   },
+  "ws2_sockets": true,
   "menus_by_recentring": true,
   "touch_layout": "fps",
   "fps_buttons": [
