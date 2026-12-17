@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+## 0.19.0
+
 - PC: **Avernum 3** (GOG, the original 2002 game), new: playable on the desktop from the title screen through party
   creation into Fort Emergence, with saving and loading. It's the first game that draws with Windows GDI in ordinary
   windows and dialog boxes, so PocketKiln now has its own (a game's config "gui"): windows and dialog boxes from the
