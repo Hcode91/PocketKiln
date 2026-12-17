@@ -13,7 +13,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
     Smooth (bilinear). A game that had Smooth off keeps Off.
   - xBRZ (GPL-3.0) and hqx (LGPL-2.1) are in third_party, listed in NOTICES.md.
 
-- PC: **Cube World (Alpha)** (recompiler version 5: PC games are offered Update). Picroma's 2013 alpha: add the
+- PC: **Cube World (Alpha)** (recompiler version 6: PC games are offered Update). Picroma's 2013 alpha: add the
   whole game folder. It plays from the title screen through making a character and a world into the game, with
   sound, on the desktop test runner. Touch controls follow the game's own: the stick moves, a drag turns the camera,
   a tap attacks, press and hold for the special attack, Attack / Special / Dodge / Jump buttons, and More for
