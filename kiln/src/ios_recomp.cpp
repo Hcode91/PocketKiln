@@ -2085,14 +2085,13 @@ public:
             return {"trap(c, " + hx(a) + "u);"};
         }
         case K_SWP:
-            if (i.byte) return {"{ uint32_t t = LD8(c->r[" + dec(i.rn) + "]); ST8(c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]); c->r[" + dec(i.rd) + "] = t; }"};
-            return {"{ uint32_t t = LD32(c->r[" + dec(i.rn) + "]); ST32(c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]); c->r[" + dec(i.rd) + "] = t; }"};
-        case K_LDREX:
-            if (m.vita) return {"c->r[" + dec(i.rd) + "] = LDREX32(c, c->r[" + dec(i.rn) + "]);"};
-            return {"c->r[" + dec(i.rd) + "] = LD32(c->r[" + dec(i.rn) + "]);"};
+            // an atomic exchange: old games' locks are SWP, and their threads run at the same time
+            if (i.byte) return {"c->r[" + dec(i.rd) + "] = __atomic_exchange_n(M + c->r[" + dec(i.rn) + "], (uint8_t)c->r[" + dec(i.rm) + "], __ATOMIC_SEQ_CST);"};
+            return {"c->r[" + dec(i.rd) + "] = __atomic_exchange_n((uint32_t *)(M + c->r[" + dec(i.rn) + "]), c->r[" + dec(i.rm) + "], __ATOMIC_SEQ_CST);"};
+        case K_LDREX:   // a real exclusive pair: the game's threads run at the same time (cpu.h)
+            return {"c->r[" + dec(i.rd) + "] = LDREX32(c, c->r[" + dec(i.rn) + "]);"};
         case K_STREX:
-            if (m.vita) return {"c->r[" + dec(i.rd) + "] = STREX32(c, c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]);"};
-            return {"ST32(c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]); c->r[" + dec(i.rd) + "] = 0;"};
+            return {"c->r[" + dec(i.rd) + "] = STREX32(c, c->r[" + dec(i.rn) + "], c->r[" + dec(i.rm) + "]);"};
         case K_CLZ: return {"c->r[" + dec(i.rd) + "] = c->r[" + dec(i.rm) + "] ? __builtin_clz(c->r[" + dec(i.rm) + "]) : 32;"};
         case K_EXT: {
             std::string v = i.rot ? "ROR(c->r[" + dec(i.rm) + "], " + dec(i.rot) + ")" : "c->r[" + dec(i.rm) + "]";
@@ -2222,9 +2221,9 @@ public:
             return {R(i.rd) + " = (" + R(i.rn) + " & 0xffff0000u) | ((" + x + ") & 0xffffu);"};
         }
         if (v == "ldrex" || v == "strex") {
-            // one thread runs the game at a time here, so the exclusive pair is a plain load and a store that succeeds
+            // the game's threads run at the same time: a real exclusive pair (ios/runtime/cpu.h, vita/runtime/cpu.h)
             std::string ea = "(" + R(i.rn) + " + " + hx(i.imm) + "u)";
-            if (m.vita) {   // PS Vita games run threads at the same time: a real exclusive pair (vita/runtime/vcpu.h)
+            {
                 static const char* const W[] = {"8", "16", "", "64"};
                 std::string w = i.half == 2 ? "32" : W[i.half];
                 if (v == "ldrex") {
@@ -2234,14 +2233,6 @@ public:
                 if (i.half == 3) return {R(i.rd) + " = STREX64(c, " + ea + ", " + R(i.rt) + " | (uint64_t)" + R(i.rt2) + " << 32);"};
                 return {R(i.rd) + " = STREX" + w + "(c, " + ea + ", " + R(i.rt) + ");"};
             }
-            if (v == "ldrex") {
-                if (i.half == 3) return {"{ uint32_t ea = " + ea + "; " + R(i.rt) + " = LD32(ea); " + R(i.rt2) + " = LD32(ea + 4); }"};
-                return {R(i.rt) + " = " + (i.half == 0 ? "LD8(" : i.half == 1 ? "LD16(" : "LD32(") + ea + ");"};
-            }
-            std::string st;
-            if (i.half == 3) st = "{ uint32_t ea = " + ea + "; ST32(ea, " + R(i.rt) + "); ST32(ea + 4, " + R(i.rt2) + "); }";
-            else st = std::string(i.half == 0 ? "ST8(" : i.half == 1 ? "ST16(" : "ST32(") + ea + ", " + R(i.rt) + ");";
-            return {st, R(i.rd) + " = 0;"};
         }
         if (v == "ldrd" || v == "strd") {
             std::string base = i.rn == 15 ? hx(((a + 4) & ~3LL)) + "u" : R(i.rn), sign = i.u ? "+" : "-";

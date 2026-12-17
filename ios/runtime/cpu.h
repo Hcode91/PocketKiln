@@ -32,6 +32,8 @@ typedef struct CPU {
     } f;
 #ifdef CPU_EXTRA_FIELDS
     CPU_EXTRA_FIELDS    /* a runtime's own per-thread fields (the PS Vita runtime's exclusive monitor) */
+#else
+    uint32_t ex_addr; uint64_t ex_val;   /* the exclusive monitor (LDREX/STREX, below) */
 #endif
 } CPU;
 
@@ -48,6 +50,32 @@ static inline uint32_t LD8(uint32_t a) { return M[a]; }
 static inline void ST32(uint32_t a, uint32_t v) { memcpy(M + a, &v, 4); }
 static inline void ST16(uint32_t a, uint32_t v) { uint16_t h = (uint16_t)v; memcpy(M + a, &h, 2); }
 static inline void ST8(uint32_t a, uint32_t v) { M[a] = (uint8_t)v; }
+
+#ifndef CPU_EXTRA_FIELDS
+/* LDREX / STREX: an iPhone game's threads run at the same time (an iPhone 4S and later has two cores), and their
+   atomic counters and locks are exclusive pairs. LDREX remembers the address and the value it read, and STREX
+   succeeds only if the word still holds that value (a compare-and-swap). A plain load and store let two threads
+   both take a lock or lose a reference count (Gangstar Vegas: an object freed while still in use, "a pure virtual
+   function was called"). The PS Vita runtime has the same (vita/runtime/cpu.h). */
+#define IOS_EXCL(bits, T)                                                                       \
+static inline uint32_t LDREX##bits(CPU *c, uint32_t a) {                                       \
+    T v = __atomic_load_n((T *)(M + a), __ATOMIC_SEQ_CST); c->ex_addr = a; c->ex_val = v; return v; } \
+static inline uint32_t STREX##bits(CPU *c, uint32_t a, uint32_t v) {                           \
+    if (c->ex_addr != a) return 1;                                                             \
+    c->ex_addr = 0xffffffffu; T old = (T)c->ex_val;                                            \
+    return __atomic_compare_exchange_n((T *)(M + a), &old, (T)v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1; }
+IOS_EXCL(8, uint8_t)
+IOS_EXCL(16, uint16_t)
+IOS_EXCL(32, uint32_t)
+static inline uint64_t LDREX64(CPU *c, uint32_t a) {
+    uint64_t v = __atomic_load_n((uint64_t *)(M + a), __ATOMIC_SEQ_CST); c->ex_addr = a; c->ex_val = v; return v;
+}
+static inline uint32_t STREX64(CPU *c, uint32_t a, uint64_t v) {
+    if (c->ex_addr != a) return 1;
+    c->ex_addr = 0xffffffffu; uint64_t old = c->ex_val;
+    return __atomic_compare_exchange_n((uint64_t *)(M + a), &old, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+}
+#endif
 
 #define ROR(v, n) (((uint32_t)(v) >> (n)) | ((uint32_t)(v) << (32 - (n))))
 

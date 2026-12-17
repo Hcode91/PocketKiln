@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **atomic instructions are really atomic** (recompiler version 6: iPhone games are offered Update). An
+  iPhone game's threads run at the same time on the phone, but LDREX/STREX were a plain load and a store that
+  always succeeded, and SWP a plain swap, so two threads could both take a lock or lose a reference count. Gangstar
+  Vegas crashed on the phone with "a pure virtual C++ function was called" (an object freed while another thread
+  still used it). LDREX/STREX are now a compare-and-swap with a per-thread exclusive monitor (as the PS Vita runtime
+  already did) and SWP an atomic exchange.
+
 - iPhone: **Gangstar Vegas crashing in its opening cutscene** ("call to 00000000/00000248, not the start of a
   function"). An NSEnumerator's dealloc read its own address after releasing its array, by which time that had been
   overwritten, so it freed the array a second time; the memory went on to hold other objects that were then freed
