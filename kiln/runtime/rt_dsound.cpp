@@ -36,6 +36,22 @@ static ComClass g_dsb{"IDirectSoundBuffer8", {}};
 
 static DSBuf* buf(uint32_t obj) { return (DSBuf*)com_host(obj); }
 
+// other sound sources mixed in with the DirectSound buffers (rt_fmod3.cpp's channels): each adds its frames
+static std::vector<void (*)(float*, int)> g_sources;
+static void mixer_thread();
+void audio_start();
+void audio_add_source(void (*fn)(float* lr, int frames)) {
+    { std::lock_guard<std::mutex> lk(g_mu); g_sources.push_back(fn); }
+    audio_start();
+}
+void audio_start() {
+    if (!g_mixer_on.exchange(true)) {
+        log("audio: starting the mixer");
+        kplat::audio_init(OUT_RATE);
+        std::thread(mixer_thread).detach();
+    }
+}
+
 static void mixer_thread() {
     std::vector<float> mix;
     std::vector<int16_t> out;
@@ -76,6 +92,9 @@ static void mixer_thread() {
                 b->pos = frame * bpf;
             }
         }
+        std::vector<void (*)(float*, int)> sources;
+        { std::lock_guard<std::mutex> lk(g_mu); sources = g_sources; }
+        for (auto fn : sources) fn(mix.data(), chunk);
         out.resize(chunk * 2);
         static int peak = 0, chunks = 0;
         for (int k = 0; k < chunk * 2; ++k) {
@@ -98,11 +117,7 @@ static void mixer_thread() {
 
 static void DirectSoundCreate8(KCpu* c) {
     wr32(A(1), com_new(g_ds, nullptr));
-    if (!g_mixer_on.exchange(true)) {
-        log("audio: DirectSoundCreate8, starting the mixer");
-        kplat::audio_init(OUT_RATE);
-        std::thread(mixer_thread).detach();
-    }
+    audio_start();
     ret(c, 3, 0);
 }
 
@@ -162,6 +177,18 @@ static void DSB_QueryInterface(KCpu* c) {
         wr32(A(2), 0);
         ret(c, 3, 0x80004002u);
     }
+}
+// DSBCAPS: the buffer's size (FMOD sizes its mixing buffer from it; left unset, its mixer wrote past that buffer)
+static void DSB_GetCaps(KCpu* c) {
+    DSBuf* b = buf(A(0));
+    uint32_t p = A(1);
+    if (p) {
+        wr32(p + 4, (b->primary ? 0x1u : 0u) | 0x8u);   // DSBCAPS_PRIMARYBUFFER, DSBCAPS_LOCSOFTWARE
+        wr32(p + 8, b->size ? b->size : 0x8000u);   // (a primary buffer has no memory here; Windows reports one)
+        wr32(p + 12, 0);
+        wr32(p + 16, 0);
+    }
+    ret(c, 2, 0);
 }
 static void DSB_GetCurrentPosition(KCpu* c) {
     DSBuf* b = buf(A(0));
@@ -276,7 +303,7 @@ void register_audio_input() {
                     {"Compact", 1, nullptr}, {"GetSpeakerConfig", 2, DS_GetSpeakerConfig}, {"SetSpeakerConfig", 2, nullptr},
                     {"Initialize", 2, nullptr}, {"VerifyCertification", 2, nullptr}};
     g_dsb.methods = {{"QueryInterface", 3, DSB_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, DSB_Release},
-                     {"GetCaps", 2, nullptr}, {"GetCurrentPosition", 3, DSB_GetCurrentPosition},
+                     {"GetCaps", 2, DSB_GetCaps}, {"GetCurrentPosition", 3, DSB_GetCurrentPosition},
                      {"GetFormat", 4, DSB_GetFormat}, {"GetVolume", 2, DSB_GetVolume}, {"GetPan", 2, DSB_GetPan},
                      {"GetFrequency", 2, DSB_GetFrequency}, {"GetStatus", 2, DSB_GetStatus}, {"Initialize", 3, nullptr},
                      {"Lock", 8, DSB_Lock}, {"Play", 4, DSB_Play}, {"SetCurrentPosition", 2, DSB_SetCurrentPosition},

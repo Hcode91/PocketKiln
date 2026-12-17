@@ -45,6 +45,8 @@ the sources linked below.
 | Vulkan and SPIR-V headers (`third_party/dxvk/include/vulkan`, `third_party/dxvk/include/spirv`, as DXVK ships them) | Apache-2.0 or MIT | https://github.com/KhronosGroup |
 | libadrenotools and liblinkernsbypass (`third_party/libadrenotools`, from commit 8fae8ce; its shim tools left out), to load custom Vulkan drivers under Android's Vulkan loader for the DXVK renderer | BSD-2-Clause (licenses/libadrenotools-BSD-2-Clause.txt) | https://github.com/bylaws/libadrenotools |
 | libarchive 3.8.11 (`third_party/libarchive`, trimmed to its RAR reader), to install older GOG installers whose game is a RAR archive in the .bin parts | BSD-2-Clause (licenses/libarchive-BSD-2-Clause.txt) | https://github.com/libarchive/libarchive |
+| stb_vorbis 1.25 (`third_party/stb/stb_vorbis.c`, Sean Barrett), decoding Ogg Vorbis for the FMOD 3 replacement | Public domain or MIT (its own header) | https://github.com/nothings/stb |
+| minimp3 (`third_party/minimp3`, lieff), decoding MP3 for the FMOD 3 replacement | CC0 1.0 (third_party/minimp3/LICENSE) | https://github.com/lieff/minimp3 |
 | dx (dalvik-dx 16.0.1, repackaged by Jake Wharton): converts J2ME games' Java classes to Android code on the phone | Apache-2.0 | https://github.com/JakeWharton/dalvik-dx |
 | Shizuku API (optional virtual controller and log capture) | Apache-2.0 | https://github.com/RikkaApps/Shizuku-API |
 | dynarmic (32-bit ARM translator in the GameMaker engine) with {fmt}, mcl, oaknut, robin-map and Boost headers | 0BSD, MIT, MIT, MIT, MIT, BSL-1.0 | https://github.com/azahar-emu/dynarmic |

@@ -431,6 +431,7 @@ int kiln_start(const KilnStartInfo& si) {
     register_d3dx9();
     register_d3dx9_shader(have_config && gc.id == "witcher-ee-gog");
     register_audio_input();
+    register_fmod3();
     register_winsock();
     register_gmotor_net();
     stall_watch_start();

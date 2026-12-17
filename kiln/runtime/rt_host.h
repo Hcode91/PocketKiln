@@ -182,6 +182,9 @@ void register_d3d9();
 void register_d3d10();
 void d3d10_capture(const char* dir);   // the app's "Capture a frame" (rt_d3d10.cpp)   // rt_d3d10.cpp: Direct3D 10 and DXGI
 void register_audio_input();
+void register_fmod3();   // rt_fmod3.cpp
+void audio_start();      // rt_dsound.cpp: the software mixer, started once
+void audio_add_source(void (*fn)(float* lr, int frames));   // mixed into the output (stereo, 44.1 kHz)
 void register_winsock();
 void register_gmotor_net();   // rt_netstub.cpp
 void window_fit_mode(uint32_t hwnd, int w, int h);   // rt_user32.cpp

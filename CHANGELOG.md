@@ -4,6 +4,17 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC: **The Guild 2: Renaissance** (GOG, version 4.21), work in progress: on the desktop it reaches the main menu
+  (the animated town behind it, its music), the world settings and character creation. Its touch layout is new
+  ("strategy"): tap to click, drag to pan the camera, press and hold to right-click (inspect), pinch and twist to zoom
+  and rotate, two fingers up or down to tilt; a column of buttons (Esc, Pause, game speed, Map) and "Keys" for the
+  rest (Dynasty, Diary, Politics, Buildings, quick save and load ...)
+- Games that use FMOD 3 (the FSOUND API) play their sound through PocketKiln's own replacement instead of the game's
+  fmod.dll: Ogg, WAV (PCM, IMA ADPCM, MP3 inside) and MP3, samples and streams, 3D positions. (The Guild 2's
+  fmod.dll is packed, and its mixer wrote over the game's memory when recompiled)
+- DirectSound: IDirectSoundBuffer::GetCaps gives the buffer's size (it left the answer unset). DirectInput: the
+  number pad, Pause and Print Screen keys
+
 - PC games (groundwork for The Guild 2: Renaissance, not playable yet): switch tables with more than 256 cases, and
   callbacks that are short routines with no usual opening, are recompiled (the recompiler version goes up, so 32-bit PC
   games recompile once). A game's config can say a module stands in for another DLL ("module_aliases", e.g. FMOD's

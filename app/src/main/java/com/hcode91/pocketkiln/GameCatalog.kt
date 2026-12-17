@@ -29,7 +29,8 @@ data class GameConfig(
     val bundleId: String = "",
     /** Touch control layout: "sadx" (floating stick, camera drag, Jump/Action/Whistle), "dpad" (d-pad, Confirm/Back),
      *  "native" (touch the game itself), "fps" (stick for W/A/S/D, drag for the mouse, buttons for keys) or "mouse"
-     *  (a finger is the mouse: Unity games), "retail" (direct clicks and optional keyboard controls). */
+     *  (a finger is the mouse: Unity games), "retail" (direct clicks and optional keyboard controls), "strategy" (tap to
+     *  click, drag to pan, pinch and twist for the camera, buttons for keys: StrategyControls). */
     val touchLayout: String = "sadx",
     /** Raised when a fix to this game's config changes what it builds into (e.g. a function the analyser missed):
      *  builds from before it offer "Rebuild for Improvements". */

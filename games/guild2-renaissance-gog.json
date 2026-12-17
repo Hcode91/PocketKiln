@@ -1,0 +1,53 @@
+{
+  "id": "guild2-renaissance-gog",
+  "title": "The Guild 2: Renaissance (GOG)",
+  "platform": "win32-x86",
+  "exe": "GuildII.exe",
+  "sha1": "960683e796e8ae667e052205a18fc1add8eedb37",
+  "version": "the GOG version (2.2.0.5, game version 4.21)",
+  "modules": ["msvcr71.dll", "msvcp71.dll", "stlport.5.0.dll"],
+  "touch_layout": "strategy",
+  "notes": "Work in progress: tested as far as the main menu, the world settings and character creation. Gamebryo engine (4HEAD Studios / Runeforge). The exe and its C/C++ runtime DLLs (MSVC 7.1, STLport) are recompiled together. Sound: the game's FMOD 3 (fmod.dll, a packed build) is replaced by PocketKiln's own FSOUND, which decodes Ogg, WAV (PCM, IMA ADPCM, MP3) and MP3 and positions 3D sounds. The intro movies (Windows Media) aren't played; the game's config already skips them. Install it from the GOG installer (the .exe with its .bin beside it).",
+  "fps_buttons": [
+    {"label": "Esc", "key": "esc"},
+    {"label": "Pause", "key": "space"},
+    {"label": "Speed +", "key": "0x60"},
+    {"label": "Speed −", "key": "0x63"},
+    {"label": "Speed 1", "key": "end"},
+    {"label": "Map", "key": "M"}
+  ],
+  "fps_more": [
+    {"label": "Dynasty", "key": "C"},
+    {"label": "Statistics", "key": "V"},
+    {"label": "Diary", "key": "B"},
+    {"label": "Politics", "key": "P"},
+    {"label": "Buildings", "key": "G"},
+    {"label": "Quick save", "key": "Q"},
+    {"label": "Quick load", "key": "L"},
+    {"label": "Hide UI", "key": "H"},
+    {"label": "North", "key": "N"},
+    {"label": "Follow", "key": "F"},
+    {"label": "Camera", "key": "O"},
+    {"label": "Help", "key": "tab"},
+    {"label": "1", "key": "1"},
+    {"label": "2", "key": "2"},
+    {"label": "3", "key": "3"},
+    {"label": "4", "key": "4"},
+    {"label": "Shift", "key": "shift"},
+    {"label": "Ctrl", "key": "ctrl"},
+    {"label": "Right click", "key": "mouse_r"},
+    {"label": "Keyboard", "key": "keyboard"}
+  ],
+  "controls": [
+    {"do": "Tap", "does": "Click there: select a character, building or cart, act, press buttons"},
+    {"do": "Drag", "does": "Pan the camera (the right mouse button held)"},
+    {"do": "Press and hold", "does": "Right-click there: hold to inspect what's under your finger"},
+    {"do": "Pinch / twist (two fingers)", "does": "Zoom in and out / rotate the camera (both mouse buttons)"},
+    {"do": "Two fingers up or down together", "does": "Tilt the camera (the middle mouse button)"},
+    {"do": "Esc", "does": "Options menu (pauses the game)"},
+    {"do": "Pause (Space)", "does": "Slows time almost to a stop"},
+    {"do": "Speed + / Speed − / Speed 1", "does": "Game speed up, down, normal"},
+    {"do": "Map (M)", "does": "The map"},
+    {"do": "Keys", "does": "The other keys: Dynasty (C), Statistics (V), Diary (B), Politics (P), Buildings (G), Quick save (Q) and load (L), Hide UI (H), North (N), Follow (F), Camera (O), Help (Tab), selection groups 1-4, Shift, Ctrl, right click and the phone's keyboard for typing names"}
+  ]
+}
