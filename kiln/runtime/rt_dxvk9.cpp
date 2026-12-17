@@ -565,13 +565,14 @@ void dispatch2(KCpu* c, int I, int S) {
         break;
     case I_D3D9:
         if (!strcmp(n, "CreateDevice")) {
-            uint32_t flags = A(c, 4), pp = A(c, 5);
+            uint32_t flags = A(c, 4), pp = A(c, 5), focus = A(c, 3);
             // Without D3DCREATE_FPU_PRESERVE, Direct3D 9 switches the calling thread's x87 FPU to single precision
             if (!(flags & 0x2u)) c->fcw = (uint16_t)(c->fcw & ~0xF00u);
             call(c, I, S);
             if (c->eax == 0) {
                 remember_backbuffer(pp);
                 log("DXVK: Direct3D 9 device made, back buffer %ux%u", g_bb[0], g_bb[1]);
+                if (rd32(pp + 32)) window_fit_windowed(rd32(pp + 28) ? rd32(pp + 28) : focus, (int)g_bb[0], (int)g_bb[1]);
             } else {
                 log("DXVK: CreateDevice failed (%08X)", c->eax);
             }

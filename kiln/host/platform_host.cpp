@@ -9,7 +9,7 @@
 //   KILN_QUIT_FRAME   ask the game to quit at that frame, as the Quit button does on the phone
 //   KILN_INPUT        "frame:BUTTON:1,frame:BUTTON:0,..."  BUTTON = A B X Y START BACK UP DOWN LEFT RIGHT LB RB, LX LY RX RY (-100..100), LT RT (0..100) or vk<num>
 //   KILN_CONTROL      a file checked every frame for commands while the game runs (it's removed once read), one a line:
-//                     click X Y (surface pixels), key VK, type TEXT, tap VK (typed key), shot (writes <shot dir>/now.png), report (thread report)
+//                     click X Y (surface pixels), move DX DY, rdown/rup BUTTON, key VK, type TEXT, tap VK (typed key), shot (writes <shot dir>/now.png), report (thread report)
 #include "../runtime/platform.h"
 #include "../runtime/perf_flags.h"
 
@@ -19,6 +19,7 @@
 extern "C" void kiln_prof_dump() __attribute__((weak));
 extern "C" volatile int kiln_prof_enabled __attribute__((weak));
 extern "C" void kiln_protect_now() __attribute__((weak));
+extern "C" int kiln_cursor_shown() __attribute__((weak));   // asked each frame, as the phone's touch controls do
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "../../third_party/stb/stb_image_write.h"
@@ -155,6 +156,12 @@ static void poll_control() {
             g_mouse.abs = true; g_mouse.ax = x; g_mouse.ay = y; g_mouse.buttons |= 1u; click_up = g_frame + 3;
         } else if (sscanf(l.c_str(), "key %d", &vk) == 1) {
             g_keys[vk & 255] = true; key_vk = vk; key_up = g_frame + 3;
+        } else if (sscanf(l.c_str(), "move %f %f", &x, &y) == 2) {   // the mouse moved by (x, y), as a drag to look
+            g_mouse.dx += (int)x; g_mouse.dy += (int)y;
+        } else if (sscanf(l.c_str(), "rdown %d", &vk) == 1) {         // a mouse button held (1 left, 2 right) until "rup"
+            g_mouse.buttons |= 1u << (vk - 1);
+        } else if (sscanf(l.c_str(), "rup %d", &vk) == 1) {
+            g_mouse.buttons &= ~(1u << (vk - 1));
         } else if (sscanf(l.c_str(), "hold %d", &vk) == 1) {      // a key held until "release"
             g_keys[vk & 255] = true;
         } else if (sscanf(l.c_str(), "release %d", &vk) == 1) {
@@ -178,6 +185,7 @@ static void poll_control() {
 }
 void poll() {
     poll_control();
+    if (kiln_cursor_shown) kiln_cursor_shown();
     for (auto& e : g_events) {
         if (e.frame != g_frame) continue;
         static const struct { const char* n; uint16_t bit; } map[] = {

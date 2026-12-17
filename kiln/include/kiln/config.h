@@ -44,6 +44,9 @@ struct GameConfig {
     struct IniSet { std::string file, section, key, value, from; bool create = false; };
     // where the game starts, if not in its exe's folder (a mod's System folder: "SEF/System"); set by the app
     std::string work_dir;
+    // "menus_by_recentring": the game hides the pointer and draws its own, and puts the pointer back in the middle on
+    // every frame of gameplay (it looks with the mouse): the touch controls take frames without that as a menu
+    bool menus_by_recentring = false;
     uint32_t fill_max_width = 0;   // if wider, narrower and shorter instead (same shape)
     uint32_t fill_height = 0;
     std::vector<IniSet> fill_ini;

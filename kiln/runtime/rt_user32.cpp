@@ -153,6 +153,22 @@ static void pump_input() {
             queue_msg(g_hwnd, d ? 0x0100u : 0x0101u, (uint32_t)vk, d ? 1u : 0xC0000001u);
         }
     }
+    // typed text (the phone's keyboard) as key presses with their WM_CHAR, as TranslateMessage would make them
+    // (Cube World's name box reads WM_CHAR)
+    for (uint32_t ch; (ch = kplat::text_take()) != 0;) {
+        std::lock_guard<std::mutex> lk(g_msg_mu);
+        if (ch & kplat::TEXT_KEY) {
+            uint32_t vk = ch & 0xFF;
+            queue_msg(g_hwnd, 0x0100, vk, 1);
+            if (vk == 0x08 || vk == 0x0D || vk == 0x1B) queue_msg(g_hwnd, 0x0102, vk, 1);
+            queue_msg(g_hwnd, 0x0101, vk, 0xC0000001u);
+        } else {
+            uint32_t vk = ch >= 'a' && ch <= 'z' ? ch - 32 : (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ' ? ch : 0;
+            if (vk) queue_msg(g_hwnd, 0x0100, vk, 1);
+            queue_msg(g_hwnd, 0x0102, ch < 0x10000 ? ch : '?', 1);
+            if (vk) queue_msg(g_hwnd, 0x0101, vk, 0xC0000001u);
+        }
+    }
 }
 
 // A thread that polls PeekMessage in a tight loop with nothing coming (DMC4's window thread: ~25,000 times a
@@ -264,9 +280,18 @@ static void GetCursorPos(KCpu* c) {
     wr32(A(0), (uint32_t)x); wr32(A(0) + 4, (uint32_t)y);
     ret(c, 1, 1);
 }
+// A game that looks around with the mouse puts the hidden pointer back in the middle every frame (Cube World); in its
+// menus it stops and draws a pointer of its own that we can't tell apart. For such a game (its config's
+// "menus_by_recentring"), the frames with a SetCursorPos tell the touch controls which is up (kiln_cursor_shown).
+static std::atomic<bool> g_menus_by_recentring{false};
+void cursor_menus_by_recentring() { g_menus_by_recentring = true; }
+static std::atomic<uint32_t> g_setpos_frame{~0u};
 static void SetCursorPos(KCpu* c) {
-    std::lock_guard<std::mutex> lk(g_mouse_mu);
-    g_cur_x = (int32_t)A(0); g_cur_y = (int32_t)A(1);
+    {
+        std::lock_guard<std::mutex> lk(g_mouse_mu);
+        g_cur_x = (int32_t)A(0); g_cur_y = (int32_t)A(1);
+    }
+    g_setpos_frame = g_presents.load();
     ret(c, 2, 1);
 }
 static void GetWindowRect(KCpu* c) {
@@ -312,12 +337,14 @@ extern "C" int kiln_cursor_shown() {
     bool soft = kiln_soft_cursor() != 0;
     if (soft) g_drew_own = true;
     bool os = !g_drew_own && g_show_count.load() >= 0;
-    int v = soft || os ? 1 : 0;
+    uint32_t since = g_setpos_frame.load() == ~0u ? ~0u : g_presents.load() - g_setpos_frame.load();
+    bool recentre_stopped = g_menus_by_recentring && since > 10;
+    int v = soft || os || recentre_stopped ? 1 : 0;
     // in the log (Share log): when the touch controls switch between menu and gameplay, and why
     static std::atomic<int> last{-1};
     if (last.exchange(v) != v) {
-            log("touch: %s at frame %u (game-drawn pointer %d, Windows pointer count %d)", v ? "menu" : "gameplay", g_presents.load(),
-            (int)soft, g_show_count.load());
+            log("touch: %s at frame %u (game-drawn pointer %d, Windows pointer count %d, pointer recentred %d frames ago)",
+                v ? "menu" : "gameplay", g_presents.load(), (int)soft, g_show_count.load(), (int)since);
     }
     return v;
 }
@@ -883,6 +910,18 @@ void window_fit_mode(uint32_t h, int cx, int cy) {
     if (cx <= 0 || cy <= 0) return;
     if (Win* w = win(h)) { w->x = 0; w->y = 0; w->w = cx; w->h = cy; }
     if (h == g_hwnd) { g_win_w = cx; g_win_h = cy; }
+}
+// A windowed device whose back buffer has another shape than its window (Cube World: an 800x600 window, a 1920x1080
+// back buffer) is shown filling the phone's screen, so its window takes the back buffer's size: the game's
+// projection and layout follow the window, which would otherwise draw a 4:3 picture in the middle of a 16:9 one.
+void window_fit_windowed(uint32_t h, int cx, int cy) {
+    if (!h) h = g_hwnd;
+    if (cx <= 0 || cy <= 0) return;
+    Win* w = win(h);
+    int ww = w ? w->w : (h == g_hwnd ? g_win_w : 0), wh = w ? w->h : (h == g_hwnd ? g_win_h : 0);
+    if (ww <= 0 || wh <= 0 || (int64_t)ww * cy == (int64_t)wh * cx) return;
+    log("window %08X is %dx%d, its back buffer %dx%d: the window takes the back buffer's size", h, ww, wh, cx, cy);
+    window_fit_mode(h, cx, cy);
 }
 static void AdjustWindowRect(KCpu* c) { ret(c, 3, 1); }     // no borders
 static void AdjustWindowRectEx(KCpu* c) { ret(c, 4, 1); }

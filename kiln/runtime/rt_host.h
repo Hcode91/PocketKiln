@@ -191,6 +191,8 @@ void audio_add_source(void (*fn)(float* lr, int frames));   // mixed into the ou
 void register_winsock();
 void register_gmotor_net();   // rt_netstub.cpp
 void window_fit_mode(uint32_t hwnd, int w, int h);   // rt_user32.cpp
+void cursor_menus_by_recentring();   // rt_user32.cpp: GameConfig::menus_by_recentring
+void window_fit_windowed(uint32_t hwnd, int w, int h);   // rt_user32.cpp: only when the shapes differ
 void winsock_host_aliases(const std::map<std::string, std::string>& a);
 void registry_configure(const std::map<std::string, std::string>& values);   // rt_misc.cpp: GameConfig::registry
 // GameConfig::first_open_set, as plain data: file ending, the Key="value" lines that must hold, the ones to set

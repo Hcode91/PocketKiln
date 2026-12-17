@@ -1,0 +1,185 @@
+{
+  "id": "cube-world-alpha",
+  "title": "Cube World (Alpha)",
+  "platform": "win32-x86",
+  "exe": "Cube.exe",
+  "sha1": "15d075371928fee137f638377ec1d29a00d54abe",
+  "version": "the 2013 alpha (Picroma), the whole game folder with its data1-4.db",
+  "notes": "Picroma's 2013 alpha. Direct3D 9 with shaders, XAudio2 sound, GLU tessellation for the title lettering; its pictures, models and sounds are kept in SQLite databases (data1-4.db), which it also writes its worlds and characters to (copied to the save folder first). The Visual C++ 2012 runtime it ships with is recompiled with it.",
+  "modules": [
+    "msvcr110.dll",
+    "msvcp110.dll",
+    "zlib1.dll",
+    "FreeImage.dll"
+  ],
+  "module_aliases": {
+    "msvcrt.dll": "msvcr110.dll"
+  },
+  "menus_by_recentring": true,
+  "touch_layout": "fps",
+  "fps_buttons": [
+    {
+      "label": "Attack",
+      "key": "mouse_l"
+    },
+    {
+      "label": "Special",
+      "key": "mouse_r"
+    },
+    {
+      "label": "Dodge",
+      "key": "mouse_m"
+    },
+    {
+      "label": "Jump",
+      "key": "space"
+    }
+  ],
+  "fps_more": [
+    {
+      "label": "Name",
+      "key": "keyboard"
+    },
+    {
+      "label": "1",
+      "key": "1"
+    },
+    {
+      "label": "2",
+      "key": "2"
+    },
+    {
+      "label": "3",
+      "key": "3"
+    },
+    {
+      "label": "4",
+      "key": "4"
+    },
+    {
+      "label": "Quick item",
+      "key": "Q"
+    },
+    {
+      "label": "Next item",
+      "key": "tab"
+    },
+    {
+      "label": "Pick up",
+      "key": "E"
+    },
+    {
+      "label": "Interact",
+      "key": "R"
+    },
+    {
+      "label": "Light",
+      "key": "F"
+    },
+    {
+      "label": "Special item",
+      "key": "G"
+    },
+    {
+      "label": "Call pet",
+      "key": "T"
+    },
+    {
+      "label": "Walk",
+      "key": "shift"
+    },
+    {
+      "label": "Climb",
+      "key": "ctrl"
+    },
+    {
+      "label": "Skills",
+      "key": "X"
+    },
+    {
+      "label": "Crafting",
+      "key": "C"
+    },
+    {
+      "label": "Inventory",
+      "key": "B"
+    },
+    {
+      "label": "Map",
+      "key": "M"
+    },
+    {
+      "label": "HP bars",
+      "key": "V"
+    },
+    {
+      "label": "Chat",
+      "key": "enter"
+    },
+    {
+      "label": "Help",
+      "key": "F1"
+    },
+    {
+      "label": "Zoom in",
+      "key": "wheel_up"
+    },
+    {
+      "label": "Zoom out",
+      "key": "wheel_down"
+    }
+  ],
+  "fps_gestures": {
+    "tap": "mouse_l",
+    "hold": "mouse_r",
+    "two_tap": "space",
+    "two_double_tap": "R",
+    "lean_left": "",
+    "lean_right": "",
+    "pinch": "",
+    "flick": "",
+    "three_swipe": "tab"
+  },
+  "controls": [
+    {
+      "do": "Stick (bottom left)",
+      "does": "Move (W A S D)"
+    },
+    {
+      "do": "Drag with one finger",
+      "does": "Turn the camera; in menus, move the pointer"
+    },
+    {
+      "do": "Tap",
+      "does": "Normal attack (left mouse); in menus, click where you tap"
+    },
+    {
+      "do": "Press and hold",
+      "does": "Special attack (right mouse, uses MP)"
+    },
+    {
+      "do": "Two-finger tap / double tap",
+      "does": "Jump / interact (R)"
+    },
+    {
+      "do": "Three-finger swipe sideways",
+      "does": "Pick the next quick item (Tab)"
+    },
+    {
+      "do": "Attack / Special / Dodge / Jump",
+      "does": "Left mouse / right mouse / middle mouse (dodge) / Space"
+    },
+    {
+      "do": "More (top right)",
+      "does": "Abilities 1-4, quick item (Q), pick up (E), interact (R), light (F), special item (G), call pet (T), walk (Shift), climb (Ctrl), skills (X), crafting (C), inventory (B), map (M), HP bars (V), chat (Enter), help (F1), zoom"
+    },
+    {
+      "do": "Keyboard button (top, next to Esc)",
+      "does": "Type a character's or world's name and a world's seed"
+    },
+    {
+      "do": "Esc (top centre)",
+      "does": "The game's menu, and back out of the inventory and other windows"
+    }
+  ]
+}

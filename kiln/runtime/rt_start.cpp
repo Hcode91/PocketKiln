@@ -329,6 +329,7 @@ int kiln_start(const KilnStartInfo& si) {
     {
         std::string err;
         if (have_config) g_module_aliases = gc.module_aliases;
+        if (have_config && gc.menus_by_recentring) cursor_menus_by_recentring();
         if (!kiln::load_game_modules(si.exe_path, have_config ? gc.modules : std::vector<std::string>{}, mods, err)) {
             log("cannot load the game: %s", err.c_str());
             return 11;

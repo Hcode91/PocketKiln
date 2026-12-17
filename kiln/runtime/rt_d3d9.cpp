@@ -1725,6 +1725,7 @@ static void D3D9_CreateDevice(KCpu* c) {
     d->d3d9 = A(0);
     d->focus_wnd = A(3);
     if (!d->pp[8]) window_fit_mode(d->pp[7] ? d->pp[7] : d->focus_wnd, (int)w, (int)h);   // full screen
+    else window_fit_windowed(d->pp[7] ? d->pp[7] : d->focus_wnd, (int)w, (int)h);
     glGenVertexArrays(1, &d->vao);
     ring_init(g_vring, GL_ARRAY_BUFFER, 4u << 20);
     glBindVertexArray(d->vao);

@@ -4,10 +4,19 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
-- PC: groundwork for **Cube World (Alpha)** (recompiler version 4: PC games are offered Update). The game now reaches
-  its title screen on the desktop test runner; touch controls and the game's file come next. Added along the way:
+- PC: **Cube World (Alpha)** (recompiler version 4: PC games are offered Update). Picroma's 2013 alpha: add the
+  whole game folder. It plays from the title screen through making a character and a world into the game, with
+  sound, on the desktop test runner. Touch controls follow the game's own: the stick moves, a drag turns the camera,
+  a tap attacks, press and hold for the special attack, Attack / Special / Dodge / Jump buttons, and More for
+  abilities 1-4, items, interact, light, pet, walk, climb, skills, crafting, inventory, map, chat and zoom. In menus
+  a tap clicks where you tap; the keyboard button types character and world names. Added along the way:
+  - A windowed game whose back buffer has another shape than its window (Cube World: 800x600 and 1920x1080) gets a
+    window the back buffer's size, so it fills the screen instead of drawing 4:3 in the middle.
+  - Typed text reaches games without their own window list as key presses and WM_CHAR.
+  - `menus_by_recentring` in a game's config: the pointer stops being put back in the middle means a menu is up.
   - XAudio2 (2.7) sound: the engine, source/submix/mastering voices and their callbacks.
-  - GLU polygon tessellation (gluNewTess and friends, using libtess2), which Cube World uses for its title lettering.
+  - GLU polygon tessellation (gluNewTess and friends, using libtess2), which Cube World uses for its title lettering;
+    a triangle with a corner the tessellator couldn't place is left out instead of drawn as a long spike.
   - ReadFile/WriteFile honour an OVERLAPPED offset, so SQLite databases read correctly (Cube World keeps its
     pictures in them).
   - A save file that doesn't exist yet is copied from the game's own copy before the game writes to it, instead of
