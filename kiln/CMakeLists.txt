@@ -25,6 +25,7 @@ add_library(kiln_core STATIC
     src/recomp64.cpp
     src/modules64.cpp
     src/inno.cpp
+    src/gog_rar.cpp
     src/redist.cpp
 )
 # LZMA SDK decoder (public domain), for unpacking Inno Setup (GOG) installers
@@ -41,7 +42,21 @@ add_library(kiln_mspack STATIC ../third_party/libmspack/cabd.c ../third_party/li
     ../third_party/libmspack/qtmd.c ../third_party/libmspack/system.c)
 target_include_directories(kiln_mspack PUBLIC ../third_party/libmspack)
 target_compile_options(kiln_mspack PRIVATE -w)
-target_link_libraries(kiln_core PUBLIC Zydis kiln_lzma kiln_mspack z)
+# libarchive's RAR reader only (BSD licence), for older GOG installers (src/gog_rar.cpp)
+set(KILN_LA ../third_party/libarchive/libarchive)
+add_library(kiln_archive STATIC
+    ${KILN_LA}/archive_read.c ${KILN_LA}/archive_read_support_format_rar.c ${KILN_LA}/archive_ppmd7.c
+    ${KILN_LA}/archive_entry.c ${KILN_LA}/archive_string.c ${KILN_LA}/archive_util.c ${KILN_LA}/archive_check_magic.c
+    ${KILN_LA}/archive_read_open_filename.c ${KILN_LA}/archive_virtual.c ${KILN_LA}/archive_string_sprintf.c
+    ${KILN_LA}/archive_read_set_options.c ${KILN_LA}/archive_options.c ${KILN_LA}/archive_entry_sparse.c
+    ${KILN_LA}/archive_entry_stat.c ${KILN_LA}/archive_entry_copy_stat.c ${KILN_LA}/archive_entry_xattr.c
+    ${KILN_LA}/archive_acl.c ${KILN_LA}/archive_rb.c ${KILN_LA}/archive_random.c ${KILN_LA}/archive_cryptor.c
+    ${KILN_LA}/archive_hmac.c ${KILN_LA}/archive_digest.c ${KILN_LA}/archive_read_support_filter_none.c
+    ${KILN_LA}/archive_entry_strmode.c)
+target_include_directories(kiln_archive PUBLIC ${KILN_LA})
+target_compile_definitions(kiln_archive PRIVATE HAVE_CONFIG_H)
+target_compile_options(kiln_archive PRIVATE -w)
+target_link_libraries(kiln_core PUBLIC Zydis kiln_lzma kiln_mspack kiln_archive z)
 
 option(KILN_BUILD_TOOLS "Build host command-line tools" ON)
 if(KILN_BUILD_TOOLS AND NOT ANDROID)

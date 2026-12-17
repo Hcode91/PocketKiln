@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **Older GOG installers** install too: the 2013-2016 style, where the setup .exe is only a front end and the whole
+  game is a RAR archive in the .bin parts beside it (for example The Guild 2: Renaissance 2.2.0.5). PocketKiln reads
+  the archive (libarchive's RAR reader), unpacks its game folder and checks every file; a damaged .bin says which file
+  failed. Before, these installers unpacked only a small helper DLL and found no game
+
 - iPhone: **N.O.V.A. Near Orbit Vanguard Alliance** (Gameloft, 2010, version 1.2.8). Runs on the desktop through the
   title screen, menus and the opening cut-scene. What it needed:
   - the recompiler finds the routines of games shipped without any symbols (no list of function starts): routines whose

@@ -1,6 +1,7 @@
 // PocketKiln - Inno Setup installer reader (GOG offline installers): unpacks the files an installer puts in its
 // application folder, so a game can be installed on the phone from the setup .exe (and its .bin parts).
-// Supports Unicode installers from Inno Setup 5.5.0 up to 6.3.x, LZMA/LZMA2 or stored data, not encrypted.
+// Supports Unicode installers from Inno Setup 5.5.0 up to 6.3.x, LZMA/LZMA2 or stored data, not encrypted, and older
+// GOG installers whose game is a RAR archive in the .bin parts.
 // The file formats follow innoextract by Daniel Scharrer (zlib licence); see NOTICES.md.
 // SPDX-License-Identifier: MIT
 #pragma once
@@ -26,5 +27,12 @@ bool inno_read_info(const std::string& setup_exe, InnoInfo& info, std::string& e
 // written; returning false cancels. Returns false with err on failure or cancel.
 bool inno_extract(const std::string& setup_exe, const std::string& out_dir, std::string& err,
                   const std::function<bool(uint64_t done, uint64_t total, const std::string& file)>& progress);
+
+// Older GOG installers keep the game in a RAR archive in the .bin parts (unpacked by the installer's own script);
+// inno_read_info and inno_extract include it. (gog_rar.cpp)
+bool gog_rar_present(const std::string& setup_exe);
+bool gog_rar_info(const std::string& setup_exe, uint64_t& bytes, uint32_t& files, std::string& err);
+bool gog_rar_extract(const std::string& setup_exe, const std::string& out_dir, std::string& err, uint64_t done, uint64_t total,
+                     const std::function<bool(uint64_t done, uint64_t total, const std::string& file)>& progress);
 
 } // namespace kiln

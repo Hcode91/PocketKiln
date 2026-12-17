@@ -588,11 +588,39 @@ bool inno_read_info(const std::string& setup_exe, InnoInfo& info, std::string& e
     if (getenv("KILN_INNO_LIST")) for (auto& p : plan.paths) fprintf(stderr, "%s\n", p.c_str());
     info.app_bytes = plan.out_bytes;
     info.app_files = (uint32_t)plan.paths.size();
+    if (gog_rar_present(setup_exe)) {   // the game itself is in the .bin parts' RAR archive
+        uint64_t rb = 0;
+        uint32_t rf = 0;
+        if (!gog_rar_info(setup_exe, rb, rf, err)) return false;
+        info.app_bytes += rb;
+        info.app_files += rf;
+    }
     return true;
 }
 
+static bool inno_extract_files(const std::string& setup_exe, const std::string& out_dir, std::string& err,
+                               const std::function<bool(uint64_t, uint64_t, const std::string&)>& progress, bool rar);
+
 bool inno_extract(const std::string& setup_exe, const std::string& out_dir, std::string& err,
                   const std::function<bool(uint64_t, uint64_t, const std::string&)>& progress) {
+    // the installer's own files, then (older GOG installers) the game from the .bin parts' RAR archive
+    bool rar = gog_rar_present(setup_exe);
+    uint64_t rar_bytes = 0, inno_total = 0, inno_done = 0;
+    uint32_t rar_files = 0;
+    if (rar && !gog_rar_info(setup_exe, rar_bytes, rar_files, err)) return false;
+    auto inno_progress = [&](uint64_t d, uint64_t t, const std::string& f) {
+        inno_total = t; inno_done = d;
+        return !progress || progress(d, t + rar_bytes, f);
+    };
+    if (!inno_extract_files(setup_exe, out_dir, err, inno_progress, rar)) return false;
+    if (!rar) return true;
+    if (!gog_rar_extract(setup_exe, out_dir, err, inno_done, inno_total + rar_bytes, progress)) return false;
+    if (progress) progress(inno_total + rar_bytes, inno_total + rar_bytes, "");
+    return true;
+}
+
+static bool inno_extract_files(const std::string& setup_exe, const std::string& out_dir, std::string& err,
+                               const std::function<bool(uint64_t, uint64_t, const std::string&)>& progress, bool rar) {
     Installer in;
     File setup;
     if (!open_installer(setup_exe, in, setup, err)) return false;
@@ -603,7 +631,11 @@ bool inno_extract(const std::string& setup_exe, const std::string& out_dir, std:
     }
     Plan plan;
     make_plan(in, plan);
-    if (plan.paths.empty()) { err = "This installer has no game files PocketKiln recognises."; return false; }
+    if (plan.paths.empty()) {
+        if (rar) { if (progress) progress(0, 0, ""); return true; }
+        err = "This installer has no game files PocketKiln recognises.";
+        return false;
+    }
     // start every file empty (parts are written into place as they come)
     for (auto& p : plan.paths) {
         std::string full = out_dir + "/" + p;
