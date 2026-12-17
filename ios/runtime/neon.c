@@ -156,7 +156,6 @@ static void three_same(CPU *c, uint32_t w) {
     int bytes = Q ? 16 : 8, es = 1 << sz, cnt = bytes / es;
     uint8_t *Rr = R(c), *D = Rr + 8 * d, *N = Rr + 8 * n, *M = Rr + 8 * m;
     uint8_t out[16];
-    memcpy(out, D, bytes);
     int k;
     if (op == 1 && B) {   /* bitwise */
         uint64_t o[2], a[2], b2[2], dd[2];
@@ -224,8 +223,7 @@ static void three_same(CPU *c, uint32_t w) {
                 else { o[k] = fminn(a0, a1); o[h + k] = fminn(b0, b1); }
             }
         }
-        for (k = 0; k < bytes / 4; ++k) putf(out, k, o[k]);
-        memcpy(D, out, bytes);
+        memcpy(D, o, bytes);
         return;
     }
     if (op == 0xa || (op == 0xb && B && !U)) {   /* pairwise integer: vpmax/vpmin/vpadd */
@@ -243,6 +241,43 @@ static void three_same(CPU *c, uint32_t w) {
         memcpy(D, out, bytes);
         return;
     }
+    if (op == 8 && !B && es <= 4) {   /* vadd / vsub */
+        if (es == 4) {
+            uint32_t *do4 = (uint32_t *)out; const uint32_t *na = (const uint32_t *)N, *mb = (const uint32_t *)M;
+            if (U) for (k = 0; k < cnt; ++k) do4[k] = na[k] - mb[k];
+            else   for (k = 0; k < cnt; ++k) do4[k] = na[k] + mb[k];
+        } else if (es == 2) {
+            uint16_t *do2 = (uint16_t *)out; const uint16_t *na = (const uint16_t *)N, *mb = (const uint16_t *)M;
+            if (U) for (k = 0; k < cnt; ++k) do2[k] = (uint16_t)(na[k] - mb[k]);
+            else   for (k = 0; k < cnt; ++k) do2[k] = (uint16_t)(na[k] + mb[k]);
+        } else {
+            if (U) for (k = 0; k < cnt; ++k) out[k] = (uint8_t)(N[k] - M[k]);
+            else   for (k = 0; k < cnt; ++k) out[k] = (uint8_t)(N[k] + M[k]);
+        }
+        memcpy(D, out, bytes);
+        return;
+    }
+    if (op == 9 && (!B || !U) && es <= 4) {   /* vmul / vmla / vmls */
+        if (!B) memcpy(out, D, bytes);
+        if (es == 4) {
+            uint32_t *do4 = (uint32_t *)out; const uint32_t *na = (const uint32_t *)N, *mb = (const uint32_t *)M;
+            if (B)      for (k = 0; k < cnt; ++k) do4[k] = na[k] * mb[k];
+            else if (U) for (k = 0; k < cnt; ++k) do4[k] -= na[k] * mb[k];
+            else        for (k = 0; k < cnt; ++k) do4[k] += na[k] * mb[k];
+        } else if (es == 2) {
+            uint16_t *do2 = (uint16_t *)out; const uint16_t *na = (const uint16_t *)N, *mb = (const uint16_t *)M;
+            if (B)      for (k = 0; k < cnt; ++k) do2[k] = (uint16_t)(na[k] * mb[k]);
+            else if (U) for (k = 0; k < cnt; ++k) do2[k] = (uint16_t)(do2[k] - na[k] * mb[k]);
+            else        for (k = 0; k < cnt; ++k) do2[k] = (uint16_t)(do2[k] + na[k] * mb[k]);
+        } else {
+            if (B)      for (k = 0; k < cnt; ++k) out[k] = (uint8_t)(N[k] * M[k]);
+            else if (U) for (k = 0; k < cnt; ++k) out[k] = (uint8_t)(out[k] - N[k] * M[k]);
+            else        for (k = 0; k < cnt; ++k) out[k] = (uint8_t)(out[k] + N[k] * M[k]);
+        }
+        memcpy(D, out, bytes);
+        return;
+    }
+    memcpy(out, D, bytes);
     for (k = 0; k < cnt; ++k) {
         uint64_t ua = get_u(N, k, es), ub = get_u(M, k, es), ud = get_u(D, k, es);
         int64_t sa = get_s(N, k, es), sb = get_s(M, k, es);
@@ -809,11 +844,16 @@ static void load_store(CPU *c, uint32_t w) {
         }
         int es = 1 << bf(w, 7, 6), cnt = 8 / es;
         if (nst == 1) {
-            for (int r = 0; r < regs; ++r)
-                for (int e = 0; e < cnt; ++e, addr += es) {
-                    uint8_t *p = Rr + 8 * ((d + r) & 31) + e * es;
-                    if (L) memcpy(p, M + addr, es); else memcpy(M + addr, p, es);
+            if (d + regs <= 32) {
+                uint32_t nb = (uint32_t)(regs * 8);
+                if (L) memcpy(Rr + 8 * d, M + addr, nb); else memcpy(M + addr, Rr + 8 * d, nb);
+                addr += nb;
+            } else {
+                for (int r = 0; r < regs; ++r, addr += 8) {
+                    uint8_t *p = Rr + 8 * ((d + r) & 31);
+                    if (L) memcpy(p, M + addr, 8); else memcpy(M + addr, p, 8);
                 }
+            }
         } else {
             for (int r = 0; r < regs; ++r)
                 for (int e = 0; e < cnt; ++e)
@@ -856,10 +896,12 @@ static void core_transfer(CPU *c, uint32_t w) {
     if (bf(w, 23, 23) && !bf(w, 20, 20)) {   /* vdup from a core register: B (22) and E (5) give the size */
         int be = (bf(w, 22, 22) << 1) | bf(w, 5, 5), Q = bf(w, 21, 21);
         int d = (bf(w, 7, 7) << 4) | bf(w, 19, 16);
-        int es = be == 2 ? 1 : be == 1 ? 2 : 4;
-        uint8_t o[16];
-        for (int k = 0; k < (Q ? 16 : 8) / es; ++k) put(o, k, es, c->r[rt]);
-        memcpy(R(c) + 8 * d, o, Q ? 16 : 8);
+        uint32_t v = c->r[rt];
+        uint64_t dup = be == 2 ? (uint64_t)(v & 0xffu) * 0x0101010101010101ull
+                     : be == 1 ? (uint64_t)(v & 0xffffu) * 0x0001000100010001ull
+                     :           (uint64_t)v * 0x0000000100000001ull;
+        c->f.dw[d] = dup;
+        if (Q) c->f.dw[(d + 1) & 31] = dup;
         return;
     }
     int opc = (bf(w, 22, 21) << 2) | bf(w, 6, 5);
