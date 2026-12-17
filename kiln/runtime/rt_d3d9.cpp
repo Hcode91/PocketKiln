@@ -23,6 +23,7 @@
 #include <cstring>
 #include <set>
 #include <map>
+#include <thread>
 #include <tuple>
 #include <memory>
 #include <mutex>
@@ -322,6 +323,8 @@ struct Program {
         float wvp[16], wv[16], vp[4], posfix[4], amb[4], ldir[16], ldif[16], md[4], ma[4], fogp[4], tf[4], fc[4];
         int colvtx, atf;
         float atr;
+        float me[4];      // material emissive
+        int msrc[4];      // material sources (diffuse, ambient, emissive): 0 material, 1 colour 1, 2 colour 2
     } ffu;
     bool ffu_valid = false;
     std::string src_vs, src_fs;   // fixed-function programs: their sources, for pairing with one shader
@@ -442,6 +445,27 @@ static ComClass c_d3d9{"IDirect3D9", {}}, c_dev{"IDirect3DDevice9", {}}, c_tex{"
 
 static Device* g_dev = nullptr;
 template <typename T> static T* H(uint32_t obj) { return obj ? (T*)com_host(obj) : nullptr; }
+// Direct3D called from another thread than the one that made the device: Gamebryo games (The Guild 2) draw their
+// loading screens from a loading thread while the main thread loads. That thread gets a GL context of its own that
+// shares the device's textures, buffers and shaders, so what it makes and fills is there for the main thread (each
+// call is flushed); its drawing goes nowhere (the window's surface stays with the main thread). The draw caches are
+// reset after each such call, since its binds don't change the main thread's GL state. (KILN_D3DTHREAD logs them)
+static std::thread::id g_gl_thread;
+bool d3d_thread_check(const char* name) {
+    if (g_gl_thread == std::thread::id() || std::this_thread::get_id() == g_gl_thread) return false;
+    thread_local int state = 0;   // 0 not yet, 1 has a shared context, 2 couldn't get one
+    if (!state) {
+        state = kplat::gl_acquire_shared() ? 1 : 2;
+        log("Direct3D from a second thread: %s", state == 1 ? "on a shared GL context" : "no GL context could be made for it");
+    }
+    static std::atomic<int> logged{0};
+    if (kiln_switch("KILN_D3DTHREAD") && logged.fetch_add(1) < 200) log("D3D from another thread: %s", name);
+    return true;
+}
+void d3d_thread_done() {
+    glFlush();
+    ++g_gl_epoch;
+}
 
 Device* d3d9_device_from(uint32_t obj) { return H<Device>(obj); }
 
@@ -1048,13 +1072,15 @@ static Program* ff_program_build(Device* d, VDecl* decl, uint32_t* tex_mask) {
         if (e.usage == 10 && e.index == 1) has_col1 = true;
         if (e.usage == 5) ntc = std::max(ntc, (int)e.index + 1);
     }
-    bool lighting = d->rs[137] && has_normal && !rhw;
+    // D3D lights vertices without normals too: emissive and ambient light (Gamebryo's interface quads get their
+    // colour that way: lit, no normal and no vertex colour, the material's emissive colour)
+    bool lighting = d->rs[137] && !rhw;
     bool fog = d->rs[28] != 0;
     std::string key;
     key += rhw ? 'R' : 'T';
     key += has_col0 ? 'C' : '-';
     key += has_col1 ? 'S' : '-';
-    key += lighting ? 'L' : '-';
+    key += lighting ? (has_normal ? 'L' : 'l') : '-';
     key += fog ? 'F' : '-';
     key += std::to_string(ntc);
     int stages = 0;
@@ -1077,7 +1103,7 @@ static Program* ff_program_build(Device* d, VDecl* decl, uint32_t* tex_mask) {
     for (int k = 0; k < 8; ++k) vs += "layout(location=" + std::to_string(4 + k) + ") in vec4 a_tc" + std::to_string(k) + ";\n";
     vs += "uniform mat4 k_wvp;\nuniform mat4 k_wv;\nuniform vec4 k_vp;\nuniform vec4 k_posfix;\nuniform vec4 k_amb;\n"
           "uniform vec4 k_ldir[4];\nuniform vec4 k_ldif[4];\nuniform vec4 k_matdif;\nuniform vec4 k_matamb;\n"
-          "uniform int k_colvtx;\nuniform vec4 k_fogp;\n"
+          "uniform int k_colvtx;\nuniform vec4 k_fogp;\nuniform vec4 k_matemi;\nuniform ivec4 k_msrc;\n"
           "out vec4 v_col0;\nout vec4 v_col1;\nout vec4 v_tc[8];\nout float v_fog;\n";
     // the same values under the names shaders use (varying_name), so a pixel shader can follow this vertex stage
     vs += "out vec4 k_color0;\nout vec4 k_color1;\nout vec4 k_fog0;\n";
@@ -1089,11 +1115,21 @@ static Program* ff_program_build(Device* d, VDecl* decl, uint32_t* tex_mask) {
     vs += std::string("  vec4 c0 = ") + (has_col0 ? "a_col0.zyxw" : "vec4(1.0)") + ";\n";
     vs += std::string("  vec4 c1 = ") + (has_col1 ? "a_col1.zyxw" : "vec4(0.0)") + ";\n";
     if (lighting) {
-        vs += "  vec3 n = normalize(mat3(k_wv) * a_nrm);\n"
-              "  vec4 md = k_colvtx != 0 ? c0 : k_matdif;\n"
-              "  vec3 acc = k_amb.rgb * k_matamb.rgb;\n"
-              "  for (int i = 0; i < 4; ++i) acc += k_ldif[i].rgb * md.rgb * max(dot(n, -k_ldir[i].xyz), 0.0);\n"
-              "  c0 = vec4(clamp(acc,0.0,1.0), md.a);\n";
+        // the material's colours, each from the material or a vertex colour (D3DRS_*MATERIALSOURCE, when the vertex
+        // has that colour); emissive + ambient * (global + lights' ambient) + the lights' diffuse
+        std::string c0s = has_col0 ? "c0" : "k_matdif", c1s = has_col1 ? "c1" : "k_matdif";
+        auto pick = [&](const char* idx, const char* mat) {
+            return std::string("(k_msrc.") + idx + "==1 ? " + (has_col0 ? "c0" : mat) + " : k_msrc." + idx + "==2 ? " + (has_col1 ? "c1" : mat) + " : " + mat + ")";
+        };
+        (void)c0s; (void)c1s;
+        vs += "  vec4 md = " + pick("x", "k_matdif") + ";\n";
+        vs += "  vec4 ma = " + pick("y", "k_matamb") + ";\n";
+        vs += "  vec4 me = " + pick("z", "k_matemi") + ";\n";
+        vs += "  vec3 acc = me.rgb + k_amb.rgb * ma.rgb;\n";
+        if (has_normal)
+            vs += "  vec3 n = normalize(mat3(k_wv) * a_nrm);\n"
+                  "  for (int i = 0; i < 4; ++i) acc += k_ldif[i].rgb * md.rgb * max(dot(n, -k_ldir[i].xyz), 0.0);\n";
+        vs += "  c0 = vec4(clamp(acc,0.0,1.0), md.a);\n";
     }
     vs += "  v_col0 = c0; v_col1 = c1;\n";
     for (int k = 0; k < 8; ++k) vs += "  v_tc[" + std::to_string(k) + "] = a_tc" + std::to_string(k) + ";\n";
@@ -1132,8 +1168,8 @@ static Program* ff_program_build(Device* d, VDecl* decl, uint32_t* tex_mask) {
     else {
         pr.ok = true;
         const char* names[] = {"k_wvp", "k_wv", "k_vp", "k_posfix", "k_amb", "k_ldir", "k_ldif", "k_matdif", "k_matamb",
-                               "k_colvtx", "k_fogp", "k_tfactor", "k_fogcol", "k_atfunc", "k_atref"};
-        for (int k = 0; k < 15; ++k) pr.ff_loc[k] = glGetUniformLocation(pr.prog, names[k]);
+                               "k_colvtx", "k_fogp", "k_tfactor", "k_fogcol", "k_atfunc", "k_atref", "k_matemi", "k_msrc"};
+        for (int k = 0; k < 17; ++k) pr.ff_loc[k] = glGetUniformLocation(pr.prog, names[k]);
         glUseProgram(pr.prog);
         gl_touched();
         for (int s = 0; s < 4; ++s) glUniform1i(glGetUniformLocation(pr.prog, ("s" + std::to_string(s)).c_str()), s);
@@ -1152,8 +1188,8 @@ static void mat_mul(const float* a, const float* b, float* o) {
 }
 
 // ------------------------------------------------------------------ shader programs
-static const char* const k_ff_uniforms[15] = {"k_wvp", "k_wv", "k_vp", "k_posfix", "k_amb", "k_ldir", "k_ldif", "k_matdif", "k_matamb",
-                                              "k_colvtx", "k_fogp", "k_tfactor", "k_fogcol", "k_atfunc", "k_atref"};
+static const char* const k_ff_uniforms[17] = {"k_wvp", "k_wv", "k_vp", "k_posfix", "k_amb", "k_ldir", "k_ldif", "k_matdif", "k_matamb",
+                                              "k_colvtx", "k_fogp", "k_tfactor", "k_fogcol", "k_atfunc", "k_atref", "k_matemi", "k_msrc"};
 static void program_locations(Program& pr) {
     pr.loc_c = glGetUniformLocation(pr.prog, "c");
     pr.loc_ci = glGetUniformLocation(pr.prog, "ci");
@@ -1173,7 +1209,7 @@ static void program_locations(Program& pr) {
         pr.pc_elem.resize(224);
         for (int i = 0; i < 224; ++i) pr.pc_elem[i] = glGetUniformLocation(pr.prog, ("pc[" + std::to_string(i) + "]").c_str());
     }
-    for (int k = 0; k < 15; ++k) pr.ff_loc[k] = glGetUniformLocation(pr.prog, k_ff_uniforms[k]);
+    for (int k = 0; k < 17; ++k) pr.ff_loc[k] = glGetUniformLocation(pr.prog, k_ff_uniforms[k]);
     glUseProgram(pr.prog);
     gl_touched();
     for (int s = 0; s < 16; ++s) {
@@ -1211,7 +1247,7 @@ static Program* mixed_program(Device* d, Program* ffp) {
         fs = d->ps->tr.glsl;
     }
     pr.prog = build_program(vs, fs, err);
-    if (!pr.prog) log("mixed program failed: %s\n--- vs\n%s\n--- ps\n%s", err.c_str(), vs.c_str(), fs.c_str());
+    if (!pr.prog) { log("mixed program failed: %s", err.c_str()); fprintf(stderr, "--- vs\n%s\n--- ps\n%s\n", vs.c_str(), fs.c_str()); }
     else {
         pr.ok = true;
         program_locations(pr);
@@ -1225,7 +1261,10 @@ static Program* shader_program(Device* d) {
     Program pr;
     std::string err;
     pr.prog = build_program(d->vs->tr.glsl, d->ps->tr.glsl, err);
-    if (!pr.prog) log("shader program failed: %s\n--- vs\n%s\n--- ps\n%s", err.c_str(), d->vs->tr.glsl.c_str(), d->ps->tr.glsl.c_str());
+    if (!pr.prog) {   // (the shaders straight to stderr: the log's lines are cut short)
+        log("shader program failed: %s", err.c_str());
+        fprintf(stderr, "--- vs\n%s\n--- ps\n%s\n", d->vs->tr.glsl.c_str(), d->ps->tr.glsl.c_str());
+    }
     if (pr.prog) {
         pr.ok = true;
         program_locations(pr);
@@ -1393,11 +1432,15 @@ static void ff_uniforms(Device* d, Program* pr, float vpw, float vph) {
         float len = std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
         if (len > 0) for (int k = 0; k < 3; ++k) o[k] /= len;
         memcpy(&u.ldif[nl * 4], &L[1], 16);
+        for (int k = 0; k < 3; ++k) u.amb[k] += L[9 + k];   // the light's ambient colour joins the global one
         nl++;
     }
     memcpy(u.md, &d->material[0], 16);
     memcpy(u.ma, &d->material[4], 16);
     u.colvtx = d->rs[141] ? 1 : 0;
+    memcpy(u.me, &d->material[12], 16);
+    // D3DRS_DIFFUSEMATERIALSOURCE (145), AMBIENT (147), EMISSIVE (148): only with D3DRS_COLORVERTEX
+    u.msrc[0] = u.colvtx ? (int)d->rs[145] : 0; u.msrc[1] = u.colvtx ? (int)d->rs[147] : 0; u.msrc[2] = u.colvtx ? (int)d->rs[148] : 0;
     memcpy(&u.fogp[0], &d->rs[36], 4);
     memcpy(&u.fogp[1], &d->rs[37], 4);
     uint32_t tf = d->rs[60];
@@ -1419,6 +1462,8 @@ static void ff_uniforms(Device* d, Program* pr, float vpw, float vph) {
     if (FFCH(md)) glUniform4fv(pr->ff_loc[7], 1, u.md);
     if (FFCH(ma)) glUniform4fv(pr->ff_loc[8], 1, u.ma);
     if (FFCH(colvtx)) glUniform1i(pr->ff_loc[9], u.colvtx);
+    if (FFCH(me) && pr->ff_loc[15] >= 0) glUniform4fv(pr->ff_loc[15], 1, u.me);
+    if (FFCH(msrc) && pr->ff_loc[16] >= 0) glUniform4iv(pr->ff_loc[16], 1, u.msrc);
     if (FFCH(fogp)) glUniform4fv(pr->ff_loc[10], 1, u.fogp);
     if (FFCH(tf)) glUniform4fv(pr->ff_loc[11], 1, u.tf);
     if (FFCH(fc)) glUniform4fv(pr->ff_loc[12], 1, u.fc);
@@ -1668,6 +1713,7 @@ static void D3D9_CreateDevice(KCpu* c) {
     for (int k = 0; k < 14; ++k) d->pp[k] = rd32(pp + 4 * k);
     uint32_t w = d->pp[0] ? d->pp[0] : 640, h = d->pp[1] ? d->pp[1] : 480;
     log("CreateDevice backbuffer %ux%u fmt %u windowed %u autodepth %u (%u) flags %X", w, h, d->pp[2], d->pp[8], d->pp[9], d->pp[10], A(4));
+    g_gl_thread = std::this_thread::get_id();
     // Without D3DCREATE_FPU_PRESERVE, Direct3D 9 switches the calling thread's x87 FPU to single precision,
     // round to nearest. The game's float maths was written (and tuned) under that mode.
     if (!(A(4) & 0x2u)) c->fcw = (uint16_t)(c->fcw & ~0xF00u);

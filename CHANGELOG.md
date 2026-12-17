@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC (Direct3D 9): fixed-function lighting now works for vertices without normals, using the material's emissive
+  and ambient colours (and vertex-colour material sources). Gamebryo games drew their dropdowns, list boxes, panels
+  and portraits as plain white boxes before. The Guild 2 is now in-game on the desktop with its HUD drawing right.
+- PC (Direct3D 9): Direct3D calls made from a game's second thread (loading screens) get a shared GL context.
 - PC: **The Guild 2: Renaissance** (GOG, version 4.21), work in progress: on the desktop it reaches the main menu
   (the animated town behind it, its music), the world settings and character creation. Its touch layout is new
   ("strategy"): tap to click, drag to pan the camera, press and hold to right-click (inspect), pinch and twist to zoom

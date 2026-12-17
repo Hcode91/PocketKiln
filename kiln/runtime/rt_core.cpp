@@ -650,6 +650,8 @@ void stall_watch_start() {
 }
 
 void seh_try_resume_any(KCpu* c, uint32_t t);
+bool d3d_thread_check(const char* name);   // rt_d3d9.cpp: true on a thread other than the device's
+void d3d_thread_done();
 static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     if (t >= KTHUNK_BASE) {
         uint32_t idx = (t - KTHUNK_BASE) / 4;
@@ -658,6 +660,13 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
         w->thunk.store(idx, std::memory_order_relaxed);
         w->ret.store(rd32(c->esp), std::memory_order_relaxed);
         w->inside.store(true, std::memory_order_relaxed);
+        const bool other_gl = g_thunks[idx].cat == 1 && d3d_thread_check(g_thunks[idx].name.c_str());
+        if (other_gl) {   // Direct3D from a second thread (a loading screen's): on a context of its own, then flushed
+            g_thunks[idx].fn(c);
+            d3d_thread_done();
+            w->inside.store(false, std::memory_order_relaxed);
+            return;
+        }
         if (g_thunks[idx].cheap && !g_trace_imports) {
             t_current_thunk = t;
             g_thunks[idx].fn(c);
