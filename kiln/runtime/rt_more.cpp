@@ -450,7 +450,66 @@ void DirectDrawEnumerateA(KCpu* c) {   // (callback, context): callback(guid, de
 
 } // namespace
 
+// VkKeyScanA: the virtual key (low byte) and shift state (high byte) that type a character
+static void VkKeyScanA(KCpu* c) {
+    int ch = (int)(A(0) & 0xff);
+    uint32_t r = 0xFFFFu;
+    if (ch >= 'a' && ch <= 'z') r = (uint32_t)(ch - 32);
+    else if (ch >= 'A' && ch <= 'Z') r = 0x100u | (uint32_t)ch;
+    else if (ch >= '0' && ch <= '9') r = (uint32_t)ch;
+    else if (ch == ' ') r = 0x20;
+    else if (ch == '\r') r = 0x0D;
+    else if (ch == '\t') r = 0x09;
+    else if (ch == 8) r = 0x08;
+    else if (ch == 27) r = 0x1B;
+    else {
+        static const struct { char ch; uint8_t vk; bool shift; } t[] = {
+            {'+', 0xBB, true}, {'=', 0xBB, false}, {'-', 0xBD, false}, {'_', 0xBD, true}, {',', 0xBC, false}, {'<', 0xBC, true},
+            {'.', 0xBE, false}, {'>', 0xBE, true}, {'/', 0xBF, false}, {'?', 0xBF, true}, {';', 0xBA, false}, {':', 0xBA, true},
+            {'\'', 0xDE, false}, {'"', 0xDE, true}, {'[', 0xDB, false}, {'{', 0xDB, true}, {']', 0xDD, false}, {'}', 0xDD, true},
+            {'\\', 0xDC, false}, {'|', 0xDC, true}, {'`', 0xC0, false}, {'~', 0xC0, true}, {'!', '1', true}, {'@', '2', true},
+            {'#', '3', true}, {'$', '4', true}, {'%', '5', true}, {'^', '6', true}, {'&', '7', true}, {'*', '8', true},
+            {'(', '9', true}, {')', '0', true}};
+        for (auto& e : t) if (e.ch == ch) { r = (e.shift ? 0x100u : 0u) | e.vk; break; }
+    }
+    ret(c, 1, r);
+}
+// GetKeyNameTextA: a key's name from the scan code in bits 16-23 of the key message's lParam (US layout)
+static void GetKeyNameTextA(KCpu* c) {
+    uint32_t sc = (A(0) >> 16) & 0xff, ext = (A(0) >> 24) & 1, buf = A(1);
+    int size = (int)A(2);
+    static const char* row[] = {nullptr, "Esc", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "Backspace", "Tab",
+        "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "[", "]", "Enter", "Ctrl", "A", "S", "D", "F", "G", "H", "J", "K",
+        "L", ";", "'", "`", "Shift", "\\", "Z", "X", "C", "V", "B", "N", "M", ",", ".", "/", "Right Shift", "Num *", "Alt",
+        "Space", "Caps Lock", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "Pause", "Scroll Lock", "Num 7",
+        "Num 8", "Num 9", "Num -", "Num 4", "Num 5", "Num 6", "Num +", "Num 1", "Num 2", "Num 3", "Num 0", "Num Del"};
+    std::string n;
+    if (ext) {
+        switch (sc) {
+        case 0x1C: n = "Num Enter"; break; case 0x1D: n = "Right Ctrl"; break; case 0x35: n = "Num /"; break;
+        case 0x38: n = "Right Alt"; break; case 0x47: n = "Home"; break; case 0x48: n = "Up"; break; case 0x49: n = "Page Up"; break;
+        case 0x4B: n = "Left"; break; case 0x4D: n = "Right"; break; case 0x4F: n = "End"; break; case 0x50: n = "Down"; break;
+        case 0x51: n = "Page Down"; break; case 0x52: n = "Insert"; break; case 0x53: n = "Delete"; break;
+        }
+    } else if (sc == 0x57) n = "F11";
+    else if (sc == 0x58) n = "F12";
+    else if (sc < sizeof row / sizeof row[0] && row[sc]) n = row[sc];
+    if (!buf || size <= 0) { ret(c, 3, 0); return; }
+    if ((int)n.size() >= size) n.resize((size_t)size - 1);
+    for (size_t i = 0; i < n.size(); ++i) wr8(buf + (uint32_t)i, (uint8_t)n[i]);
+    wr8(buf + (uint32_t)n.size(), 0);
+    ret(c, 3, (uint32_t)n.size());
+}
+static void CharLowerBuffA(KCpu* c) {
+    uint32_t p = A(0), n = A(1);
+    for (uint32_t i = 0; i < n; ++i) { uint8_t ch = rd8(p + i); if (ch >= 'A' && ch <= 'Z') wr8(p + i, (uint8_t)(ch + 32)); }
+    ret(c, 2, n);
+}
+
 void register_more() {
+    reg_import("user32.dll", "VkKeyScanA", VkKeyScanA);
+    reg_import("user32.dll", "GetKeyNameTextA", GetKeyNameTextA);
+    reg_import("user32.dll", "CharLowerBuffA", CharLowerBuffA);
     reg_import("d3dx9_43.dll", "D3DXCreateMatrixStack", D3DXCreateMatrixStack);
     reg_import("ddraw.dll", "DirectDrawCreateEx", DirectDrawCreateEx);
     reg_import("ddraw.dll", "DirectDrawEnumerateExA", DirectDrawEnumerateExA);
@@ -538,8 +597,25 @@ void register_more() {
         {"oleaut32.dll", "#35", 3, 0x800401E3u}, {"oleaut32.dll", "#162", 5, 0x80004005u}, {"oleaut32.dll", "#165", 3, 0},
         {"oleaut32.dll", "#183", 3, 0x80004005u}, {"oleaut32.dll", "#184", 2, 0}, {"oleaut32.dll", "#185", 3, 0},
         {"oleaut32.dll", "#186", 5, 0x80004005u}, {"oleaut32.dll", "#411", 3, 0},
-        // asynchronous host lookups (WSAAsyncGetHostByName, WSACancelAsyncRequest)
-        {"ws2_32.dll", "#103", 5, 0}, {"ws2_32.dll", "#108", 1, 0},
+        // asynchronous host lookups (WSAAsyncGetHostByName, WSACancelAsyncRequest), also through the old wsock32.dll
+        {"ws2_32.dll", "#103", 5, 0}, {"ws2_32.dll", "#108", 1, 0}, {"wsock32.dll", "#103", 5, 0}, {"wsock32.dll", "#108", 1, 0},
+        // Winsock 2 overlapped and event sockets (online play, which isn't here): they fail
+        {"ws2_32.dll", "WSASocketA", 6, 0xFFFFFFFFu}, {"ws2_32.dll", "WSACreateEvent", 0, 0}, {"ws2_32.dll", "WSACloseEvent", 1, 1},
+        {"ws2_32.dll", "WSAResetEvent", 1, 0}, {"ws2_32.dll", "WSAEventSelect", 3, 0xFFFFFFFFu},
+        {"ws2_32.dll", "WSAWaitForMultipleEvents", 5, 0xFFFFFFFFu}, {"ws2_32.dll", "WSASendTo", 9, 0xFFFFFFFFu},
+        {"ws2_32.dll", "WSARecvFrom", 9, 0xFFFFFFFFu}, {"ws2_32.dll", "WSAIoctl", 9, 0xFFFFFFFFu},
+        {"ws2_32.dll", "WSAGetOverlappedResult", 5, 0}, {"ws2_32.dll", "#51", 3, 0},   // gethostbyaddr
+        // PIX markers, the file dialog, debug-symbol types, memory locking and device control: nothing to do
+        {"d3d9.dll", "D3DPERF_BeginEvent", 2, 0}, {"d3d9.dll", "D3DPERF_EndEvent", 0, 0}, {"d3d9.dll", "D3DPERF_SetMarker", 2, 0},
+        {"comdlg32.dll", "GetOpenFileNameA", 1, 0}, {"dbghelp.dll", "SymGetTypeInfo", 6, 0},
+        {"advapi32.dll", "RegEnumKeyA", 4, 259},   // ERROR_NO_MORE_ITEMS
+        {"kernel32.dll", "IsBadStringPtrA", 2, 0}, {"kernel32.dll", "VirtualLock", 2, 1}, {"kernel32.dll", "DeviceIoControl", 8, 0},
+        // dialog boxes aren't shown, so their items are empty
+        {"user32.dll", "GetDlgItemTextA", 4, 0}, {"user32.dll", "SetDlgItemTextA", 3, 1}, {"user32.dll", "GetDlgItemInt", 4, 0},
+        {"user32.dll", "SetDlgItemInt", 4, 1},
+        // sound: one output device (playback goes through DirectSound), no recording devices
+        {"winmm.dll", "waveOutGetNumDevs", 0, 1}, {"winmm.dll", "waveOutGetPosition", 3, 0}, {"winmm.dll", "waveInGetNumDevs", 0, 0},
+        {"winmm.dll", "waveInGetDevCapsA", 3, 2}, {"winmm.dll", "mciGetErrorStringA", 3, 0},
         // D3DX: fonts, matrix stacks, preprocessing and saving pictures aren't here
         {"d3dx9_43.dll", "D3DXCreateFontIndirectA", 3, 0x80004005u}, 
         {"d3dx9_43.dll", "D3DXPreprocessShader", 6, 0x80004005u}, {"d3dx9_43.dll", "D3DXSaveSurfaceToFileInMemory", 5, 0x80004005u},

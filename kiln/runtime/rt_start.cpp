@@ -43,12 +43,15 @@ struct GameMod {
 };
 static std::vector<GameMod> g_game_mods;
 static std::string lower_s(std::string s) { for (auto& ch : s) ch = (char)tolower((unsigned char)ch); return s; }
+static std::map<std::string, std::string> g_module_aliases;   // GameConfig::module_aliases
 const GameModuleInfo* game_module_named(const std::string& name) {
     std::string n = lower_s(name);
     size_t sl = n.find_last_of("\\/");
     if (sl != std::string::npos) n = n.substr(sl + 1);
     if (n.find('.') == std::string::npos) n += ".dll";
     for (auto& m : g_game_mods) if (lower_s(m.info.file) == n) return &m.info;
+    if (auto a = g_module_aliases.find(n); a != g_module_aliases.end())
+        for (auto& m : g_game_mods) if (lower_s(m.info.file) == a->second) return &m.info;
     return nullptr;
 }
 bool game_has_modules() { return !g_game_mods.empty(); }
@@ -325,6 +328,7 @@ int kiln_start(const KilnStartInfo& si) {
     std::vector<kiln::GameModule> mods;
     {
         std::string err;
+        if (have_config) g_module_aliases = gc.module_aliases;
         if (!kiln::load_game_modules(si.exe_path, have_config ? gc.modules : std::vector<std::string>{}, mods, err)) {
             log("cannot load the game: %s", err.c_str());
             return 11;

@@ -148,7 +148,9 @@ bool recompile_game_modules(const std::string& exe_path, const std::string& out_
         opt.module = k == 0 ? "" : m.stem;
         opt.hle = hle;
         for (const auto& im : pe.imports()) {
-            auto ex = exported.find(lower(im.dll));
+            std::string dll = lower(im.dll);
+            if (auto al = gc.module_aliases.find(dll); al != gc.module_aliases.end()) dll = al->second;
+            auto ex = exported.find(dll);
             if (ex == exported.end()) continue;
             if (!im.name.empty()) {
                 auto f = ex->second.first.find(im.name);

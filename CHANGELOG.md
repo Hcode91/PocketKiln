@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC games (groundwork for The Guild 2: Renaissance, not playable yet): switch tables with more than 256 cases, and
+  callbacks that are short routines with no usual opening, are recompiled (the recompiler version goes up, so 32-bit PC
+  games recompile once). A game's config can say a module stands in for another DLL ("module_aliases", e.g. FMOD's
+  calls to the system C runtime going to the game's own msvcr71.dll). Windows: DefWindowProcA lets windows be created
+  and closes the window it's given (not always the main one); a splash window made by another thread keeps its own
+  window procedure and gets its messages on its own thread; each new main window is activated; volume textures'
+  levels (IDirect3DVolume9) can be locked; more small Windows functions (key names, VkKeyScanA, dialog items, Winsock 2
+  events, PIX markers)
+
 - **Older GOG installers** install too: the 2013-2016 style, where the setup .exe is only a front end and the whole
   game is a RAR archive in the .bin parts beside it (for example The Guild 2: Renaissance 2.2.0.5). PocketKiln reads
   the archive (libarchive 3.8.11's RAR reader), unpacks its game folder and checks every file; a damaged .bin says which file

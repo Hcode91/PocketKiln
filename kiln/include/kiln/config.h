@@ -14,6 +14,9 @@ struct GameConfig {
     // A game split over DLLs: the ones recompiled with the exe, in the order they're placed (file names in the
     // exe's folder). Empty for a single-exe game.
     std::vector<std::string> modules;
+    // DLL names a module stands in for (lower case, e.g. "msvcrt.dll" -> "msvcr71.dll": a DLL built against the
+    // system C runtime uses the game's own one, which exports the same functions)
+    std::map<std::string, std::string> module_aliases;
     std::map<uint32_t, std::string> hle;            // guest function -> runtime replacement name
     std::map<std::string, uint32_t> tasks;          // task-system parameters (see rt_fiber.cpp)
     struct CheatWrite { uint32_t addr; uint32_t size; uint32_t value; };

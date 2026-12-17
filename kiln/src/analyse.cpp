@@ -181,6 +181,13 @@ void Analyser::analyse_function(Function& f) {
                 bool prologue = (q[0] == 0x55 && q[1] == 0x8B && q[2] == 0xEC) || (q[0] == 0x8B && q[1] == 0xFF && q[2] == 0x55) ||
                                 (q[0] == 0x6A && q[1] == 0xFF && q[2] == 0x68) || (q[0] == 0x83 && q[1] == 0xEC) ||
                                 (q[0] == 0x81 && q[1] == 0xEC) || (q[0] == 0x64 && q[1] == 0xA1);
+                // or code right after the end of another routine (a return, a tail jump or padding): a leaf callback such as
+                // MSVC's "mov eax, ecx; ..." constructors, pushed as an argument
+                if (!prologue && pe_.contains_va(v - 1)) {
+                    uint8_t b1 = q[-1];
+                    prologue = b1 == 0xC3 || b1 == 0xCC || (pe_.contains_va(v - 3) && q[-3] == 0xC2 && q[-1] == 0x00) ||
+                               (pe_.contains_va(v - 5) && q[-5] == 0xE9) || (pe_.contains_va(v - 2) && q[-2] == 0xEB);   // a tail jump
+                }
                 if (prologue) queue(v, FuncOrigin::DataPtr);
             }
             hist.push_back(d);
@@ -302,7 +309,10 @@ void Analyser::analyse_function(Function& f) {
                         }
                     }
                     uint32_t scanned = 0;
-                    for (uint32_t i = 0; i < 256; ++i) {
+                    // entries that look like this function's code; up to the bound when there is one (a big switch
+                    // can have more than 256 cases: The Guild 2's message handler has 297)
+                    uint32_t scan_max = !byte_table && bound > 256 && bound <= 4096 ? (uint32_t)bound : 256;
+                    for (uint32_t i = 0; i < scan_max; ++i) {
                         uint32_t e;
                         if (!pe_.read_u32(table + i * 4, e) || !in_code(e)) break;
                         if (e > va + 0x10000 || e + 0x10000 < va) break;

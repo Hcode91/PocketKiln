@@ -29,6 +29,7 @@ static std::deque<Msg> g_msgs;
 static std::mutex g_msg_mu;
 extern std::atomic<uint32_t> g_presents;   // rt_d3d9.cpp: frames shown so far
 static std::map<uint32_t, std::thread::id> g_owner;   // window -> the thread that made it (under g_msg_mu)
+static std::set<std::thread::id> g_getmsg_waiting;     // threads with a GetMessage loop (under g_msg_mu)
 // queues a message for a window (or, hwnd 0, for this thread); call with g_msg_mu held
 static void queue_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     std::thread::id to;
@@ -71,6 +72,7 @@ static void RegisterClassA(KCpu* c) {
 }
 static void create_window(KCpu* c, bool wide);
 static bool g_a_main_made = false;
+static uint32_t g_first_a_hwnd = 0, g_first_a_proc = 0;   // the first CreateWindowExA window (see proc_of)
 static void CreateWindowExA(KCpu* c) {
     // A later window (GTR2's hidden 1x1 network window, made after its game window) gets its own handle and
     // procedure, as CreateWindowExW's do, instead of taking over the game window's
@@ -79,6 +81,7 @@ static void CreateWindowExA(KCpu* c) {
     uint32_t cls = A(1);
     std::string n = cls < 0x10000 ? "#" + std::to_string(cls) : gstr(cls);
     g_wndproc = g_classes[lower(n)];
+    g_first_a_hwnd = g_hwnd; g_first_a_proc = g_wndproc;
     g_win_w = (int)A(6) > 0 ? (int)A(6) : 640;
     g_win_h = (int)A(7) > 0 ? (int)A(7) : 480;
     g_proc.main_hwnd = g_hwnd;
@@ -96,9 +99,10 @@ static void CreateWindowExA(KCpu* c) {
 static void DefWindowProcA(KCpu* c) {
     uint32_t msg = A(1);
     uint32_t r = 0;
-    if (msg == 0x0010) { // WM_CLOSE
-        std::lock_guard<std::mutex> lk(g_msg_mu);
-        queue_msg(g_hwnd, 0x0002, 0, 0);
+    if (msg == 0x0081) r = 1;   // WM_NCCREATE: go on creating the window (as Windows does)
+    else if (msg == 0x0010) { // WM_CLOSE: destroy that window (not the game's main one: The Guild 2 closes its splash
+        std::lock_guard<std::mutex> lk(g_msg_mu);   // window this way)
+        queue_msg(A(0), 0x0002, 0, 0);
     }
     ret(c, 4, r);
 }
@@ -180,6 +184,7 @@ static void PeekMessageA(KCpu* c) {
         }
     }
     if (!have) { idle_poll(); ret(c, 5, 0); return; }
+    if (m.msg == 0x0012 && (remove & 1)) log("PeekMessage: WM_QUIT (thread %u)", cpu_current() ? cpu_current()->thread_id : 0);
     wr32(pmsg + 0, m.hwnd); wr32(pmsg + 4, m.msg); wr32(pmsg + 8, m.wp); wr32(pmsg + 12, m.lp);
     wr32(pmsg + 16, 0); wr32(pmsg + 20, 0); wr32(pmsg + 24, 0);
     ret(c, 5, 1);
@@ -191,6 +196,7 @@ static void DispatchMessageA(KCpu* c) {
     ret(c, 1, r);
 }
 static void PostQuitMessage(KCpu* c) {
+    log("PostQuitMessage(%d) (thread %u)", (int)A(0), cpu_current() ? cpu_current()->thread_id : 0);
     std::lock_guard<std::mutex> lk(g_msg_mu);
     queue_msg(0, 0x0012, A(0), 0);
     ret(c, 1, 0);
@@ -529,14 +535,21 @@ static std::map<uint32_t, Win> g_wins;
 static uint32_t g_next_hwnd = 0x00010100;
 
 static Win* win(uint32_t h) { auto it = g_wins.find(h); return it == g_wins.end() ? nullptr : &it->second; }
-static uint32_t proc_of(uint32_t h) { if (Win* w = win(h)) return w->proc; return g_wndproc; }
+// a window's procedure. The first CreateWindowExA window isn't in g_wins; it keeps its own procedure even after a later
+// window becomes the main one (The Guild 2's splash window, closed with WM_CLOSE once the game window exists: sent to
+// the game window's procedure, that quit the game)
+static uint32_t proc_of(uint32_t h) {
+    if (Win* w = win(h)) return w->proc;
+    if (h && h == g_first_a_hwnd && g_hwnd != h && g_first_a_proc) return g_first_a_proc;
+    return g_wndproc;
+}
 // The game window becomes the active, focused window when it is first shown, as on Windows: WM_ACTIVATE
 // (WA_ACTIVE), WM_ACTIVATEAPP and WM_SETFOCUS, queued for its message loop. Games that only take input while
 // active wait for them (Devil May Cry 4's controllers stay ignored without).
-static void activate_once(uint32_t h) {
-    static bool done = false;
-    if (done || !h) return;
-    done = true;
+static void activate_once(uint32_t h) {   // once per main window (The Guild 2 shows a splash window first)
+    static uint32_t done = 0;
+    if (done == h || !h) return;
+    done = h;
     if (kiln_switch("KILN_WINLOG")) log("window %08X activated", h);
     std::lock_guard<std::mutex> lk(g_msg_mu);
     // WM_ACTIVATE first: Devil May Cry 4 treats a WM_ACTIVATE that comes while it is already active as leaving
@@ -750,8 +763,24 @@ static void remove_prop(KCpu* c, bool wide) {
 }
 static void RemovePropA(KCpu* c) { remove_prop(c, false); }
 static void RemovePropW(KCpu* c) { remove_prop(c, true); }
-static void SendMessageAny(KCpu* c) { ret(c, 4, call_wndproc(proc_of(A(0)), A(0), A(1), A(2), A(3))); }
+static void SendMessageAny(KCpu* c) {
+    if (A(1) == 0x0010) log("SendMessage(%08X, WM_CLOSE) (thread %u)", A(0), cpu_current() ? cpu_current()->thread_id : 0);
+    // a window made by another thread that's waiting for its messages (The Guild 2's splash window, closed with
+    // WM_CLOSE from the game's thread): on Windows the message runs on that thread. Run here, the splash window's
+    // PostQuitMessage quit the game's own thread instead, so it's posted to that thread (the result isn't waited for)
+    {
+        std::lock_guard<std::mutex> lk(g_msg_mu);
+        auto o = g_owner.find(A(0));
+        if (o != g_owner.end() && o->second != std::this_thread::get_id() && g_getmsg_waiting.count(o->second)) {
+            queue_msg(A(0), A(1), A(2), A(3));
+            ret(c, 4, 0);
+            return;
+        }
+    }
+    ret(c, 4, call_wndproc(proc_of(A(0)), A(0), A(1), A(2), A(3)));
+}
 static void PostMessageAny(KCpu* c) {
+    if (A(1) == 0x0010) log("PostMessage(%08X, WM_CLOSE)", A(0));
     std::lock_guard<std::mutex> lk(g_msg_mu);
     queue_msg(A(0), A(1), A(2), A(3));
     ret(c, 4, 1);
@@ -769,6 +798,7 @@ static void DispatchMessageAny(KCpu* c) {
 }
 static void GetMessageA(KCpu* c) {   // (msg, hwnd, min, max): waits for one
     uint32_t pmsg = A(0);
+    { std::lock_guard<std::mutex> lk(g_msg_mu); g_getmsg_waiting.insert(std::this_thread::get_id()); }
     for (;;) {
         pump_input();
         Msg m{};

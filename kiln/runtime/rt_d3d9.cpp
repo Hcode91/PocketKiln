@@ -435,7 +435,7 @@ static void ring_next(StreamRing& r) {
 
 static std::mutex g_mu;
 static ComClass c_d3d9{"IDirect3D9", {}}, c_dev{"IDirect3DDevice9", {}}, c_tex{"IDirect3DTexture9", {}},
-    c_cube{"IDirect3DCubeTexture9", {}}, c_vol{"IDirect3DVolumeTexture9", {}}, c_surf{"IDirect3DSurface9", {}},
+    c_cube{"IDirect3DCubeTexture9", {}}, c_vol{"IDirect3DVolumeTexture9", {}}, c_volume{"IDirect3DVolume9", {}}, c_surf{"IDirect3DSurface9", {}},
     c_vb{"IDirect3DVertexBuffer9", {}}, c_ib{"IDirect3DIndexBuffer9", {}}, c_decl{"IDirect3DVertexDeclaration9", {}},
     c_vs{"IDirect3DVertexShader9", {}}, c_ps{"IDirect3DPixelShader9", {}}, c_sb{"IDirect3DStateBlock9", {}},
     c_query{"IDirect3DQuery9", {}}, c_swap{"IDirect3DSwapChain9", {}};
@@ -2908,6 +2908,34 @@ static void Cube_LockRect(KCpu* c) { Tex* t = H<Tex>(A(0)); tex_lock(t, (int)A(1
 static void Cube_UnlockRect(KCpu* c) { Tex* t = H<Tex>(A(0)); tex_upload(t, (int)A(1), (int)A(2)); ret(c, 3, 0); }
 static void Vol_LockBox(KCpu* c) { Tex* t = H<Tex>(A(0)); tex_lock(t, 0, A(1), A(2)); ret(c, 5, 0); }
 static void Vol_UnlockBox(KCpu* c) { Tex* t = H<Tex>(A(0)); tex_upload(t, 0, (int)A(1)); ret(c, 2, 0); }
+// IDirect3DVolume9: one level of a volume texture (Gamebryo fills volume textures level by level through these)
+struct VolLevel { Tex* t; uint32_t level; uint32_t obj; };
+static std::map<std::pair<Tex*, uint32_t>, VolLevel*> g_vol_levels;
+static void VolTex_GetVolumeLevel(KCpu* c) {
+    Tex* t = H<Tex>(A(0));
+    uint32_t level = A(1);
+    if (!t || level >= t->levels) { if (A(2)) wr32(A(2), 0); ret(c, 3, D3DERR_INVALIDCALL); return; }
+    VolLevel*& v = g_vol_levels[{t, level}];
+    if (!v) { v = new VolLevel{t, level, 0}; v->obj = com_new(c_volume, v); }
+    com_addref_obj(v->obj);
+    wr32(A(2), v->obj);
+    ret(c, 3, 0);
+}
+static void Volume_GetContainer(KCpu* c) {
+    VolLevel* v = H<VolLevel>(A(0));
+    com_addref_obj(v->t->obj);
+    wr32(A(2), v->t->obj);
+    ret(c, 3, 0);
+}
+static void Volume_GetDesc(KCpu* c) {   // D3DVOLUME_DESC
+    VolLevel* v = H<VolLevel>(A(0));
+    uint32_t p = A(1);
+    wr32(p, v->t->fmt); wr32(p + 4, 3); wr32(p + 8, v->t->usage); wr32(p + 12, v->t->pool);   // D3DRTYPE_VOLUME
+    wr32(p + 16, v->t->lw((int)v->level)); wr32(p + 20, v->t->lh((int)v->level)); wr32(p + 24, std::max(1u, v->t->d >> v->level));
+    ret(c, 2, 0);
+}
+static void Volume_LockBox(KCpu* c) { VolLevel* v = H<VolLevel>(A(0)); tex_lock(v->t, 0, v->level, A(1)); ret(c, 4, 0); }
+static void Volume_UnlockBox(KCpu* c) { VolLevel* v = H<VolLevel>(A(0)); tex_upload(v->t, 0, (int)v->level); ret(c, 1, 0); }
 
 static void Surf_GetDesc(KCpu* c) {
     Surf* s = H<Surf>(A(0));
@@ -3179,8 +3207,14 @@ void register_d3d9() {
     c_cube.methods.insert(c_cube.methods.end(), {{"GetLevelDesc", 3, Tex_GetLevelDesc}, {"GetCubeMapSurface", 4, Cube_GetCubeMapSurface},
                                                  {"LockRect", 6, Cube_LockRect}, {"UnlockRect", 3, Cube_UnlockRect}, {"AddDirtyRect", 3, nullptr}});
     c_vol.methods = basetex();
-    c_vol.methods.insert(c_vol.methods.end(), {{"GetLevelDesc", 3, Tex_GetLevelDesc}, {"GetVolumeLevel", 3, nullptr, D3DERR_INVALIDCALL},
+    c_vol.methods.insert(c_vol.methods.end(), {{"GetLevelDesc", 3, Tex_GetLevelDesc}, {"GetVolumeLevel", 3, VolTex_GetVolumeLevel},
                                                {"LockBox", 5, Vol_LockBox}, {"UnlockBox", 2, Vol_UnlockBox}, {"AddDirtyBox", 2, nullptr}});
+    {
+        auto r = resource();
+        c_volume.methods.assign(r.begin(), r.begin() + 7);   // IUnknown, GetDevice and the private data
+        c_volume.methods.insert(c_volume.methods.end(), {{"GetContainer", 3, Volume_GetContainer}, {"GetDesc", 2, Volume_GetDesc},
+                                                         {"LockBox", 4, Volume_LockBox}, {"UnlockBox", 1, Volume_UnlockBox}});
+    }
     c_surf.methods = resource();
     c_surf.methods[10].fn = nullptr; c_surf.methods[10].def = 1; // GetType -> D3DRTYPE_SURFACE
     c_surf.methods.insert(c_surf.methods.end(), {{"GetContainer", 3, Surf_GetContainer}, {"GetDesc", 2, Surf_GetDesc},

@@ -1,7 +1,8 @@
 // PocketKiln - older GOG installers (2013-2016 style): the setup .exe is an Inno Setup front end whose own file list is
 // almost empty, and the game itself is a RAR archive in the .bin parts beside it (setup_x-1.bin, -2.bin, ... as one
-// multi-volume archive), which the installer unpacks with unrar.dll. The game's files are under "game\" in it; the
-// other folders (__unpacker, DirectXpackage, __support ...) are for the installer. Read with libarchive (BSD licence).
+// multi-volume archive), which the installer unpacks with unrar.dll. The game's files are under "game\" in it, with a
+// few more under "support\app\" (default config files); the other folders (__unpacker, DirectXpackage, dotNet4 ...)
+// are for the installer. Read with libarchive (BSD licence).
 // SPDX-License-Identifier: MIT
 #include "kiln/inno.h"
 
@@ -70,7 +71,11 @@ struct Reader {
 // where an entry goes in the game folder ("" for none)
 std::string target(const std::string& path, bool has_game) {
     if (path.empty() || path.find("../") != std::string::npos || path[0] == '/') return "";
-    if (has_game) return starts_with(path, "game/") ? path.substr(5) : "";
+    if (has_game) {
+        if (starts_with(path, "game/")) return path.substr(5);
+        if (starts_with(path, "support/app/")) return path.substr(12);   // GOG's extra files for the game folder (config.ini ...)
+        return "";
+    }
     return starts_with(path, "__") ? "" : path;
 }
 

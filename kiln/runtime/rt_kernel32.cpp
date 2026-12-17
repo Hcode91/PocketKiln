@@ -902,7 +902,16 @@ static void GetProcAddress(KCpu* c) {
 }
 static void GetCurrentProcess(KCpu* c) { ret(c, 0, 0xFFFFFFFFu); }
 static void GetCurrentProcessId(KCpu* c) { ret(c, 0, 1); }
-static void ExitProcess(KCpu* c) { log("ExitProcess(%u)", A(0)); std::fflush(stderr); _exit((int)A(0)); }
+static void ExitProcess(KCpu* c) {
+    log("ExitProcess(%u)", A(0));
+    {   // where the game decided to quit (return addresses on the stack), for a game that quits unexpectedly
+        std::string st;
+        for (int k = 0, n = 0; k < 1024 && n < 24; ++k) { uint32_t v = rd32(c->esp + 4 * k); if (v < 0x00400000u || v > 0x7FFFFFFFu || (v & 0xFFF00000u) == 0x08800000u) continue; char b[12]; snprintf(b, sizeof b, " %08X", v); st += b; ++n; }
+        log("  stack:%s", st.c_str());
+    }
+    std::fflush(stderr);
+    _exit((int)A(0));
+}
 static void TerminateProcess(KCpu* c) {
     log("TerminateProcess(%u)", A(1));
     if (A(1)) {   // an abnormal exit (a CRT error, a failed check): show where it came from
