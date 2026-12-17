@@ -58,6 +58,28 @@ IMP(_pthread_cond_init) { cond_of(ARG(c, 0)); RET(c, 0); }
 IMP(_pthread_cond_signal) { RET(c, (uint32_t)pthread_cond_signal(cond_of(ARG(c, 0)))); }
 IMP(_pthread_cond_wait) { RET(c, (uint32_t)pthread_cond_wait(cond_of(ARG(c, 0)), mutex_of(ARG(c, 1), 0))); }
 
+/* read-write locks (Blades of Fury), looked up the same way */
+static HMap rwlocks;
+static pthread_rwlock_t *rwlock_of(uint32_t g) {
+    uint64_t v;
+    pthread_mutex_lock(&map_lock);
+    if (!hmap_get(&rwlocks, g, &v)) {
+        pthread_rwlock_t *l = malloc(sizeof *l); pthread_rwlock_init(l, NULL);
+        hmap_put(&rwlocks, g, (uint64_t)(uintptr_t)l); v = (uint64_t)(uintptr_t)l;
+    }
+    pthread_mutex_unlock(&map_lock);
+    return (pthread_rwlock_t *)(uintptr_t)v;
+}
+IMP(_pthread_rwlockattr_init) { RET(c, 0); }
+IMP(_pthread_rwlockattr_destroy) { RET(c, 0); }
+IMP(_pthread_rwlock_init) { rwlock_of(ARG(c, 0)); RET(c, 0); }
+IMP(_pthread_rwlock_destroy) { RET(c, 0); }   /* (kept: the guest word may be used again) */
+IMP(_pthread_rwlock_rdlock) { RET(c, (uint32_t)pthread_rwlock_rdlock(rwlock_of(ARG(c, 0)))); }
+IMP(_pthread_rwlock_wrlock) { RET(c, (uint32_t)pthread_rwlock_wrlock(rwlock_of(ARG(c, 0)))); }
+IMP(_pthread_rwlock_tryrdlock) { RET(c, pthread_rwlock_tryrdlock(rwlock_of(ARG(c, 0))) ? 16 : 0); }
+IMP(_pthread_rwlock_trywrlock) { RET(c, pthread_rwlock_trywrlock(rwlock_of(ARG(c, 0))) ? 16 : 0); }
+IMP(_pthread_rwlock_unlock) { RET(c, (uint32_t)pthread_rwlock_unlock(rwlock_of(ARG(c, 0)))); }
+
 /* threads */
 typedef struct { uint32_t fn, arg; CPU *cpu; } Start;
 static void *thread_main(void *p) {

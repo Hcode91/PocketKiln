@@ -415,12 +415,13 @@ typedef struct Timer {
     uint32_t cf_callout, cf_info;
     double interval, next;
     int repeats, valid;
+    int done;   /* fired (once) or invalidated: the slot may be used again */
 } Timer;
 static Timer timers[64];
 static int ntimers;
 
 static Timer *add_timer(void) {
-    for (int i = 0; i < ntimers; i++) if (!timers[i].valid) { memset(&timers[i], 0, sizeof timers[i]); return &timers[i]; }
+    for (int i = 0; i < ntimers; i++) if (timers[i].done) { memset(&timers[i], 0, sizeof timers[i]); return &timers[i]; }
     if (ntimers == 64) rt_fatal(NULL, "too many timers");
     return &timers[ntimers++];
 }
@@ -438,8 +439,10 @@ NM(tm_scheduled) {   /* scheduledTimerWithTimeInterval:target:selector:userInfo:
     static int logged; if (logged++ < 3) rt_log("[timer] %.4fs -> %s on %s", t->interval, sel_name(t->sel), class_name(object_class(t->target)));
     c->r[0] = t->obj;  /* retained by the run loop */
 }
-NM(tm_invalidate) { Timer *t = native_state(SELF); if (t) t->valid = 0; }
-NM(tm_userinfo) { Timer *t = native_state(SELF); c->r[0] = t ? t->userinfo : 0; }
+/* a timer's slot is used again once it has fired or been invalidated, so an old NSTimer the game still holds
+   must not reach the slot's new timer (Blades of Fury invalidates its fired one-shot frame timers) */
+NM(tm_invalidate) { Timer *t = native_state(SELF); if (t && t->obj == SELF) { t->valid = 0; t->done = 1; } }
+NM(tm_userinfo) { Timer *t = native_state(SELF); c->r[0] = t && t->obj == SELF ? t->userinfo : 0; }
 
 IMP(_CFRunLoopGetMain) { RET(c, 1); }
 IMP(_CFRunLoopTimerCreate) {   /* (alloc, fireDate, interval, flags, order, callout, context) */
@@ -468,7 +471,7 @@ double run_timers(CPU *c) {
         if (!tm->valid) continue;
         if (tm->next <= t) {
             tm->next = tm->repeats ? (tm->next + tm->interval > t ? tm->next + tm->interval : t + tm->interval) : 0;
-            if (!tm->repeats) tm->valid = 0;
+            if (!tm->repeats) { tm->valid = 0; tm->done = 1; }
             pool_push();
             if (tm->cf_callout) call_guest4(c, tm->cf_callout, tm->obj, tm->cf_info, 0, 0);
             else objc_send(c, tm->target, tm->sel, 1, tm->obj);
@@ -564,11 +567,11 @@ NM(dl_create) {   /* +displayLinkWithTarget:selector: */
     set_native_state(t->obj, t);
     c->r[0] = autorelease(t->obj);
 }
-NM(dl_add) { Timer *t = native_state(SELF); if (t) { obj_retain(SELF); t->valid = 1; t->next = now_seconds() + t->interval; } }
-NM(dl_invalidate) { Timer *t = native_state(SELF); if (t && t->valid) { t->valid = 0; } }
+NM(dl_add) { Timer *t = native_state(SELF); if (t && t->obj == SELF && !t->done) { obj_retain(SELF); t->valid = 1; t->next = now_seconds() + t->interval; } }
+NM(dl_invalidate) { Timer *t = native_state(SELF); if (t && t->obj == SELF) { t->valid = 0; t->done = 1; } }
 NM(dl_set_interval) { Timer *t = native_state(SELF); int n = (int)c->r[2]; if (t) t->interval = (n < 1 ? 1 : n) / 60.0; }
 NM(dl_interval) { Timer *t = native_state(SELF); c->r[0] = t ? (uint32_t)(t->interval * 60 + 0.5) : 1; }
-NM(dl_set_paused) { Timer *t = native_state(SELF); if (t) { t->valid = !c->r[2]; t->next = now_seconds() + t->interval; } }
+NM(dl_set_paused) { Timer *t = native_state(SELF); if (t && t->obj == SELF && !t->done) { t->valid = !c->r[2]; t->next = now_seconds() + t->interval; } }
 NM(dl_timestamp) { double d = now_seconds(); uint64_t u; memcpy(&u, &d, 8); c->r[0] = (uint32_t)u; c->r[1] = (uint32_t)(u >> 32); }
 NM(dl_duration) { Timer *t = native_state(SELF); double d = t ? t->interval : 1.0 / 60; uint64_t u; memcpy(&u, &d, 8); c->r[0] = (uint32_t)u; c->r[1] = (uint32_t)(u >> 32); }
 

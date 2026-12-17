@@ -112,6 +112,8 @@ NM(v_set_hidden) { view_of(SELF)->hidden = (int)c->r[2]; }
 NM(v_set_multitouch) { view_of(SELF)->multitouch = (int)c->r[2]; }
 NM(v_nop) { (void)c; }
 NM(v_yes) { c->r[0] = 1; }
+static int launching, n_pending_layout;
+static uint32_t pending_layout[16];
 NM(v_add_subview) {
     uint32_t self = SELF, sub = c->r[2];
     View *s = view_of(self);
@@ -131,7 +133,12 @@ NM(v_add_subview) {
      * often make their framebuffers in layoutSubviews) */
     if (responds(sub, S("didMoveToSuperview"))) objc_send(c, sub, S("didMoveToSuperview"), 0);
     if (responds(sub, S("didMoveToWindow"))) objc_send(c, sub, S("didMoveToWindow"), 0);
-    if (responds(sub, S("layoutSubviews"))) objc_send(c, sub, S("layoutSubviews"), 0);
+    if (responds(sub, S("layoutSubviews"))) {
+        /* while the app is launching, layout waits until the delegate's launch method returns, as UIKit's
+           first layout pass comes after it (Blades of Fury's view needs the game set up by then) */
+        if (launching && n_pending_layout < 16) pending_layout[n_pending_layout++] = sub;
+        else objc_send(c, sub, S("layoutSubviews"), 0);
+    }
 }
 NM(v_remove) {
     uint32_t self = SELF; View *s = view_of(self);
@@ -511,6 +518,7 @@ IMP(_UIApplicationMain) {
     uint32_t dcls = dname ? objc_class(ns_cstr(dname)) : 0;
     rt_log("[ui] UIApplicationMain, delegate %s%s%s", dcls ? class_name(dcls) : "(none)", dname && !dcls ? " - asked for " : "", dname && !dcls ? ns_cstr(dname) : "");
     pool_push();
+    launching = 1;   /* (the main window file's views too) */
     if (dcls) {
         /* a real +alloc message: some delegates override it to set up their fields */
         app_state.delegate = objc_send(c, objc_send(c, dcls, S("alloc"), 0), S("init"), 0);
@@ -525,6 +533,12 @@ IMP(_UIApplicationMain) {
         objc_send(c, app_state.delegate, S("application:didFinishLaunchingWithOptions:"), 2, ui_app, 0);
     else if (responds(app_state.delegate, S("applicationDidFinishLaunching:")))
         objc_send(c, app_state.delegate, S("applicationDidFinishLaunching:"), 1, ui_app);
+    launching = 0;
+    for (int i = 0; i < n_pending_layout; i++) {
+        rt_log("[ui] layout of %s after launch", class_name(object_class(pending_layout[i])));
+        objc_send(c, pending_layout[i], S("layoutSubviews"), 0);
+    }
+    n_pending_layout = 0;
     /* then, as on the iPhone, the app becomes active (games often start their frame loop here) */
     if (responds(app_state.delegate, S("applicationDidBecomeActive:")))
         objc_send(c, app_state.delegate, S("applicationDidBecomeActive:"), 1, ui_app);

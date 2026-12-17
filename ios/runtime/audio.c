@@ -628,6 +628,20 @@ IMP(_AudioFileReadPackets) {
     RET(c, 0);
 }
 
+/* (file, useCache, startingByte (64-bit, r2:r3), &ioNumBytes, buffer): bytes of the audio data */
+IMP(_AudioFileReadBytes) {
+    AFS *s = af_of(ARG(c, 0));
+    uint64_t start = ARG(c, 2) | (uint64_t)ARG(c, 3) << 32;
+    uint32_t io = ARG(c, 4), buf = ARG(c, 5);
+    if (!s || !io) { RET(c, 0x21636b66); return; }
+    uint64_t from = s->data_off + start, end = s->data_off + s->data_len;
+    if (end > s->len) end = s->len;
+    uint32_t want = LD32(io), n = from < end ? (uint32_t)(end - from < want ? end - from : want) : 0;
+    if (n) memcpy(PTR(buf), s->buf + from, n);
+    ST32(io, n);
+    RET(c, n < want ? (uint32_t)-39 : 0);   /* kAudioFileEndOfFileError at the end */
+}
+
 /* system sounds */
 IMP(_AudioServicesPlaySystemSound) { (void)c; }
 IMP(_AudioServicesCreateSystemSoundID) { if (ARG(c, 1)) ST32(ARG(c, 1), 1); RET(c, 0); }

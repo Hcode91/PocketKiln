@@ -270,6 +270,26 @@ NM(st_trim) {   /* stringByTrimmingCharactersInSet: (whitespace) */
     char *t = strndup(s, n); c->r[0] = ns_string(t); free(t);
 }
 
+/* +stringWithContentsOfFile:(encoding:|usedEncoding:)error: and the init forms: the file's bytes as UTF-8 text */
+static char *read_text_file(uint32_t path) {
+    char p[1024]; FILE *f = path ? fopen(host_path(ns_cstr(path), p, sizeof p), "rb") : NULL;
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *t = malloc(n > 0 ? (size_t)n + 1 : 1);
+    size_t got = n > 0 ? fread(t, 1, (size_t)n, f) : 0; t[got] = 0;
+    fclose(f);
+    return t;
+}
+NM(st_with_file) {
+    char *t = read_text_file(c->r[2]);
+    c->r[0] = t ? ns_string(t) : 0; free(t);
+}
+NM(st_init_file) {
+    char *t = read_text_file(c->r[2]);
+    obj_release(SELF);
+    c->r[0] = t ? ns_string_new(t) : 0; free(t);
+}
+
 /* ------------------------------------------------------------------ MPMusicPlayerController: nothing playing */
 NM(mp_player) { static uint32_t p; if (!p) p = objc_alloc(objc_class("MPMusicPlayerController")); c->r[0] = p; }
 NM(mp_zero) { c->r[0] = 0; }
@@ -322,7 +342,7 @@ void foundation2_setup(void) {
     DEF("+scannerWithString:", sc_with_string); DEF("scanInt:", sc_int); DEF("scanInteger:", sc_int);
     DEF("scanHexInt:", sc_hex); DEF("scanFloat:", sc_float); DEF("scanString:intoString:", sc_string);
     DEF("isAtEnd", sc_at_end); DEF("scanLocation", sc_location); DEF("setScanLocation:", sc_set_location);
-    DEF("setCharactersToBeSkipped:", sc_nothing);
+    DEF("setCharactersToBeSkipped:", sc_nothing); DEF("setCaseSensitive:", sc_nothing);
     K = native_class("NSNotificationCenter", "NSObject", 8);
     DEF("+defaultCenter", nc_default); DEF("addObserver:selector:name:object:", nc_add); DEF("removeObserver:", nc_remove);
     DEF("removeObserver:name:object:", nc_remove_named); DEF("postNotificationName:object:", nc_post_name);
@@ -336,6 +356,10 @@ void foundation2_setup(void) {
     DEF("uppercaseString", st_upper); DEF("lastPathComponent", st_last_component); DEF("pathExtension", st_extension);
     DEF("stringByDeletingLastPathComponent", st_delete_component); DEF("stringByDeletingPathExtension", st_delete_extension);
     DEF("stringByTrimmingCharactersInSet:", st_trim);
+    DEF("+stringWithContentsOfFile:encoding:error:", st_with_file); DEF("+stringWithContentsOfFile:usedEncoding:error:", st_with_file);
+    DEF("+stringWithContentsOfFile:", st_with_file);
+    DEF("initWithContentsOfFile:encoding:error:", st_init_file); DEF("initWithContentsOfFile:usedEncoding:error:", st_init_file);
+    DEF("initWithContentsOfFile:", st_init_file);
     K = native_class("NSArray", "NSObject", 16);
     DEF("allObjects", ar_all);
     K = native_class("NSFileManager", "NSObject", 8);
@@ -344,6 +368,10 @@ void foundation2_setup(void) {
     DEF("+iPodMusicPlayer", mp_player); DEF("+applicationMusicPlayer", mp_player); DEF("playbackState", mp_zero);
     DEF("nowPlayingItem", mp_zero); DEF("beginGeneratingPlaybackNotifications", mp_nothing);
     DEF("endGeneratingPlaybackNotifications", mp_nothing); DEF("stop", mp_nothing); DEF("pause", mp_nothing);
+    DEF("setQueueWithQuery:", mp_nothing); DEF("setQueueWithItemCollection:", mp_nothing); DEF("play", mp_nothing);
+    DEF("setShuffleMode:", mp_nothing); DEF("setRepeatMode:", mp_nothing);
+    K = native_class("MPMediaQuery", "NSObject", 8);   /* no music library: no queries */
+    DEF("+songsQuery", mp_zero); DEF("+playlistsQuery", mp_zero); DEF("+albumsQuery", mp_zero); DEF("+artistsQuery", mp_zero);
     K = native_class("NSUUID", "NSObject", 8);
     DEF("+UUID", uu_new); DEF("init", uu_init); DEF("initWithUUIDString:", uu_init_string); DEF("UUIDString", uu_string);
     K = native_class("ASIdentifierManager", "NSObject", 8);

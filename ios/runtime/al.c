@@ -103,9 +103,11 @@ static void *open_device;
 IMP(_alcOpenDevice) {
     if (!get_alcOpenDevice()) { RET(c, 0x1ff); return; }
     void *d = get_alcOpenDevice()(NULL);
-    rt_log("[al] %s", d ? "sound device open" : "no sound device: silent");
+    static int told; if (!told++ || d) rt_log("[al] %s", d ? "sound device open" : "no sound device: silent");
     if (d) open_device = d;
-    RET(c, wrap(d));
+    /* an iPhone always has one: with none here the game gets a stand-in and plays silently, rather than
+       asking again and again (Blades of Fury) */
+    RET(c, d ? wrap(d) : 0x1ff);
 }
 /* called when the app goes to the background and comes back: OpenAL keeps mixing on its own
  * thread, so without this a game's music would carry on playing while it's paused */
@@ -117,7 +119,10 @@ void al_pause(int paused) {
     if (f) f(open_device);
 }
 IMP(_alcCloseDevice) { if (unwrap(ARG(c, 0)) == open_device) open_device = NULL; RET(c, get_alcCloseDevice() ? get_alcCloseDevice()(unwrap(ARG(c, 0))) : 1); }
-IMP(_alcCreateContext) { RET(c, get_alcCreateContext() ? wrap(get_alcCreateContext()(unwrap(ARG(c, 0)), NULL)) : 0x1fe); }
+IMP(_alcCreateContext) {
+    void *d = unwrap(ARG(c, 0));
+    RET(c, get_alcCreateContext() && d ? wrap(get_alcCreateContext()(d, NULL)) : 0x1fe);   /* (the stand-in's) */
+}
 IMP(_alcDestroyContext) { if (get_alcDestroyContext()) get_alcDestroyContext()(unwrap(ARG(c, 0))); }
 IMP(_alcGetCurrentContext) { RET(c, get_alcGetCurrentContext() ? wrap(get_alcGetCurrentContext()()) : 0x1fe); }
 IMP(_alcProcessContext) { (void)c; }

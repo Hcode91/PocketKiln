@@ -4,6 +4,20 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **Blades of Fury runs** (Gameloft, 2009, ARMv6; it never came to Android, only iPhone and bada) to its
+  menus, name entry and tutorial. It needed more of GNU libstdc++ (the C++ library of the iOS 3 SDK): wide strings
+  (std::wstring, 4-byte characters), more std::string functions, and string streams (stringstream, ostringstream,
+  istringstream for char and wchar_t) built the way the game's inlined code expects: the library's vtables, VTTs
+  and construction vtables are laid out as GCC lays them out (tools/ios/gen_gnu_vtables.py writes them from a
+  model of the classes), and number output (dec/hex/oct, width, fill) and word input go through the stream
+  buffer. Also read-write locks, AudioFileReadBytes, NSString stringWithContentsOfFile:, NSData
+  initWithContentsOfURL:, and no music library for MPMediaQuery.
+- iPhone: views are laid out after the app's launch method returns, as UIKit does, not the moment they're added
+  (Blades of Fury's view needs the game set up first).
+- iPhone: a fired or invalidated NSTimer can no longer stop the timer that took its slot (a game invalidating an
+  old one-shot timer could cancel the "movie finished" one and wait forever).
+- iPhone: with no sound device (the desktop test runner), OpenAL hands the game a silent stand-in device instead
+  of failing, as a game may ask again and again.
 - iPhone: **Crash Bandicoot Nitro Kart 2 and Brothers in Arms: Hour of Heroes run** (both 2008-10, ARMv6; neither
   ever came to Android). Crash plays sideways like on the iPhone (it turns its own picture without saying so in its
   Info.plist, so the runtime keeps a short list of such games) and steers by tilt. Brothers in Arms saves where the
