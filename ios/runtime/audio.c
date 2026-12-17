@@ -5,7 +5,7 @@
 #include "rt.h"
 #define IMP(n) void IMP_##n(CPU *c)
 
-/* AudioSessionGetProperty(id, &size, out): zeros, except the hardware sample rate */
+/* AudioSessionGetProperty(id, &size, out): zeros, except the hardware format properties */
 IMP(_AudioSessionInitialize) { RET(c, 0); }
 IMP(_AudioSessionSetActive) { RET(c, 0); }
 IMP(_AudioSessionSetProperty) { RET(c, 0); }
@@ -16,6 +16,12 @@ IMP(_AudioSessionGetProperty) {
     if (out) for (uint32_t k = 0; k < n; k++) ST8(out + k, 0);
     if (id == 0x63687372 && out && n >= 8) {      /* 'chsr': current hardware sample rate (Float64) */
         double r = 44100; uint64_t v; memcpy(&v, &r, 8); ST32(out, (uint32_t)v); ST32(out + 4, (uint32_t)(v >> 32));
+    } else if ((id == 0x63686264 || id == 0x696f6264) && out && n >= 4) { /* 'chbd'/'iobd': IO buffer duration (Float32, matches 512-frame unit callback) */
+        float d = 512.0f / 44100.0f; uint32_t v; memcpy(&v, &d, 4); ST32(out, v);
+    } else if (id == 0x63686e63 && out && n >= 4) { /* 'chnc': current hardware output channels (UInt32) */
+        ST32(out, 2);
+    } else if (id == 0x63686f76 && out && n >= 4) { /* 'chov': current hardware output volume (Float32) */
+        float vol = 1.0f; uint32_t v; memcpy(&v, &vol, 4); ST32(out, v);
     }
     RET(c, 0);
 }
