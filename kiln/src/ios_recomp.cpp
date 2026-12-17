@@ -1251,8 +1251,9 @@ public:
         const Section& text = m.sections.at("__text");
         text_lo = text.addr; text_hi = text.addr + text.size;
         for (auto& sec : m.all_sections)
-            if (sec.seg == "__TEXT" && sec.name != "__text" && sec.name.find("Text") != std::string::npos && sec.size)
-                extra_code.emplace_back(sec.addr, sec.addr + sec.size);
+            if (sec.seg == "__TEXT" && sec.name != "__text" && sec.size &&
+                (sec.name.find("Text") != std::string::npos || sec.name == "__StaticInit"))   // C++ static constructors
+                extra_code.emplace_back(sec.addr, sec.addr + sec.size);                         // (Asphalt 4's)
         imports = m.imports();
         for (auto& [a, ii] : imports) if (ii.stub) stubs[a] = ii.name;
         own = m.own_definitions();
@@ -1287,9 +1288,10 @@ public:
         // the rest is reached through Objective-C methods, C++ vtables and callback tables. So: the entry point, and
         // every word in its data that points into __text (odd: a Thumb function)
         if (m.function_starts.empty() && !m.vita && m.lc_main && m.has_dysymtab && m.dysymtab[1] <= 1) {
-            auto add = [&](uint32_t v) {
+            auto add = [&](uint32_t v, bool ctor = false) {
                 uint32_t a = v & ~1u;
-                if (!(text_lo <= a && a < text_hi) || (!(v & 1) && (a & 3))) return false;
+                bool ok = ctor ? in_code(a) : (text_lo <= a && a < text_hi);   // constructors may be in __StaticInit
+                if (!ok || (!(v & 1) && (a & 3))) return false;
                 if (funcs.count(a)) return false;
                 // an odd word that lands in ARM code is a number, not a Thumb routine (ARM instructions here start
                 // with the "always" condition; Thumb code rarely has a branch there)
@@ -1305,7 +1307,7 @@ public:
             for (auto& sec : m.all_sections)                                       // the constructors first: certain
                 if (sec.name == "__mod_init_func")
                     for (uint32_t off = 0; off + 4 <= sec.size; off += 4)
-                        if (auto v = m.u32((int64_t)sec.addr + off)) add(*v);
+                        if (auto v = m.u32((int64_t)sec.addr + off)) add(*v, true);
             for (auto& sec : m.all_sections) {
                 if (sec.type() == 1 || sec.type() == 0xc) continue;                 // zero-fill: nothing stored
                 if (sec.seg == "__TEXT" && sec.name != "__const") continue;         // code, strings, unwind tables

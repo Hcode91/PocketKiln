@@ -46,6 +46,12 @@ IMP(_AudioQueueGetProperty) {
 }
 
 /* audio files: not readable yet ('typ?': unsupported file type) */
+/* AudioFileStream (Asphalt 4's music): opened, but no packets come out yet (no music) */
+IMP(_AudioFileStreamOpen) { if (ARG(c, 4)) ST32(ARG(c, 4), gmalloc(16)); RET(c, 0); }
+IMP(_AudioFileStreamParseBytes) { RET(c, 0); }
+IMP(_AudioFileStreamGetProperty) { RET(c, 0x7074793fu); }
+IMP(_AudioFileStreamClose) { RET(c, 0); }
+IMP(_AudioQueueFreeBuffer) { RET(c, 0); }
 IMP(_AudioFileOpenURL) { if (ARG(c, 3)) ST32(ARG(c, 3), 0); RET(c, 0x7479703fu); }
 IMP(_AudioFileClose) { RET(c, 0); }
 IMP(_AudioFileGetProperty) { RET(c, 0x7479703fu); }

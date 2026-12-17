@@ -1,0 +1,10 @@
+{
+  "id": "ios-asphalt-4",
+  "title": "Asphalt 4: Elite Racing",
+  "platform": "iphone-armv6",
+  "bundle_id": "com.gameloft.ASPHALT4",
+  "exe": "ASPHALT4",
+  "sha1": "308147e8397db2efa04e01309f13455c906f0cee",
+  "version": "version 1.3.8 (2009)",
+  "notes": "Version 1.3.8 (Gameloft, 2009, ARMv6), played upright as on the iPhone. The game draws its own touch controls and menus (steer by touch, tilt or the on-screen wheel, picked before the first race), so touches go straight to it. No sound yet (its music and sound effects come through AudioFileStream, which isn't decoded yet)."
+}

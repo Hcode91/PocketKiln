@@ -431,4 +431,10 @@ IMP(___dynamic_cast) {   /* (object, its static type, the wanted type, hint) */
 void stdcxx_setup(void) {
     g_empty = gcalloc(1, 16);
     rt_define_data("__ZNSs4_Rep20_S_empty_rep_storageE", g_empty);
+    rt_define_data("__ZNSs4_Rep11_S_terminalE", gcalloc(1, 4));   /* the NUL char (Asphalt 4) */
 }
+IMP(__ZNSs4_Rep10_M_destroyERKSaIcE) { if (ARG(c, 0) != g_empty) gfree(ARG(c, 0)); }   /* the _Rep itself (inline string code) */
+
+/* libstdc++'s atomic counters (reference-counted strings and locales): Asphalt 4 */
+IMP(__ZN9__gnu_cxx18__exchange_and_addEPVii) { RET(c, (uint32_t)__atomic_fetch_add((int32_t *)(M + ARG(c, 0)), (int32_t)ARG(c, 1), __ATOMIC_ACQ_REL)); }
+IMP(__ZN9__gnu_cxx12__atomic_addEPVii) { __atomic_fetch_add((int32_t *)(M + ARG(c, 0)), (int32_t)ARG(c, 1), __ATOMIC_ACQ_REL); }

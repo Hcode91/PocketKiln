@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **Asphalt 4: Elite Racing** (Gameloft, 2009, version 1.3.8), new: menus and races run on the desktop (no
+  sound yet). The recompiler now finds C++ static constructors kept in __TEXT,__StaticInit (it missed 2,400 of the
+  game's functions, and the game crashed at start); libstdc++'s atomic counters and string _Rep::_M_destroy;
+  AudioFileStream and AudioQueueFreeBuffer stand-ins. iPhone builds from before offer a rebuild (recompiler 5).
 ## 0.19.0
 
 - PC: **Avernum 3** (GOG, the original 2002 game), new: playable on the desktop from the title screen through party
