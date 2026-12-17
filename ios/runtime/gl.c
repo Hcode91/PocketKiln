@@ -135,6 +135,7 @@ static int rb_slot(uint32_t name, int make) {
     for (int i = 0; i < NFB; i++) if (!rbs[i].name) { memset(&rbs[i], 0, sizeof rbs[i]); rbs[i].name = name; return i; }
     return -1;
 }
+unsigned platform_default_framebuffer(void);
 static void bind_window_fb(void) { fb_real_bound = 0; if (p_glBindFramebufferOES) p_glBindFramebufferOES(GL_FRAMEBUFFER_OES, platform_default_framebuffer()); }
 /* an OpenGL ES 2 game's OES calls are the real thing (gl2.c) */
 void IMP__glGenFramebuffers(CPU *c); void IMP__glGenRenderbuffers(CPU *c); void IMP__glDeleteFramebuffers(CPU *c);
