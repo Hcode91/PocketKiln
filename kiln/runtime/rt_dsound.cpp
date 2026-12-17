@@ -1,6 +1,7 @@
 // PocketKiln runtime - DirectSound 8 replacement: software mixer feeding the platform audio output.
 // SPDX-License-Identifier: MIT
 #include "rt_host.h"
+#include "kiln/debug_switches.h"
 #include "platform.h"
 #include "rt_d3d9.h"  // com_addref_obj
 
@@ -124,6 +125,9 @@ static void DirectSoundCreate8(KCpu* c) {
 static void DS_CreateSoundBuffer(KCpu* c) {
     uint32_t desc = A(1), pp = A(2);
     uint32_t flags = rd32(desc + 4), bytes = rd32(desc + 8), wfx = rd32(desc + 16);
+    static const bool dslog = kiln_switch("KILN_DSLOG") != nullptr;
+    if (dslog) log("dsound: CreateSoundBuffer(size %u, flags %X, %u bytes, format %X: %u ch %u Hz %u bits)", rd32(desc), flags, bytes, wfx,
+                   wfx ? rd16(wfx + 2) : 0, wfx ? rd32(wfx + 4) : 0, wfx ? rd16(wfx + 14) : 0);
     DSBuf* b = new DSBuf();
     b->primary = (flags & 1) != 0;
     if (wfx) {
@@ -223,6 +227,8 @@ static void DSB_GetStatus(KCpu* c) {
 static void DSB_Lock(KCpu* c) {
     DSBuf* b = buf(A(0));
     uint32_t off = A(1), bytes = A(2), flags = A(7);
+    static const bool dslog = kiln_switch("KILN_DSLOG") != nullptr;
+    if (dslog) log("dsound: Lock(%s buffer of %u bytes, at %u, %u bytes, flags %X)", b->primary ? "primary" : "a", b->size, off, bytes, flags);
     if (!b->size) {
         // report an empty lock as well as the error, so callers that ignore the HRESULT stay harmless
         if (A(3)) wr32(A(3), 0);

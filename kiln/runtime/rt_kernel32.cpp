@@ -1694,14 +1694,14 @@ static uint32_t res_module(uint32_t h) {
 static bool res_entry_matches(uint32_t root, uint32_t entry, uint32_t want, bool wide) {
     uint32_t name = rd32(entry);
     if (want <= 0xFFFF) return !(name & 0x80000000u) && (name & 0xFFFF) == want;
-    if (!(name & 0x80000000u)) return false;
-    uint32_t sp = root + (name & 0x7FFFFFFFu);
-    uint32_t len = rd32(sp) & 0xFFFF;
     std::string w = wide ? gwstr_utf8(want) : gstr(want);
-    if (!w.empty() && w[0] == '#') {   // "#123" is the id 123
+    if (!w.empty() && w[0] == '#') {   // "#123" is the id 123 (Avernum 3 names its sounds so)
         uint32_t id = (uint32_t)strtoul(w.c_str() + 1, nullptr, 10);
         return !(name & 0x80000000u) && (name & 0xFFFF) == id;
     }
+    if (!(name & 0x80000000u)) return false;
+    uint32_t sp = root + (name & 0x7FFFFFFFu);
+    uint32_t len = rd32(sp) & 0xFFFF;
     if (w.size() != len) return false;
     for (uint32_t k = 0; k < len; ++k) {
         uint32_t ch = rd32(sp + 2 + 2 * k) & 0xFFFF;
@@ -1733,13 +1733,29 @@ static uint32_t res_find(uint32_t module, uint32_t name, uint32_t type, bool wid
     if (l == 0xFFFFFFFFu || (l & 0x80000000u)) return 0;
     return root + l;
 }
-static void FindResourceA(KCpu* c) { uint32_t r = res_find(A(0), A(1), A(2), false); if (!r) set_last_error(1814); ret(c, 3, r); }
+uint32_t resource_find(uint32_t module, uint32_t name, uint32_t type) { return res_find(module, name, type, false); }
+uint32_t resource_data(uint32_t module, uint32_t hrsrc, uint32_t* size) {
+    uint32_t base = res_module(module);
+    if (size) *size = hrsrc ? rd32(hrsrc + 4) : 0;
+    return base && hrsrc ? base + rd32(hrsrc) : 0;
+}
+static void FindResourceA(KCpu* c) {
+    uint32_t r = res_find(A(0), A(1), A(2), false);
+    if (!r) {
+        set_last_error(1814);
+        static int n = 0;
+        if (n++ < 20) log("FindResourceA(%X, %s, %s): not found", A(0), A(1) > 0xFFFF ? gstr(A(1)).c_str() : std::to_string(A(1)).c_str(),
+                          A(2) > 0xFFFF ? gstr(A(2)).c_str() : std::to_string(A(2)).c_str());
+    }
+    ret(c, 3, r);
+}
 static void FindResourceW(KCpu* c) { uint32_t r = res_find(A(0), A(1), A(2), true); if (!r) set_last_error(1814); ret(c, 3, r); }
 static void LoadResource(KCpu* c) {   // (module, HRSRC) -> the data
     uint32_t base = res_module(A(0));
     ret(c, 2, base && A(1) ? base + rd32(A(1)) : 0);
 }
 static void LockResource(KCpu* c) { ret(c, 1, A(0)); }
+static void FreeResource(KCpu* c) { ret(c, 1, 0); }
 static void SizeofResource(KCpu* c) { ret(c, 2, A(1) ? rd32(A(1) + 4) : 0); }
 static std::atomic<uint32_t> g_atoms{0xC000};
 static void GlobalAddAtomW(KCpu* c) { ret(c, 1, g_atoms++); }
@@ -1780,7 +1796,7 @@ void register_kernel32_more() {
     R(GetDateFormatA); R(GetTimeFormatA);
     R(CreateProcessA); R(CreateProcessW); R(GetExitCodeProcess); R(GetStartupInfoA); R(GetVersion); R(GetVersionExW);
     R(GetComputerNameA); R(GetComputerNameW); R(GetSystemDefaultLangID); R(FormatMessageA); R(FormatMessageW);
-    R(Beep); R(DebugBreak); R(FindResourceA); R(LoadResource); R(LockResource); R(GlobalAddAtomW); R(GlobalDeleteAtom);
+    R(Beep); R(DebugBreak); R(FreeResource); R(FindResourceA); R(LoadResource); R(LockResource); R(GlobalAddAtomW); R(GlobalDeleteAtom);
     R(CreatePipe); R(PeekNamedPipe); R(SetHandleInformation);
     R(GetConsoleOutputCP); R(GetNumberOfConsoleInputEvents); R(PeekConsoleInputA); R(ReadConsoleA); R(ReadConsoleW);
     R(ReadConsoleInputA); R(ReadConsoleInputW); R(SetConsoleCtrlHandler); R(SetConsoleMode); R(WriteConsoleA);

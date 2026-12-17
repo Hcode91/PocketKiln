@@ -49,6 +49,7 @@ static bool g_prev_keys[256];
 static int g_win_w = 640, g_win_h = 480;
 
 uint32_t main_hwnd() { return g_hwnd; }
+void user32_screen_size(int w, int h) { g_win_w = w; g_win_h = h; }   // rt_gui.cpp: the cursor moves over its screen
 void post_window_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     std::lock_guard<std::mutex> lk(g_msg_mu);
     queue_msg(hwnd, msg, wp, lp);

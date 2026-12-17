@@ -46,6 +46,8 @@ the sources linked below.
 | libadrenotools and liblinkernsbypass (`third_party/libadrenotools`, from commit 8fae8ce; its shim tools left out), to load custom Vulkan drivers under Android's Vulkan loader for the DXVK renderer | BSD-2-Clause (licenses/libadrenotools-BSD-2-Clause.txt) | https://github.com/bylaws/libadrenotools |
 | libarchive 3.8.11 (`third_party/libarchive`, trimmed to its RAR reader), to install older GOG installers whose game is a RAR archive in the .bin parts | BSD-2-Clause (licenses/libarchive-BSD-2-Clause.txt) | https://github.com/libarchive/libarchive |
 | stb_vorbis 1.25 (`third_party/stb/stb_vorbis.c`, Sean Barrett), decoding Ogg Vorbis for the FMOD 3 replacement | Public domain or MIT (its own header) | https://github.com/nothings/stb |
+| stb_truetype 1.28 (`third_party/stb/stb_truetype.h`, Sean Barrett), drawing text for GDI games | Public domain or MIT (its own header) | https://github.com/nothings/stb |
+| Arimo (`third_party/fonts`, The Arimo Project Authors), the text font for GDI games (Avernum 3) | SIL Open Font License 1.1 (licenses/Arimo-OFL-1.1.txt) | https://github.com/googlefonts/arimo |
 | minimp3 (`third_party/minimp3`, lieff), decoding MP3 for the FMOD 3 replacement | CC0 1.0 (third_party/minimp3/LICENSE) | https://github.com/lieff/minimp3 |
 | dx (dalvik-dx 16.0.1, repackaged by Jake Wharton): converts J2ME games' Java classes to Android code on the phone | Apache-2.0 | https://github.com/JakeWharton/dalvik-dx |
 | Shizuku API (optional virtual controller and log capture) | Apache-2.0 | https://github.com/RikkaApps/Shizuku-API |

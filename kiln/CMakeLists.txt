@@ -111,9 +111,12 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_d3dx9_shader.cpp
         runtime/rt_d3dx9_effect.cpp
         runtime/rt_more.cpp
+        runtime/rt_gui.cpp
         runtime/rt_start.cpp
     )
     target_include_directories(kiln_runtime PUBLIC runtime include)
+    target_compile_definitions(kiln_runtime PRIVATE KILN_FONT_DIR="${CMAKE_CURRENT_LIST_DIR}/../third_party/fonts")
+    set_source_files_properties(runtime/rt_gui.cpp PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../third_party/fonts/Arimo-Regular.ttf;${CMAKE_CURRENT_LIST_DIR}/../third_party/fonts/Arimo-Bold.ttf")
     target_include_directories(kiln_runtime PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../third_party/vkd3d/include)
     # Direct3D 10 (rt_d3d10.cpp) uses the 64-bit runtime's shader translator (runtime64/k64_dxbc.cpp)
     target_include_directories(kiln_runtime PRIVATE runtime64)

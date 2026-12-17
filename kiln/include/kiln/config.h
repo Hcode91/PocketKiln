@@ -67,6 +67,11 @@ struct GameConfig {
     // "no_dinput_pad": true: DirectInput EnumDevices skips the virtual game controller. For games that read both
     // XInput and DirectInput at once (Sonic Adventure DX), where the same button fires two actions simultaneously.
     bool no_dinput_pad = false;
+    // "gui": { "screen": [800, 600] }: the game draws with GDI in ordinary windows and dialog boxes (no Direct3D):
+    // PocketKiln's own windows, dialogs, GDI drawing and text (rt_gui.cpp) take over user32 and gdi32, on a screen
+    // of this size
+    bool gui = false;
+    int gui_w = 800, gui_h = 600;
     // "first_open_set": settings changed in a game's own save files (Key="value" lines, as gMotor2's .PLR profiles
     // have) once per file: the first time the game opens it for reading, and only if every "if" line still has its
     // value (the game's defaults). Each file is then listed in the save folder's kiln_first_open_set.txt and left
