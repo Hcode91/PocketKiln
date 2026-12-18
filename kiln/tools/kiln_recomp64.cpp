@@ -2,6 +2,8 @@
 // Usage: kiln-recomp64 <game.exe> <out_dir> [--gm <data.win>] [--hook <hex va> <C code>]... [--decl <C declaration>]...
 // --dll <file>: a DLL of the game, recompiled with it (path relative to the exe's folder; repeat for each)
 // --ps5-game: the input is a PS5 game's folder (eboot.bin and its .prx modules), recompiled together
+//   --only <file>: build only the eboot functions listed there (hex addresses, one a line; also its entry, start
+//   functions and exports) and what they call, --depth <n> calls deep (default 1); the rest are "not built" stubs
 // --ps5 <hex base>: the input is a PS5 module (eboot.bin, .prx; fake-signed SELF or ELF), laid out at that base
 // --gm: a GameMaker game: its bytecode is translated to C too (gm_native_*.c) and the runner's interpreter runs it
 // SPDX-License-Identifier: MIT
@@ -22,6 +24,21 @@ int main(int argc, char** argv) {
         if (std::string(argv[a]) == "--ps5-game") {
             kiln::Recomp64Options opt;
             opt.out_dir = argv[2];
+            for (int b = 3; b + 1 < argc; ++b) {
+                std::string k = argv[b];
+                if (k == "--depth") opt.only_depth = std::atoi(argv[b + 1]);
+                if (k == "--only") {
+                    opt.selective = true;
+                    FILE* f = std::fopen(argv[b + 1], "r");
+                    if (!f) { std::fprintf(stderr, "error: can't read %s\n", argv[b + 1]); return 1; }
+                    char line[64];
+                    while (std::fgets(line, sizeof line, f)) {
+                        uint64_t va = std::strtoull(line, nullptr, 16);
+                        if (va) opt.only.insert(va);
+                    }
+                    std::fclose(f);
+                }
+            }
             kiln::Modules64Stats ms;
             std::string err;
             auto t0 = std::chrono::steady_clock::now();
@@ -31,6 +48,7 @@ int main(int argc, char** argv) {
                         ms.modules, (unsigned long long)st.functions, (unsigned long long)st.instructions, (unsigned long long)st.files,
                         (unsigned long long)st.jump_tables, (unsigned long long)st.unresolved_jumps, (unsigned long long)st.bad_decodes,
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            if (opt.selective) std::printf("eboot: %llu functions built\n", (unsigned long long)st.built);
             std::printf("unimplemented:");
             for (auto& [n, c] : st.unimplemented) std::printf(" %s=%llu", n.c_str(), (unsigned long long)c);
             std::printf("\n");

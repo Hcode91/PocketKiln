@@ -4,6 +4,20 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS5 groundwork** (desktop testing only for now; nothing in the app yet):
+  - A PS5 game's eboot.bin and .prx modules are recompiled together and run: loaded, linked by NID, given their TLS,
+    and started.
+  - **Selected functions only** (kiln-recomp64 --only): a huge program (Jumanji's eboot is 373,000 functions) is built
+    in steps. Its entry points and everything they call directly get bodies; every other function is a stub that
+    names itself when it's reached, and is built in the next step. Files are only rewritten when they change, so a
+    step recompiles a handful of files.
+  - The first PS5 system functions: mutexes, condition variables, direct and flexible memory (one sparse shared file
+    for the console's direct memory), batch maps, time, printf and the C library basics, libc start-up hooks. Error
+    numbers are translated to the console's (FreeBSD's).
+- **SSE4.2 string compares** (pcmpistri, pcmpestri, pcmpistrm, pcmpestrm, and their VEX forms) for 64-bit games. They
+  were missing. All four match a real CPU on every immediate value (153,600 cases), flags included. PC ports are
+  rebuilt once for this (recompiler version 9).
+
 - **Virtua Fighter PC** (Sega, 1996): added from its CD image. The CD audio music plays, and there's an on-screen pad
   with Guard, Punch, Kick, Start and Options.
   - **Install from a CD image**: the installer button now also takes a CD image (.ccd with its .img, a .cue with one

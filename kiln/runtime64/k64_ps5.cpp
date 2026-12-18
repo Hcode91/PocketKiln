@@ -5,12 +5,24 @@
 // SPDX-License-Identifier: MIT
 #include "k64_host.h"
 
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <pthread.h>
+#include <vector>
 #include <ctime>
 #include <string>
 #include <thread>
 #include <time.h>
 #include <unistd.h>
+#include <map>
+#include <fcntl.h>
+#include <linux/falloc.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 
 namespace k64 {
 
@@ -83,6 +95,476 @@ void sceKernelGetTscFrequency(K64* c) { ret(c, 1000000000ull); }   // sceKernelR
 void sceKernelGetProcessTimeCounter(K64* c) { sceKernelReadTsc(c); }
 void sceKernelGetProcessTimeCounterFrequency(K64* c) { ret(c, 1000000000ull); }
 
+// ---- libkernel: mutexes. A guest mutex or attribute object is 8 bytes holding a pointer to ours (0: a mutex made
+// with the static initializer, created when first used). The sce* names return SCE errors, the POSIX names errno.
+// the console's errno numbers are FreeBSD's: the host's (Linux's) translated where they differ
+int bsd_errno(int e) {
+    switch (e) {
+    case EAGAIN: return 35;
+    case EDEADLK: return 11;
+    case ETIMEDOUT: return 60;
+    case ENOSYS: return 78;
+    case ENOTSUP: return 45;
+    case ENAMETOOLONG: return 63;
+    case ENOTEMPTY: return 66;
+    case EINPROGRESS: return 36;
+    case EALREADY: return 37;
+    case ECONNREFUSED: return 61;
+    case ECONNRESET: return 54;
+    case EADDRINUSE: return 48;
+    default: return e;   // EPERM, ENOENT, EINTR, EIO, EBADF, ENOMEM, EACCES, EFAULT, EBUSY, EEXIST, EINVAL... are the same
+    }
+}
+constexpr uint32_t sce_err(int e) { return 0x80020000u + (uint32_t)e; }
+struct MutexAttr { int type = 1, protocol = 0; };   // PS5 types: 1 error-check, 2 recursive, 3 normal, 4 adaptive
+struct Mutex { pthread_mutex_t m; };
+
+Mutex* new_mutex(int type) {
+    auto* mx = new Mutex;
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, type == 2 ? PTHREAD_MUTEX_RECURSIVE : type == 1 ? PTHREAD_MUTEX_ERRORCHECK : PTHREAD_MUTEX_NORMAL);
+    pthread_mutex_init(&mx->m, &a);
+    pthread_mutexattr_destroy(&a);
+    return mx;
+}
+// the mutex a guest handle refers to, made now if it was statically initialised
+Mutex* mutex_of(uint64_t handle, int default_type) {
+    if (!handle) return nullptr;
+    uint64_t v = m64(handle);
+    if (v) return (Mutex*)(uintptr_t)v;
+    Mutex* mx = new_mutex(default_type);
+    uint64_t expect = 0;
+    if (__atomic_compare_exchange_n((uint64_t*)(uintptr_t)handle, &expect, (uint64_t)(uintptr_t)mx, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return mx;
+    pthread_mutex_destroy(&mx->m);
+    delete mx;
+    return (Mutex*)(uintptr_t)expect;
+}
+int attr_init(uint64_t a, int type) {
+    if (!a) return EINVAL;
+    auto* at = new MutexAttr;
+    at->type = type;
+    w64(a, (uint64_t)(uintptr_t)at);
+    return 0;
+}
+int attr_destroy(uint64_t a) {
+    if (!a || !m64(a)) return EINVAL;
+    delete (MutexAttr*)(uintptr_t)m64(a);
+    w64(a, 0);
+    return 0;
+}
+int attr_settype(uint64_t a, int type) {
+    if (!a || !m64(a) || type < 1 || type > 4) return EINVAL;
+    ((MutexAttr*)(uintptr_t)m64(a))->type = type;
+    return 0;
+}
+int attr_setprotocol(uint64_t a, int p) {
+    if (!a || !m64(a)) return EINVAL;
+    ((MutexAttr*)(uintptr_t)m64(a))->protocol = p;
+    return 0;
+}
+int mutex_init(uint64_t mtx, uint64_t attr, int default_type) {
+    if (!mtx) return EINVAL;
+    int type = default_type;
+    if (attr && m64(attr)) type = ((MutexAttr*)(uintptr_t)m64(attr))->type;
+    w64(mtx, (uint64_t)(uintptr_t)new_mutex(type));
+    return 0;
+}
+int mutex_destroy(uint64_t mtx) {
+    if (!mtx) return EINVAL;
+    if (uint64_t v = m64(mtx)) {
+        auto* mx = (Mutex*)(uintptr_t)v;
+        if (pthread_mutex_destroy(&mx->m) == EBUSY) return EBUSY;
+        delete mx;
+        w64(mtx, 0);
+    }
+    return 0;
+}
+int mutex_lock(uint64_t mtx, int dt) { Mutex* mx = mutex_of(mtx, dt); return mx ? pthread_mutex_lock(&mx->m) : EINVAL; }
+int mutex_trylock(uint64_t mtx, int dt) { Mutex* mx = mutex_of(mtx, dt); return mx ? pthread_mutex_trylock(&mx->m) : EINVAL; }
+int mutex_unlock(uint64_t mtx, int dt) { Mutex* mx = mutex_of(mtx, dt); return mx ? pthread_mutex_unlock(&mx->m) : EINVAL; }
+
+void sce(K64* c, int e) { ret(c, e ? sce_err(bsd_errno(e)) : 0); }
+void px(K64* c, int e) { ret(c, (uint32_t)bsd_errno(e)); }   // POSIX names: the error number itself
+void scePthreadMutexattrInit(K64* c) { sce(c, attr_init(pa(c, 0), 1)); }
+void scePthreadMutexattrDestroy(K64* c) { sce(c, attr_destroy(pa(c, 0))); }
+void scePthreadMutexattrSettype(K64* c) { sce(c, attr_settype(pa(c, 0), (int)pa(c, 1))); }
+void scePthreadMutexattrSetprotocol(K64* c) { sce(c, attr_setprotocol(pa(c, 0), (int)pa(c, 1))); }
+void scePthreadMutexInit(K64* c) { sce(c, mutex_init(pa(c, 0), pa(c, 1), 1)); }   // (a name in the third argument)
+void scePthreadMutexDestroy(K64* c) { sce(c, mutex_destroy(pa(c, 0))); }
+void scePthreadMutexLock(K64* c) { sce(c, mutex_lock(pa(c, 0), 1)); }
+void scePthreadMutexTrylock(K64* c) { sce(c, mutex_trylock(pa(c, 0), 1)); }
+void scePthreadMutexUnlock(K64* c) { sce(c, mutex_unlock(pa(c, 0), 1)); }
+void pthread_mutexattr_init_(K64* c) { px(c, attr_init(pa(c, 0), 3)); }
+void pthread_mutexattr_destroy_(K64* c) { px(c, attr_destroy(pa(c, 0))); }
+void pthread_mutexattr_settype_(K64* c) { px(c, attr_settype(pa(c, 0), (int)pa(c, 1))); }
+void pthread_mutexattr_setprotocol_(K64* c) { px(c, attr_setprotocol(pa(c, 0), (int)pa(c, 1))); }
+void pthread_mutex_init_(K64* c) { px(c, mutex_init(pa(c, 0), pa(c, 1), 3)); }
+void pthread_mutex_destroy_(K64* c) { px(c, mutex_destroy(pa(c, 0))); }
+void pthread_mutex_lock_(K64* c) { px(c, mutex_lock(pa(c, 0), 3)); }
+void pthread_mutex_trylock_(K64* c) { px(c, mutex_trylock(pa(c, 0), 3)); }
+void pthread_mutex_unlock_(K64* c) { px(c, mutex_unlock(pa(c, 0), 3)); }
+
+// ---- libkernel: condition variables (handles as for mutexes; a statically initialised one is made when first used)
+struct Cond { pthread_cond_t cv; };
+Cond* cond_of(uint64_t h) {
+    if (!h) return nullptr;
+    if (uint64_t v = m64(h)) return (Cond*)(uintptr_t)v;
+    auto* cv = new Cond;
+    pthread_cond_init(&cv->cv, nullptr);
+    uint64_t expect = 0;
+    if (__atomic_compare_exchange_n((uint64_t*)(uintptr_t)h, &expect, (uint64_t)(uintptr_t)cv, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return cv;
+    pthread_cond_destroy(&cv->cv);
+    delete cv;
+    return (Cond*)(uintptr_t)expect;
+}
+int cond_init(uint64_t h) { if (!h) return EINVAL; w64(h, 0); cond_of(h); return 0; }
+int cond_destroy(uint64_t h) {
+    if (!h) return EINVAL;
+    if (uint64_t v = m64(h)) { auto* cv = (Cond*)(uintptr_t)v; pthread_cond_destroy(&cv->cv); delete cv; w64(h, 0); }
+    return 0;
+}
+int cond_wait(uint64_t h, uint64_t mtx, int dt, int64_t usec) {   // usec < 0: no time limit
+    Cond* cv = cond_of(h);
+    Mutex* mx = mutex_of(mtx, dt);
+    if (!cv || !mx) return EINVAL;
+    if (usec < 0) return pthread_cond_wait(&cv->cv, &mx->m);
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += usec / 1000000;
+    ts.tv_nsec += (usec % 1000000) * 1000;
+    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    return pthread_cond_timedwait(&cv->cv, &mx->m, &ts);
+}
+int timespec_usec(uint64_t abs_ts) {   // a POSIX absolute CLOCK_REALTIME time, as microseconds from now
+    timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    int64_t d = ((int64_t)m64(abs_ts) - now.tv_sec) * 1000000 + ((int64_t)m64(abs_ts + 8) - now.tv_nsec) / 1000;
+    return (int)std::max<int64_t>(0, std::min<int64_t>(d, INT32_MAX));
+}
+void scePthreadCondInit(K64* c) { sce(c, cond_init(pa(c, 0))); }
+void scePthreadCondDestroy(K64* c) { sce(c, cond_destroy(pa(c, 0))); }
+void scePthreadCondSignal(K64* c) { Cond* cv = cond_of(pa(c, 0)); sce(c, cv ? pthread_cond_signal(&cv->cv) : EINVAL); }
+void scePthreadCondBroadcast(K64* c) { Cond* cv = cond_of(pa(c, 0)); sce(c, cv ? pthread_cond_broadcast(&cv->cv) : EINVAL); }
+void scePthreadCondWait(K64* c) { sce(c, cond_wait(pa(c, 0), pa(c, 1), 1, -1)); }
+void scePthreadCondTimedwait(K64* c) { int e = cond_wait(pa(c, 0), pa(c, 1), 1, (int64_t)(uint32_t)pa(c, 2)); sce(c, e); }
+void scePthreadCondattrInit(K64* c) { if (pa(c, 0)) w64(pa(c, 0), 1); ret(c, 0); }
+void scePthreadCondattrDestroy(K64* c) { ret(c, 0); }
+void pthread_cond_init_(K64* c) { px(c, cond_init(pa(c, 0))); }
+void pthread_cond_destroy_(K64* c) { px(c, cond_destroy(pa(c, 0))); }
+void pthread_cond_signal_(K64* c) { Cond* cv = cond_of(pa(c, 0)); px(c, cv ? pthread_cond_signal(&cv->cv) : EINVAL); }
+void pthread_cond_broadcast_(K64* c) { Cond* cv = cond_of(pa(c, 0)); px(c, cv ? pthread_cond_broadcast(&cv->cv) : EINVAL); }
+void pthread_cond_wait_(K64* c) { px(c, cond_wait(pa(c, 0), pa(c, 1), 3, -1)); }
+void pthread_cond_timedwait_(K64* c) { px(c, cond_wait(pa(c, 0), pa(c, 1), 3, timespec_usec(pa(c, 2)))); }
+
+// ---- libkernel: memory. "Direct memory" is the console's physical memory, allocated as offsets and then mapped at
+// addresses (more than once, maybe): here one sparse shared-memory file, so pages only take RAM once touched.
+// Flexible memory and reserved ranges are ordinary anonymous mappings.
+constexpr uint64_t kDirectSize = 0x300000000ull;   // 12 GB, as a game sees on the console
+constexpr int SCE_PROT_CPU_READ = 1, SCE_PROT_CPU_WRITE = 2, SCE_PROT_CPU_EXEC = 4, SCE_PROT_GPU_READ = 0x10, SCE_PROT_GPU_WRITE = 0x20;
+constexpr int SCE_MAP_FIXED = 0x10, SCE_MAP_NO_OVERWRITE = 0x80;
+std::mutex g_mem_lock;
+int g_direct_fd = -1;
+std::map<uint64_t, uint64_t> g_direct;   // allocated direct memory: start -> length
+int direct_fd() {
+    if (g_direct_fd < 0) {
+        g_direct_fd = (int)syscall(SYS_memfd_create, "ps5-direct", 0);
+        if (g_direct_fd < 0 || ftruncate(g_direct_fd, (off_t)kDirectSize) != 0) fatal("can't make the PS5 direct memory (%d)", errno);
+    }
+    return g_direct_fd;
+}
+int host_prot(int p) {
+    int h = 0;
+    if (p & (SCE_PROT_CPU_READ | SCE_PROT_CPU_WRITE | SCE_PROT_GPU_READ | SCE_PROT_GPU_WRITE)) h |= PROT_READ;
+    if (p & (SCE_PROT_CPU_WRITE | SCE_PROT_GPU_WRITE)) h |= PROT_WRITE;
+    if (p & SCE_PROT_CPU_EXEC) h |= PROT_READ;   // (game code isn't run from memory: it's recompiled)
+    return h;
+}
+uint64_t align_up(uint64_t v, uint64_t a) { return a ? (v + a - 1) / a * a : v; }
+// a mapping at the guest's address (in: *addr_ptr, a hint unless fixed), aligned; the address goes back in *addr_ptr
+int map_at(uint64_t addr_ptr, uint64_t len, int prot, int flags, int fd, uint64_t off, uint64_t align) {
+    if (!addr_ptr || !len) return EINVAL;
+    len = align_up(len, 0x4000);
+    uint64_t want = m64(addr_ptr);
+    int mf = fd >= 0 ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS;
+    void* p;
+    if (flags & SCE_MAP_FIXED) {
+        if (!want) return EINVAL;
+        p = mmap((void*)(uintptr_t)want, len, prot, mf | MAP_FIXED, fd, (off_t)off);
+    } else {
+        align = std::max<uint64_t>(align, 0x4000);
+        // over-reserve to align, then map exactly in place
+        void* r = mmap(want ? (void*)(uintptr_t)align_up(want, align) : nullptr, len + align, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (r == MAP_FAILED) return ENOMEM;
+        uint64_t a = align_up((uint64_t)(uintptr_t)r, align);
+        if (a > (uint64_t)(uintptr_t)r) munmap(r, a - (uint64_t)(uintptr_t)r);
+        uint64_t end = (uint64_t)(uintptr_t)r + len + align;
+        if (end > a + len) munmap((void*)(uintptr_t)(a + len), end - (a + len));
+        p = mmap((void*)(uintptr_t)a, len, prot, mf | MAP_FIXED | (fd < 0 ? MAP_NORESERVE : 0), fd, (off_t)off);
+    }
+    if (p == MAP_FAILED) return ENOMEM;
+    w64(addr_ptr, (uint64_t)(uintptr_t)p);
+    return 0;
+}
+int direct_alloc(uint64_t from, uint64_t to, uint64_t len, uint64_t align, uint64_t out) {
+    if (!len || !out) return EINVAL;
+    std::lock_guard<std::mutex> l(g_mem_lock);
+    align = std::max<uint64_t>(align, 0x4000);
+    len = align_up(len, 0x4000);
+    if (!to || to > kDirectSize) to = kDirectSize;
+    uint64_t at = align_up(from, align);
+    for (auto& [s, n] : g_direct) {
+        if (at + len <= s) break;
+        if (s + n > at) at = align_up(s + n, align);
+    }
+    if (at + len > to) return EAGAIN;
+    g_direct[at] = len;
+    w64(out, at);
+    return 0;
+}
+void sceKernelGetDirectMemorySize(K64* c) { ret(c, kDirectSize); }
+void sceKernelAllocateDirectMemory(K64* c) {   // (search start, search end, length, alignment, type, out offset)
+    sce(c, direct_alloc(pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), pa(c, 5)));
+}
+void sceKernelAllocateMainDirectMemory(K64* c) {   // (length, alignment, type, out offset)
+    sce(c, direct_alloc(0, kDirectSize, pa(c, 0), pa(c, 1), pa(c, 3)));
+}
+void sceKernelReleaseDirectMemory(K64* c) {   // (start, length): the pages go back (their contents too)
+    uint64_t s = pa(c, 0), n = pa(c, 1);
+    std::lock_guard<std::mutex> l(g_mem_lock);
+    auto it = g_direct.find(s);
+    if (it == g_direct.end()) { sce(c, ENOENT); return; }
+    fallocate(direct_fd(), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)s, (off_t)std::max(n, it->second));
+    g_direct.erase(it);
+    ret(c, 0);
+}
+void sceKernelMapDirectMemory(K64* c) {   // (in/out address, length, protection, flags, direct offset, alignment)
+    sce(c, map_at(pa(c, 0), pa(c, 1), host_prot((int)pa(c, 2)), (int)pa(c, 3), direct_fd(), pa(c, 4), pa(c, 5)));
+}
+void sceKernelMapDirectMemory2(K64* c) {   // (in/out address, length, memory type, protection, flags, direct offset, alignment)
+    sce(c, map_at(pa(c, 0), pa(c, 1), host_prot((int)pa(c, 3)), (int)pa(c, 4), direct_fd(), pa(c, 5), pa(c, 6)));
+}
+void sceKernelMapNamedFlexibleMemory(K64* c) {   // (in/out address, length, protection, flags, name)
+    sce(c, map_at(pa(c, 0), pa(c, 1), host_prot((int)pa(c, 2)), (int)pa(c, 3), -1, 0, 0));
+}
+void sceKernelReserveVirtualRange(K64* c) {   // (in/out address, length, flags, alignment): address space only
+    sce(c, map_at(pa(c, 0), pa(c, 1), PROT_NONE, (int)pa(c, 2), -1, 0, pa(c, 3)));
+}
+void sceKernelMunmap(K64* c) { sce(c, munmap((void*)(uintptr_t)pa(c, 0), align_up(pa(c, 1), 0x4000)) ? EINVAL : 0); }
+void sceKernelMprotect(K64* c) { sce(c, mprotect((void*)(uintptr_t)pa(c, 0), align_up(pa(c, 1), 0x4000), host_prot((int)pa(c, 2))) ? EINVAL : 0); }
+
+// several mappings at once: entries of {start, offset, length, protection (byte), type (byte), reserved, operation}
+void batch_map(K64* c, uint64_t entries, int n, uint64_t done_out, int flags) {
+    int k = 0, e = 0;
+    for (; k < n && !e; ++k) {
+        uint64_t en = entries + 32ull * k;
+        uint64_t start = m64(en), off = m64(en + 8), len = m64(en + 16);
+        int prot = m8(en + 24), op = (int32_t)m32(en + 28);
+        uint64_t addr = start, slot = (uint64_t)(uintptr_t)&addr;   // (map_at's in/out address: guest and host addresses are the same)
+        switch (op) {
+        case 0: e = map_at(slot, len, host_prot(prot), flags | SCE_MAP_FIXED, direct_fd(), off, 0); break;   // direct
+        case 1: e = munmap((void*)(uintptr_t)start, align_up(len, 0x4000)) ? EINVAL : 0; break;           // unmap
+        case 2: case 4: e = mprotect((void*)(uintptr_t)start, align_up(len, 0x4000), host_prot(prot)) ? EINVAL : 0; break;
+        case 3: e = map_at(slot, len, host_prot(prot), flags | SCE_MAP_FIXED, -1, 0, 0); break;           // flexible
+        default: e = EINVAL;
+        }
+    }
+    if (done_out) w32(done_out, (uint32_t)(e ? k - 1 : k));
+    sce(c, e);
+}
+void sceKernelBatchMap(K64* c) { batch_map(c, pa(c, 0), (int)pa(c, 1), pa(c, 2), 0); }
+void sceKernelBatchMap2(K64* c) { batch_map(c, pa(c, 0), (int)pa(c, 1), pa(c, 2), (int)pa(c, 3)); }
+
+// ---- libkernel: threads (the calling thread's handle: a block of its own the game can hold on to)
+thread_local uint64_t t_self = 0;
+uint64_t self_handle() {
+    if (!t_self) t_self = (uint64_t)(uintptr_t)calloc(1, 0x400);
+    return t_self;
+}
+void scePthreadSelf(K64* c) { ret(c, self_handle()); }
+thread_local int32_t t_errno = 0;
+void error_(K64* c) { ret(c, (uint64_t)(uintptr_t)&t_errno); }   // __error: where errno is
+
+void gputs(int stream, const std::string& s);
+// ---- libkernel: files (standard output and error go to the log)
+void write_(K64* c) {   // (fd, buffer, count)
+    int fd = (int)pa(c, 0);
+    uint64_t buf = pa(c, 1), n = pa(c, 2);
+    if (fd == 1 || fd == 2) {
+        std::string t((const char*)(uintptr_t)buf, n);
+        while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
+        gputs(fd, t);
+        ret(c, n);
+        return;
+    }
+    t_errno = 9;   // EBADF
+    ret(c, (uint64_t)-1);
+}
+
+// ---- libc start-up: what the system's libc hands the kernel (kept; the game's exit runs them)
+struct AtExit { uint64_t fn, arg, dso; };
+std::mutex g_atexit_lock;
+std::vector<AtExit> g_atexit;
+uint64_t g_thread_dtors = 0, g_heap_api = 0;
+void cxa_atexit(K64* c) {
+    std::lock_guard<std::mutex> l(g_atexit_lock);
+    g_atexit.push_back({pa(c, 0), pa(c, 1), pa(c, 2)});
+    ret(c, 0);
+}
+void _sceKernelSetThreadDtors(K64* c) { g_thread_dtors = pa(c, 0); ret(c, 0); }
+void _sceKernelSetThreadAtexitCount(K64* c) { ret(c, 0); }
+void _sceKernelSetThreadAtexitReport(K64* c) { ret(c, 0); }
+void _sceKernelRtldSetApplicationHeapAPI(K64* c) { g_heap_api = pa(c, 0); ret(c, 0); }   // the game's malloc, if it has one
+void ret_zero(K64* c) { ret(c, 0); }
+
+// ---- libc (libSceLibcInternal is a system module, not in a game's files): the host's own
+// a guest function's variadic arguments in the SysV order: integers in the 6 registers then the stack, doubles in
+// xmm0-7 then the stack (the two share the stack in order)
+struct VaArgs {
+    K64* c; int gp, fp; uint64_t stack;
+    VaArgs(K64* c_, int first_gp) : c(c_), gp(first_gp), fp(0), stack(c_->r[4] + 8) {}
+    uint64_t i() { static const int r[6] = {7, 6, 2, 1, 8, 9}; if (gp < 6) return c->r[r[gp++]]; uint64_t v = m64(stack); stack += 8; return v; }
+    double d() { if (fp < 8) return c->x[fp++].fd[0]; double v = mf64(stack); stack += 8; return v; }
+};
+std::string gstr(uint64_t a, size_t max = 1 << 20) {
+    std::string s;
+    if (!a) return "(null)";
+    for (size_t k = 0; k < max; ++k) { char ch = (char)m8(a + k); if (!ch) break; s += ch; }
+    return s;
+}
+// printf formatting of a guest format string and arguments
+std::string gformat(const std::string& f, VaArgs& va) {
+    std::string out;
+    for (size_t k = 0; k < f.size(); ++k) {
+        if (f[k] != '%') { out += f[k]; continue; }
+        size_t st = k++;
+        if (k < f.size() && f[k] == '%') { out += '%'; continue; }
+        std::string spec = "%";
+        while (k < f.size() && std::strchr("-+ #0", f[k])) spec += f[k++];
+        auto num = [&]() { if (k < f.size() && f[k] == '*') { spec += std::to_string((int)va.i()); ++k; } else while (k < f.size() && isdigit((unsigned char)f[k])) spec += f[k++]; };
+        num();
+        if (k < f.size() && f[k] == '.') { spec += f[k++]; num(); }
+        std::string len;
+        while (k < f.size() && std::strchr("hlLqjztI", f[k])) len += f[k++];
+        if (k >= f.size()) { out += f.substr(st); break; }
+        char conv = f[k];
+        char buf[512];
+        switch (conv) {
+        case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'c': {
+            uint64_t v = va.i();
+            bool wide = len.find('l') != std::string::npos || len == "j" || len == "z" || len == "t" || len == "q" || len == "L";
+            if (conv == 'c') { std::snprintf(buf, sizeof buf, (spec + "c").c_str(), (int)v); break; }
+            if (wide) std::snprintf(buf, sizeof buf, (spec + "ll" + conv).c_str(), (long long)v);
+            else if (len == "hh") std::snprintf(buf, sizeof buf, (spec + conv).c_str(), conv == 'd' || conv == 'i' ? (int)(int8_t)v : (int)(uint8_t)v);
+            else if (len == "h") std::snprintf(buf, sizeof buf, (spec + conv).c_str(), conv == 'd' || conv == 'i' ? (int)(int16_t)v : (int)(uint16_t)v);
+            else std::snprintf(buf, sizeof buf, (spec + conv).c_str(), (int)(uint32_t)v);
+            break;
+        }
+        case 'p': std::snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)va.i()); break;
+        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A':
+            std::snprintf(buf, sizeof buf, (spec + conv).c_str(), va.d()); break;
+        case 's': { std::string a = gstr(va.i()); std::snprintf(buf, sizeof buf, (spec + "s").c_str(), a.c_str()); if (spec == "%") { out += a; continue; } break; }
+        case 'n': va.i(); buf[0] = 0; break;
+        default: out += f.substr(st, k - st + 1); continue;
+        }
+        out += buf;
+    }
+    return out;
+}
+void gputs(int stream, const std::string& s) { log("[game%s] %s", stream == 2 ? " stderr" : "", s.c_str()); }
+void printf_(K64* c) { VaArgs va(c, 1); std::string s = gformat(gstr(pa(c, 0)), va); gputs(1, s); ret(c, s.size()); }
+void fprintf_(K64* c) { VaArgs va(c, 2); std::string s = gformat(gstr(pa(c, 1)), va); gputs(2, s); ret(c, s.size()); }
+void snprintf_(K64* c) {
+    VaArgs va(c, 3);
+    std::string s = gformat(gstr(pa(c, 2)), va);
+    uint64_t dst = pa(c, 0), n = pa(c, 1);
+    if (dst && n) { size_t k = std::min<size_t>(s.size(), n - 1); std::memcpy((void*)(uintptr_t)dst, s.data(), k); w8(dst + k, 0); }
+    ret(c, s.size());
+}
+void snprintf_s_(K64* c) {   // (buffer, size, count, format, ...)
+    VaArgs va(c, 4);
+    std::string s = gformat(gstr(pa(c, 3)), va);
+    uint64_t dst = pa(c, 0), n = pa(c, 1), cnt = pa(c, 2);
+    if (!dst || !n) { ret(c, (uint64_t)-1); return; }
+    size_t k = std::min<size_t>({s.size(), (size_t)n - 1, (size_t)cnt});
+    std::memcpy((void*)(uintptr_t)dst, s.data(), k);
+    w8(dst + k, 0);
+    ret(c, k < s.size() ? (uint64_t)-1 : k);
+}
+template <typename T> void* P(T v) { return (void*)(uintptr_t)v; }
+void memcpy_(K64* c) { std::memcpy(P(pa(c, 0)), P(pa(c, 1)), pa(c, 2)); ret(c, pa(c, 0)); }
+void memmove_(K64* c) { std::memmove(P(pa(c, 0)), P(pa(c, 1)), pa(c, 2)); ret(c, pa(c, 0)); }
+void memset_(K64* c) { std::memset(P(pa(c, 0)), (int)pa(c, 1), pa(c, 2)); ret(c, pa(c, 0)); }
+void memcmp_(K64* c) { ret(c, (uint64_t)(int64_t)std::memcmp(P(pa(c, 0)), P(pa(c, 1)), pa(c, 2))); }
+void strlen_(K64* c) { ret(c, std::strlen((const char*)P(pa(c, 0)))); }
+void strcmp_(K64* c) { ret(c, (uint64_t)(int64_t)std::strcmp((const char*)P(pa(c, 0)), (const char*)P(pa(c, 1)))); }
+void strncpy_(K64* c) { std::strncpy((char*)P(pa(c, 0)), (const char*)P(pa(c, 1)), pa(c, 2)); ret(c, pa(c, 0)); }
+void strncat_(K64* c) { std::strncat((char*)P(pa(c, 0)), (const char*)P(pa(c, 1)), pa(c, 2)); ret(c, pa(c, 0)); }
+void strstr_(K64* c) { ret(c, (uint64_t)(uintptr_t)std::strstr((const char*)P(pa(c, 0)), (const char*)P(pa(c, 1)))); }
+void strncpy_s_(K64* c) {   // (dst, dst size, src, count): 0, or an error with dst emptied
+    char* d = (char*)P(pa(c, 0)); uint64_t n = pa(c, 1); const char* sr = (const char*)P(pa(c, 2)); uint64_t cnt = pa(c, 3);
+    if (!d || !n) { ret(c, EINVAL); return; }
+    if (!sr) { d[0] = 0; ret(c, EINVAL); return; }
+    size_t len = strnlen(sr, cnt);
+    if (len >= n) { d[0] = 0; ret(c, ERANGE); return; }
+    std::memcpy(d, sr, len); d[len] = 0; ret(c, 0);
+}
+void free_(K64* c) { std::free(P(pa(c, 0))); }
+void memalign_(K64* c) {
+    uint64_t al = std::max<uint64_t>(pa(c, 0), 16), n = pa(c, 1);
+    void* p = nullptr;
+    if (posix_memalign(&p, al, n ? n : 1)) p = nullptr;
+    ret(c, (uint64_t)(uintptr_t)p);
+}
+void abort_(K64* c) { fatal("the game called abort (return address %#llx)", (unsigned long long)m64(c->r[4])); }
+void pure_virtual_(K64* c) { fatal("the game called a pure virtual function (return address %#llx)", (unsigned long long)m64(c->r[4])); }
+void stoul_(K64* c) {   // _Stoul(string, end pointer, base)
+    char* end = nullptr;
+    unsigned long v = std::strtoul((const char*)P(pa(c, 0)), &end, (int)pa(c, 2));
+    if (pa(c, 1)) w64(pa(c, 1), (uint64_t)(uintptr_t)end);
+    ret(c, v);
+}
+void qsort_(K64* c) {
+    uint64_t base = pa(c, 0), n = pa(c, 1), sz = pa(c, 2), cmp = pa(c, 3);
+    // insertion sort through the guest's comparator (keeps it on this thread, no host callback trampolines)
+    std::vector<uint8_t> tmp(sz);
+    for (uint64_t i = 1; i < n; ++i) {
+        std::memcpy(tmp.data(), P(base + i * sz), sz);
+        uint64_t j = i;
+        while (j > 0 && (int32_t)call_guest_sysv(cmp, {base + (j - 1) * sz, (uint64_t)(uintptr_t)tmp.data()}) > 0) {
+            std::memcpy(P(base + j * sz), P(base + (j - 1) * sz), sz);
+            --j;
+        }
+        std::memcpy(P(base + j * sz), tmp.data(), sz);
+    }
+}
+// __cxa_guard_acquire(guard): 1 if the caller must run the static's constructor (then __cxa_guard_release), 0 if done
+std::recursive_mutex g_guard_lock;
+void cxa_guard_acquire(K64* c) {
+    uint64_t g = pa(c, 0);
+    if (m8(g)) { ret(c, 0); return; }
+    g_guard_lock.lock();
+    if (m8(g)) { g_guard_lock.unlock(); ret(c, 0); return; }
+    ret(c, 1);   // released by __cxa_guard_release (or abort)
+}
+void cxa_guard_release(K64* c) { w8(pa(c, 0), 1); g_guard_lock.unlock(); }
+void cxa_guard_abort(K64* c) { (void)c; g_guard_lock.unlock(); }
+void cxa_finalize(K64* c) { (void)c; }
+// float maths: arguments and result in xmm0 (and xmm1)
+float f0(K64* c) { return c->x[0].f[0]; }
+float f1(K64* c) { return c->x[1].f[0]; }
+void retfl(K64* c, float v) { std::memset(&c->x[0], 0, 16); c->x[0].f[0] = v; }
+void sinf_(K64* c) { retfl(c, std::sin(f0(c))); }
+void cosf_(K64* c) { retfl(c, std::cos(f0(c))); }
+void expf_(K64* c) { retfl(c, std::exp(f0(c))); }
+void logf_(K64* c) { retfl(c, std::log(f0(c))); }
+void atan2f_(K64* c) { retfl(c, std::atan2(f0(c), f1(c))); }
+void hypotf_(K64* c) { retfl(c, std::hypot(f0(c), f1(c))); }
+void sincosf_(K64* c) { float x = f0(c); wf32(pa(c, 0), std::sin(x)); wf32(pa(c, 1), std::cos(x)); }
+void ldexp_(K64* c) { double v = std::ldexp(c->x[0].fd[0], (int)pa(c, 0)); std::memset(&c->x[0], 0, 16); c->x[0].fd[0] = v; }
+
 }  // namespace
 
 void register_ps5() {
@@ -95,6 +577,76 @@ void register_ps5() {
     reg("libkernel", "sceKernelGetTscFrequency", sceKernelGetTscFrequency);
     reg("libkernel", "sceKernelGetProcessTimeCounter", sceKernelGetProcessTimeCounter);
     reg("libkernel", "sceKernelGetProcessTimeCounterFrequency", sceKernelGetProcessTimeCounterFrequency);
+    // mutexes (the POSIX names live in libkernel and libScePosix)
+    reg("libkernel", "scePthreadMutexattrInit", scePthreadMutexattrInit);
+    reg("libkernel", "scePthreadMutexattrDestroy", scePthreadMutexattrDestroy);
+    reg("libkernel", "scePthreadMutexattrSettype", scePthreadMutexattrSettype);
+    reg("libkernel", "scePthreadMutexattrSetprotocol", scePthreadMutexattrSetprotocol);
+    reg("libkernel", "scePthreadMutexInit", scePthreadMutexInit);
+    reg("libkernel", "scePthreadMutexDestroy", scePthreadMutexDestroy);
+    reg("libkernel", "scePthreadMutexLock", scePthreadMutexLock);
+    reg("libkernel", "scePthreadMutexTrylock", scePthreadMutexTrylock);
+    reg("libkernel", "scePthreadMutexUnlock", scePthreadMutexUnlock);
+    for (const char* lib : {"libkernel", "libScePosix"}) {
+        reg(lib, "pthread_mutexattr_init", pthread_mutexattr_init_);
+        reg(lib, "pthread_mutexattr_destroy", pthread_mutexattr_destroy_);
+        reg(lib, "pthread_mutexattr_settype", pthread_mutexattr_settype_);
+        reg(lib, "pthread_mutexattr_setprotocol", pthread_mutexattr_setprotocol_);
+        reg(lib, "pthread_mutex_init", pthread_mutex_init_);
+        reg(lib, "pthread_mutex_destroy", pthread_mutex_destroy_);
+        reg(lib, "pthread_mutex_lock", pthread_mutex_lock_);
+        reg(lib, "pthread_mutex_trylock", pthread_mutex_trylock_);
+        reg(lib, "pthread_mutex_unlock", pthread_mutex_unlock_);
+    }
+    // condition variables
+    reg("libkernel", "scePthreadCondInit", scePthreadCondInit); reg("libkernel", "scePthreadCondDestroy", scePthreadCondDestroy);
+    reg("libkernel", "scePthreadCondSignal", scePthreadCondSignal); reg("libkernel", "scePthreadCondBroadcast", scePthreadCondBroadcast);
+    reg("libkernel", "scePthreadCondWait", scePthreadCondWait); reg("libkernel", "scePthreadCondTimedwait", scePthreadCondTimedwait);
+    reg("libkernel", "scePthreadCondattrInit", scePthreadCondattrInit); reg("libkernel", "scePthreadCondattrDestroy", scePthreadCondattrDestroy);
+    for (const char* lib : {"libkernel", "libScePosix"}) {
+        reg(lib, "pthread_cond_init", pthread_cond_init_); reg(lib, "pthread_cond_destroy", pthread_cond_destroy_);
+        reg(lib, "pthread_cond_signal", pthread_cond_signal_); reg(lib, "pthread_cond_broadcast", pthread_cond_broadcast_);
+        reg(lib, "pthread_cond_wait", pthread_cond_wait_); reg(lib, "pthread_cond_timedwait", pthread_cond_timedwait_);
+    }
+    // memory
+    reg("libkernel", "sceKernelBatchMap", sceKernelBatchMap);
+    reg("libkernel", "sceKernelBatchMap2", sceKernelBatchMap2);
+    reg("libkernel", "scePthreadSelf", scePthreadSelf);
+    reg("libkernel", "pthread_self", scePthreadSelf);
+    reg("libScePosix", "pthread_self", scePthreadSelf);
+    reg("libkernel", "__error", error_);
+    for (const char* n : {"_write", "write", "sceKernelWrite"}) reg("libkernel", n, write_);
+    reg("libScePosix", "write", write_);
+    reg("libkernel", "sceKernelGetDirectMemorySize", sceKernelGetDirectMemorySize);
+    reg("libkernel", "sceKernelAllocateDirectMemory", sceKernelAllocateDirectMemory);
+    reg("libkernel", "sceKernelAllocateMainDirectMemory", sceKernelAllocateMainDirectMemory);
+    reg("libkernel", "sceKernelReleaseDirectMemory", sceKernelReleaseDirectMemory);
+    reg("libkernel", "sceKernelMapDirectMemory", sceKernelMapDirectMemory);
+    reg("libkernel", "sceKernelMapDirectMemory2", sceKernelMapDirectMemory2);
+    reg("libkernel", "sceKernelMapNamedFlexibleMemory", sceKernelMapNamedFlexibleMemory);
+    reg("libkernel", "sceKernelReserveVirtualRange", sceKernelReserveVirtualRange);
+    reg("libkernel", "sceKernelMunmap", sceKernelMunmap);
+    reg("libkernel", "sceKernelMprotect", sceKernelMprotect);
+    // libc
+    const char* lc = "libSceLibcInternal";
+    reg(lc, "printf", printf_); reg(lc, "fprintf", fprintf_); reg(lc, "snprintf", snprintf_); reg(lc, "snprintf_s", snprintf_s_);
+    reg(lc, "memcpy", memcpy_); reg(lc, "memmove", memmove_); reg(lc, "memset", memset_); reg(lc, "memcmp", memcmp_);
+    reg(lc, "strlen", strlen_); reg(lc, "strcmp", strcmp_); reg(lc, "strncpy", strncpy_); reg(lc, "strncat", strncat_);
+    reg(lc, "strstr", strstr_); reg(lc, "strncpy_s", strncpy_s_); reg(lc, "_Stoul", stoul_); reg(lc, "qsort", qsort_);
+    reg(lc, "free", free_); reg(lc, "memalign", memalign_); reg(lc, "_ZdlPv", free_);
+    reg(lc, "abort", abort_); reg(lc, "__cxa_pure_virtual", pure_virtual_); reg(lc, "__cxa_finalize", cxa_finalize);
+    reg(lc, "__cxa_guard_acquire", cxa_guard_acquire); reg(lc, "__cxa_guard_release", cxa_guard_release);
+    reg(lc, "__cxa_guard_abort", cxa_guard_abort);
+    reg(lc, "sinf", sinf_); reg(lc, "cosf", cosf_); reg(lc, "expf", expf_); reg(lc, "logf", logf_);
+    reg(lc, "atan2f", atan2f_); reg(lc, "hypotf", hypotf_); reg(lc, "sincosf", sincosf_); reg(lc, "ldexp", ldexp_);
+    // libc start-up
+    reg("libSceLibcInternal", "__cxa_atexit", cxa_atexit);
+    reg("libkernel", "_sceKernelSetThreadDtors", _sceKernelSetThreadDtors);
+    reg("libkernel", "_sceKernelSetThreadAtexitCount", _sceKernelSetThreadAtexitCount);
+    reg("libkernel", "_sceKernelSetThreadAtexitReport", _sceKernelSetThreadAtexitReport);
+    reg("libkernel", "_sceKernelRtldSetApplicationHeapAPI", _sceKernelRtldSetApplicationHeapAPI);
+    reg("libkernel", "sceKernelGetSanitizerNewReplaceExternal", ret_zero);   // no sanitizer: no replacement new
+    reg("libSceLibcInternalExt", "sceLibcHeapGetTraceInfo", ret_zero);
 }
 
 }  // namespace k64

@@ -412,6 +412,58 @@ void k64_vec(K64* c, uint64_t va, int op, int dst, int ai, int bi, uint64_t ea, 
         D = r;
         return done();
     }
+    if (is("pcmpistri") || is("pcmpestri") || is("pcmpistrm") || is("pcmpestrm")) {
+        // SSE4.2 string compares: the first operand (a register) against the second, by the immediate's rules
+        const KX X = c->x[dst];   // (dst is the first operand; it isn't written)
+        const bool words = imm & 1, sgn = imm & 2, expl = base[4] == 'e';
+        const int n = words ? 8 : 16, agg = (imm >> 2) & 3, pol = (imm >> 4) & 3;
+        auto el = [&](const KX& v, int k) -> int32_t {
+            return words ? (sgn ? (int32_t)v.sw[k] : (int32_t)v.w[k]) : (sgn ? (int32_t)v.sb[k] : (int32_t)v.b[k]);
+        };
+        auto implicit_len = [&](const KX& v) { int k = 0; while (k < n && el(v, k) != 0) ++k; return k; };
+        auto explicit_len = [&](uint64_t r) { int64_t v = (int32_t)(uint32_t)r; if (v < 0) v = -v; return (int)std::min<int64_t>(v, n); };
+        const int la = expl ? explicit_len(c->r[0]) : implicit_len(X), lb = expl ? explicit_len(c->r[2]) : implicit_len(B);
+        uint32_t res1 = 0;
+        for (int j = 0; j < n; ++j) {
+            bool r = false;
+            switch (agg) {
+            case 0:   // equal any: B[j] is one of A's characters
+                for (int k = 0; k < la && j < lb; ++k) if (el(B, j) == el(X, k)) { r = true; break; }
+                break;
+            case 1:   // ranges: A holds pairs low, high
+                for (int k = 0; k + 1 < la && j < lb; k += 2) if (el(B, j) >= el(X, k) && el(B, j) <= el(X, k + 1)) { r = true; break; }
+                break;
+            case 2:   // equal each
+                r = (j < la && j < lb) ? el(X, j) == el(B, j) : (j >= la && j >= lb);
+                break;
+            default:  // equal ordered: A (a substring) starts at B[j]
+                r = true;
+                for (int k = 0; k < n - j && r; ++k) {
+                    if (k >= la) break;               // past A's end: matched
+                    if (j + k >= lb) { r = false; break; }
+                    r = el(X, k) == el(B, j + k);
+                }
+                break;
+            }
+            if (r) res1 |= 1u << j;
+        }
+        const uint32_t all = n == 16 ? 0xFFFFu : 0xFFu;
+        uint32_t res2 = pol == 1 ? ~res1 & all : pol == 3 ? (res1 ^ ((1u << lb) - 1)) & all : res1;
+        if (base[8] == 'i') {   // ...stri: the index in ecx
+            uint32_t idx = n;
+            if (res2) idx = (imm & 0x40) ? 31 - __builtin_clz(res2) : __builtin_ctz(res2);
+            c->r[1] = idx;
+        } else {                // ...strm: the mask in xmm0 (bits, or whole elements)
+            KX m{};
+            if (imm & 0x40) {
+                for (int k = 0; k < n; ++k) if (res2 >> k & 1) { if (words) m.w[k] = 0xFFFF; else m.b[k] = 0xFF; }
+            } else m.d[0] = res2;
+            c->x[0] = m;
+        }
+        c->lfx = (res2 ? KFL_CF : 0) | (lb < n ? KFL_ZF : 0) | (la < n ? KFL_SF : 0) | ((res2 & 1) ? KFL_OF : 0);
+        c->lfk = KF64(K64F_EAGER, 3);
+        return;
+    }
     if (is("phminposuw")) {   // the smallest unsigned word and its index; the rest zero
         KX r{};
         int at = 0;

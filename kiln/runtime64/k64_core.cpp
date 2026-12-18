@@ -191,6 +191,12 @@ static void dispatch(K64* c, uint64_t t, const char* how) {
 }
 extern "C" void k64_call(K64* c, uint64_t t) { dispatch(c, t, "call"); }
 extern "C" void k64_jump(K64* c, uint64_t t) { dispatch(c, t, "jump"); }
+// a function left out of a selective build (kiln-recomp64 --only): noted in KILN_NOT_BUILT's file, to be built next
+extern "C" void k64_not_built(K64* c, uint64_t va) {
+    if (const char* path = std::getenv("KILN_NOT_BUILT"))
+        if (FILE* f = std::fopen(path, "a")) { std::fprintf(f, "%llx\n", (unsigned long long)va); std::fclose(f); }
+    fatal("function %#llx isn't built yet (return address %#llx)", (unsigned long long)va, (unsigned long long)m64(c->r[4]));
+}
 extern "C" void k64_unimpl(K64* c, uint64_t va, const char* what) {
     (void)c;
     fatal("instruction %s at %#llx isn't supported", what, (unsigned long long)va);

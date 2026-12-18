@@ -118,7 +118,13 @@ static bool recompile_modules(const std::vector<GameModule64>& mods, Recomp64Opt
         o.import_base = m.import_base;
         o.eh = eh;       // games split over DLLs are newer: their C++ and IL2CPP code throws and catches (Windows exceptions)
         // hooks are given for the exe's addresses; a DLL's are its own
-        if (k) { o.hooks.clear(); o.extra_decls.clear(); }
+        if (k) { o.hooks.clear(); o.extra_decls.clear(); o.selective = false; o.only.clear(); }
+        if (o.selective) {
+            // the module's own start functions and exports (other modules call them) are always built
+            const auto& pe = *m.pe;
+            o.only.insert(pe.entry_va());
+            for (const auto& e : pe.exports()) if (e.rva) o.only.insert(pe.image_base() + e.rva);
+        }
         if (progress)
             o.progress = [&, k](const char* phase, uint64_t done, uint64_t total) {
                 // each module's share of the whole, by its size
@@ -127,6 +133,7 @@ static bool recompile_modules(const std::vector<GameModule64>& mods, Recomp64Opt
         Recomp64Stats st;
         if (!recompile64(*m.pe, o, st, err)) { err = m.file + ": " + err; return false; }
         auto& t = stats.total;
+        t.built += st.built;
         t.functions += st.functions; t.instructions += st.instructions; t.files += st.files;
         t.eh_frames += st.eh_frames; t.eh_continuations += st.eh_continuations;
         t.jump_tables += st.jump_tables; t.unresolved_jumps += st.unresolved_jumps; t.bad_decodes += st.bad_decodes;

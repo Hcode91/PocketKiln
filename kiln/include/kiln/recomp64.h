@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 
 namespace kiln {
@@ -27,10 +28,19 @@ struct Recomp64Options {
     // Windows exceptions (C++ throw/catch, __try/__except): functions with an exception handler can be resumed in
     // (each sets a resume point when entered), and the places execution carries on after a catch become functions
     bool eh = false;
+    // Selected functions only (a huge program, built in steps): when set, only these functions and those they call
+    // directly (to only_depth calls deep) get their bodies; every other function is a stub that reports it isn't built
+    // (k64_not_built). The bodies are spread over `buckets` files by address, and a file is only rewritten when its
+    // text changes, so a step recompiles only the files whose functions changed.
+    bool selective = false;
+    std::set<uint64_t> only;
+    int only_depth = 1;
+    uint32_t buckets = 256;
 };
 
 struct Recomp64Stats {
     uint64_t eh_frames = 0, eh_continuations = 0;
+    uint64_t built = 0;   // selective: functions given bodies
     uint64_t functions = 0, instructions = 0, files = 0, jump_tables = 0, unresolved_jumps = 0, bad_decodes = 0;
     std::map<std::string, uint64_t> unimplemented;   // mnemonic -> count (translated to a runtime trap)
     std::map<std::string, uint64_t> via_runtime;     // vector mnemonics handed to k64_vec
