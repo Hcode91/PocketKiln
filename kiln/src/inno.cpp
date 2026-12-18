@@ -351,9 +351,9 @@ std::string app_path(const std::string& dest, bool bare_ok = false) {
     if (lower.rfind("{app}/", 0) == 0) rel = d.substr(6);
     // the Visual C++ runtime installer the setup runs from its temporary folder: kept as __redist/<name>, so the
     // game's build can take the runtime DLLs it was made with out of it (a game config's "redist")
-    else if (lower.rfind("{tmp}/vcredist", 0) == 0 && lower.find('/', 5) == std::string::npos && lower.size() > 4 &&
+    else if (lower.rfind("{tmp}/vcredist", 0) == 0 && lower.find('/', 6) == std::string::npos && lower.size() > 4 &&
              lower.compare(lower.size() - 4, 4, ".exe") == 0)
-        rel = "__redist/" + d.substr(5);
+        rel = "__redist/" + d.substr(6);
     else if (bare_ok && !d.empty() && d[0] != '{' && d[0] != '/') rel = d;
     else return "";
     if (rel.empty() || rel[0] == '/' || rel.find(':') != std::string::npos) return "";
@@ -460,6 +460,7 @@ void make_plan(const Installer& in, Plan& plan) {
             continue;
         }
         std::string p = app_path(fe.dest);
+        if (getenv("KILN_INNO_LIST")) fprintf(stderr, "entry dest=%s loc=%u check=%s -> %s\n", fe.dest.c_str(), fe.location, fe.check.c_str(), p.c_str());
         if (!p.empty() && fe.location < in.data.size())
             offer(p, Pick{language_score(fe.languages), {{fe.location, in.data[fe.location].file_size}}, false});
     }
