@@ -723,6 +723,160 @@ static void D3DXAssembleShaderFromFileA(KCpu* c) {
     ret(c, 6, assemble_shader(in, A(4), A(5)));
 }
 
+
+// D3DXPreprocessShaderFromFileA(pSrcFile, pDefines, pInclude, ppShaderText, ppErrorMsgs): the source with includes and
+// macros worked in, as text
+static void D3DXPreprocessShaderFromFileA(KCpu* c) {
+    ShaderInput in;
+    in.name = gstr(A(0), 1024);
+    in.source = read_file(in.name, &in.file_dir);
+    give(A(3), 0); give(A(4), 0);
+    if (in.source == std::string("\x01", 1)) {
+        log("D3DXPreprocessShaderFromFileA: %s not found", in.name.c_str());
+        ret(c, 5, D3DXERR_INVALIDDATA);
+        return;
+    }
+    in.macros = read_macros(A(1));
+    in.include = A(2);
+    std::vector<uint8_t> pre;
+    std::string msgs;
+    if (!vkd3d_run(in, "", "", 0, pre, msgs)) {
+        give(A(4), xbuf_text(msgs));
+        ret(c, 5, D3DXERR_INVALIDDATA);
+        return;
+    }
+    give(A(3), xbuf_text(std::string(pre.begin(), pre.end())));
+    if (!msgs.empty()) give(A(4), xbuf_text(msgs));
+    ret(c, 5, 0);
+}
+
+// D3DXDisassembleShader(pShader, EnableColorCode, pComments, ppDisassembly): a game asks for this only to show or log
+// shaders; it gets the shader's version and size as a comment
+static void D3DXDisassembleShader(KCpu* c) {
+    uint32_t ver = A(0) ? rd32(A(0)) : 0;
+    char t[96];
+    snprintf(t, sizeof t, "// %s_%u_%u shader\n", (ver >> 16) == 0xFFFE ? "vs" : "ps", (ver >> 8) & 0xFF, ver & 0xFF);
+    give(A(3), xbuf_text(t));
+    ret(c, 4, 0);
+}
+
+// a shader's tokens: the size in dwords up to and including the end token (0x0000FFFF)
+static uint32_t shader_dwords(uint32_t fn) {
+    if (!fn) return 0;
+    for (uint32_t i = 1; i < (1u << 20); ) {
+        uint32_t t = rd32(fn + 4 * i);
+        if (t == 0x0000FFFFu) return i + 1;
+        uint32_t op = t & 0xFFFF;
+        if (op == 0xFFFE) { i += 1 + ((t >> 16) & 0x7FFF); continue; }   // a comment
+        i += 1 + ((t >> 24) & 0xF);
+    }
+    return 0;
+}
+// D3DXGetShaderSize(pFunction): its size in bytes
+static void D3DXGetShaderSize(KCpu* c) { ret(c, 1, 4 * shader_dwords(A(0))); }
+
+static uint32_t guest_string(const char* s) {
+    uint32_t a = galloc((uint32_t)strlen(s) + 1);
+    memcpy(KMEM + a, s, strlen(s) + 1);
+    return a;
+}
+// D3DXGetVertexShaderProfile / D3DXGetPixelShaderProfile(pDevice): the best the device runs, shader model 3
+static void D3DXGetVertexShaderProfile(KCpu* c) { static uint32_t s = guest_string("vs_3_0"); ret(c, 1, s); }
+static void D3DXGetPixelShaderProfile(KCpu* c) { static uint32_t s = guest_string("ps_3_0"); ret(c, 1, s); }
+
+// D3DXGetShaderInputSemantics / D3DXGetShaderOutputSemantics(pFunction, pSemantics, pCount): the D3DXSEMANTIC
+// (usage, index) of each input / output register, from the shader's declarations (and, for outputs of a vertex shader
+// before 3.0, the registers it writes)
+static void shader_semantics(KCpu* c, bool outputs) {
+    uint32_t fn = A(0), outp = A(1), cnt = A(2);
+    std::vector<std::pair<uint32_t, uint32_t>> sem;
+    auto add = [&](uint32_t u, uint32_t i) {
+        for (auto& x : sem) if (x.first == u && x.second == i) return;
+        sem.push_back({u, i});
+    };
+    if (fn) {
+        uint32_t ver = rd32(fn);
+        bool vs = (ver >> 16) == 0xFFFE;
+        uint32_t major = (ver >> 8) & 0xFF;
+        uint32_t n = shader_dwords(fn);
+        for (uint32_t i = 1; i + 1 < n; ) {
+            uint32_t t = rd32(fn + 4 * i);
+            uint32_t op = t & 0xFFFF;
+            if (op == 0xFFFE) { i += 1 + ((t >> 16) & 0x7FFF); continue; }
+            uint32_t len = (t >> 24) & 0xF;
+            auto regtype = [](uint32_t r) { return ((r >> 28) & 7) | ((r >> 8) & 0x18); };
+            if (op == 0x1F && len >= 2) {   // dcl
+                uint32_t d = rd32(fn + 4 * (i + 1)), r = rd32(fn + 4 * (i + 2));
+                uint32_t rt = regtype(r), rn = r & 0x7FF;
+                uint32_t usage = d & 0x1F, idx = (d >> 16) & 0xF;
+                bool is_out = rt == 6 && major >= 3;               // o# (vs_3_0)
+                bool is_in = rt == 1 || (rt == 3 && !vs);          // v#, and t# in a pixel shader
+                if (!vs && major < 3) {                             // ps_2: v# are colours, t# texture coordinates
+                    if (rt == 1) { usage = 10; idx = rn; }
+                    if (rt == 3) { usage = 5; idx = rn; }
+                }
+                if (outputs ? is_out : is_in) add(usage, idx);
+            } else if (outputs && len >= 1 && op != 0x51 && op != 0x30 && op != 0x31 && op != 0x1F) {
+                // vs before 3.0 / any ps: what's written (oPos, oFog, oPts, oD#, oT#; a pixel shader's oC#, oDepth)
+                uint32_t r = rd32(fn + 4 * (i + 1));
+                uint32_t rt = regtype(r), rn = r & 0x7FF;
+                if (vs && major < 3) {
+                    if (rt == 4) add(rn == 0 ? 0 : rn == 1 ? 11 : 4, 0);   // POSITION, FOG, PSIZE
+                    if (rt == 5) add(10, rn);                              // COLOR
+                    if (rt == 6) add(5, rn);                               // TEXCOORD
+                } else if (!vs) {
+                    if (rt == 8) add(10, rn);                              // COLOR
+                    if (rt == 9) add(12, 0);                               // DEPTH
+                }
+            }
+            i += 1 + len;
+        }
+    }
+    if (outp) for (size_t k = 0; k < sem.size(); ++k) { wr32(outp + 8 * (uint32_t)k, sem[k].first); wr32(outp + 8 * (uint32_t)k + 4, sem[k].second); }
+    if (cnt) wr32(cnt, (uint32_t)sem.size());
+    ret(c, 3, 0);
+}
+static void D3DXGetShaderInputSemantics(KCpu* c) { shader_semantics(c, false); }
+static void D3DXGetShaderOutputSemantics(KCpu* c) { shader_semantics(c, true); }
+
+// D3DXFloat32To16Array / D3DXFloat16To32Array(pOut, pIn, n): returns pOut
+static void D3DXFloat32To16Array(KCpu* c) {
+    for (uint32_t k = 0; k < A(2); ++k) {
+        float f; uint32_t b = rd32(A(1) + 4 * k); memcpy(&f, &b, 4);
+        uint32_t sgn = (b >> 16) & 0x8000, e = (b >> 23) & 0xFF, m = b & 0x7FFFFF;
+        uint16_t h;
+        if (e == 0xFF) h = (uint16_t)(sgn | 0x7C00 | (m ? 0x200 : 0));
+        else {
+            int ee = (int)e - 127 + 15;
+            if (ee >= 31) h = (uint16_t)(sgn | 0x7BFF);   // D3DX clamps to the largest half rather than infinity
+            else if (ee <= 0) {
+                if (ee < -10) h = (uint16_t)sgn;
+                else { uint32_t mm = (m | 0x800000) >> (1 - ee); h = (uint16_t)(sgn | ((mm + 0x1000) >> 13)); }
+            } else {
+                uint32_t v = ((uint32_t)ee << 10) | (m >> 13);
+                if ((m & 0x1FFF) > 0x1000 || ((m & 0x1FFF) == 0x1000 && (v & 1))) ++v;   // round to nearest even
+                h = (uint16_t)(sgn | std::min<uint32_t>(v, 0x7BFF));
+            }
+        }
+        (void)f;
+        wr16(A(0) + 2 * k, h);
+    }
+    ret(c, 3, A(0));
+}
+static void D3DXFloat16To32Array(KCpu* c) {
+    for (uint32_t k = 0; k < A(2); ++k) {
+        uint32_t h = rd16(A(1) + 2 * k);
+        uint32_t sgn = (h & 0x8000) << 16, e = (h >> 10) & 0x1F, m = h & 0x3FF, b;
+        if (e == 0) {
+            if (!m) b = sgn;
+            else { int ee = -1; do { m <<= 1; ++ee; } while (!(m & 0x400)); b = sgn | ((uint32_t)(127 - 15 - ee) << 23) | ((m & 0x3FF) << 13); }
+        } else if (e == 31) b = sgn | 0x7F800000u | (m << 13);
+        else b = sgn | ((e + 127 - 15) << 23) | (m << 13);
+        wr32(A(0) + 4 * k, b);
+    }
+    ret(c, 3, A(0));
+}
+
 #undef A
 
 void register_d3dx_effect(bool fast_effects);   // rt_d3dx9_effect.cpp
@@ -731,7 +885,9 @@ void register_d3dx9_shader(bool fast_effects) {
     register_d3dx_effect(fast_effects);
 #define R(n) reg_import("d3dx9_43.dll", #n, n)
     R(D3DXCompileShader); R(D3DXCompileShaderFromFileA); R(D3DXAssembleShader); R(D3DXAssembleShaderFromFileA);
-    R(D3DXCreateBuffer);
+    R(D3DXCreateBuffer); R(D3DXPreprocessShaderFromFileA); R(D3DXDisassembleShader); R(D3DXGetShaderSize);
+    R(D3DXGetVertexShaderProfile); R(D3DXGetPixelShaderProfile); R(D3DXGetShaderInputSemantics);
+    R(D3DXGetShaderOutputSemantics); R(D3DXFloat32To16Array); R(D3DXFloat16To32Array);
 #undef R
     c_xbuf.methods = {{"QueryInterface", 3, XB_QueryInterface}, {"AddRef", 1, XB_AddRef}, {"Release", 1, XB_Release},
                       {"GetBufferPointer", 1, XB_GetBufferPointer}, {"GetBufferSize", 1, XB_GetBufferSize}};

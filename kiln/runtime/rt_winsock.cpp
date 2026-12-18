@@ -554,6 +554,8 @@ static void register_ws2_offline() {
         {"#10", "ioctlsocket", 3, INVALID}, {"#13", "listen", 2, INVALID}, {"#16", "recv", 4, INVALID}, {"#17", "recvfrom", 6, INVALID},
         {"#18", "select", 5, 0}, {"#19", "send", 4, INVALID}, {"#20", "sendto", 6, INVALID}, {"#21", "setsockopt", 5, INVALID},
         {"#22", "shutdown", 2, INVALID},
+        // name lookups: offline (WSAHOST_NOT_FOUND)
+        {"getaddrinfo", "getaddrinfo", 4, 11001}, {"freeaddrinfo", "freeaddrinfo", 1, 0}, {"getnameinfo", "getnameinfo", 7, 11001},
     };
     for (auto& f : fails) { reg_import_stub("ws2_32.dll", f.ord, f.args, f.v); reg_import_stub("ws2_32.dll", f.name, f.args, f.v); }
 }

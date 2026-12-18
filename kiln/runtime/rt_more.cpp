@@ -7,6 +7,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cmath>
@@ -162,6 +163,54 @@ void GetClipBox(KCpu* c) {   // (dc, rect): SIMPLEREGION of the screen
     if (A(1)) wr_rect(A(1), {0, 0, (int32_t)(g_fill_w ? g_fill_w : 1280), (int32_t)(g_fill_h ? g_fill_h : 720)});
     ret(c, 2, 2);
 }
+
+// msvcrt _stat (cdecl: path, struct _stat*): msvcrt.dll's own, with 32-bit times and sizes (what FMOD Ex imports;
+// a game's newer CRT has _stat32 instead). 0, or -1 when there's nothing there.
+static void crt_stat(KCpu* c) {
+    uint32_t p = rd32(c->esp + 4), out = rd32(c->esp + 8);
+    std::string hp = host_path(gstr(p));
+    struct stat st;
+    if (hp.empty() || ::stat(hp.c_str(), &st) != 0) { ret_cdecl(c, 0xFFFFFFFFu); return; }
+    memset(KMEM + out, 0, 36);
+    uint32_t mode = S_ISDIR(st.st_mode) ? 0x4000u | 0x40u : 0x8000u;
+    mode |= 0x100u | ((st.st_mode & S_IWUSR) ? 0x80u : 0);
+    mode |= ((mode & 0x1C0u) >> 3) | ((mode & 0x1C0u) >> 6);
+    wr32(out + 0, 2);                       // st_dev: drive C:
+    wr16(out + 6, (uint16_t)mode);
+    wr16(out + 8, 1);                       // st_nlink
+    wr32(out + 16, 2);                      // st_rdev
+    wr32(out + 20, S_ISDIR(st.st_mode) ? 0 : (uint32_t)std::min<long long>((long long)st.st_size, 0x7FFFFFFF));
+    wr32(out + 24, (uint32_t)st.st_atime); wr32(out + 28, (uint32_t)st.st_mtime); wr32(out + 32, (uint32_t)st.st_ctime);
+    ret_cdecl(c, 0);
+}
+
+// ToAscii (virtual key, scan code, key state[256], char out (WORD*), flags): the character a US keyboard gives
+static void ToAscii(KCpu* c) {
+    uint32_t vk = A(0) & 0xFF, ks = A(2), out = A(3);
+    bool shift = ks && ((rd8(ks + 0x10) & 0x80) != 0), caps = ks && (rd8(ks + 0x14) & 1), ctrl = ks && ((rd8(ks + 0x11) & 0x80) != 0);
+    int ch = 0;
+    static const char* digits = "0123456789", *shifted = ")!@#$%^&*(";
+    if (vk >= 'A' && vk <= 'Z') ch = (shift != caps) ? (int)vk : (int)vk + 32;
+    else if (vk >= '0' && vk <= '9') ch = shift ? shifted[vk - '0'] : digits[vk - '0'];
+    else if (vk >= 0x60 && vk <= 0x69) ch = '0' + (int)(vk - 0x60);
+    else if (vk == 0x20) ch = ' ';
+    else if (vk == 0x0D) ch = '\r';
+    else if (vk == 0x08) ch = 8;
+    else if (vk == 0x09) ch = 9;
+    else if (vk == 0x1B) ch = 27;
+    else {
+        static const struct { uint8_t vk; char n, s; } oem[] = {{0xBA, ';', ':'}, {0xBB, '=', '+'}, {0xBC, ',', '<'}, {0xBD, '-', '_'},
+            {0xBE, '.', '>'}, {0xBF, '/', '?'}, {0xC0, '`', '~'}, {0xDB, '[', '{'}, {0xDC, '\\', '|'}, {0xDD, ']', '}'}, {0xDE, '\'', '"'},
+            {0x6A, '*', '*'}, {0x6B, '+', '+'}, {0x6D, '-', '-'}, {0x6E, '.', '.'}, {0x6F, '/', '/'}};
+        for (auto& o : oem) if (o.vk == vk) ch = shift ? o.s : o.n;
+    }
+    if (ctrl && ch >= 'a' && ch <= 'z') ch -= 96;
+    if (!ch) { ret(c, 5, 0); return; }
+    if (out) wr16(out, (uint16_t)ch);
+    ret(c, 5, 1);
+}
+// CharNextExA (code page, string, flags): single-byte text, the next character
+static void CharNextExA(KCpu* c) { uint32_t p = A(1); ret(c, 3, rd8(p) ? p + 1 : p); }
 
 // msvcrt _getdrives (cdecl): drive C: only
 void getdrives(KCpu* c) { ret_cdecl(c, 4); }
@@ -536,6 +585,13 @@ void register_more() {
     reg_import("user32.dll", "EnumDisplaySettingsA", EnumDisplaySettingsA);
     reg_import("gdi32.dll", "GetClipBox", GetClipBox);
     reg_import("msvcrt.dll", "_getdrives", getdrives);
+    reg_import("msvcrt.dll", "_stat", crt_stat);
+    reg_import("user32.dll", "ToAscii", ToAscii);
+    reg_import("user32.dll", "CharNextExA", CharNextExA);
+    reg_import_stub("ole32.dll", "PropVariantClear", 1, 0);
+    reg_import_stub("iphlpapi.dll", "IcmpCreateFile", 0, 0xFFFFFFFFu);   // no network: no ICMP handle
+    reg_import_stub("iphlpapi.dll", "IcmpSendEcho", 8, 0);
+    reg_data_import("msvcrt.dll", "_adjust_fdiv", 4);   // 0: no Pentium FDIV bug to work around
     for (const char* d : {"d3dx9_43.dll"}) {
         reg_import(d, "D3DXMatrixScaling", D3DXMatrixScaling);
         reg_import(d, "D3DXMatrixRotationZ", D3DXMatrixRotationZ);

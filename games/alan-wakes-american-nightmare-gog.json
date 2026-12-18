@@ -1,0 +1,163 @@
+{
+  "id": "alan-wakes-american-nightmare-gog",
+  "title": "Alan Wake's American Nightmare",
+  "platform": "win32-x86",
+  "exe": "alan_wakes_american_nightmare.exe",
+  "sha1": "19c15670e5a4ba8cb2a7af190fbd484abe7343db",
+  "version": "the GOG version",
+  "notes": "Work in progress. Remedy's engine (D3D9), recompiled with all its own DLLs (rl, d3d, renderer, physics, ai, app, dm, loc, snd), FMOD Ex for sound (its fmodex.dll is UPX-packed; PocketKiln unpacks it first), Bink for the videos and the Visual C++ 2010 runtime, taken from the installer's vcredist_x86.exe. Played with an on-screen controller matching the Xbox 360 one. Install it from the GOG installer (setup_alan_wakes_american_nightmare_*.exe).",
+  "modules": [
+    "rl_w32_f.dll",
+    "d3d_w32_f.dll",
+    "renderer_w32_f.dll",
+    "physics_w32_f.dll",
+    "ai_w32_f.dll",
+    "app_w32_f.dll",
+    "dm_w32_f.dll",
+    "loc_w32_f.dll",
+    "snd_w32_f.dll",
+    "fmodex.dll",
+    "binkw32.dll",
+    "msvcr100.dll",
+    "msvcp100.dll"
+  ],
+  "module_aliases": {
+    "msvcrt.dll": "msvcr100.dll"
+  },
+  "module_aliases_note": "FMOD Ex (fmodex.dll) imports the system C runtime, msvcrt.dll; the game's own msvcr100.dll has all of it",
+  "redist": [
+    {
+      "installer": "__redist/vcredist_x86.exe",
+      "to": "",
+      "files": {
+        "msvcr100.dll": "1738050616169d5b17b5adac3ff0370b8c642734",
+        "msvcp100.dll": "0aa3caac24fdf9d9d4c618e2bbf0a063036cd55d"
+      }
+    }
+  ],
+  "touch_layout": "pad",
+  "pad_stick": true,
+  "pad_camera": true,
+  "pad_buttons": [
+    {
+      "label": "Jump",
+      "button": "A",
+      "icon": "jump"
+    },
+    {
+      "label": "Interact",
+      "button": "B",
+      "icon": "grab"
+    },
+    {
+      "label": "Reload",
+      "button": "X",
+      "icon": "swap"
+    },
+    {
+      "label": "Batteries",
+      "button": "Y",
+      "icon": "bolt"
+    },
+    {
+      "label": "Fire",
+      "button": "RT",
+      "icon": "pistol"
+    },
+    {
+      "label": "Light",
+      "button": "LT",
+      "icon": "lamp"
+    },
+    {
+      "label": "Dodge",
+      "button": "LB",
+      "icon": ""
+    },
+    {
+      "label": "Throw",
+      "button": "RB",
+      "icon": ""
+    },
+    {
+      "label": "◀",
+      "button": "LEFT",
+      "icon": ""
+    },
+    {
+      "label": "▶",
+      "button": "RIGHT",
+      "icon": ""
+    },
+    {
+      "label": "▲",
+      "button": "UP",
+      "icon": ""
+    },
+    {
+      "label": "▼",
+      "button": "DOWN",
+      "icon": ""
+    },
+    {
+      "label": "Pause",
+      "button": "START",
+      "icon": "pause"
+    },
+    {
+      "label": "Back",
+      "button": "BACK",
+      "icon": "menu"
+    }
+  ],
+  "controls": [
+    {
+      "do": "Left side of the screen",
+      "does": "Move: a stick appears where your thumb lands (push further to run)"
+    },
+    {
+      "do": "Drag on the right side",
+      "does": "Look around (the right stick)"
+    },
+    {
+      "do": "Light (LT)",
+      "does": "Aim and boost the flashlight: burn the darkness off the Taken before shooting"
+    },
+    {
+      "do": "Fire (RT)",
+      "does": "Shoot"
+    },
+    {
+      "do": "Dodge (LB)",
+      "does": "Dodge; hold to sprint"
+    },
+    {
+      "do": "Throw (RB)",
+      "does": "Throw a flare or flashbang"
+    },
+    {
+      "do": "Reload (X), Batteries (Y)",
+      "does": "Reload the weapon, put new batteries in the flashlight"
+    },
+    {
+      "do": "Jump (A), Interact (B)",
+      "does": "Jump and pick menu items; pick up, use, go back, skip"
+    },
+    {
+      "do": "Small cross above the stick",
+      "does": "The d-pad: switch weapons and flares"
+    },
+    {
+      "do": "Pause, Back",
+      "does": "Pause menu; the game's Back button"
+    },
+    {
+      "do": "Tap anywhere else",
+      "does": "A mouse click there (menus)"
+    },
+    {
+      "do": "Controller",
+      "does": "Works as well"
+    }
+  ]
+}

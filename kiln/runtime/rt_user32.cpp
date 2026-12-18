@@ -1055,6 +1055,9 @@ void register_user32_more() {
         {"DialogBoxParamA", 5, 0xFFFFFFFFu}, {"DialogBoxParamW", 5, 0xFFFFFFFFu}, {"EndDialog", 2, 1},
         {"OpenClipboard", 1, 0}, {"CloseClipboard", 0, 1}, {"EmptyClipboard", 0, 1}, {"GetClipboardData", 1, 0},
         {"SetClipboardData", 2, 0}, {"BeginDeferWindowPos", 1, 0x70001}, {"EndDeferWindowPos", 1, 1}, {"BringWindowToTop", 1, 1},
+        // the one keyboard layout, US English
+        {"LoadKeyboardLayoutA", 2, 0x04090409}, {"LoadKeyboardLayoutW", 2, 0x04090409}, {"ActivateKeyboardLayout", 2, 0x04090409},
+        {"UnloadKeyboardLayout", 1, 1},
     };
     for (auto& s : stubs) reg_import_stub("user32.dll", s.n, s.a, s.v);
 }

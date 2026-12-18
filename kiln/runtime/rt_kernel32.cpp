@@ -229,6 +229,35 @@ struct EventObj : KObject {
     void reset() { std::lock_guard<std::mutex> lk(mu); state = false; }
 };
 
+// A waitable timer: signalled when its due time comes (and again every period), worked out when it's waited on
+struct TimerObj : KObject {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool manual = false, state = false, active = false;
+    std::chrono::steady_clock::time_point due;
+    uint32_t period_ms = 0;
+    void update(std::chrono::steady_clock::time_point now) {
+        if (!active || now < due) return;
+        state = true;
+        if (period_ms) { while (due <= now) due += std::chrono::milliseconds(period_ms); }
+        else active = false;
+    }
+    bool wait(uint32_t ms) override {
+        std::unique_lock<std::mutex> lk(mu);
+        auto end = ms == 0xFFFFFFFFu ? std::chrono::steady_clock::time_point::max()
+                                      : std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        for (;;) {
+            auto now = std::chrono::steady_clock::now();
+            update(now);
+            if (state) { if (!manual) state = false; return true; }
+            if (now >= end) return false;
+            auto until = active && due < end ? due : end;
+            if (until == std::chrono::steady_clock::time_point::max()) cv.wait(lk);
+            else cv.wait_until(lk, until);
+        }
+    }
+};
+
 // A Windows mutex: owned by one thread, taken again by its owner without blocking, and released only by
 // its owner (ReleaseMutex from any other thread fails with ERROR_NOT_OWNER and changes nothing). Games
 // rely on that: Miles Sound System can release its lock without having taken it, which Windows refuses.
@@ -908,6 +937,56 @@ static void CreateEventA(KCpu* c) {
     e->state = A(2) != 0;
     ret(c, 4, handle_new(e));
 }
+// CreateWaitableTimerA/W (attributes, manual reset, name)
+static void CreateWaitableTimerA(KCpu* c) {
+    TimerObj* t = new TimerObj();
+    t->manual = A(1) != 0;
+    ret(c, 3, handle_new(t));
+}
+// SetWaitableTimer(timer, due time (100 ns units: negative = from now, positive = a FILETIME), period ms, completion
+// routine, its argument, resume)
+static void SetWaitableTimer(KCpu* c) {
+    auto* t = dynamic_cast<TimerObj*>(handle_get(A(0)));
+    if (!t) { set_last_error(6); ret(c, 6, 0); return; }
+    int64_t due = (int64_t)((uint64_t)rd32(A(1)) | ((uint64_t)rd32(A(1) + 4) << 32));
+    int64_t rel100ns = due;
+    if (due > 0) {   // absolute: from 1601 in 100 ns units
+        int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::system_clock::now().time_since_epoch()).count() / 100 + 116444736000000000LL;
+        rel100ns = now - due;   // (negative while it's in the future)
+    }
+    if (A(3)) log("SetWaitableTimer: completion routine not called");
+    {
+        std::lock_guard<std::mutex> lk(t->mu);
+        t->due = std::chrono::steady_clock::now() + std::chrono::microseconds(rel100ns < 0 ? -rel100ns / 10 : 0);
+        t->period_ms = A(2);
+        t->active = true;
+        t->state = false;
+    }
+    t->cv.notify_all();
+    ret(c, 6, 1);
+}
+static void CancelWaitableTimer(KCpu* c) {
+    if (auto* t = dynamic_cast<TimerObj*>(handle_get(A(0)))) { std::lock_guard<std::mutex> lk(t->mu); t->active = false; }
+    ret(c, 1, 1);
+}
+// OpenEventA (access, inherit, name): events aren't shared by name here, so there's none to open
+static void OpenEventA(KCpu* c) { set_last_error(2); ret(c, 3, 0); }
+// GlobalSize (memory): the size it was allocated with
+static void GlobalSize(KCpu* c) { ret(c, 1, gsize(A(0)) ? gsize_requested(A(0)) : 0); }
+// GetCPInfoExA (code page, flags, CPINFOEXA*): single-byte, '?' for what can't be shown
+static void GetCPInfoExA(KCpu* c) {
+    uint32_t p = A(2);
+    memset(KMEM + p, 0, 284);
+    wr32(p, 1);
+    wr8(p + 4, '?');
+    wr16(p + 20, '?');                     // UnicodeDefaultChar
+    wr32(p + 22, A(0) ? A(0) : 1252);      // CodePage
+    const char* name = "1252  (ANSI - Latin I)";
+    memcpy(KMEM + p + 26, name, strlen(name));
+    ret(c, 3, 1);
+}
+
 static void SetEvent(KCpu* c) { if (auto* e = dynamic_cast<EventObj*>(handle_get(A(0)))) e->set(); ret(c, 1, 1); }
 static void ResetEvent(KCpu* c) { if (auto* e = dynamic_cast<EventObj*>(handle_get(A(0)))) e->reset(); ret(c, 1, 1); }
 static void CreateMutexA(KCpu* c) {
@@ -2583,6 +2662,8 @@ void register_kernel32() {
     R(InitializeCriticalSection); R(InitializeCriticalSectionAndSpinCount); R(EnterCriticalSection); R(LeaveCriticalSection);
     R(DeleteCriticalSection); R(InterlockedIncrement); R(InterlockedDecrement); R(InterlockedExchange);
     R(CreateEventA); R(SetEvent); R(ResetEvent); R(CreateMutexA); R(WaitForSingleObject);
+    R(CreateWaitableTimerA); R(SetWaitableTimer); R(CancelWaitableTimer); R(OpenEventA); R(GlobalSize); R(GetCPInfoExA);
+    reg_import("kernel32.dll", "CreateWaitableTimerW", CreateWaitableTimerA);
     R(CreateThread); R(ResumeThread); R(GetCurrentThreadId); R(GetThreadPriority); R(SetThreadPriority);
     R(SetThreadAffinityMask); R(SetThreadIdealProcessor); R(GetProcessAffinityMask); R(Sleep); R(SetThreadExecutionState);
     R(TlsAlloc); R(TlsFree); R(TlsGetValue); R(TlsSetValue);

@@ -77,6 +77,8 @@ uint32_t reg_thunk(const std::string& name, HostFn fn); // returns guest thunk a
 void reg_import(const char* dll, const char* name, HostFn fn);
 // A Windows function that only needs an answer: pops [nargs] arguments (stdcall) and returns [value]
 void reg_import_stub(const char* dll, const char* name, int nargs, uint32_t value);
+// an import that is data (a variable), size bytes of zeroed guest memory
+void reg_data_import(const char* dll, const char* name, uint32_t size);
 uint32_t resolve_import(const std::string& dll, const std::string& name);   // thunk address (stub if missing)
 uint32_t resolve_import_optional(const std::string& dll, const std::string& name); // 0 if missing
 

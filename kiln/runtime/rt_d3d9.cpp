@@ -1671,7 +1671,15 @@ static void D3D9_CheckDeviceFormat(KCpu* c) {
     if (kiln_switch("KILN_TEXLOG")) log("CheckDeviceFormat usage %X type %u format %u -> %s", A(4), A(5), fmt, ok ? "yes" : "no");
     ret(c, 7, ok ? 0 : D3DERR_NOTAVAILABLE);
 }
-static void D3D9_CheckDeviceMultiSampleType(KCpu* c) { if (A(6)) wr32(A(6), 1); ret(c, 7, A(5) == 0 ? 0 : D3DERR_NOTAVAILABLE); }
+// (this, adapter, device type, format, windowed, multisample type, quality levels*): 2x, 4x and 8x and the non-maskable kind
+// are reported. Multisampled surfaces are made as ordinary ones (the sample count is left out), so a game that requires
+// antialiasing (Alan Wake's American Nightmare refuses to start without it) runs, without the antialiasing.
+static void D3D9_CheckDeviceMultiSampleType(KCpu* c) {
+    uint32_t t = A(5);
+    bool ok = t == 0 || t == 1 || t == 2 || t == 4 || t == 8;
+    if (A(6)) wr32(A(6), ok ? (t == 1 ? 4 : 1) : 0);
+    ret(c, 7, ok ? 0 : D3DERR_NOTAVAILABLE);
+}
 static void D3D9_CheckDepthStencilMatch(KCpu* c) { ret(c, 6, 0); }
 static void fill_caps(uint32_t p) {
     memset(KMEM + p, 0, 304);

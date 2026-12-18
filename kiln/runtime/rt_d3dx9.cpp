@@ -315,6 +315,40 @@ static void D3DXCreateCubeTextureFromFileInMemoryEx(KCpu* c) {
     uint32_t r = c->eax;
     ret(c, 14, r);
 }
+
+// The ...FromFileExA forms: the file read into guest memory, then as from memory
+static uint32_t load_file_guest(uint32_t name, uint32_t* size) {
+    std::string hp = host_path(gstr(name, 1024));
+    FILE* f = hp.empty() ? nullptr : fopen(hp.c_str(), "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint32_t a = n > 0 ? galloc((uint32_t)n) : 0;
+    if (a && fread(KMEM + a, 1, (size_t)n, f) != (size_t)n) { gfree(a); a = 0; }
+    fclose(f);
+    *size = (uint32_t)n;
+    return a;
+}
+// D3DXCreateTextureFromFileExA(dev, file, w, h, mips, usage, fmt, pool, filter, mipfilter, colorkey, info, palette, out)
+static void D3DXCreateTextureFromFileExA(KCpu* c) {
+    uint32_t size = 0, data = load_file_guest(A(1), &size);
+    if (!data) { log("D3DXCreateTextureFromFileExA: %s not found", gstr(A(1), 1024).c_str()); ret(c, 14, 0x88760B59u); return; }
+    D3DX_load_common(c, A(0), data, size, A(10), A(11), A(13), 0);
+    uint32_t r = c->eax;
+    gfree(data);
+    ret(c, 14, r);
+}
+// D3DXCreateCubeTextureFromFileExA(dev, file, size, mips, usage, fmt, pool, filter, mipfilter, colorkey, info, palette, out)
+static void D3DXCreateCubeTextureFromFileExA(KCpu* c) {
+    uint32_t size = 0, data = load_file_guest(A(1), &size);
+    if (!data) { log("D3DXCreateCubeTextureFromFileExA: %s not found", gstr(A(1), 1024).c_str()); ret(c, 13, 0x88760B59u); return; }
+    D3DX_load_common(c, A(0), data, size, A(9), A(10), A(12), 1);
+    uint32_t r = c->eax;
+    gfree(data);
+    ret(c, 13, r);
+}
+
 static void D3DXCreateVolumeTextureFromFileInMemoryEx(KCpu* c) {
     uint32_t dev = A(0), out = A(15);
     uint32_t d = dev;   // the device object (its renderer may be DXVK)
@@ -581,6 +615,66 @@ static void D3DXLoadSurfaceFromSurface(KCpu* c) {
     ret(c, 8, hr);
 }
 
+
+// D3DXLoadSurfaceFromMemory(dest, dest palette, dest rect, src memory, src format, src pitch, src palette, src rect,
+// filter, color key): as D3DXLoadSurfaceFromSurface, from pixels in memory. The same format at the same size is
+// copied row by row (block-compressed and float formats too); otherwise through RGBA, scaled by point sampling.
+static void D3DXLoadSurfaceFromMemory(KCpu* c) {
+    uint32_t dst = A(0), drect = A(2), smem = A(3), sfmt = A(4), spitch = A(5), srect = A(7), key = A(9);
+    KCpu* cpu = cpu_current();
+    if (!srect || !smem) { ret(c, 10, 0x8876086Cu); return; }
+    uint32_t sx0 = rd32(srect), sy0 = rd32(srect + 4), sx1 = rd32(srect + 8), sy1 = rd32(srect + 12);
+    uint32_t dvt = rd32(dst);
+    uint32_t desc = galloc(32, true), lr = galloc(8, true);
+    call_guest(cpu, rd32(dvt + 4 * 12), {dst, desc});
+    uint32_t dfmt = rd32(desc), dw0 = rd32(desc + 24), dh0 = rd32(desc + 28);
+    uint32_t dx0 = 0, dy0 = 0, dx1 = dw0, dy1 = dh0;
+    if (drect) { dx0 = rd32(drect); dy0 = rd32(drect + 4); dx1 = rd32(drect + 8); dy1 = rd32(drect + 12); }
+    uint32_t cw = sx1 > sx0 ? sx1 - sx0 : 0, ch = sy1 > sy0 ? sy1 - sy0 : 0, dw = dx1 > dx0 ? dx1 - dx0 : 0, dh = dy1 > dy0 ? dy1 - dy0 : 0;
+    uint32_t hr = 0;
+    auto block = [](uint32_t f) { return f == 0x31545844u || f == 0x32545844u || f == 0x33545844u || f == 0x34545844u || f == 0x35545844u ||
+                                         f == 0x31495441u || f == 0x32495441u; };   // DXT1-5, ATI1/ATI2
+    if (!cw || !ch || !dw || !dh) hr = 0x8876086Cu;
+    else if (sfmt == dfmt && cw == dw && ch == dh && sx0 == 0 && sy0 == 0 && !key) {
+        if (call_guest(cpu, rd32(dvt + 4 * 13), {dst, lr, drect, 0}) != 0) hr = 0x8876086Cu;
+        else {
+            uint32_t dpitch = rd32(lr), dbits = rd32(lr + 4);
+            uint32_t rows = block(sfmt) ? (ch + 3) / 4 : ch, n = std::min(spitch, dpitch);
+            for (uint32_t y = 0; y < rows; ++y) memcpy(KMEM + dbits + (size_t)y * dpitch, KMEM + smem + (size_t)y * spitch, n);
+            call_guest(cpu, rd32(dvt + 4 * 14), {dst});
+        }
+    } else {
+        std::vector<uint8_t> rgba, out;
+        uint32_t row0 = block(sfmt) ? sy0 / 4 : sy0;
+        d3d9_to_rgba(sfmt, KMEM + smem + (size_t)row0 * spitch, sx1, ch, spitch, rgba);
+        if (rgba.size() < (size_t)sx1 * ch * 4) { log("D3DXLoadSurfaceFromMemory: can't read format %u", sfmt); hr = 0x8876086Cu; }
+        else {
+            out.resize((size_t)dw * dh * 4);
+            for (uint32_t y = 0; y < dh; ++y)
+                for (uint32_t x = 0; x < dw; ++x) {
+                    uint32_t ux = sx0 + (uint32_t)((uint64_t)x * cw / dw), uy = (uint32_t)((uint64_t)y * ch / dh);
+                    uint8_t* o = &out[((size_t)y * dw + x) * 4];
+                    memcpy(o, &rgba[((size_t)uy * sx1 + ux) * 4], 4);
+                    if (key) {
+                        uint32_t argb = (uint32_t)o[3] << 24 | (uint32_t)o[0] << 16 | (uint32_t)o[1] << 8 | o[2];
+                        if (argb == key) o[0] = o[1] = o[2] = o[3] = 0;
+                    }
+                }
+            if (call_guest(cpu, rd32(dvt + 4 * 13), {dst, lr, drect, 0}) != 0) hr = 0x8876086Cu;
+            else {
+                if (!d3d9_from_rgba(dfmt, out.data(), dw, dh, KMEM + rd32(lr + 4), rd32(lr))) {
+                    log("D3DXLoadSurfaceFromMemory: can't write format %u", dfmt);
+                    hr = 0x8876086Cu;
+                }
+                call_guest(cpu, rd32(dvt + 4 * 14), {dst});
+            }
+        }
+    }
+    gfree(desc); gfree(lr);
+    ret(c, 10, hr);
+}
+
+
 static uint16_t half_from(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -617,6 +711,48 @@ static void write_texels(uint32_t fmt, const std::vector<float>& v, uint32_t w, 
 }
 
 // D3DXFillTexture(pTexture, pFunction, pData): pFunction(D3DXVECTOR4* out, const D3DXVECTOR2* coord, const D3DXVECTOR2* texel_size, pData)
+// D3DXFillVolumeTexture(pVolumeTexture, pFunction, pData): pFunction(D3DXVECTOR4* out, const D3DXVECTOR3* coord,
+// const D3DXVECTOR3* texel_size, pData) for every texel of every level
+static void D3DXFillVolumeTexture(KCpu* c) {
+    uint32_t tex = A(0), fn = A(1), data = A(2);
+    KCpu* cpu = cpu_current();
+    uint32_t vt = rd32(tex);
+    uint32_t levels = call_guest(cpu, rd32(vt + 4 * 13), {tex});   // GetLevelCount
+    uint32_t desc = galloc(32, true), lb = galloc(16, true), args = galloc(48, true);
+    for (uint32_t l = 0; l < levels; ++l) {
+        call_guest(cpu, rd32(vt + 4 * 17), {tex, l, desc});   // GetLevelDesc: a D3DVOLUME_DESC
+        uint32_t fmt = rd32(desc), w = rd32(desc + 16), h = rd32(desc + 20), d = rd32(desc + 24);
+        if (!w || !h || !d) continue;
+        float size[3] = {1.0f / (float)w, 1.0f / (float)h, 1.0f / (float)d};
+        memcpy(KMEM + args + 32, size, 12);
+        if (call_guest(cpu, rd32(vt + 4 * 19), {tex, l, lb, 0, 0}) != 0) continue;   // LockBox
+        uint32_t row = rd32(lb), slice = rd32(lb + 4), bits = rd32(lb + 8);
+        std::vector<float> v((size_t)w * h * 4);
+        for (uint32_t z = 0; z < d; ++z) {
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x) {
+                    float co[3] = {((float)x + 0.5f) / (float)w, ((float)y + 0.5f) / (float)h, ((float)z + 0.5f) / (float)d};
+                    memcpy(KMEM + args + 16, co, 12);
+                    memset(KMEM + args, 0, 16);
+                    call_guest(cpu, fn, {args, args + 16, args + 32, data});
+                    memcpy(&v[((size_t)y * w + x) * 4], KMEM + args, 16);
+                }
+            write_texels(fmt, v, w, h, bits + z * slice, row);
+        }
+        call_guest(cpu, rd32(vt + 4 * 20), {tex, l});   // UnlockBox
+    }
+    gfree(desc); gfree(lb); gfree(args);
+    ret(c, 3, 0);
+}
+// D3DXCreateVolumeTextureFromFileExA(dev, file, w, h, depth, mips, usage, fmt, pool, filter, mipfilter, colorkey,
+// info, palette, out): as the in-memory form
+static void D3DXCreateVolumeTextureFromFileExA(KCpu* c) {
+    log("D3DXCreateVolumeTextureFromFileExA(%s): a placeholder 4x4x4 texture", gstr(A(1), 1024).c_str());
+    wr32(A(14), d3d9_create_texture(A(0), 2, 4, 4, 4, 1, 0, 21, 1));
+    ret(c, 15, 0);
+}
+
+
 static void D3DXFillTexture(KCpu* c) {
     uint32_t tex = A(0), fn = A(1), data = A(2);
     KCpu* cpu = cpu_current();
@@ -787,7 +923,8 @@ void register_d3dx9() {
     R(D3DXGetImageInfoFromFileInMemory); R(D3DXGetImageInfoFromFileA); R(D3DXLoadSurfaceFromFileInMemory);
     R(D3DXFillTexture); R(D3DXFillCubeTexture); R(D3DXMatrixLookAtLH); R(D3DXMatrixOrthoLH);
     R(D3DXMatrixPerspectiveOffCenterLH); R(D3DXMatrixReflect); R(D3DXPlaneTransform); R(D3DXVec2Normalize);
-    R(D3DXVec3Normalize); R(D3DXVec3Hermite);
+    R(D3DXVec3Normalize); R(D3DXVec3Hermite); R(D3DXCreateTextureFromFileExA); R(D3DXCreateCubeTextureFromFileExA);
+    R(D3DXLoadSurfaceFromMemory); R(D3DXFillVolumeTexture); R(D3DXCreateVolumeTextureFromFileExA);
 #undef R
     c_ctab.methods = {{"QueryInterface", 3, unknown_qi}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
                       {"GetBufferPointer", 1, CT_GetBufferPointer}, {"GetBufferSize", 1, CT_GetBufferSize},

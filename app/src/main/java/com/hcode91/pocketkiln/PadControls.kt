@@ -20,12 +20,18 @@ import kotlin.math.min
  *    small at the top; a finger can slide from one button to another
  *  - a tap anywhere else is a mouse click there, for games whose menus take the pointer (menu items, on-screen
  *    buttons), and a swipe on the left moves the menu cursor with the d-pad
+ *  - with [stick] (third-person games): the left side is an analog stick instead (how far it's pushed is how fast),
+ *    and d-pad buttons a game lists sit as a small cross above it
+ *  - with [camera]: a finger dragged on the right, off the buttons, turns the camera (the right stick, as fast as the
+ *    finger moves)
  */
 class PadControls(
     context: Context,
     private val buttons: List<GameConfig.PadButton>,
     /** A tap off the buttons, where it landed (screen pixels); null: a mouse click in the game (Kiln). */
     private val onTap: ((x: Float, y: Float) -> Unit)? = null,
+    private val stick: Boolean = false,
+    private val camera: Boolean = false,
     private val onChange: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) -> Unit,
 ) : View(context) {
     private class Btn(val def: GameConfig.PadButton, val bit: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
@@ -49,6 +55,11 @@ class PadControls(
     // a finger off the controls that may be a tap (a mouse click): where and when it went down
     private class Tap(val x: Float, val y: Float, val at: Long, var moved: Boolean = false)
     private val taps = HashMap<Int, Tap>()
+    // the camera finger: where it was at the last report, and the right stick it gives
+    private var camId = -1
+    private var camLx = 0f; private var camLy = 0f
+    private var camRx = 0f; private var camRy = 0f
+    private var camAt = 0L
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         unit = min(w, h) / 10f
@@ -69,6 +80,11 @@ class PadControls(
                 "BACK" -> { b.cx = w / 2f - unit * 0.8f; b.cy = unit * 0.8f; b.r = unit * 0.5f }
                 "LS" -> { b.cx = unit * 1.0f; b.cy = unit * 0.9f; b.r = unit * 0.55f }
                 "RS" -> { b.cx = w - unit * 1.0f; b.cy = unit * 0.9f; b.r = unit * 0.55f }
+                // the d-pad as buttons (with the analog stick): a small cross above the stick
+                "UP" -> { b.cx = unit * 1.9f; b.cy = h - unit * 6.2f; b.r = unit * 0.5f }
+                "DOWN" -> { b.cx = unit * 1.9f; b.cy = h - unit * 4.8f; b.r = unit * 0.5f }
+                "LEFT" -> { b.cx = unit * 1.2f; b.cy = h - unit * 5.5f; b.r = unit * 0.5f }
+                "RIGHT" -> { b.cx = unit * 2.6f; b.cy = h - unit * 5.5f; b.r = unit * 0.5f }
                 else -> {}
             }
         }
@@ -117,7 +133,7 @@ class PadControls(
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> down(e.getPointerId(i), e.getX(i), e.getY(i))
             MotionEvent.ACTION_MOVE -> for (k in 0 until e.pointerCount) move(e.getPointerId(k), e.getX(k), e.getY(k))
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> up(e.getPointerId(i), e.getX(i), e.getY(i))
-            MotionEvent.ACTION_CANCEL -> { held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f }
+            MotionEvent.ACTION_CANCEL -> { held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f }
         }
         report()
         invalidate()
@@ -130,6 +146,7 @@ class PadControls(
         held[id] = null
         taps[id] = Tap(x, y, android.os.SystemClock.uptimeMillis())
         if (x < width * 0.45f && stickId < 0) { stickId = id; stickOx = x; stickOy = y; stickX = 0f; stickY = 0f }
+        else if (camera && x >= width * 0.45f && camId < 0) { camId = id; camLx = x; camLy = y; camRx = 0f; camRy = 0f; camAt = android.os.SystemClock.uptimeMillis() }
     }
 
     private fun move(id: Int, x: Float, y: Float) {
@@ -139,6 +156,16 @@ class PadControls(
             val m = hypot(dx, dy)
             if (m > 1f) { dx /= m; dy /= m }
             stickX = dx; stickY = dy
+            return
+        }
+        if (id == camId) {
+            // the right stick from how fast the finger moves: a full push for a unit's drag in 1/30 s
+            val now = android.os.SystemClock.uptimeMillis()
+            val dt = (now - camAt).coerceAtLeast(8).toFloat()
+            val k = 33f / dt / (unit * 0.9f)
+            camRx = ((x - camLx) * k).coerceIn(-1f, 1f); camRy = ((y - camLy) * k).coerceIn(-1f, 1f)
+            camLx = x; camLy = y; camAt = now
+            removeCallbacks(camStop); postDelayed(camStop, 60)
             return
         }
         if (held.containsKey(id) && held[id] != null) {   // slide from button to button
@@ -151,6 +178,7 @@ class PadControls(
         held.remove(id)
         val t = taps.remove(id)
         if (id == stickId) { stickId = -1; stickX = 0f; stickY = 0f }
+        if (id == camId) { camId = -1; camRx = 0f; camRy = 0f }
         // a short touch that didn't move: a click there
         if (t != null && !t.moved && android.os.SystemClock.uptimeMillis() - t.at < 350) {
             onTap?.let { it(t.x, t.y); return }
@@ -160,11 +188,22 @@ class PadControls(
         }
     }
 
+    // the finger stopped moving: the camera stops turning
+    private val camStop = Runnable { camRx = 0f; camRy = 0f; report() }
+
     private fun report() {
         var bits = held.values.fold(0) { acc, b -> acc or (b?.bit ?: 0) }
         var lx = 0; var ly = 0
         val dead = 0.3f
-        if (stickId >= 0 && hypot(stickX, stickY) > dead) {
+        val rx = (camRx * 32767).toInt(); val ry = (-camRy * 32767).toInt()
+        if (stick) {
+            // analog: a small dead zone, then the push scaled up to full
+            val m = hypot(stickX, stickY)
+            if (stickId >= 0 && m > 0.12f) {
+                val s = ((m - 0.12f) / 0.88f).coerceAtMost(1f) / m
+                lx = (stickX * s * 32767).toInt(); ly = (-stickY * s * 32767).toInt()
+            }
+        } else if (stickId >= 0 && hypot(stickX, stickY) > dead) {
             // eight directions, as a d-pad, and the stick pushed fully that way
             val ax = abs(stickX); val ay = abs(stickY)
             if (ax > ay * 0.5f) bits = bits or if (stickX > 0) RIGHT else LEFT
@@ -174,7 +213,7 @@ class PadControls(
         }
         val lt = if (bits and LT_BIT != 0) 255 else 0
         val rt = if (bits and RT_BIT != 0) 255 else 0
-        onChange(bits and 0xFFFF, lx, ly, 0, 0, lt, rt)
+        onChange(bits and 0xFFFF, lx, ly, rx, ry, lt, rt)
     }
 
     companion object {

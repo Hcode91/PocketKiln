@@ -70,6 +70,10 @@ data class GameConfig(
     val pcSaveWhere: String = "",
     /** The "pad" touch layout's buttons: the game's actions, each with its controller button and symbol. */
     val padButtons: List<PadButton> = emptyList(),
+    /** The "pad" layout with an analog left stick (a third-person game's movement) instead of the d-pad. */
+    val padStick: Boolean = false,
+    /** The "pad" layout: a finger dragged on the right, off the buttons, turns the camera (the right stick). */
+    val padCamera: Boolean = false,
     /** OHRRPGCE games: the key each controller button presses in the game ("A" to "ENTER": Android KEYCODE_ names). */
     val padKeys: Map<String, String> = emptyMap(),
     /** Windows games read from the keyboard: the key each "pad" layout button (and d-pad direction) presses
@@ -283,6 +287,8 @@ object GameCatalog {
             padButtons = j.optJSONArray("pad_buttons")?.let { a ->
                 (0 until a.length()).map { k -> a.getJSONObject(k).let { GameConfig.PadButton(it.optString("label"), it.optString("button"), it.optString("icon")) } }
             } ?: emptyList(),
+            padStick = j.optBoolean("pad_stick", false),
+            padCamera = j.optBoolean("pad_camera", false),
         )
     }
 }

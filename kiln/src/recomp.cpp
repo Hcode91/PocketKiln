@@ -1008,6 +1008,16 @@ std::string FuncEmitter::emit_insn(const Insn& i, bool& term) {
                     s0 == 0 ? reg_wr(ZYDIS_REGISTER_AL, "d").c_str() : s0 == 1 ? reg_wr(ZYDIS_REGISTER_AX, "d").c_str() : reg_wr(ZYDIS_REGISTER_EAX, "d").c_str());
         }
         break;
+    case ZYDIS_MNEMONIC_CMPXCHG8B:
+        // edx:eax against the qword: equal, it becomes ecx:ebx (ZF set); otherwise edx:eax takes it (ZF clear). Atomic
+        // (it's used with lock for 64-bit atomics and lock-free lists); only ZF changes.
+        if (mk == 0)
+            b = "{uint64_t exp=((uint64_t)c->edx<<32)|c->eax;uint64_t nv=((uint64_t)c->ecx<<32)|c->ebx;"
+                "int ok;if(!(ea&7))ok=__atomic_compare_exchange_n((uint64_t*)(KMEM+ea),&exp,nv,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);"
+                "else{uint64_t cur;memcpy(&cur,KMEM+ea,8);ok=cur==exp;if(ok)memcpy(KMEM+ea,&nv,8);else exp=cur;}"   // (unaligned: ARM can't do it atomically)
+                "fx=(keflags(fk,fa,fb,fr,fx)&~KFLAG_ZF)|(ok?KFLAG_ZF:0u);fk=KF(KF_EAGER,2);"
+                "if(!ok){c->eax=(uint32_t)exp;c->edx=(uint32_t)(exp>>32);}}";
+        break;
     case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTS: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTC: {
         int bb = i.o[0].size;
         std::string bit = R(1);

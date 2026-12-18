@@ -390,6 +390,16 @@ void reg_import_stub(const char* dll, const char* name, int nargs, uint32_t valu
     g_import_stubs[lower(dll) + "!" + name] = {nargs, value};
 }
 
+// Imports that are data, not functions (msvcrt's _adjust_fdiv): the import table points at zeroed guest memory
+static std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> g_data_imports;   // "dll!name" -> (size, address)
+void reg_data_import(const char* dll, const char* name, uint32_t size) { g_data_imports[lower(dll) + "!" + name] = {size, 0}; }
+static uint32_t data_import(const std::string& key) {
+    auto it = g_data_imports.find(key);
+    if (it == g_data_imports.end()) return 0;
+    if (!it->second.second) it->second.second = galloc(it->second.first < 16 ? 16 : it->second.first, true);
+    return it->second.second;
+}
+
 static void missing_import(KCpu* c) {
     (void)c;
     fatal("called an unimplemented Windows function (see thunk name above)");
@@ -432,6 +442,7 @@ uint32_t resolve_import_optional(const std::string& dll, const std::string& name
 
 uint32_t resolve_import(const std::string& dll, const std::string& name) {
     std::string d = import_dll_key(dll);
+    if (uint32_t a = data_import(d + "!" + name)) return a;
     auto it = g_imports.find(d + "!" + name);
     if (it != g_imports.end()) return reg_thunk(dll + "!" + name, it->second);
     auto s = g_import_stubs.find(d + "!" + name);
