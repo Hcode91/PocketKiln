@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC recompiler: switch statements in unoptimised code now get all their cases. That code keeps the case number in
+  a local variable and compares that (`cmp [ebp-x], n`), not a register. The analyser took an unrelated earlier
+  compare as the number of cases and missed the rest, so jumping to one of them stopped the game ("jump to unknown
+  guest address"). In Sonic Adventure DX this fixes the crashes meeting Knuckles in Mystic Ruins and entering the
+  casino as Tails (issue #4), and other switches like them. Recompiler version 7: built PC games offer an update.
 - PC: **controllers in mouse-driven games** (the "point" and "strategy" layouts: Avernum 3, With Authority! and
   others). The sticks move the pointer, the d-pad is the arrow keys and A clicks. The other buttons do what each game's
   `gamepad` config says (by default B right-clicks and Start is Esc). Anything can still be changed in the controls

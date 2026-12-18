@@ -306,8 +306,35 @@ void Analyser::analyse_function(Function& f) {
                     bool and_bound = false;
                     uint32_t byte_table = 0;
                     ZydisRegister cmp_reg = idx;
+                    // unoptimised code keeps the index in a local: "cmp [ebp-x], imm / ja / mov idx, [ebp-x] / jmp":
+                    // once idx is loaded from memory, only a compare of that same memory bounds it (an earlier
+                    // compare or "and" of the register is about another value)
+                    bool from_mem = false;
+                    ZydisRegister mem_base = ZYDIS_REGISTER_NONE;
+                    int64_t mem_disp = 0;
                     for (int k = (int)hist.size() - 2; k >= 0; --k) {
                         const Dec& h = hist[k];
+                        if (from_mem) {
+                            if (h.insn.mnemonic == ZYDIS_MNEMONIC_CMP && h.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                                h.ops[0].mem.base == mem_base && h.ops[0].mem.index == ZYDIS_REGISTER_NONE &&
+                                h.ops[0].mem.disp.value == mem_disp && h.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                                bound = (int64_t)(h.ops[1].imm.value.u & 0xFFFFFFFFu) + 1;
+                                break;
+                            }
+                            // the local written again before the compare: stop looking
+                            if (h.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && h.ops[0].mem.base == mem_base &&
+                                h.ops[0].mem.disp.value == mem_disp && h.insn.mnemonic != ZYDIS_MNEMONIC_CMP) break;
+                            continue;
+                        }
+                        if (!byte_table && h.insn.mnemonic == ZYDIS_MNEMONIC_MOV && h.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                            big(h.ops[0].reg.value) == cmp_reg && h.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                            h.ops[1].mem.index == ZYDIS_REGISTER_NONE &&
+                            (big(h.ops[1].mem.base) == ZYDIS_REGISTER_EBP || big(h.ops[1].mem.base) == ZYDIS_REGISTER_ESP)) {
+                            from_mem = true;
+                            mem_base = h.ops[1].mem.base;
+                            mem_disp = h.ops[1].mem.disp.value;
+                            continue;
+                        }
                         if (!byte_table && h.insn.mnemonic == ZYDIS_MNEMONIC_MOVZX &&
                             h.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && big(h.ops[0].reg.value) == idx &&
                             h.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY && h.ops[1].size == 8 &&
