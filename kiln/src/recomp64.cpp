@@ -1582,7 +1582,34 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
     std::set<uint64_t> built;
     if (opt.selective) {
         std::vector<uint64_t> level;
-        for (uint64_t va : opt.only) if (funcs.count(va) && built.insert(va).second) level.push_back(va);
+        std::set<uint64_t> seeds(opt.only.begin(), opt.only.end());
+        if (opt.siblings) {
+            // a chosen function's siblings: the other functions in the same table of pointers (a vtable, callbacks),
+            // the run of consecutive function pointers in data that holds it; they tend to be called soon after it
+            std::vector<std::pair<uint64_t, uint64_t>> ptrs;   // (where, function), in address order
+            for (const auto& sec : pe.sections()) {
+                if (sec.executable()) continue;
+                uint64_t lo = base + sec.rva, hi = lo + std::min(sec.vsize, sec.raw_size);
+                for (uint64_t a = (lo + 7) & ~7ull; a + 8 <= hi; a += 8) {
+                    uint64_t v;
+                    std::memcpy(&v, pe.ptr_va(a), 8);
+                    if (funcs.count(v)) ptrs.push_back({a, v});
+                }
+            }
+            std::map<uint64_t, std::vector<size_t>> where;   // function -> its entries in ptrs
+            for (size_t k = 0; k < ptrs.size(); ++k) where[ptrs[k].second].push_back(k);
+            for (uint64_t f : opt.only) {
+                auto it = where.find(f);
+                if (it == where.end()) continue;
+                for (size_t k : it->second) {
+                    size_t lo = k, hi = k;
+                    while (lo > 0 && k - lo < 64 && ptrs[lo - 1].first + 8 == ptrs[lo].first) --lo;
+                    while (hi + 1 < ptrs.size() && hi - k < 64 && ptrs[hi].first + 8 == ptrs[hi + 1].first) ++hi;
+                    for (size_t j = lo; j <= hi; ++j) seeds.insert(ptrs[j].second);
+                }
+            }
+        }
+        for (uint64_t va : seeds) if (funcs.count(va) && built.insert(va).second) level.push_back(va);
         for (int d = 0; d < opt.only_depth && !level.empty(); ++d) {
             std::vector<uint64_t> next;
             for (uint64_t va : level)

@@ -3,7 +3,8 @@
 // --dll <file>: a DLL of the game, recompiled with it (path relative to the exe's folder; repeat for each)
 // --ps5-game: the input is a PS5 game's folder (eboot.bin and its .prx modules), recompiled together
 //   --only <file>: build only the eboot functions listed there (hex addresses, one a line; also its entry, start
-//   functions and exports) and what they call, --depth <n> calls deep (default 1); the rest are "not built" stubs
+//   functions and exports) and what they call, --depth <n> calls deep (default 1); the rest are "not built" stubs;
+//   --siblings: also the listed functions' neighbours in tables of function pointers (vtables)
 // --ps5 <hex base>: the input is a PS5 module (eboot.bin, .prx; fake-signed SELF or ELF), laid out at that base
 // --gm: a GameMaker game: its bytecode is translated to C too (gm_native_*.c) and the runner's interpreter runs it
 // SPDX-License-Identifier: MIT
@@ -24,8 +25,10 @@ int main(int argc, char** argv) {
         if (std::string(argv[a]) == "--ps5-game") {
             kiln::Recomp64Options opt;
             opt.out_dir = argv[2];
-            for (int b = 3; b + 1 < argc; ++b) {
+            for (int b = 3; b < argc; ++b) {
                 std::string k = argv[b];
+                if (k == "--siblings") opt.siblings = true;
+                if (b + 1 >= argc) continue;
                 if (k == "--depth") opt.only_depth = std::atoi(argv[b + 1]);
                 if (k == "--only") {
                     opt.selective = true;

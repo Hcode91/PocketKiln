@@ -35,6 +35,7 @@ struct Recomp64Options {
     bool selective = false;
     std::set<uint64_t> only;
     int only_depth = 1;
+    bool siblings = false;   // also each chosen function's neighbours in tables of function pointers
     uint32_t buckets = 256;
 };
 

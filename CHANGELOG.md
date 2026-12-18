@@ -14,6 +14,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   - The first PS5 system functions: mutexes, condition variables, direct and flexible memory (one sparse shared file
     for the console's direct memory), batch maps, time, printf and the C library basics, libc start-up hooks. Error
     numbers are translated to the console's (FreeBSD's).
+  - Threads (create, join, detach, exit, attributes, once, thread-specific keys), with the SCE and POSIX names.
+  - Selected builds also take the eboot's global constructors, and (--siblings) the other functions in the same
+    tables of function pointers as a reached one, so fewer steps are needed.
 - **SSE4.2 string compares** (pcmpistri, pcmpestri, pcmpistrm, pcmpestrm, and their VEX forms) for 64-bit games. They
   were missing. All four match a real CPU on every immediate value (153,600 cases), flags included. PC ports are
   rebuilt once for this (recompiler version 9).

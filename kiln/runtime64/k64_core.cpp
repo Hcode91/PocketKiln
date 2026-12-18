@@ -777,9 +777,10 @@ extern void thread_wait_resume(ThreadObj* obj);                  // kernel32: bl
 
 static thread_local bool t_can_exit = false;
 static thread_local sigjmp_buf t_exit_jmp;
-static thread_local uint32_t t_exit_code = 0;
+static thread_local uint64_t t_exit_code = 0;
 
-[[noreturn]] void exit_current_thread(uint32_t code) {
+[[noreturn]] void exit_current_thread(uint32_t code) { exit_current_thread64(code); }
+[[noreturn]] void exit_current_thread64(uint64_t code) {
     if (t_can_exit) {
         t_exit_code = code;
         siglongjmp(t_exit_jmp, 1);
@@ -816,6 +817,39 @@ uint32_t start_thread(uint64_t fn, uint64_t param, bool suspended, ThreadObj* ob
     pthread_attr_setstacksize(&at, 8 << 20);    // host stack: recompiled code nests C calls as deep as the game does
     pthread_t th;
     if (pthread_create(&th, &at, thread_main, s) != 0) fatal("can't create a thread");
+    pthread_detach(th);
+    return t->tid;
+}
+
+// A PS5 game's thread: entry(arg) called the SysV way, on a guest stack of the given size; done(return value) when
+// it returns or exits (pthread_exit), started() first thing on the new thread
+struct SysvStart { ThreadInfo* t; uint64_t fn, arg; std::function<void()> started; std::function<void(uint64_t)> done; };
+static void* sysv_thread_main(void* p) {
+    auto* s = (SysvStart*)p;
+    t_self = s->t;
+    t_self->os_tid.store((int)gettid());
+    note_native_stack();
+    threads_add(s->t);
+    if (s->started) s->started();
+    uint64_t code = 0;
+    t_can_exit = true;
+    if (sigsetjmp(t_exit_jmp, 1) == 0) code = call_guest_sysv(s->fn, {s->arg});
+    else code = t_exit_code;
+    t_can_exit = false;
+    threads_remove(s->t);
+    if (s->done) s->done(code);
+    delete s;
+    return nullptr;
+}
+uint32_t start_thread_sysv(uint64_t fn, uint64_t arg, uint64_t stack_size, std::function<void()> started,
+                           std::function<void(uint64_t)> done) {
+    ThreadInfo* t = new_thread_info(std::max<uint64_t>(stack_size, 256 << 10));
+    auto* s = new SysvStart{t, fn, arg, std::move(started), std::move(done)};
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 8 << 20);
+    pthread_t th;
+    if (pthread_create(&th, &at, sysv_thread_main, s) != 0) fatal("can't create a thread");
     pthread_detach(th);
     return t->tid;
 }

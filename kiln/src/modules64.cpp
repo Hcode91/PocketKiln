@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdio>
 #include <dirent.h>
+#include <cstring>
 #include <functional>
 
 namespace kiln {
@@ -124,6 +125,14 @@ static bool recompile_modules(const std::vector<GameModule64>& mods, Recomp64Opt
             const auto& pe = *m.pe;
             o.only.insert(pe.entry_va());
             for (const auto& e : pe.exports()) if (e.rva) o.only.insert(pe.image_base() + e.rva);
+            // and its global constructors (the init array: called one after another at start-up)
+            const auto& ps = pe.ps5();
+            for (uint64_t k = 0; k < ps.init_array_n; ++k)
+                if (const uint8_t* q = pe.ptr_va(ps.init_array_va + 8 * k)) {
+                    uint64_t fn;
+                    std::memcpy(&fn, q, 8);
+                    if (fn && fn != ~0ull) o.only.insert(fn);
+                }
         }
         if (progress)
             o.progress = [&, k](const char* phase, uint64_t done, uint64_t total) {

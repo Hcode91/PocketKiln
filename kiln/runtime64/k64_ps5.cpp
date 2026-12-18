@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
+#include <sched.h>
 #include <pthread.h>
 #include <vector>
 #include <ctime>
@@ -378,12 +381,170 @@ void sceKernelBatchMap(K64* c) { batch_map(c, pa(c, 0), (int)pa(c, 1), pa(c, 2),
 void sceKernelBatchMap2(K64* c) { batch_map(c, pa(c, 0), (int)pa(c, 1), pa(c, 2), (int)pa(c, 3)); }
 
 // ---- libkernel: threads (the calling thread's handle: a block of its own the game can hold on to)
-thread_local uint64_t t_self = 0;
+// A thread's handle is a block the game holds (ScePthread); ours is kept in a map from it.
+struct Thr {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false, detached = false;
+    uint64_t value = 0;
+    uint32_t tid = 0;
+    std::string name;
+};
+std::mutex g_thr_lock;
+std::map<uint64_t, std::shared_ptr<Thr>> g_thr;   // handle -> thread
+thread_local uint64_t t_handle = 0;
 uint64_t self_handle() {
-    if (!t_self) t_self = (uint64_t)(uintptr_t)calloc(1, 0x400);
-    return t_self;
+    if (!t_handle) {   // a thread the game didn't create (the main one)
+        t_handle = (uint64_t)(uintptr_t)calloc(1, 0x400);
+        std::lock_guard<std::mutex> l(g_thr_lock);
+        auto t = std::make_shared<Thr>();
+        t->name = "main";
+        g_thr[t_handle] = t;
+    }
+    return t_handle;
+}
+std::shared_ptr<Thr> thr(uint64_t h) {
+    std::lock_guard<std::mutex> l(g_thr_lock);
+    auto it = g_thr.find(h);
+    return it == g_thr.end() ? nullptr : it->second;
 }
 void scePthreadSelf(K64* c) { ret(c, self_handle()); }
+
+// thread attributes: a block holding a pointer to ours
+struct ThrAttr { uint64_t stack = 1 << 20; int detach = 0, inherit = 0, policy = 0, prio = 700; uint64_t affinity = 0x7F; };
+ThrAttr* tattr(uint64_t a) { return a && m64(a) ? (ThrAttr*)(uintptr_t)m64(a) : nullptr; }
+int tattr_init(uint64_t a) { if (!a) return EINVAL; w64(a, (uint64_t)(uintptr_t)new ThrAttr); return 0; }
+int tattr_destroy(uint64_t a) { if (ThrAttr* t = tattr(a)) { delete t; w64(a, 0); return 0; } return EINVAL; }
+
+int thread_create(uint64_t out, uint64_t attr, uint64_t entry, uint64_t arg, const std::string& name) {
+    if (!out || !entry) return EINVAL;
+    ThrAttr def;
+    ThrAttr* at = tattr(attr) ? tattr(attr) : &def;
+    uint64_t h = (uint64_t)(uintptr_t)calloc(1, 0x400);
+    auto t = std::make_shared<Thr>();
+    t->name = name;
+    t->detached = at->detach != 0;
+    {
+        std::lock_guard<std::mutex> l(g_thr_lock);
+        g_thr[h] = t;
+    }
+    w64(out, h);
+    t->tid = start_thread_sysv(entry, arg, at->stack, [h] { t_handle = h; }, [t, h](uint64_t v) {
+        std::lock_guard<std::mutex> l(t->mu);
+        t->value = v;
+        t->done = true;
+        t->cv.notify_all();
+        if (t->detached) { std::lock_guard<std::mutex> g(g_thr_lock); g_thr.erase(h); }
+    });
+    log("PS5 thread %u started: %s", t->tid, name.c_str());
+    return 0;
+}
+int thread_join(uint64_t h, uint64_t value_out) {
+    auto t = thr(h);
+    if (!t) return ESRCH;
+    std::unique_lock<std::mutex> l(t->mu);
+    t->cv.wait(l, [&] { return t->done; });
+    if (value_out) w64(value_out, t->value);
+    l.unlock();
+    std::lock_guard<std::mutex> g(g_thr_lock);
+    g_thr.erase(h);
+    return 0;
+}
+int thread_detach(uint64_t h) {
+    auto t = thr(h);
+    if (!t) return ESRCH;
+    std::lock_guard<std::mutex> l(t->mu);
+    t->detached = true;
+    if (t->done) { std::lock_guard<std::mutex> g(g_thr_lock); g_thr.erase(h); }
+    return 0;
+}
+void scePthreadCreate(K64* c) { sce(c, thread_create(pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), gstr(pa(c, 4), 64))); }
+void pthread_create_(K64* c) { px(c, thread_create(pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), "")); }
+void pthread_create_name_np_(K64* c) { px(c, thread_create(pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), gstr(pa(c, 4), 64))); }
+void scePthreadJoin(K64* c) { sce(c, thread_join(pa(c, 0), pa(c, 1))); }
+void pthread_join_(K64* c) { px(c, thread_join(pa(c, 0), pa(c, 1))); }
+void scePthreadDetach(K64* c) { sce(c, thread_detach(pa(c, 0))); }
+void pthread_detach_(K64* c) { px(c, thread_detach(pa(c, 0))); }
+void scePthreadExit(K64* c) { exit_current_thread64(pa(c, 0)); }
+void scePthreadEqual(K64* c) { ret(c, pa(c, 0) == pa(c, 1)); }
+void scePthreadGetthreadid(K64* c) { ret(c, (uint32_t)gettid()); }
+void scePthreadYield(K64* c) { sched_yield(); ret(c, 0); }
+void scePthreadGetname(K64* c) {   // (thread, buffer of 32)
+    auto t = thr(pa(c, 0));
+    std::string n = t ? t->name : "";
+    if (pa(c, 1)) { size_t k = std::min<size_t>(n.size(), 31); std::memcpy((void*)(uintptr_t)pa(c, 1), n.data(), k); w8(pa(c, 1) + k, 0); }
+    sce(c, t ? 0 : ESRCH);
+}
+void ok0(K64* c) { ret(c, 0); }   // priorities, affinity and the like: accepted, the host's scheduler decides
+void scePthreadGetaffinity(K64* c) { if (pa(c, 1)) w64(pa(c, 1), 0x7F); ret(c, 0); }
+void scePthreadGetprio(K64* c) { if (pa(c, 1)) w32(pa(c, 1), 700); ret(c, 0); }
+void scePthreadAttrInit(K64* c) { sce(c, tattr_init(pa(c, 0))); }
+void scePthreadAttrDestroy(K64* c) { sce(c, tattr_destroy(pa(c, 0))); }
+void pthread_attr_init_(K64* c) { px(c, tattr_init(pa(c, 0))); }
+void pthread_attr_destroy_(K64* c) { px(c, tattr_destroy(pa(c, 0))); }
+template <int Which> void attr_set(K64* c) {   // the value in the second argument
+    ThrAttr* t = tattr(pa(c, 0));
+    if (!t) { ret(c, sce_err(EINVAL)); return; }
+    uint64_t v = pa(c, 1);
+    switch (Which) {
+    case 0: t->stack = v; break;
+    case 1: t->detach = (int)v; break;
+    case 2: t->inherit = (int)v; break;
+    case 3: t->policy = (int)v; break;
+    case 4: t->prio = v ? (int)m32(v) : t->prio; break;   // (a sched_param)
+    case 5: t->affinity = v; break;
+    }
+    ret(c, 0);
+}
+template <int Which> void attr_get(K64* c) {
+    ThrAttr* t = tattr(pa(c, 0));
+    uint64_t o = pa(c, 1);
+    if (!t || !o) { ret(c, sce_err(EINVAL)); return; }
+    switch (Which) {
+    case 0: w64(o, t->stack); break;
+    case 1: w32(o, (uint32_t)t->detach); break;
+    case 4: w32(o, (uint32_t)t->prio); break;
+    case 5: w64(o, t->affinity); break;
+    }
+    ret(c, 0);
+}
+void scePthreadAttrGet(K64* c) {   // (thread, attribute): a thread's attributes, as made
+    if (!tattr(pa(c, 1))) tattr_init(pa(c, 1));
+    ret(c, 0);
+}
+// once: a 4-byte state then a mutex pointer on the console; here the state alone, under one lock
+std::recursive_mutex g_once_lock;
+void scePthreadOnce(K64* c) {
+    uint64_t o = pa(c, 0), fn = pa(c, 1);
+    std::lock_guard<std::recursive_mutex> l(g_once_lock);
+    if (m32(o) != 2) { w32(o, 2); call_guest_sysv(fn, {}); }
+    ret(c, 0);
+}
+// thread-specific keys
+std::mutex g_key_lock;
+std::vector<uint64_t> g_key_dtor;   // key -> destructor (0 free key slots too)
+std::vector<bool> g_key_used;
+thread_local std::map<int, uint64_t> t_specific;
+int key_create(uint64_t out, uint64_t dtor) {
+    std::lock_guard<std::mutex> l(g_key_lock);
+    size_t k = 0;
+    while (k < g_key_used.size() && g_key_used[k]) ++k;
+    if (k == g_key_used.size()) { g_key_used.push_back(false); g_key_dtor.push_back(0); }
+    g_key_used[k] = true;
+    g_key_dtor[k] = dtor;
+    w32(out, (uint32_t)k + 1);   // (keys from 1)
+    return 0;
+}
+void scePthreadKeyCreate(K64* c) { sce(c, key_create(pa(c, 0), pa(c, 1))); }
+void pthread_key_create_(K64* c) { px(c, key_create(pa(c, 0), pa(c, 1))); }
+void scePthreadKeyDelete(K64* c) {
+    std::lock_guard<std::mutex> l(g_key_lock);
+    size_t k = (size_t)(uint32_t)pa(c, 0) - 1;
+    if (k < g_key_used.size()) g_key_used[k] = false;
+    ret(c, 0);
+}
+void scePthreadSetspecific(K64* c) { t_specific[(int)pa(c, 0)] = pa(c, 1); ret(c, 0); }
+void scePthreadGetspecific(K64* c) { auto it = t_specific.find((int)pa(c, 0)); ret(c, it == t_specific.end() ? 0 : it->second); }
 thread_local int32_t t_errno = 0;
 void error_(K64* c) { ret(c, (uint64_t)(uintptr_t)&t_errno); }   // __error: where errno is
 
@@ -615,6 +776,42 @@ void register_ps5() {
     reg("libkernel", "pthread_self", scePthreadSelf);
     reg("libScePosix", "pthread_self", scePthreadSelf);
     reg("libkernel", "__error", error_);
+    // threads
+    const char* lk = "libkernel";
+    reg(lk, "scePthreadCreate", scePthreadCreate); reg(lk, "scePthreadJoin", scePthreadJoin);
+    reg(lk, "scePthreadDetach", scePthreadDetach); reg(lk, "scePthreadExit", scePthreadExit);
+    reg(lk, "scePthreadEqual", scePthreadEqual); reg(lk, "scePthreadGetthreadid", scePthreadGetthreadid);
+    reg(lk, "scePthreadYield", scePthreadYield); reg(lk, "scePthreadGetname", scePthreadGetname);
+    reg(lk, "scePthreadSetaffinity", ok0); reg(lk, "scePthreadGetaffinity", scePthreadGetaffinity);
+    reg(lk, "scePthreadSetprio", ok0); reg(lk, "scePthreadGetprio", scePthreadGetprio);
+    reg(lk, "scePthreadRename", ok0); reg(lk, "scePthreadSetName", ok0);
+    reg(lk, "scePthreadAttrInit", scePthreadAttrInit); reg(lk, "scePthreadAttrDestroy", scePthreadAttrDestroy);
+    reg(lk, "scePthreadAttrSetstacksize", attr_set<0>); reg(lk, "scePthreadAttrGetstacksize", attr_get<0>);
+    reg(lk, "scePthreadAttrSetdetachstate", attr_set<1>); reg(lk, "scePthreadAttrGetdetachstate", attr_get<1>);
+    reg(lk, "scePthreadAttrSetinheritsched", attr_set<2>); reg(lk, "scePthreadAttrSetschedpolicy", attr_set<3>);
+    reg(lk, "scePthreadAttrSetschedparam", attr_set<4>); reg(lk, "scePthreadAttrGetschedparam", attr_get<4>);
+    reg(lk, "scePthreadAttrSetaffinity", attr_set<5>); reg(lk, "scePthreadAttrGetaffinity", attr_get<5>);
+    reg(lk, "scePthreadAttrGet", scePthreadAttrGet);
+    reg(lk, "scePthreadOnce", scePthreadOnce);
+    reg(lk, "scePthreadKeyCreate", scePthreadKeyCreate); reg(lk, "scePthreadKeyDelete", scePthreadKeyDelete);
+    reg(lk, "scePthreadSetspecific", scePthreadSetspecific); reg(lk, "scePthreadGetspecific", scePthreadGetspecific);
+    for (const char* lib : {"libkernel", "libScePosix"}) {
+        reg(lib, "pthread_create", pthread_create_); reg(lib, "pthread_create_name_np", pthread_create_name_np_);
+        reg(lib, "pthread_join", pthread_join_); reg(lib, "pthread_detach", pthread_detach_);
+        reg(lib, "pthread_exit", scePthreadExit); reg(lib, "pthread_equal", scePthreadEqual);
+        reg(lib, "sched_yield", scePthreadYield); reg(lib, "pthread_yield", scePthreadYield);
+        reg(lib, "pthread_attr_init", pthread_attr_init_); reg(lib, "pthread_attr_destroy", pthread_attr_destroy_);
+        reg(lib, "pthread_attr_setstacksize", attr_set<0>); reg(lib, "pthread_attr_getstacksize", attr_get<0>);
+        reg(lib, "pthread_attr_setdetachstate", attr_set<1>); reg(lib, "pthread_attr_getdetachstate", attr_get<1>);
+        reg(lib, "pthread_attr_setinheritsched", attr_set<2>); reg(lib, "pthread_attr_setschedpolicy", attr_set<3>);
+        reg(lib, "pthread_attr_setschedparam", attr_set<4>); reg(lib, "pthread_attr_getschedparam", attr_get<4>);
+        reg(lib, "pthread_attr_setsolosched_np", ok0);
+        reg(lib, "pthread_getschedparam", ok0); reg(lib, "pthread_setschedparam", ok0);
+        reg(lib, "sched_get_priority_max", ok0); reg(lib, "sched_get_priority_min", ok0);
+        reg(lib, "pthread_once", scePthreadOnce);
+        reg(lib, "pthread_key_create", pthread_key_create_); reg(lib, "pthread_key_delete", scePthreadKeyDelete);
+        reg(lib, "pthread_setspecific", scePthreadSetspecific); reg(lib, "pthread_getspecific", scePthreadGetspecific);
+    }
     for (const char* n : {"_write", "write", "sceKernelWrite"}) reg("libkernel", n, write_);
     reg("libScePosix", "write", write_);
     reg("libkernel", "sceKernelGetDirectMemorySize", sceKernelGetDirectMemorySize);

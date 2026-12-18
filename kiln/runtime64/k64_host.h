@@ -61,6 +61,9 @@ void set_last_error(uint32_t e);
 uint32_t last_error();
 // Starts a guest thread running fn(param); returns its id. The handle is managed by kernel32.
 uint32_t start_thread(uint64_t fn, uint64_t param, bool suspended, struct ThreadObj* obj);
+uint32_t start_thread_sysv(uint64_t fn, uint64_t arg, uint64_t stack_size, std::function<void()> started,
+                           std::function<void(uint64_t)> done);   // a PS5 game's thread
+[[noreturn]] void exit_current_thread64(uint64_t code);           // pthread_exit
 [[noreturn]] void exit_current_thread(uint32_t code);
 // SuspendThread / ResumeThread by thread id: the previous suspend count, or -1 if there's no such thread; and a
 // thread's guest registers (while it's suspended, they hold still)
