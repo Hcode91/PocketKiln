@@ -60,6 +60,7 @@ object LogReport {
         out.bufferedWriter().use { w ->
             w.appendLine("PocketKiln ${pkg.versionName} (${pkg.longVersionCode})")
             w.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+            w.appendLine(Gpu.describe() + ", memory pages ${android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) / 1024} KB")
             if (Build.VERSION.SDK_INT >= 31) w.appendLine("SoC: ${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}")
             w.appendLine("Game: ${File(dir, "game_id.txt").takeIf { it.exists() }?.readText() ?: "(none run yet)"}")
             w.appendLine("Report made: $stamp")

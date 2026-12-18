@@ -1625,7 +1625,11 @@ static uint64_t vreserve(uint64_t want, uint64_t size) {
 static bool vcommit(VRegion* r, uint64_t a, uint64_t size) {
     uint64_t lo = a & ~(VPAGE - 1), hi = (a + size + VPAGE - 1) & ~(VPAGE - 1);
     if (lo < r->base || hi > r->base + r->size) return false;
-    if (mprotect((void*)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE) != 0) return false;
+    // (on a phone with 16 KB pages the protection covers whole host pages: a neighbouring 4 KB page Windows would
+    // keep reserved becomes usable too, which no game notices)
+    static const uint64_t hp = (uint64_t)getpagesize();
+    uint64_t hlo = lo & ~(hp - 1), hhi = (hi + hp - 1) & ~(hp - 1);
+    if (mprotect((void*)(uintptr_t)hlo, hhi - hlo, PROT_READ | PROT_WRITE) != 0) return false;
     for (uint64_t p = lo; p < hi; p += VPAGE) r->committed[(p - r->base) / VPAGE] = 1;
     return true;
 }
@@ -1679,8 +1683,14 @@ FN(VirtualFree) {
         uint64_t lo = addr & ~(VPAGE - 1);
         uint64_t hi = size ? (addr + size + VPAGE - 1) & ~(VPAGE - 1) : r->base + r->size;
         hi = std::min(hi, r->base + r->size);
-        mmap((void*)(uintptr_t)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-        for (uint64_t p = lo; p < hi; p += VPAGE) r->committed[(p - r->base) / VPAGE] = 0;
+        // whole host pages are given back; 4 KB pages sharing a host page with others stay mapped, zeroed (16 KB pages)
+        static const uint64_t hp = (uint64_t)getpagesize();
+        uint64_t hlo = (lo + hp - 1) & ~(hp - 1), hhi = hi & ~(hp - 1);
+        if (hhi > hlo) mmap((void*)(uintptr_t)hlo, hhi - hlo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+        for (uint64_t p = lo; p < hi; p += VPAGE) {
+            if ((p < hlo || p >= hhi) && r->committed[(p - r->base) / VPAGE]) memset((void*)(uintptr_t)p, 0, VPAGE);
+            r->committed[(p - r->base) / VPAGE] = 0;
+        }
         ret(c, 1);
         return;
     }

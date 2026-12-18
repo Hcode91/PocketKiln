@@ -4,6 +4,23 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **Mali and Tensor phones** (and PowerVR, MediaTek, Exynos). PocketKiln now tells GPU families apart (`Gpu.kt`), and
+  the game log says which one was found:
+  - DXVK on Mali and PowerVR: their Vulkan drivers have no BC (DXT) compressed textures and no clip distances
+    (Winlator's Vortek layer works around the same gaps). DXVK uses both for nearly every PC game, so the Auto
+    renderer picks OpenGL ES there. PocketKiln's OpenGL ES renderers decode those textures themselves (BC1-7). The
+    game page explains this, and DXVK can still be chosen by hand.
+  - The "Mali / tile-based GPU help" switch is on by default on Mali and PowerVR. The player can turn it off.
+  - Custom Vulkan drivers (Turnip, Qualcomm's) are Adreno-only. On a known non-Adreno GPU their buttons are hidden
+    and a driver picked before isn't loaded.
+- **16 KB memory pages** (Pixel 8 and later with the 16 KB option, and newer Android 16 phones):
+  - PocketKiln's main library and the OUYA engine were 4 KB aligned, so the app couldn't start there. They're now
+    built for 16 KB pages, and CI warns about any library in the APK that isn't.
+  - 64-bit PC games' VirtualAlloc commits and decommits whole host pages, since 4 KB protections fail on 16 KB pages.
+  - The log says the phone's page size.
+- PC (desktop runner): KILN_DUMP_SHADERS now also writes the Direct3D 9 and 10 renderers' GLSL, to check against
+  the GLSL ES spec with glslangValidator. Strict compilers like Mali's follow the spec where Adreno's lets things
+  through.
 - Sonic Adventure DX: a **Level select** in the in-game menu (Back), for testing. Pick Sonic, Tails, Knuckles,
   Amy, Big or E-102 Gamma, then any of their stages, bosses, sub-games (Sky Chase, Sand Hill, Twinkle Circuit) or
   an area of Station Square, Mystic Ruins or the Egg Carrier. The game goes there as soon as you're playing (not in a

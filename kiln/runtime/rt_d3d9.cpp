@@ -472,6 +472,13 @@ Device* d3d9_device_from(uint32_t obj) { return H<Device>(obj); }
 // ------------------------------------------------------------------ GL helpers
 static GLuint compile(GLenum type, const std::string& src, std::string& log_) {
     GLuint s = glCreateShader(type);
+    // KILN_DUMP_SHADERS=<folder>: every shader's GLSL as <n>.vert / <n>.frag, to check against the GLSL ES spec
+    // (glslangValidator) for strict drivers such as Mali's (desktop runner)
+    if (const char* dir = kiln_switch("KILN_DUMP_SHADERS")) {
+        static std::atomic<int> n{0};
+        std::string path = std::string(dir) + "/" + std::to_string(n++) + (type == GL_VERTEX_SHADER ? ".vert" : ".frag");
+        if (FILE* f = fopen(path.c_str(), "w")) { fwrite(src.data(), 1, src.size(), f); fclose(f); }
+    }
     const char* p = src.c_str();
     glShaderSource(s, 1, &p, nullptr);
     glCompileShader(s);

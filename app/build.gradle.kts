@@ -33,7 +33,7 @@ android {
         buildConfigField("int", "ARM_RECOMP_VERSION", "$armRecompilerVersion")
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
-            cmake { arguments += listOf("-DANDROID_STL=c++_static") }
+            cmake { arguments += listOf("-DANDROID_STL=c++_static", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON") }   // (16 KB-page phones)
         }
     }
 
@@ -250,7 +250,8 @@ val buildRelicEngine by tasks.registering {
             commandLine(File(cmakeBin, "cmake").path, "-S", "$relicDir/engine", "-B", dir.path, "-G", "Ninja",
                 "-DCMAKE_MAKE_PROGRAM=" + File(cmakeBin, "ninja").path,
                 "-DCMAKE_TOOLCHAIN_FILE=" + File(android.ndkDirectory, "build/cmake/android.toolchain.cmake").path,
-                "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-29", "-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release")
+                "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-29", "-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release",
+                "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON")
         }
         project.exec { commandLine(File(cmakeBin, "cmake").path, "--build", dir.path, "--target", "pocketouya_engine") }
         copy { from(File(dir, "libpocketouya_engine.so")); into(relicEngineLibs.get().dir("arm64-v8a").asFile) }

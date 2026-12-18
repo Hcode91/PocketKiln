@@ -142,6 +142,20 @@ jobs:
       - name: Build APK
         run: ./gradlew assembleRelease --no-daemon
 
+      - name: Check every library loads on 16 KB-page phones
+        # Phones with 16 KB memory pages (Pixel 8 and later in 16 KB mode, newer Android 16 phones) can't load a
+        # library whose segments are 4 KB aligned: the app would close at once. Listed as warnings for now.
+        run: |
+          mkdir -p "$RUNNER_TEMP/libs16k" && cd "$RUNNER_TEMP/libs16k"
+          unzip -o -q "$GITHUB_WORKSPACE/app/build/outputs/apk/release/app-release.apk" 'lib/arm64-v8a/*.so'
+          bad=0
+          for f in lib/arm64-v8a/*.so; do
+            a=$(readelf -lW "$f" | awk '$1=="LOAD" {print $NF}' | sort -u | head -1)
+            if [ -n "$a" ] && [ $((a)) -lt 16384 ]; then echo "::warning::$(basename "$f") is aligned to $a, not 16 KB"; bad=1; fi
+          done
+          [ "$bad" = 0 ] && echo "All libraries are 16 KB aligned"
+          true
+
       - name: Check the APK has the Godot engine built here (not the Maven one)
         # (the packaging strips the library, so its bytes differ from the build: the Maven copy is told apart by the
         # message it gives when refusing a game outside the APK, which the build here doesn't have)

@@ -906,7 +906,7 @@ class MainActivity : Activity() {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "GRAPHICS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             val choices = listOf("auto", "opengl", "dxvk")
-            val auto = if (cfg.rendererAuto == "dxvk") "DXVK" else "OpenGL ES"
+            val auto = if (cfg.rendererAuto == "dxvk" && Gpu.dxvkLikely) "DXVK" else "OpenGL ES"
             val labels = listOf("Auto ($auto)", "OpenGL ES", "DXVK (Vulkan)")
             val cur = prefs.getString("renderer_${cfg.id}", "auto") ?: "auto"
             p.addView(Ui.button(this, "Renderer: ${labels[choices.indexOf(cur).coerceAtLeast(0)]}", R.drawable.ic_build, false) {
@@ -919,7 +919,12 @@ class MainActivity : Activity() {
             p.addView(Ui.text(this, "Auto picks DXVK for demanding 3D games and OpenGL ES for lighter ones. DXVK runs " +
                 (if (cfg.isWin64) "Direct3D 11" else "Direct3D 9 (32-bit games drawing with an older Direct3D keep OpenGL ES)") + " on " +
                 "Vulkan, and needs a driver with the features it uses: if the phone's own driver lacks them, the game uses OpenGL ES " +
-                "and says so in its log. A Turnip driver (such as PocketTurnip) usually has them.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+                "and says so in its log. A Turnip driver (such as PocketTurnip) usually has them." +
+                (if (!Gpu.dxvkLikely) " This phone has a ${Gpu.kind.label} GPU, whose Vulkan driver has no BC (DXT) compressed textures, " +
+                    "which DXVK needs for nearly every PC game: Auto uses OpenGL ES, which decodes them itself." else ""),
+                12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            // custom drivers (Turnip, Qualcomm's) only run on Adreno GPUs
+            if (Gpu.isAdreno || VulkanDriver.list(this).isNotEmpty()) {
             val drivers = VulkanDriver.list(this)
             val using = VulkanDriver.forGame(this, prefs, cfg.id)
             p.addView(Ui.button(this, "Vulkan driver: ${using?.label ?: "the phone's own"}", R.drawable.ic_build, false) {
@@ -946,8 +951,10 @@ class MainActivity : Activity() {
             }
             p.addView(Ui.text(this, "Drivers are shared by all games, and each game picks its own. Turnip builds (such as PocketTurnip) " +
                 "and Qualcomm's own Adreno drivers work, in the driver package format emulators use (a .zip with meta.json) or as a " +
-                "bare .so. The game's log says which driver loaded, and what's missing if DXVK can't use it.", 12f, Ui.TEXT_DIM)
-                .apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+                "bare .so. The game's log says which driver loaded, and what's missing if DXVK can't use it." +
+                (if (!Gpu.isAdreno) " They are made for Adreno GPUs, and this phone has a ${Gpu.kind.label} GPU, so the phone's own driver is used." else ""),
+                12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            }
         }
         if (s == State.READY && !cfg.fromFile && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -1021,7 +1028,7 @@ class MainActivity : Activity() {
                 setPadding(dp(4f), 0, dp(4f), dp(6f))
             })
             for (sw in PERF_SWITCHES) {
-                p.addView(toggle(sw.label, prefs.getBoolean(perfKey(cfg, sw.bit), false)) {
+                p.addView(toggle(sw.label, perfOn(prefs, cfg, sw.bit)) {
                     prefs.edit().putBoolean(perfKey(cfg, sw.bit), it).apply()
                 })
                 p.addView(Ui.text(this, sw.about, 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
@@ -1103,8 +1110,12 @@ class MainActivity : Activity() {
     /** The switches turned on for a game, as the bitmask the runtime reads. */
     private fun perfFlags(cfg: GameConfig): Int {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        return PERF_SWITCHES.filter { prefs.getBoolean(perfKey(cfg, it.bit), false) }.fold(0) { f, sw -> f or (1 shl sw.bit) }
+        return PERF_SWITCHES.filter { perfOn(prefs, cfg, it.bit) }.fold(0) { f, sw -> f or (1 shl sw.bit) }
     }
+
+    /** A switch's setting: the player's, else on for the tile-based GPU help on a Mali or PowerVR phone. */
+    private fun perfOn(prefs: android.content.SharedPreferences, cfg: GameConfig, bit: Int): Boolean =
+        prefs.getBoolean(perfKey(cfg, bit), bit == 4 && Gpu.isTiled)
 
     /** The Online play switch: one for a game and its expansions. */
     private fun onlineKey(cfg: GameConfig) = "online_${cfg.parent.ifEmpty { cfg.id }}"
@@ -1479,7 +1490,8 @@ class MainActivity : Activity() {
     private fun rendererFor(cfg: GameConfig): String {
         if (!cfg.isWin64 && !cfg.isWin32) return "opengl"
         val p = getSharedPreferences(PREFS, MODE_PRIVATE).getString("renderer_${cfg.id}", "auto") ?: "auto"
-        return if (p == "auto") (if (cfg.rendererAuto == "dxvk") "dxvk" else "opengl") else p
+        // Auto: DXVK only where the GPU's Vulkan driver has what it needs (not Mali or PowerVR: no BC textures)
+        return if (p == "auto") (if (cfg.rendererAuto == "dxvk" && Gpu.dxvkLikely) "dxvk" else "opengl") else p
     }
 
     // ---------------------------------------------------------------- Vita games' downloadable content
@@ -2718,8 +2730,8 @@ class MainActivity : Activity() {
             .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true))
             .putExtra("limit60", !cfg.isWin64 && prefs.getBoolean("fps60_${cfg.id}", cfg.limit60))
             .putExtra("renderer", rendererFor(cfg))
-            .putExtra("vulkanDriverDir", VulkanDriver.forGame(this, prefs, cfg.id)?.dir?.path ?: "")
-            .putExtra("vulkanDriverName", VulkanDriver.forGame(this, prefs, cfg.id)?.library ?: "")
+            .putExtra("vulkanDriverDir", (if (Gpu.isAdreno) VulkanDriver.forGame(this, prefs, cfg.id)?.dir?.path else null) ?: "")
+            .putExtra("vulkanDriverName", (if (Gpu.isAdreno) VulkanDriver.forGame(this, prefs, cfg.id)?.library else null) ?: "")
             .putExtra("perfFlags", perfFlags(cfg)))
     }
 
