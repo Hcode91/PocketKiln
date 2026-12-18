@@ -48,6 +48,71 @@ F(alSourceQueueBuffers, V_i_i_p) F(alSourceUnqueueBuffers, V_i_i_p)
 F(alcOpenDevice, P_p) F(alcCloseDevice, I_p) F(alcCreateContext, P_p_p) F(alcDestroyContext, V_p)
 F(alcGetCurrentContext, P_v) F(alcMakeContextCurrent, I_p)
 
+void *al_out_new(void);
+void al_out_queue(void *p, const int16_t *pcm, int frames, int channels, int rate, float gain);
+void al_out_free(void *p);
+typedef struct { uint32_t buf, gptr, size, fmt, freq; } StaticBuf;
+static StaticBuf sbufs[64];
+static int nsbufs;
+static pthread_mutex_t static_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct {
+    uint32_t src, buf;
+    int used, looping;
+    float gain;
+    volatile int playing, stop;
+    volatile uint32_t pos;      /* bytes read so far (the reported offset is this within the buffer) */
+    pthread_t th;
+} StaticSrc;
+static StaticSrc ssrcs[16];
+static StaticBuf *static_buf(uint32_t b) { for (int i = 0; i < nsbufs; i++) if (sbufs[i].buf == b) return &sbufs[i]; return NULL; }
+static StaticSrc *static_src(uint32_t s) { for (int i = 0; i < 16; i++) if (ssrcs[i].used && ssrcs[i].src == s) return &ssrcs[i]; return NULL; }
+IMP(_alBufferDataStatic) {
+    uint32_t b = ARG(c, 0), fmt = ARG(c, 1), p = ARG(c, 2), n = ARG(c, 3), f = ARG(c, 4);
+    pthread_mutex_lock(&static_mu);
+    StaticBuf *sb = static_buf(b);
+    if (!sb && nsbufs < 64) sb = &sbufs[nsbufs++];
+    if (sb) { sb->buf = b; sb->gptr = p; sb->size = n; sb->fmt = fmt; sb->freq = f; }
+    pthread_mutex_unlock(&static_mu);
+    if (get_alBufferData()) get_alBufferData()(b, fmt, PTR(p), n, f);   /* (a copy too, for a plain play) */
+}
+static void *static_feed(void *arg) {
+    StaticSrc *s = arg;
+    StaticBuf sb;
+    pthread_mutex_lock(&static_mu);
+    StaticBuf *p = static_buf(s->buf);
+    if (p) sb = *p;
+    pthread_mutex_unlock(&static_mu);
+    void *out = p ? al_out_new() : NULL;
+    if (!out || !sb.size) { s->playing = 0; return NULL; }
+    int ch = (sb.fmt == 0x1102 || sb.fmt == 0x1103) ? 2 : 1, bits16 = (sb.fmt == 0x1101 || sb.fmt == 0x1103);
+    uint32_t fb = (uint32_t)ch * (bits16 ? 2u : 1u);   /* bytes per frame */
+    rt_log("[al] static buffer %u (%u bytes, %u Hz) played from the game's memory%s", sb.buf, sb.size, sb.freq, s->looping ? ", looping" : "");
+    int chunk = 512;                                   /* frames per block: about 12 ms at 44 kHz */
+    int16_t pcm[512 * 2];
+    while (!s->stop) {
+        for (int i = 0; i < chunk; i++) {
+            uint32_t at = s->pos % sb.size;
+            if (!s->looping && s->pos >= sb.size) { chunk = i; break; }
+            for (int k = 0; k < ch; k++) {
+                uint32_t a = sb.gptr + at + (uint32_t)k * (bits16 ? 2u : 1u);
+                pcm[i * ch + k] = bits16 ? (int16_t)LD16(a) : (int16_t)(((int)LD8(a) - 128) << 8);
+            }
+            s->pos += fb;
+        }
+        if (chunk <= 0) break;
+        al_out_queue(out, pcm, chunk, ch, (int)sb.freq, s->gain);   /* waits while enough is queued */
+    }
+    al_out_free(out);
+    s->playing = 0;
+    return NULL;
+}
+static void static_stop(StaticSrc *s) {
+    if (!s->playing && !s->th) return;
+    s->stop = 1;
+    if (s->th) { pthread_join(s->th, NULL); s->th = 0; }
+    s->playing = 0;
+}
+
 /* device and context handles are host pointers: the guest gets small ids */
 static void *handles[16]; static int nhandles;
 static uint32_t wrap(void *p) { if (!p) return 0; for (int i = 0; i < nhandles; i++) if (handles[i] == p) return 0x100 + (uint32_t)i; handles[nhandles] = p; return 0x100 + (uint32_t)nhandles++; }
@@ -59,7 +124,10 @@ static void fake_gen(CPU *c) { for (uint32_t i = 0; i < ARG(c, 0); i++) ST32(ARG
 IMP(_alGenBuffers) { if (get_alGenBuffers()) get_alGenBuffers()(ARG(c, 0), PTR(ARG(c, 1))); else fake_gen(c); }
 IMP(_alGenSources) { if (get_alGenSources()) get_alGenSources()(ARG(c, 0), PTR(ARG(c, 1))); else fake_gen(c); }
 IMP(_alDeleteBuffers) { if (get_alDeleteBuffers()) get_alDeleteBuffers()(ARG(c, 0), PTR(ARG(c, 1))); }
-IMP(_alDeleteSources) { if (get_alDeleteSources()) get_alDeleteSources()(ARG(c, 0), PTR(ARG(c, 1))); }
+IMP(_alDeleteSources) {
+    for (uint32_t i = 0; i < ARG(c, 0); i++) { StaticSrc *ss = static_src(LD32(ARG(c, 1) + 4 * i)); if (ss) { static_stop(ss); ss->used = 0; } }
+    if (get_alDeleteSources()) get_alDeleteSources()(ARG(c, 0), PTR(ARG(c, 1)));
+}
 IMP(_alBufferData) { if (get_alBufferData()) get_alBufferData()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2)), ARG(c, 3), ARG(c, 4)); }
 IMP(_alDistanceModel) { if (get_alDistanceModel()) get_alDistanceModel()(ARG(c, 0)); }
 IMP(_alEnable) { if (get_alEnable()) get_alEnable()(ARG(c, 0)); }
@@ -76,6 +144,14 @@ IMP(_alGetListeneri) { if (get_alGetListeneri()) get_alGetListeneri()(ARG(c, 0),
 IMP(_alGetSourcef) { if (get_alGetSourcef()) get_alGetSourcef()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2))); else ST32(ARG(c, 2), 0); }
 IMP(_alGetSourcefv) { if (get_alGetSourcefv()) get_alGetSourcefv()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2))); }
 IMP(_alGetSourcei) {
+    StaticSrc *ss = static_src(ARG(c, 0));
+    if (ss && (ARG(c, 1) == 0x1026 || ARG(c, 1) == 0x1025 || ARG(c, 1) == 0x1010)) {
+        StaticBuf *sb = static_buf(ss->buf);
+        uint32_t size = sb && sb->size ? sb->size : 1, fb = sb && (sb->fmt == 0x1103) ? 4 : sb && (sb->fmt == 0x1101 || sb->fmt == 0x1102) ? 2 : 1;
+        uint32_t off = ss->looping ? ss->pos % size : (ss->pos < size ? ss->pos : size);
+        ST32(ARG(c, 2), ARG(c, 1) == 0x1026 ? off : ARG(c, 1) == 0x1025 ? off / fb : (ss->playing ? 0x1012 : 0x1014));
+        return;
+    }
     if (get_alGetSourcei()) get_alGetSourcei()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2)));
     else ST32(ARG(c, 2), ARG(c, 1) == 0x1010 ? 0x1014 : 0);   /* AL_SOURCE_STATE: stopped */
 }
@@ -94,11 +170,49 @@ IMP(_alSourcePause) { if (get_alSourcePause()) get_alSourcePause()(ARG(c, 0)); }
 /* streamed sound: buffers queued on a source. Without a device, unqueueing hands the same names back */
 IMP(_alSourceQueueBuffers) { if (get_alSourceQueueBuffers()) get_alSourceQueueBuffers()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2))); }
 IMP(_alSourceUnqueueBuffers) { if (get_alSourceUnqueueBuffers()) get_alSourceUnqueueBuffers()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2))); }
-IMP(_alSourcePlay) { if (get_alSourcePlay()) get_alSourcePlay()(ARG(c, 0)); }
-IMP(_alSourceStop) { if (get_alSourceStop()) get_alSourceStop()(ARG(c, 0)); }
-IMP(_alSourcef) { if (get_alSourcef()) get_alSourcef()(ARG(c, 0), ARG(c, 1), ARGF(c, 2)); }
+IMP(_alSourcePlay) {
+    StaticSrc *ss = static_src(ARG(c, 0));
+    if (ss) {   /* a static buffer: fed from the game's memory */
+        if (ss->playing) return;
+        static_stop(ss);
+        ss->stop = 0; ss->pos = 0; ss->playing = 1;
+        if (pthread_create(&ss->th, NULL, static_feed, ss) != 0) { ss->th = 0; ss->playing = 0; }
+        return;
+    }
+    if (get_alSourcePlay()) get_alSourcePlay()(ARG(c, 0));
+}
+IMP(_alSourceStop) {
+    StaticSrc *ss = static_src(ARG(c, 0));
+    if (ss) static_stop(ss);
+    if (get_alSourceStop()) get_alSourceStop()(ARG(c, 0));
+}
+IMP(_alSourcef) {
+    StaticSrc *ss = static_src(ARG(c, 0));
+    if (ss && ARG(c, 1) == 0x100A) ss->gain = ARGF(c, 2);   /* AL_GAIN */
+    if (get_alSourcef()) get_alSourcef()(ARG(c, 0), ARG(c, 1), ARGF(c, 2));
+}
 IMP(_alSourcefv) { if (get_alSourcefv()) get_alSourcefv()(ARG(c, 0), ARG(c, 1), PTR(ARG(c, 2))); }
-IMP(_alSourcei) { if (get_alSourcei()) get_alSourcei()(ARG(c, 0), ARG(c, 1), ARG(c, 2)); }
+IMP(_alSourcei) {
+    uint32_t src = ARG(c, 0), param = ARG(c, 1), v = ARG(c, 2);
+    StaticSrc *ss = static_src(src);
+    if (param == 0x1009) {   /* AL_BUFFER: a static buffer makes this source one fed from memory */
+        pthread_mutex_lock(&static_mu);
+        int is_static = static_buf(v) != NULL;
+        pthread_mutex_unlock(&static_mu);
+        if (ss && (!is_static || ss->buf != v)) { static_stop(ss); if (!is_static) ss->used = 0; }
+        if (is_static) {
+            if (!ss) for (int i = 0; i < 16 && !ss; i++) if (!ssrcs[i].used) {
+                ss = &ssrcs[i]; memset(ss, 0, sizeof *ss); ss->used = 1; ss->src = src; ss->gain = 1.0f;
+                /* looping and gain may have been set before the buffer: the source keeps them */
+                int loop = 0; float g = 1.0f;
+                if (get_alGetSourcei()) { get_alGetSourcei()(src, 0x1007, &loop); ss->looping = loop != 0; }
+                if (get_alGetSourcef()) { get_alGetSourcef()(src, 0x100A, &g); ss->gain = g; }
+            }
+            if (ss) ss->buf = v;
+        }
+    } else if (param == 0x1007 && ss) ss->looping = v != 0;   /* AL_LOOPING */
+    if (get_alSourcei()) get_alSourcei()(src, param, v);
+}
 static void *open_device;
 IMP(_alcOpenDevice) {
     if (!get_alcOpenDevice()) { RET(c, 0x1ff); return; }
@@ -128,10 +242,14 @@ IMP(_alcGetCurrentContext) { RET(c, get_alcGetCurrentContext() ? wrap(get_alcGet
 IMP(_alcProcessContext) { (void)c; }
 IMP(_alcSuspendContext) { (void)c; }
 IMP(_alcMakeContextCurrent) { RET(c, get_alcMakeContextCurrent() ? get_alcMakeContextCurrent()(unwrap(ARG(c, 0))) : 1); }
-/* extension functions by name: alBufferDataStatic (Apple's, data kept by the caller) is the same call as
-   alBufferData here, since the data is copied */
+/* ------------------------------------------------------------------ alBufferDataStatic (Apple's): OpenAL plays the
+ * caller's memory itself, so games use it as a ring: a looping static buffer the game keeps writing into, a little
+ * ahead of AL_BYTE_OFFSET (Sonic Spinball's Mega Drive sound). OpenAL Soft copies buffer data, so a source playing
+ * a static buffer is fed here instead: a thread reads the game's memory as it plays (through a source of its own,
+ * paced by the device) and AL_BYTE_OFFSET is where it has read up to, so the game writes ahead of the reader. */
+/* extension functions by name: alBufferDataStatic (above) */
 static uint32_t al_proc(const char *name) {
-    if (name && !strcmp(name, "alBufferDataStatic")) return native_address(IMP__alBufferData, "alBufferDataStatic");
+    if (name && !strcmp(name, "alBufferDataStatic")) return native_address(IMP__alBufferDataStatic, "alBufferDataStatic");
     return 0;
 }
 IMP(_alcGetProcAddress) { RET(c, ARG(c, 1) ? al_proc(STR(ARG(c, 1))) : 0); }

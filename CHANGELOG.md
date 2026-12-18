@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- iPhone: **sound in Sonic Spinball** (issue #4) and other games that play OpenAL "static" buffers. Apple's
+  `alBufferDataStatic` plays the game's own memory as it changes. Spinball loops a small ring buffer and keeps writing
+  the Mega Drive's sound into it just ahead of the play position. OpenAL Soft copies buffers once, so it looped a
+  stale copy and was silent. Such a source is now fed live from the game's memory, and its play position is where
+  that reading has got to.
 - PC recompiler: switch statements in unoptimised code now get all their cases. That code keeps the case number in
   a local variable and compares that (`cmp [ebp-x], n`), not a register. The analyser took an unrelated earlier
   compare as the number of cases and missed the rest, so jumping to one of them stopped the game ("jump to unknown
