@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+namespace kiln { struct GameConfig; }
+
 namespace krt {
 
 // ---------- logging ----------
@@ -198,6 +200,11 @@ void gui_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 uint32_t gui_surface_dc(uint32_t bits, int w, int h, int bpp, int stride, const uint32_t* pal, uint32_t rmask, uint32_t gmask, uint32_t bmask);
 void gui_surface_dc_release(uint32_t hdc);
 void register_ddraw();   // rt_ddraw.cpp
+bool ddraw_pixel(int x, int y, uint32_t* rgb);   // the screen's colour at a point (0xRRGGBB), false before a mode is set
+// keys: the player's, and those pressed for them (rt_tapmenu.cpp, tapping menus)
+bool key_held(int vk);
+void key_inject(int vk, bool down);
+void start_tap_menus(const kiln::GameConfig& gc);   // rt_tapmenu.cpp
 // rt_cdaudio.cpp: MCI cdaudio devices, playing the CD's audio tracks (cdda.toc in the game folder)
 uint32_t cdaudio_open(uint32_t flags, uint32_t open_parms, uint32_t id);
 bool cdaudio_is(uint32_t dev);

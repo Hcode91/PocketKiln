@@ -122,6 +122,35 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
         out.gui = true;
         if (const J* sz = g->get("screen")) if (sz->a.size() == 2) { out.gui_w = (int)num(sz->a[0]); out.gui_h = (int)num(sz->a[1]); }
         if (const J* dd = g->get("ddraw")) out.ddraw = dd->b;
+        if (const J* tm = g->get("tap_menus"))
+            for (auto& m : tm->a) {
+                GameConfig::TapMenu t;
+                if (const J* it = m.get("items"))
+                    for (auto& r : it->a) if (r.a.size() == 4) t.items.push_back({(int)num(r.a[0]), (int)num(r.a[1]), (int)num(r.a[2]), (int)num(r.a[3])});
+                if (const J* it = m.get("marks"))
+                    for (auto& r : it->a) if (r.a.size() == 4) t.marks.push_back({(int)num(r.a[0]), (int)num(r.a[1]), (int)num(r.a[2]), (int)num(r.a[3])});
+                if (const J* h = m.get("highlight")) if (h->a.size() == 3) t.rgb = (uint32_t)num(h->a[0]) << 16 | (uint32_t)num(h->a[1]) << 8 | (uint32_t)num(h->a[2]);
+                if (const J* v = m.get("tolerance")) t.tol = (int)num(*v);
+                if (const J* v = m.get("min")) t.min = (int)num(*v);
+                if (const J* v = m.get("prev")) t.prev = (int)num(*v);
+                if (const J* v = m.get("next")) t.next = (int)num(*v);
+                if (const J* v = m.get("ok")) t.ok = (int)num(*v);
+                if (const J* o = m.get("oks")) for (auto& k : o->a) t.oks.push_back((int)num(k));
+                if (const J* o = m.get("again")) t.again = o->t == J::BOOL && o->b;
+                if (const J* o = m.get("others")) if (o->a.size() == 5) {   // [r, g, b, tolerance, pixels]
+                    t.others_rgb = (uint32_t)num(o->a[0]) << 16 | (uint32_t)num(o->a[1]) << 8 | (uint32_t)num(o->a[2]);
+                    t.others_tol = (int)num(o->a[3]);
+                    t.others_min = (int)num(o->a[4]);
+                }
+                if (t.marks.size() != t.items.size()) t.marks = t.items;
+                if (!t.items.empty()) out.tap_menus.push_back(t);
+            }
+        if (const J* ts = g->get("tap_skip")) {
+            if (const J* k = ts->get("key")) out.tap_skip_key = (int)num(*k);
+            if (const J* u = ts->get("unless"))
+                for (auto& p : u->a) if (p.a.size() == 6)
+                    out.tap_skip_unless.push_back({(int)num(p.a[0]), (int)num(p.a[1]), (int)num(p.a[2]), (int)num(p.a[3]), (int)num(p.a[4]), (int)num(p.a[5])});
+        }
     }
     if (const J* o = root.get("steam_running")) out.steam_running = o->t == J::BOOL && o->b;
     if (const J* o = root.get("steam_app")) if (o->t == J::NUM) out.steam_app = (uint32_t)o->n;

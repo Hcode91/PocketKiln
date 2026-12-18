@@ -379,7 +379,7 @@ static MouseMotion di_gather(DIDevice* d) {
     } else {
         for (int dik = 0; dik < 256; ++dik) {
             int vk = vk_from_dik(dik);
-            uint8_t v = vk && kplat::key_down(vk) ? 0x80 : 0;
+            uint8_t v = vk && key_held(vk) ? 0x80 : 0;
             if (v != d->keys[dik]) { d->queue.push_back({(uint32_t)dik, v}); d->keys[dik] = v; }
         }
     }
@@ -427,7 +427,7 @@ static void DIDev_GetDeviceState(KCpu* c) {
     } else if (size == 256) {
         for (int dik = 0; dik < 256; ++dik) {
             int vk = vk_from_dik(dik);
-            if (vk && kplat::key_down(vk)) wr8(data + dik, 0x80);
+            if (vk && key_held(vk)) wr8(data + dik, 0x80);
         }
     }
     ret(c, 3, 0);

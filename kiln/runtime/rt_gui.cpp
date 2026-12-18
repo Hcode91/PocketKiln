@@ -1378,7 +1378,7 @@ static void pump_input() {
     }
     // keys (the touch buttons, a keyboard)
     for (int vk = 1; vk < 256; ++vk) {
-        bool dn = kplat::key_down(vk);
+        bool dn = key_held(vk);
         if (dn == g_keys[vk]) continue;
         g_keys[vk] = dn;
         if ((vk == 0x12 || vk == 0x79) && !g_menu.empty()) {   // Alt / F10: the window menu

@@ -28,6 +28,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   - **CD audio through MCI** (cdaudio): play, stop, pause, seek, status, and the notification when a track ends.
   - Also the old _lopen/_lread/OpenFile file calls, and the joystick and wave volume calls the game asks for.
   - Pad buttons can press keyboard keys ("pad_win_keys") for Windows games that only read the keyboard.
+  - **Tap the menus**: a tap skips the intro, the logos and the title, and chooses a menu item or a fighter.
+    In OPTION, the first tap goes to a setting and a second one changes it. A tap during a fight does nothing.
+    This is set up per game ("tap_menus", "tap_skip" in the game's config) for 2D games drawn with DirectDraw:
+    PocketKiln finds the highlighted item by its colour on screen and presses the game's own keys to reach the
+    one tapped.
 
 - **Mali and Tensor phones** (and PowerVR, MediaTek, Exynos). PocketKiln now tells GPU families apart (`Gpu.kt`), and
   the game log says which one was found:

@@ -147,7 +147,7 @@ static void pump_input() {
         g_quit = true;
     }
     for (int vk = 1; vk < 256; ++vk) {
-        bool d = kplat::key_down(vk);
+        bool d = key_held(vk);
         if (d != g_prev_keys[vk]) {
             g_prev_keys[vk] = d;
             std::lock_guard<std::mutex> lk(g_msg_mu);
@@ -210,8 +210,8 @@ static void TranslateMessage(KCpu* c) {
     uint32_t p = A(0);
     uint32_t m = p ? rd32(p + 4) : 0, vk = p ? rd32(p + 8) : 0;
     if (m != 0x0100) { ret(c, 1, 0); return; }
-    bool shift = kplat::key_down(0x10) || kplat::key_down(0xA0) || kplat::key_down(0xA1);
-    bool ctrl = kplat::key_down(0x11);
+    bool shift = key_held(0x10) || key_held(0xA0) || key_held(0xA1);
+    bool ctrl = key_held(0x11);
     uint32_t ch = 0;
     if (vk >= 'A' && vk <= 'Z') ch = ctrl ? vk - 'A' + 1 : shift ? vk : vk + 32;
     else if (vk >= '0' && vk <= '9') ch = shift ? vk_char(vk, true) : vk;
@@ -432,7 +432,7 @@ static void SystemParametersInfoA(KCpu* c) {
 }
 static void GetKeyboardState(KCpu* c) {
     uint32_t p = A(0);
-    for (int k = 0; k < 256; ++k) wr8(p + k, kplat::key_down(k) ? 0x80 : 0);
+    for (int k = 0; k < 256; ++k) wr8(p + k, key_held(k) ? 0x80 : 0);
     ret(c, 1, 1);
 }
 static void GetKeyboardLayout(KCpu* c) { ret(c, 1, 0x04090409); }
@@ -584,7 +584,7 @@ static void GetDIBits(KCpu* c) {   // (dc, bitmap, start, lines, bits, BITMAPINF
     ret(c, 7, n);
 }
 
-static void GetKeyState(KCpu* c) { ret(c, 1, kplat::key_down((int)(A(0) & 255)) ? 0x8000u : 0u); }
+static void GetKeyState(KCpu* c) { ret(c, 1, key_held((int)(A(0) & 255)) ? 0x8000u : 0u); }
 static void GetSystemMetrics(KCpu* c) {
     int32_t i = (int32_t)A(0);
     // 78 / 79: the virtual screen (all monitors), which some games check a window size against (DMC4 falls back to
@@ -979,7 +979,7 @@ static void GetParent(KCpu* c) { Win* w = win(A(0)); ret(c, 1, w ? w->parent : 0
 static void main_window(KCpu* c) { ret(c, 0, g_hwnd); }
 static void focus_window(KCpu* c) { ret(c, 1, g_hwnd); }
 static void GetWindowThreadProcessId(KCpu* c) { if (A(1)) wr32(A(1), 1); ret(c, 2, 1); }
-static void GetAsyncKeyState(KCpu* c) { ret(c, 1, kplat::key_down((int)(A(0) & 255)) ? 0x8000u : 0u); }
+static void GetAsyncKeyState(KCpu* c) { ret(c, 1, key_held((int)(A(0) & 255)) ? 0x8000u : 0u); }
 static void GetMessageTime(KCpu* c) { ret(c, 0, (uint32_t)(now_seconds() * 1000)); }
 static void MessageBoxW(KCpu* c) {
     log("MessageBox: [%s] %s", A(2) ? gwstr_utf8(A(2)).c_str() : "", A(1) ? gwstr_utf8(A(1)).c_str() : "");

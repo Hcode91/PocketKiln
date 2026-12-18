@@ -107,6 +107,28 @@ bool show(uint32_t* out, int w, int h) {
     return true;
 }
 
+}  // namespace
+
+bool ddraw_pixel(int x, int y, uint32_t* rgb) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    Surf* s = g_primary ? S(g_primary) : nullptr;
+    if (!s || x < 0 || y < 0 || x >= s->w || y >= s->h) return false;
+    const uint8_t* row = hptr(s->mem + (uint32_t)(y * s->pitch));
+    switch (s->bpp) {
+    case 8: { Pal* pal = s->pal ? P(s->pal) : nullptr; *rgb = pal ? pal->rgb[row[x]] : 0; break; }
+    case 16: {
+        uint16_t p = (uint16_t)(row[2 * x] | row[2 * x + 1] << 8);
+        *rgb = ((p >> 11) * 255 / 31) << 16 | (((p >> 5) & 63) * 255 / 63) << 8 | (p & 31) * 255 / 31;
+        break;
+    }
+    case 24: *rgb = row[3 * x + 2] << 16 | row[3 * x + 1] << 8 | row[3 * x]; break;
+    default: *rgb = (uint32_t)(row[4 * x + 2] << 16 | row[4 * x + 1] << 8 | row[4 * x]); break;
+    }
+    return true;
+}
+
+namespace {
+
 // ---- IDirectDraw / IDirectDraw2
 void DD_QueryInterface(KCpu* c) {
     // IDirectDraw2 {B3A6F3E0-2B43-11CF-A2DE-00AA00B93356}; IDirectDraw {6C14DB80-A733-11CE-A521-0020AF0BE560}

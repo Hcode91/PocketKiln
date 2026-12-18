@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -78,6 +79,24 @@ struct GameConfig {
     // "gui": { "ddraw": true }: DirectDraw (rt_ddraw.cpp) for a game that draws through it; without it
     // DirectDrawCreate fails, and games that can draw with GDI instead do so
     bool ddraw = false;
+    // "gui": { "tap_menus": [...], "tap_skip": {...} }: tapping a 2D game's menus (rt_tapmenu.cpp). Each menu is its
+    // items' rectangles (screen pixels), the colour its highlighted item is drawn in, and the keys (Windows virtual
+    // keys) that move to the previous and next item and choose. A tap on an item finds the highlighted one by that
+    // colour, steps to the tapped one and chooses it. A tap elsewhere presses tap_skip's key (splash screens, "press
+    // start"), unless every one of its "unless" points has its colour (the game is being played).
+    // ("marks": where to look for the highlight colour, item by item, when it isn't the whole item)
+    // ("others": the colour the other items are drawn in, and how many such pixels the marks must have in all, so a
+    // lone patch of the highlight colour elsewhere, such as a title's "press start", isn't taken for the menu)
+    struct TapMenu {
+        std::vector<std::array<int, 4>> items, marks;
+        uint32_t rgb = 0, others_rgb = 0;
+        int tol = 6, min = 20, prev = 0, next = 0, ok = 0, others_tol = 8, others_min = 0;
+        std::vector<int> oks;   // "oks": an item's own key in place of ok (0: ok)
+        bool again = false;     // "again": a tap moves to the item; a tap on the highlighted item presses its key
+    };
+    std::vector<TapMenu> tap_menus;
+    int tap_skip_key = 0;
+    std::vector<std::array<int, 6>> tap_skip_unless;   // x, y, r, g, b, tolerance
     // "first_open_set": settings changed in a game's own save files (Key="value" lines, as gMotor2's .PLR profiles
     // have) once per file: the first time the game opens it for reading, and only if every "if" line still has its
     // value (the game's defaults). Each file is then listed in the save folder's kiln_first_open_set.txt and left
