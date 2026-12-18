@@ -515,6 +515,11 @@ class GameActivity : Activity() {
             if (event.repeatCount == 0 && heldMapped.add("key:$keyCode")) runner.press(bind)
             return true
         }
+        // a mouse-driven game on a controller: the button's default action
+        padDefault("key:$keyCode")?.let { bind ->
+            if (event.repeatCount == 0 && heldMapped.add("key:$keyCode")) runner.press(bind)
+            return true
+        }
         // a keyboard's keys reach the game as the PC keys they are
         if (Keys.fromKeyboard(event)) {
             val vk = Keys.vkFor(keyCode)
@@ -526,7 +531,7 @@ class GameActivity : Activity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        if (heldMapped.remove("key:$keyCode")) { profile.physical["key:$keyCode"]?.let { runner.release(it) }; return true }
+        if (heldMapped.remove("key:$keyCode")) { (profile.physical["key:$keyCode"] ?: padDefault("key:$keyCode"))?.let { runner.release(it) }; return true }
         if (profile.physical.containsKey("key:$keyCode")) return true
         if (keyboardDown.remove(keyCode)) { Kiln.setKey(Keys.vkFor(keyCode), false); return true }
         val b = bitFor(keyCode)
@@ -549,6 +554,7 @@ class GameActivity : Activity() {
                 (if (hy < -0.5f) 0x0001 else 0) or (if (hy > 0.5f) 0x0002 else 0) or
                 (if (hx < -0.5f) 0x0004 else 0) or (if (hx > 0.5f) 0x0008 else 0)
             mapAxes(e)
+            if (mouseGame) mouseGamePad(e)
             if (controls.visibility == View.VISIBLE) (controls as? RetailControls)?.reset()
             controls.visibility = View.GONE // a controller is in use: hide the touch overlay
             push()
@@ -556,6 +562,91 @@ class GameActivity : Activity() {
             return true
         }
         return super.onGenericMotionEvent(e)
+    }
+
+    // ---- mouse-driven games (windowed PC games: Avernum, With Authority!...) on a controller ----
+    // The sticks move the pointer, the d-pad is the arrow keys, A clicks, and the other buttons do what the game's
+    // config says ("gamepad"), all of which the player's control profile can change.
+    private val mouseGame get() = cfg?.touchLayout == "point" || cfg?.touchLayout == "strategy"
+    private val padDefaults: Map<String, Binding> by lazy {
+        val m = HashMap<String, Binding>()
+        if (!mouseGame) return@lazy m
+        fun bind(s: String): Binding = when (s.trim().lowercase()) {
+            "mouse_l" -> Binding.Mouse(0)
+            "mouse_r" -> Binding.Mouse(1)
+            "mouse_m" -> Binding.Mouse(2)
+            "" -> Binding.None
+            else -> FpsControls.keyCode(s).let { if (it in 1..255) Binding.Key(it) else Binding.None }
+        }
+        val names = mapOf("a" to KeyEvent.KEYCODE_BUTTON_A, "b" to KeyEvent.KEYCODE_BUTTON_B, "x" to KeyEvent.KEYCODE_BUTTON_X,
+            "y" to KeyEvent.KEYCODE_BUTTON_Y, "lb" to KeyEvent.KEYCODE_BUTTON_L1, "rb" to KeyEvent.KEYCODE_BUTTON_R1,
+            "lt" to KeyEvent.KEYCODE_BUTTON_L2, "rt" to KeyEvent.KEYCODE_BUTTON_R2, "start" to KeyEvent.KEYCODE_BUTTON_START,
+            "select" to KeyEvent.KEYCODE_BUTTON_SELECT, "l3" to KeyEvent.KEYCODE_BUTTON_THUMBL, "r3" to KeyEvent.KEYCODE_BUTTON_THUMBR)
+        val defaults = mapOf("a" to "mouse_l", "b" to "mouse_r", "start" to "esc", "l3" to "mouse_l", "r3" to "mouse_r")
+        for ((n, code) in names) {
+            val what = cfg?.gamepad?.get(n) ?: defaults[n] ?: continue
+            m["key:$code"] = bind(what)
+            if (n == "lt") m["axis:lt"] = bind(what)
+            if (n == "rt") m["axis:rt"] = bind(what)
+        }
+        m["key:${KeyEvent.KEYCODE_DPAD_UP}"] = Binding.Key(0x26)
+        m["key:${KeyEvent.KEYCODE_DPAD_DOWN}"] = Binding.Key(0x28)
+        m["key:${KeyEvent.KEYCODE_DPAD_LEFT}"] = Binding.Key(0x25)
+        m["key:${KeyEvent.KEYCODE_DPAD_RIGHT}"] = Binding.Key(0x27)
+        m
+    }
+    /** The default for a controller input in a mouse-driven game, unless the player's profile maps it. */
+    private fun padDefault(input: String): Binding? =
+        if (profile.physical.containsKey(input)) null else padDefaults[input]?.takeIf { it != Binding.None }
+
+    private var stickX = 0f
+    private var stickY = 0f
+    private var pointerTicking = false
+    private var pointerCarryX = 0f
+    private var pointerCarryY = 0f
+    private val pointerTick = object : Runnable {
+        override fun run() {
+            val dead = 0.18f
+            fun curve(v: Float): Float = if (kotlin.math.abs(v) < dead) 0f else {
+                val t = (kotlin.math.abs(v) - dead) / (1 - dead)
+                kotlin.math.sign(v) * t * t
+            }
+            val speed = 14f   // pixels per tick at full tilt (the game's own pixels)
+            pointerCarryX += curve(stickX) * speed
+            pointerCarryY += curve(stickY) * speed
+            val dx = pointerCarryX.toInt()
+            val dy = pointerCarryY.toInt()
+            pointerCarryX -= dx
+            pointerCarryY -= dy
+            if (dx != 0 || dy != 0) Kiln.mouseMove(dx, dy)
+            if (curve(stickX) != 0f || curve(stickY) != 0f) root.postDelayed(this, 16) else pointerTicking = false
+        }
+    }
+    private fun mouseGamePad(e: MotionEvent) {
+        // both sticks move the pointer (whichever is pushed further)
+        val lx = e.getAxisValue(MotionEvent.AXIS_X)
+        val ly = e.getAxisValue(MotionEvent.AXIS_Y)
+        val rx = e.getAxisValue(MotionEvent.AXIS_Z)
+        val ry = e.getAxisValue(MotionEvent.AXIS_RZ)
+        if (lx * lx + ly * ly >= rx * rx + ry * ry) { stickX = lx; stickY = ly } else { stickX = rx; stickY = ry }
+        if (!pointerTicking && (kotlin.math.abs(stickX) > 0.18f || kotlin.math.abs(stickY) > 0.18f)) {
+            pointerTicking = true
+            root.post(pointerTick)
+        }
+        // a d-pad that comes as a hat: the arrow keys; triggers as axes: their defaults
+        val hx = e.getAxisValue(MotionEvent.AXIS_HAT_X)
+        val hy = e.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        fun hold(input: String, on: Boolean) {
+            val bind = padDefault(input) ?: return
+            if (on && heldMapped.add("def:$input")) runner.press(bind)
+            else if (!on && heldMapped.remove("def:$input")) runner.release(bind)
+        }
+        hold("key:${KeyEvent.KEYCODE_DPAD_UP}", hy < -0.5f)
+        hold("key:${KeyEvent.KEYCODE_DPAD_DOWN}", hy > 0.5f)
+        hold("key:${KeyEvent.KEYCODE_DPAD_LEFT}", hx < -0.5f)
+        hold("key:${KeyEvent.KEYCODE_DPAD_RIGHT}", hx > 0.5f)
+        hold("axis:lt", maxOf(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE)) > 0.5f)
+        hold("axis:rt", maxOf(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS)) > 0.5f)
     }
 
     // Remapped triggers and stick directions: pressed past half way, they do what the profile says, and their own

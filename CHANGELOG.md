@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC: **controllers in mouse-driven games** (the "point" and "strategy" layouts: Avernum 3, With Authority! and
+  others). The sticks move the pointer, the d-pad is the arrow keys and A clicks. The other buttons do what each game's
+  `gamepad` config says (by default B right-clicks and Start is Esc). Anything can still be changed in the controls
+  menu's controller mapping. Avernum 3: B Talk, X Mage, Y Priest, LB Look, RB Get, LT Wait, RT Fight/Fire, Start
+  File, Select Menu (issue #3, for the Retroid Pocket's built-in controller).
 - PC: a quick tap is no longer lost on a still screen in windowed (GDI) games such as Avernum 3 and WWF With
   Authority!. Button presses waited for the game's next frames, and these games draw only when something changes;
   now a short time counts as well. With Authority! played through a full Play Computer match (X-Pac, pin, result

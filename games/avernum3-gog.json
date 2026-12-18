@@ -7,6 +7,8 @@
   "version": "the GOG version (2.1.0.4, the original 2002 game)",
   "gui": { "screen": [800, 600] },
   "touch_layout": "point",
+  "gamepad_note": "on a controller (Retroid Pocket and the like): sticks move the pointer, the d-pad is the arrow keys (walking), A clicks; the rest as asked in issue #3, and all of it can be changed in the controls menu",
+  "gamepad": { "a": "mouse_l", "b": "T", "x": "M", "y": "P", "lb": "L", "rb": "G", "lt": "W", "rt": "F", "start": "esc", "select": "f10", "l3": "mouse_l", "r3": "mouse_r" },
   "notes": "Spiderweb Software's 2002 Avernum 3 (not the 2018 remake, Ruined World). It draws with Windows GDI in ordinary windows and dialog boxes, so it runs on PocketKiln's own windows, dialogs and GDI drawing (rt_gui.cpp) on an 800x600 screen. Text is drawn with Arimo (metrically the same as Arial). The Windows open/save boxes are a list of the saved games (and New save). The window menu (Options: character graphics and names, new / delete character, adventure notes, party stats) opens with Menu. Install it from the GOG installer (setup_avernum3_*.exe).",
   "fps_buttons": [
     { "label": "File", "key": "esc" },
@@ -49,6 +51,7 @@
     { "do": "Keys: Parry (D), End combat (E), One / All (O)", "does": "Combat actions" },
     { "do": "Keys: Rest (R), Use ability (U), Inventory (I)", "does": "Rest outdoors, use a special ability, show the inventory" },
     { "do": "Keys: Menu", "does": "The window menu: Options (character graphic and name, new / delete character, adventure notes, party stats) and Help" },
-    { "do": "Keys: Keyboard", "does": "The phone's keyboard, for typing names" }
+    { "do": "Keys: Keyboard", "does": "The phone's keyboard, for typing names" },
+    { "do": "Controller", "does": "Sticks: the pointer. D-pad: walk (arrow keys). A: click. B: Talk. X: Mage. Y: Priest. LB: Look. RB: Get. LT: Wait. RT: Fight / Fire. Start: File. Select: Menu. Any of them can be changed in the controls menu" }
   ]
 }

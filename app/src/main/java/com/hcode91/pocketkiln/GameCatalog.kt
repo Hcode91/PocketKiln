@@ -89,6 +89,10 @@ data class GameConfig(
     val j2meButtons: List<J2meButton> = emptyList(),
     /** Installed from an InstallShield 3 setup .exe ("is3_install"): where each of its groups goes, and its update. */
     val is3: Is3Install? = null,
+    /** Mouse-driven PC games ("point" and "strategy" layouts) on a controller: what each button does by default
+     *  ("gamepad" in the game's config: "a", "b", "x", "y", "lb", "rb", "lt", "rt", "start", "select", "l3", "r3" ->
+     *  "mouse_l", "mouse_r" or a key as the fps buttons name them). The player's control profile can change any. */
+    val gamepad: Map<String, String> = emptyMap(),
 ) {
     /** [groups]: "Group1=" / "Group2=Data" lines (each archive group's folder); [patchName]: the official update's
      *  installer, picked after the game's own one (empty: none); [keep]: lower-case patterns of files the update
@@ -251,6 +255,7 @@ object GameCatalog {
             modFolders = j.optJSONObject("mod_folders")?.let { o ->
                 o.keys().asSequence().associate { it.lowercase() to o.getString(it) }
             } ?: emptyMap(),
+            gamepad = j.optJSONObject("gamepad")?.let { o -> o.keys().asSequence().associate { it.lowercase() to o.getString(it) } } ?: emptyMap(),
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
             j2meScreen = j.optJSONObject("j2me")?.optJSONArray("screen")?.let { it.getInt(0) to it.getInt(1) } ?: (176 to 208),
             j2meKeys = j.optJSONObject("j2me")?.optString("keys", "nokia") ?: "nokia",
