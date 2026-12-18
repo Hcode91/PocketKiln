@@ -1,6 +1,7 @@
 // PocketKiln - PE32 image loader
 // SPDX-License-Identifier: MIT
 #include "kiln/pe.h"
+#include "kiln/upx.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -33,6 +34,16 @@ bool PeImage::load(const std::string& path) {
 }
 
 bool PeImage::load_from_memory(const uint8_t* d, size_t n) {
+    // a UPX-packed file (FMOD Ex's fmodex.dll in many games): its real code is compressed, so it's unpacked first
+    if (n > 0x40 && d[0] == 'M' && d[1] == 'Z') {
+        std::vector<uint8_t> in(d, d + n);
+        if (upx_packed(in)) {
+            std::vector<uint8_t> out;
+            std::string err;
+            if (!upx_unpack(in, out, err)) { error_ = err; return false; }
+            return load_from_memory(out.data(), out.size());
+        }
+    }
     uint16_t mz = 0;
     if (!rd(d, n, 0, mz) || mz != 0x5A4D) { error_ = "not an MZ file"; return false; }
     uint32_t pe_off = 0;

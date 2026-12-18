@@ -340,7 +340,8 @@ bool open_installer(const std::string& path, Installer& in, File& f, std::string
 }
 
 // A relative path inside the application folder for an installer destination ("{app}\x\y" or, in GOG Galaxy
-// scripts, "x\y"), or "" for anything that goes elsewhere ({tmp}, {sys}, ...) or could leave the folder.
+// scripts, "x\y"), or "" for anything that goes elsewhere ({tmp}, {sys}, ...) or could leave the folder; a Visual C++
+// runtime installer in {tmp} is kept, under __redist.
 std::string app_path(const std::string& dest, bool bare_ok = false) {
     std::string d = dest;
     for (auto& ch : d) if (ch == '\\') ch = '/';
@@ -348,6 +349,11 @@ std::string app_path(const std::string& dest, bool bare_ok = false) {
     for (auto& ch : lower) ch = (char)tolower((unsigned char)ch);
     std::string rel;
     if (lower.rfind("{app}/", 0) == 0) rel = d.substr(6);
+    // the Visual C++ runtime installer the setup runs from its temporary folder: kept as __redist/<name>, so the
+    // game's build can take the runtime DLLs it was made with out of it (a game config's "redist")
+    else if (lower.rfind("{tmp}/vcredist", 0) == 0 && lower.find('/', 5) == std::string::npos && lower.size() > 4 &&
+             lower.compare(lower.size() - 4, 4, ".exe") == 0)
+        rel = "__redist/" + d.substr(5);
     else if (bare_ok && !d.empty() && d[0] != '{' && d[0] != '/') rel = d;
     else return "";
     if (rel.empty() || rel[0] == '/' || rel.find(':') != std::string::npos) return "";

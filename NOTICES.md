@@ -38,6 +38,7 @@ the sources linked below.
 | FreeBASIC runtime library (inside the OHRRPGCE player) | LGPL-2.1-or-later with a static-linking exception | https://github.com/freebasic/fbc |
 | SDL 2.30 and SDL_mixer 2.8 (with libxmp-lite), for the OHRRPGCE and RPG Maker players | Zlib (libxmp-lite: MIT) | https://github.com/libsdl-org |
 | PocketRelic's OUYA / 32-bit Android game support (`relic/` and `app/src/main/java/com/hcode91/pocketkiln/relic`): APK conversion and repairs, touch controls, cheat menu, saves, store, GameMaker engine | GPL-3.0-or-later | https://github.com/Hcode91/PocketRelic |
+| PocketKiln's UPX unpacker (`kiln/src/upx.cpp`), written after UPX's own unpacker so that UPX-packed game DLLs (such as some games' `fmodex.dll`) can be recompiled | GPL-2.0-or-later | https://github.com/upx/upx |
 | apksig (signs converted games) | Apache-2.0 | https://android.googlesource.com/platform/tools/apksig |
 | smali / dexlib2 (reads and rewrites converted games' code) and Guava | BSD-3-Clause, Apache-2.0 | https://github.com/JesusFreke/smali, https://github.com/google/guava |
 | bcdec 0.985 (`third_party/bcdec`), to decode BC6H and BC7 textures when the GPU doesn't take them | MIT or Unlicense | https://github.com/iOrange/bcdec |

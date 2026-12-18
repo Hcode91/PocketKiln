@@ -30,6 +30,7 @@ add_library(kiln_core STATIC
     src/gog_rar.cpp
     src/redist.cpp
     src/is3.cpp
+    src/upx.cpp
 )
 # LZMA SDK decoder (public domain), for unpacking Inno Setup (GOG) installers
 add_library(kiln_lzma STATIC ../third_party/lzma/LzmaDec.c ../third_party/lzma/Lzma2Dec.c)
