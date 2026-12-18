@@ -87,7 +87,13 @@ data class GameConfig(
     /** J2ME games: the touch buttons beside the d-pad, each with the phone key it presses and the controller button
      *  that presses it too. */
     val j2meButtons: List<J2meButton> = emptyList(),
+    /** Installed from an InstallShield 3 setup .exe ("is3_install"): where each of its groups goes, and its update. */
+    val is3: Is3Install? = null,
 ) {
+    /** [groups]: "Group1=" / "Group2=Data" lines (each archive group's folder); [patchName]: the official update's
+     *  installer, picked after the game's own one (empty: none); [keep]: lower-case patterns of files the update
+     *  mustn't replace (its cut-down copies of the full entrance videos). */
+    data class Is3Install(val groups: String, val patchName: String, val keep: String)
     /** A J2ME game's touch button: what it does ([label]), the phone key it presses ("ok", "soft_left", "soft_right",
      *  "up", "down", "left", "right", "0".."9", "*", "#"), where it sits ("main", "top_left", "top_right") and the
      *  controller button that presses it too (A, B, X, Y, LB, RB, START, BACK; empty for none). */
@@ -204,6 +210,12 @@ object GameCatalog {
                 (0 until a.length()).map { k -> a.getJSONObject(k).getString("sha1").lowercase() }
             } ?: emptyList(),
             modules = j.optJSONArray("modules")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+            is3 = j.optJSONObject("is3_install")?.let { o ->
+                val g = o.optJSONObject("groups")
+                Is3Install(g?.keys()?.asSequence()?.joinToString("\n") { "$it=${g.getString(it)}" } ?: "",
+                    o.optString("patch", ""),
+                    o.optJSONArray("keep")?.let { a -> (0 until a.length()).joinToString("\n") { a.getString(it).lowercase() } } ?: "")
+            },
             serverJson = j.optJSONObject("server")?.let { sv ->
                 // the server's own config: its exe and DLLs, with the game's DLL aliases and real sockets
                 JSONObject().put("id", j.getString("id") + "-server").put("title", j.getString("title") + " server")

@@ -137,7 +137,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
             if (!e.ext.empty() && !e.set.empty()) out.first_open_set.push_back(e);
         }
     if (const J* r = root.get("registry")) for (auto& [k, v] : r->o) if (v.t == J::STR) out.registry[k] = v.s;
-    // "host_aliases": { "name": "address or other name" }
+    // "host_aliases": { "name": "address or other name" } ("": the name isn't found, for a server that's gone)
     if (const J* h = root.get("host_aliases")) for (auto& [k, v] : h->o) if (v.t == J::STR) {
         std::string l = k;
         for (auto& ch : l) ch = (char)tolower((unsigned char)ch);

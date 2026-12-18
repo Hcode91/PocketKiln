@@ -10,6 +10,7 @@
 #include "kiln/config.h"
 #include "kiln/modules.h"
 #include "kiln/inno.h"
+#include "kiln/is3.h"
 #include "kiln/redist.h"
 #include "kiln/pe.h"
 #include "kiln/recomp.h"
@@ -159,6 +160,56 @@ Java_com_hcode91_pocketkiln_Kiln_innoExtract(JNIEnv* env, jclass, jstring setupP
         }
         return true;
     });
+    return env->NewStringUTF(ok ? "" : err.c_str());
+}
+
+// An InstallShield 3 installer (setup .exe from around 2000): "<files>\t<bytes>" then a line per file,
+// "<group>\t<name>", or "!<error>".
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_is3List(JNIEnv* env, jclass, jstring setupPath) {
+    std::vector<kiln::Is3File> files;
+    std::string err;
+    if (!kiln::is3_list(jstr(env, setupPath), files, err)) return env->NewStringUTF(("!" + err).c_str());
+    uint64_t bytes = 0;
+    std::string names;
+    for (auto& f : files) { bytes += f.size; names += "\n" + f.group + "\t" + f.name; }
+    return env->NewStringUTF((std::to_string(files.size()) + "\t" + std::to_string(bytes) + names).c_str());
+}
+
+// Unpacks an InstallShield 3 installer's game files into [outDir]. [groups]: "<group>=<folder>" lines (where each of
+// the archive's groups goes); [keep]: lower-case patterns of files already there that it mustn't replace (a patch's
+// cut-down videos). "" on success, else the error.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_is3Extract(JNIEnv* env, jclass, jstring setupPath, jstring outDir, jstring groupsSpec,
+                                            jstring keepSpec, jobject listener) {
+    jmethodID onProgress = nullptr;
+    if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;JJ)V");
+    std::map<std::string, std::string> groups;
+    std::vector<std::string> keep;
+    auto lines = [](const std::string& s, const std::function<void(const std::string&)>& f) {
+        size_t a = 0;
+        while (a <= s.size()) {
+            size_t b = s.find('\n', a);
+            if (b == std::string::npos) b = s.size();
+            if (b > a) f(s.substr(a, b - a));
+            a = b + 1;
+        }
+    };
+    lines(jstr(env, groupsSpec), [&](const std::string& l) {
+        size_t eq = l.find('=');
+        if (eq != std::string::npos) groups[l.substr(0, eq)] = l.substr(eq + 1);
+    });
+    lines(jstr(env, keepSpec), [&](const std::string& l) { keep.push_back(l); });
+    std::string err;
+    bool ok = kiln::is3_extract(jstr(env, setupPath), jstr(env, outDir), groups, keep, err,
+        [&](uint64_t done, uint64_t total, const std::string& file) {
+            if (onProgress) {
+                jstring p = env->NewStringUTF(file.c_str());
+                env->CallVoidMethod(listener, onProgress, p, (jlong)done, (jlong)total);
+                env->DeleteLocalRef(p);
+            }
+            return true;
+        });
     return env->NewStringUTF(ok ? "" : err.c_str());
 }
 

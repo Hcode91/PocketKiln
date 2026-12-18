@@ -28,6 +28,15 @@ object Kiln {
     @JvmStatic
     external fun innoExtract(setupPath: String, outDir: String, listener: ProgressListener?): String
 
+    /** An InstallShield 3 installer (around 2000): "files\tbytes", then a "group\tname" line per file; or "!" and the error. */
+    @JvmStatic
+    external fun is3List(setupPath: String): String
+
+    /** Unpacks an InstallShield 3 installer's game files into [outDir]: [groups] is "group=folder" lines, [keep] lower-case
+     *  patterns ("data/entrance-*.gam") of files already there not to replace. "" or the error. */
+    @JvmStatic
+    external fun is3Extract(setupPath: String, outDir: String, groups: String, keep: String, listener: ProgressListener?): String
+
     /** Takes the files with these SHA-1s out of a redistributable installer that came with the game ("" or the error). */
     @JvmStatic
     external fun redistExtract(installer: String, outDir: String, sha1s: Array<String>, names: Array<String>): String

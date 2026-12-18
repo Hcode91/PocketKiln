@@ -81,6 +81,12 @@ The GOG installer reader (`kiln/src/inno.cpp`) is PocketKiln's own code. Its kno
 file format comes from innoextract by Daniel Scharrer (zlib licence, https://constexpr.org/innoextract/),
 which documents that format; no innoextract code is included.
 
+InstallShield 3 installers (`kiln/src/is3.cpp`, PocketKiln's own code) are unpacked with blast by Mark Adler
+(zlib licence, `third_party/blast`), which decompresses PKWARE DCL "implode" data.
+
+MPEG-1 videos in windowed PC games' MCI video windows are decoded with pl_mpeg by Dominic Szablewski (MIT licence,
+`third_party/pl_mpeg`).
+
 The iPhone recompiler and player come from PocketPear's Compile to Native (same author),
 included here under PocketKiln's MIT licence.
 

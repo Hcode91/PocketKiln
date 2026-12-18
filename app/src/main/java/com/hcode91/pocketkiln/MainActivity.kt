@@ -1151,7 +1151,7 @@ class MainActivity : Activity() {
             return
         }
         p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
-        if (!iphone && section != "wiiu") p.addView(menuItem(R.drawable.ic_folder, "Install from a GOG installer (.exe)") { d.dismiss(); pickInstaller() })
+        if (!iphone && section != "wiiu") p.addView(menuItem(R.drawable.ic_folder, "Install from a game installer (.exe)") { d.dismiss(); pickInstaller() })
         p.addView(menuItem(R.drawable.ic_account, SteamAccount.accountName(this)?.let { "Steam account: $it" } ?: "Sign in to Steam") { d.dismiss(); showSteamAccount() })
         p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
         if (!Environment.isExternalStorageManager()) p.addView(menuItem(R.drawable.ic_warning, "Allow file access") {
@@ -1434,6 +1434,11 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (RelicLibrary.ownsRequest(requestCode)) { relic.onActivityResult(requestCode, resultCode, data); return }
+        if (requestCode == REQ_GOG && (resultCode != RESULT_OK || data?.data == null)) {
+            // the update's installer wasn't picked: the game is added as it is (its page says it needs the update)
+            pendingPatch?.let { (dir, _) -> pendingPatch = null; addInstalledFolder(dir) }
+            return
+        }
         if (requestCode == REQ_CONTROLS_EXPORT || requestCode == REQ_CONTROLS_IMPORT) { controlsResult(requestCode, resultCode, data); return }
         if (requestCode == REQ_SAVE_PC && resultCode == RESULT_OK && data != null) {
             val uris = data.clipData?.let { cd -> (0 until cd.itemCount).map { cd.getItemAt(it).uri } } ?: listOfNotNull(data.data)
@@ -1910,7 +1915,9 @@ class MainActivity : Activity() {
         }
         setBusy("Reading the installer…")
         io.execute {
+            pendingPatch?.let { (dir, cfg) -> pendingPatch = null; installIs3(setup, dir, cfg, patch = true); return@execute }
             val info = Kiln.innoInfo(setup.path)
+            if (info.startsWith("!") && !Kiln.is3List(setup.path).startsWith("!")) { installIs3(setup, null, null, patch = false); return@execute }
             if (info.startsWith("!")) {
                 ui.post { setIdle(); AlertDialog.Builder(this).setTitle("Not supported").setMessage(info.substring(1)).setPositiveButton("OK", null).show() }
                 return@execute
@@ -1948,6 +1955,67 @@ class MainActivity : Activity() {
             android.util.Log.i("PocketKiln", "installed $title from the GOG installer in ${(System.currentTimeMillis() - t0) / 1000}s")
             ui.post { setIdle(); addInstalledFolder(out) }
         }
+    }
+
+    /** An installer picked for its update: the folder the game went into, and the game. */
+    private var pendingPatch: Pair<File, GameConfig>? = null
+
+    /**
+     * Installs a game from an InstallShield 3 setup .exe (games from around 2000), on the io thread. The game is
+     * recognised by its exe among the installer's files, and its config says which folder each of the installer's
+     * groups goes into. A game with an official update then asks for the update's installer, which goes over it
+     * ([patch]: this is that one, into [into]).
+     */
+    private fun installIs3(setup: File, into: File?, known: GameConfig?, patch: Boolean) {
+        val list = Kiln.is3List(setup.path)
+        if (list.startsWith("!")) {
+            ui.post { setIdle(); AlertDialog.Builder(this).setTitle("Not supported").setMessage(list.substring(1)).setPositiveButton("OK", null).show() }
+            return
+        }
+        val lines = list.split('\n')
+        val bytes = lines[0].split('\t').getOrNull(1)?.toLongOrNull() ?: 0L
+        val names = lines.drop(1).map { it.substringAfter('\t').lowercase() }.toSet()
+        val cfg = known ?: catalog.firstOrNull { it.is3 != null && it.exe.substringAfterLast('/').lowercase() in names }
+        val title = cfg?.title ?: setup.nameWithoutExtension.substringBefore('_')
+        val out = into ?: File(Environment.getExternalStorageDirectory(),
+            "PocketKiln/" + title.replace(Regex("[^A-Za-z0-9 ._-]"), "").trim().ifEmpty { "Game" })
+        val free = Environment.getExternalStorageDirectory().usableSpace
+        if (bytes > free) {
+            ui.post {
+                setIdle()
+                AlertDialog.Builder(this).setTitle("Not enough space")
+                    .setMessage("$title needs %.1f GB free, and the phone has %.1f GB.".format(bytes / 1e9, free / 1e9))
+                    .setPositiveButton("OK", null).show()
+            }
+            return
+        }
+        val what = if (patch) "$title's update" else title
+        post("Installing $what…")
+        var lastUi = 0L
+        val err = Kiln.is3Extract(setup.path, out.path, cfg?.is3?.groups ?: "", if (patch) cfg?.is3?.keep ?: "" else "") { _, done, total ->
+            val now = System.currentTimeMillis()
+            if (now - lastUi > 250) {
+                lastUi = now
+                post("Installing $what… ${if (total > 0) (done * 100 / total).toInt() else 0}%")
+            }
+        }
+        if (err.isNotEmpty()) {
+            ui.post { setIdle(); AlertDialog.Builder(this).setTitle("Install failed").setMessage(err).setPositiveButton("OK", null).show() }
+            return
+        }
+        val patchName = cfg?.is3?.patchName ?: ""
+        if (!patch && cfg != null && patchName.isNotEmpty()) {
+            ui.post {
+                setIdle()
+                AlertDialog.Builder(this).setTitle("Now the update")
+                    .setMessage("$title is installed. PocketKiln runs it with its official update, so pick the update's installer next ($patchName).")
+                    .setPositiveButton("Pick the Update") { _, _ -> pendingPatch = out to cfg; pickInstaller() }
+                    .setNegativeButton("Later") { _, _ -> addInstalledFolder(out) }
+                    .setCancelable(false).show()
+            }
+            return
+        }
+        ui.post { setIdle(); addInstalledFolder(out) }
     }
 
     /** Adds a game from a folder PocketKiln unpacked itself (same checks as a picked folder). */

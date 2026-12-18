@@ -14,6 +14,11 @@
 // SPDX-License-Identifier: MIT
 
 #include "rt_host.h"
+
+#include <cstdio>
+extern "C" {
+#include "../../third_party/pl_mpeg/pl_mpeg.h"
+}
 #include "platform.h"
 
 #include <GLES3/gl3.h>
@@ -812,6 +817,71 @@ static uint32_t g_quit_code = 0;
 struct Timer { uint32_t hwnd, id, ms, proc; std::chrono::steady_clock::time_point next; bool pending = false; };
 static std::vector<Timer> g_timers;
 static void post(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) { g_q.push_back({h, m, wp, lp}); }
+
+// ================================================================== MCI video windows (MPEG-1, with pl_mpeg)
+// An MCIWnd window given an MPEG-1 file plays it: frames are decoded on a timer of the window's own, drawn scaled
+// into the window, and its sound is mixed into the audio output. Other files (AVI...) play nothing and finish at once.
+struct Movie {
+    plm_t* plm = nullptr;
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgb;          // the frame shown, w*h*3
+    bool playing = false, ended = false;
+    std::chrono::steady_clock::time_point last;
+    double length = 0;
+    uint32_t mci_cb = 0;               // a window told when it ends (an MCI_PLAY with MCI_NOTIFY to its device)
+};
+static std::map<uint32_t, std::unique_ptr<Movie>> g_movies;
+static const uint32_t k_movie_timer = 0x7E57;
+static std::mutex g_movie_snd_mu;
+static std::deque<float> g_movie_snd;   // interleaved stereo at 44.1 kHz, waiting to be mixed
+static void movie_mix(float* lr, int frames) {
+    std::lock_guard<std::mutex> lk(g_movie_snd_mu);
+    int n = (int)std::min<size_t>((size_t)frames * 2, g_movie_snd.size());
+    for (int i = 0; i < n; ++i) { lr[i] += g_movie_snd.front(); g_movie_snd.pop_front(); }
+}
+static void movie_video_cb(plm_t*, plm_frame_t* f, void* user) {
+    Movie* m = (Movie*)user;
+    m->w = (int)f->width; m->h = (int)f->height;
+    m->rgb.resize((size_t)m->w * m->h * 3);
+    plm_frame_to_rgb(f, m->rgb.data(), m->w * 3);
+}
+static void movie_audio_cb(plm_t* plm, plm_samples_t* s, void*) {
+    int rate = plm_get_samplerate(plm);
+    std::lock_guard<std::mutex> lk(g_movie_snd_mu);
+    if (g_movie_snd.size() > 44100 * 2 * 2) return;   // more than 2 s behind: drop rather than drift
+    if (rate == 44100 || rate <= 0) { g_movie_snd.insert(g_movie_snd.end(), s->interleaved, s->interleaved + s->count * 2); return; }
+    for (double t = 0; t < s->count; t += rate / 44100.0) {
+        unsigned i = (unsigned)t;
+        g_movie_snd.push_back(s->interleaved[2 * i]); g_movie_snd.push_back(s->interleaved[2 * i + 1]);
+    }
+}
+static Movie* movie_open(uint32_t h, const std::string& winpath) {
+    g_movies.erase(h);
+    std::string path = host_path(winpath);
+    plm_t* plm = path.empty() ? nullptr : plm_create_with_filename(path.c_str());
+    if (!plm) return nullptr;
+    if (!plm_probe(plm, 5000 * 1024) || !plm_get_num_video_streams(plm)) { plm_destroy(plm); log("gui: %s isn't MPEG-1 video: not played", winpath.c_str()); return nullptr; }
+    auto m = std::make_unique<Movie>();
+    m->plm = plm;
+    plm_set_video_decode_callback(plm, movie_video_cb, m.get());
+    plm_set_audio_decode_callback(plm, movie_audio_cb, m.get());
+    plm_set_audio_enabled(plm, plm_get_num_audio_streams(plm) > 0);
+    plm_set_audio_lead_time(plm, 0.1);
+    plm_set_loop(plm, 0);
+    m->length = plm_get_duration(plm);
+    plm_decode(plm, 0.0001);   // the first frame, shown until it plays
+    {   // (its sound waits for the play)
+        std::lock_guard<std::mutex> lk(g_movie_snd_mu);
+        g_movie_snd.clear();
+    }
+    log("gui: MCI video %s: %dx%d, %.1f s", winpath.c_str(), m->w, m->h, m->length);
+    static bool mixing = false;
+    if (!mixing) { mixing = true; audio_add_source(movie_mix); }
+    Movie* r = m.get();
+    g_movies[h] = std::move(m);
+    return r;
+}
+static Movie* movie_of(uint32_t h) { auto i = g_movies.find(h); return i == g_movies.end() ? nullptr : i->second.get(); }
 static uint32_t call_proc(uint32_t proc, uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) {
     if (!proc) return 0;
     return call_guest(cpu_current(), proc, {h, m, wp, lp});
@@ -949,7 +1019,25 @@ static void draw_control(uint32_t h, Dc* d) {
         else if (ss == 0xB || ss == 0xC) draw_text(d, w->text, r, 0x20, nullptr);
         return;
     }
-    if (w->ctl == C_MCI) { fill_solid(d, r, 0); return; }
+    if (w->ctl == C_MCI) {   // its video's frame, scaled to fill it (black with none)
+        Movie* m = movie_of(w->hwnd);
+        Target t;
+        if (!m || m->rgb.empty() || r.empty() || !dc_target(d, t)) { fill_solid(d, r, 0); return; }
+        Rc a = r.off(t.ox + d->vx, t.oy + d->vy);
+        int rw = a.r - a.l, rh = a.b - a.t;
+        for (const Rc& v : t.vis) {
+            Rc b = a & v;
+            for (int y = b.t; y < b.b; ++y) {
+                const uint8_t* row = &m->rgb[(size_t)((y - a.t) * m->h / rh) * m->w * 3];
+                for (int x = b.l; x < b.r; ++x) {
+                    const uint8_t* q = row + (size_t)((x - a.l) * m->w / rw) * 3;
+                    px_set(*t.b, x, y, (uint32_t)q[0] << 16 | (uint32_t)q[1] << 8 | q[2]);
+                }
+            }
+        }
+        if (d->kind == 1) win_drawn(d->hwnd);
+        return;
+    }
     if (w->ctl == C_EDIT) {
         fill_solid(d, r, 0xFFFFFF); edge3d(d, r, true);
         d->text = 0;
@@ -1726,16 +1814,73 @@ static uint32_t ctl_proc(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) {
     Win* w = win(h);
     if (!w) return 0;
     int x = (int16_t)(lp & 0xFFFF), y = (int16_t)(lp >> 16);
-    if (w->ctl == C_MCI) {   // an MCIWnd video window: no video is played here; it reports itself stopped at once
+    if (w->ctl == C_MCI) {   // an MCIWnd video window: an MPEG-1 file plays (Movie); anything else is stopped at once
         auto put = [&](const char* t) { if (lp && wp) { std::string v = t; if (v.size() >= wp) v.resize(wp - 1); gputs(lp, v); } };
         uint32_t flags = w->longs.count(-300) ? (uint32_t)w->longs[-300] : 0;
+        Movie* mv = movie_of(h);
+        uint32_t parent = w->parent;
+        auto notify = [&](uint32_t mode) { if (parent && (flags & 0x0100)) post(parent, 0x04C8, h, mode); };   // MCIWNDM_NOTIFYMODE
+        auto stop_timer = [&] {
+            g_timers.erase(std::remove_if(g_timers.begin(), g_timers.end(), [&](const Timer& t) { return t.hwnd == h && t.id == k_movie_timer; }), g_timers.end());
+        };
+        bool playing = mv && mv->playing;
         switch (m) {
         case 0x0464: return 0x4000u + h % 0x1000;                      // MCIWNDM_GETDEVICEID: its own device
         case 0x0480: put(""); return 0;                                 // MCIWNDM_GETERRORA
-        case 0x046A: put("stopped"); return 525;                       // MCIWNDM_GETMODEA: MCI_MODE_STOP
-        case 0x0466: case 0x0467: case 0x0468: case 0x0469: return 0;   // position, start, length, end
-        case 0x0806: case 0x0807:                                       // MCI_PLAY, MCI_SEEK: done already
-            if (w->parent && (flags & 0x0100)) post(w->parent, 0x04C8, h, 525);   // MCIWNDM_NOTIFYMODE
+        case 0x046A: put(playing ? "playing" : "stopped"); return playing ? 526 : 525;   // MCIWNDM_GETMODEA
+        case 0x0466: return mv ? (uint32_t)(plm_get_time(mv->plm) * 1000) : 0;   // MCIWNDM_GETPOSITION (ms)
+        case 0x0468: case 0x0469: return mv ? (uint32_t)(mv->length * 1000) : 0; // GETLENGTH, GETEND
+        case 0x0467: return 0;                                                   // GETSTART
+        case 0x0499: case 0x047C:   // MCIWNDM_OPENA (wp flags, lp file), MCIWNDM_OPEN... a new file
+            stop_timer();
+            if (lp) movie_open(h, gstr(lp));
+            invalidate(h, nullptr, false);
+            return 0;
+        case 0x0806:                // MCI_PLAY
+            if (mv && !mv->ended) {
+                mv->playing = true;
+                mv->last = std::chrono::steady_clock::now();
+                stop_timer();
+                g_timers.push_back({h, k_movie_timer, 15, 0, mv->last + std::chrono::milliseconds(15)});
+                notify(526);   // MCI_MODE_PLAY
+            } else notify(525);
+            return 0;
+        case 0x0808: case 0x0809:   // MCI_STOP, MCI_PAUSE
+            if (mv) mv->playing = false;
+            stop_timer();
+            notify(525);
+            return 0;
+        case 0x0807:                // MCI_SEEK: to the start (MCIWndHome; positions in between go there too) or the end
+            if (mv) { if (lp != 0xFFFFFFFEu) { plm_rewind(mv->plm); mv->ended = false; } else { mv->ended = true; mv->playing = false; stop_timer(); } }   // MCIWND_END: -2
+            return 0;
+        case 0x0804:                // MCI_CLOSE
+            stop_timer();
+            g_movies.erase(h);
+            return 0;
+        case 0x0002:                // WM_DESTROY
+            g_movies.erase(h);
+            break;
+        case 0x0113:                // WM_TIMER: the next frames, by the time that has passed
+            if (wp == k_movie_timer && mv && mv->playing) {
+                auto now = std::chrono::steady_clock::now();
+                double dt = std::min(0.25, std::chrono::duration<double>(now - mv->last).count());
+                mv->last = now;
+                plm_decode(mv->plm, dt);
+                // drawn straight into the window, as a video driver does (games subclass the window and paint it
+                // themselves, expecting the video over it)
+                if (visible(h)) {
+                    uint32_t dh = win_dc(h);
+                    if (Obj* o = obj(dh, K_DC)) draw_control(h, o->dc);
+                    dc_free(dh);
+                }
+                if (plm_has_ended(mv->plm)) {
+                    mv->playing = false;
+                    mv->ended = true;
+                    stop_timer();
+                    notify(525);
+                    if (mv->mci_cb) { post(mv->mci_cb, 0x03B9, 1, 0x4000u + h % 0x1000); mv->mci_cb = 0; }   // MCI_NOTIFY_SUCCESSFUL
+                }
+            }
             return 0;
         case 0x000F: case 0x0014: break;
         default: if (m >= 0x0400 && m < 0x0500) return 0; if (m >= 0x0800 && m < 0x0900) return 0; break;
@@ -2005,9 +2150,35 @@ static void DestroyWindow_(KCpu* c) { destroy(A(0)); ret(c, 1, 1); }
 // mciSendCommandA for windowed games: video and sound devices open, and every clip finishes as soon as it starts
 // (no MCI playback here); a play that asks to be told gets MM_MCINOTIFY "successful" (WWF With Authority!'s
 // entrance videos wait for it). Other games keep the stub that fails, so they skip their movies.
+static uint32_t ctl_proc(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp);
 static void mciSendCommandA_(KCpu* c) {   // (device, message, flags, parameters)
     uint32_t dev = A(0), m = A(1), flags = A(2), p = A(3);
     static uint32_t next_dev = 1;
+    if (dev >= 0x4000 && dev < 0x5000) {   // an MCIWnd window's own device (MCIWNDM_GETDEVICEID)
+        uint32_t wh = 0;
+        for (auto& [h, mv] : g_movies) if (0x4000u + h % 0x1000 == dev) { wh = h; break; }
+        Movie* mv = movie_of(wh);
+        switch (m) {
+        case 0x0843:   // MCI_WHERE: MCI_DGV_RECT_PARMS { callback, RECT }: the video's own size
+            if (p) { wr32(p + 4, 0); wr32(p + 8, 0); wr32(p + 12, mv ? mv->w : 160); wr32(p + 16, mv ? mv->h : 120); }
+            ret(c, 4, 0); return;
+        case 0x0814:   // MCI_STATUS
+            if (p) {
+                uint32_t item = rd32(p + 8);
+                bool on = mv && mv->playing;
+                wr32(p + 4, item == 4 ? (on ? 526u : 525u) : item == 5 ? 1u : item == 1 ? (mv ? (uint32_t)(mv->length * 1000) : 0u)
+                            : item == 2 ? (mv ? (uint32_t)(plm_get_time(mv->plm) * 1000) : 0u) : 0u);
+            }
+            ret(c, 4, 0); return;
+        case 0x0806: case 0x0807: case 0x0808: case 0x0809: case 0x0804:   // play, seek, stop, pause, close: as the window's
+            if (mv && m == 0x0806) mv->mci_cb = (flags & 1) && p ? rd32(p) : 0;   // told with MM_MCINOTIFY when it ends
+            if (wh) ctl_proc(wh, m, 0, m == 0x0807 && (flags & 0x200) ? 0xFFFFFFFEu : 0u);
+            if ((flags & 1) && p && rd32(p) && m != 0x0806) post(rd32(p), 0x03B9, 1, dev);
+            ret(c, 4, 0); return;
+        default:
+            ret(c, 4, 0); return;
+        }
+    }
     switch (m) {
     case 0x0803:   // MCI_OPEN: MCI_OPEN_PARMS { callback, device id (out), type, element, alias }
         if (p) wr32(p + 4, next_dev++);
@@ -2027,14 +2198,19 @@ static void mciSendCommandA_(KCpu* c) {   // (device, message, flags, parameters
         ret(c, 4, 0); return;
     }
 }
-// MCIWndCreateA (msvfw32): a video window; it plays nothing here, but exists, so games that check its errors and
-// mode go on as if the clip had played (WWF With Authority!'s entrance videos)
+// MCIWndCreateA (msvfw32): a video window. An MPEG-1 file plays in it (Movie, above: WWF With Authority!'s entrance
+// videos); anything else plays nothing, but the window exists and reports itself stopped, so games go on.
 static void MCIWndCreateA_(KCpu* c) {   // (parent, instance, style: MCIWNDF_ flags low, window styles high, file)
     uint32_t parent = A(0), st = A(2);
     uint32_t ws = (st & 0xFFFF0000u) ? (st & 0xFFFF0000u) : (parent ? 0x50800000u : 0x10C00000u);   // WS_CHILD|WS_VISIBLE|WS_BORDER
     uint32_t h = make_window(0, "MCIWndClass", "", ws, 0, 0, 160, 120, parent, 0, A(1), 0, 0, 0);
     if (Win* w = win(h)) w->longs[-300] = (int32_t)(st & 0xFFFF);
-    log("gui: MCIWndCreate(\"%s\") -> %X (no video: shown stopped)", A(3) ? gstr(A(3)).c_str() : "", h);
+    std::string file = A(3) ? gstr(A(3)) : "";
+    Movie* m = file.empty() ? nullptr : movie_open(h, file);
+    if (m && m->w && !(st & 0x0001)) {   // MCIWNDF_NOAUTOSIZEWINDOW not set: the window takes the video's size
+        if (Win* w = win(h)) { w->w = m->w; w->h = m->h; }
+    }
+    log("gui: MCIWndCreate(\"%s\") -> %X%s", file.c_str(), h, m ? "" : " (no video: shown stopped)");
     ret_cdecl(c, h);   // (VFWAPIV: the caller takes its arguments off the stack)
 }
 

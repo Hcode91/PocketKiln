@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New PC game: **WWF With Authority!** (2001, Genetic Anomalies / THQ), played offline: Learn to Play, Play
+  Computer and the missions. Install it from its installer (WWF-With-Authority_Win_EN.exe), then its update when
+  asked (WWF-With-Authority_Patch_Win_EN.exe).
+  - Installers: "Install from a game installer" now also reads InstallShield 3 setup files (games from around
+    2000), with a game's update applied over it. The update's cut-down entrance videos don't replace the full ones.
+  - Entrance videos play: an MCI video window given an MPEG-1 file decodes it (pl_mpeg), draws it into the window
+    and mixes its sound into the game's audio. Other video files still finish at once.
+  - Starts offline at once: a game config's `host_aliases` can name a dead server with "" so it isn't looked up
+    (the game's old server names now point at parked web servers, which it waited on for about 20 seconds).
 - PC: WWF With Authority! gets **into a match** (the first Learn to Play tutorial, The Rock against Triple H). Fixes:
   - lstrlenA, lstrcpyA, lstrcatA, lstrcmpA/lstrcmpiA and lstrcpynA take strings of any length (they stopped at 4096
     characters, which cut the game's 10 KB card and tutorial scripts short: "Mismatched open parenthesis").

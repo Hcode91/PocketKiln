@@ -1,0 +1,42 @@
+{
+  "id": "wwf-with-authority",
+  "title": "WWF With Authority!",
+  "platform": "win32-x86",
+  "exe": "WA.exe",
+  "sha1": "fa0da201f466237adfe2710a39cec84735a8f8f2",
+  "version": "the 2001 PC game with its official update (WWF-With-Authority_Patch_Win_EN.exe)",
+  "modules": ["WAMain.dll", "WAim.dll"],
+  "gui": { "screen": [800, 600] },
+  "touch_layout": "point",
+  "is3_install": {
+    "groups": { "Group1": "", "Group2": "Data" },
+    "patch": "WWF-With-Authority_Patch_Win_EN.exe",
+    "keep_note": "the update replaces the entrance videos with tiny stand-ins (and adds stand-ins for its new wrestlers): the game's own full videos are kept",
+    "keep": ["Data/Entrance-*.gam"]
+  },
+  "host_aliases_note": "Genetic Anomalies' servers closed in 2002 and the names now point at parked web servers, which the game would wait on: they aren't found, so it offers offline play at once",
+  "host_aliases": {
+    "main.withauthority.com": "",
+    "main1.withauthority.com": "",
+    "txn.withauthority.com": "",
+    "txn2.withauthority.com": ""
+  },
+  "notes": "Genetic Anomalies' 2001 online wrestling card game (THQ), played offline: its servers closed in 2002, so packs, trading and online matches aren't available, but Learn to Play, Play Computer and the missions are. It's a plain Windows GDI program (rt_gui.cpp) on an 800x600 screen. Install it from the game's installer (WWF-With-Authority_Win_EN.exe), then its update when asked (WWF-With-Authority_Patch_Win_EN.exe): both are InstallShield 3 installers PocketKiln unpacks itself. The full entrance videos from the game's own installer are kept over the update's cut-down ones.",
+  "fps_buttons": [
+    { "label": "Enter", "key": "enter" },
+    { "label": "Esc", "key": "esc" },
+    { "label": "Keyboard", "key": "keyboard" }
+  ],
+  "fps_more": [
+    { "label": "Tab", "key": "tab" },
+    { "label": "Backspace", "key": "backspace" },
+    { "label": "Shift", "key": "shift" }
+  ],
+  "controls": [
+    { "do": "Tap", "does": "Click there: pick a card in your playbook, press Play, Pin, Pass, Hint and the game's other buttons" },
+    { "do": "Drag", "does": "The mouse button held: scroll long text such as the licence, the match log and the card lists" },
+    { "do": "Keyboard", "does": "The phone's keyboard, for the manager name and password" },
+    { "do": "Enter / Esc", "does": "OK / Cancel in the game's boxes" },
+    { "do": "First time", "does": "Say OK to playing offline, make a manager (any name and password), then pick Learn to Play for the tutorials" }
+  ]
+}

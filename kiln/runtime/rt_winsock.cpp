@@ -458,6 +458,10 @@ static void gethostbyname_(KCpu* c) {
     std::string lookup = name;
     for (auto& ch : lookup) ch = (char)tolower((unsigned char)ch);
     if (auto a = g_aliases.find(lookup); a != g_aliases.end()) {
+        if (a->second.empty()) {   // a game's own server that's gone: not found at once, so it goes offline quickly
+            log("winsock: %s isn't looked up (its server is gone)", name.c_str());
+            t_err = 11001; ret(c, 1, 0); return;
+        }
         log("winsock: %s looked up as %s", name.c_str(), a->second.c_str());
         lookup = a->second;
     }

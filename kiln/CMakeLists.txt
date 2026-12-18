@@ -27,6 +27,7 @@ add_library(kiln_core STATIC
     src/inno.cpp
     src/gog_rar.cpp
     src/redist.cpp
+    src/is3.cpp
 )
 # LZMA SDK decoder (public domain), for unpacking Inno Setup (GOG) installers
 add_library(kiln_lzma STATIC ../third_party/lzma/LzmaDec.c ../third_party/lzma/Lzma2Dec.c)
@@ -56,7 +57,10 @@ add_library(kiln_archive STATIC
 target_include_directories(kiln_archive PUBLIC ${KILN_LA})
 target_compile_definitions(kiln_archive PRIVATE HAVE_CONFIG_H)
 target_compile_options(kiln_archive PRIVATE -w)
-target_link_libraries(kiln_core PUBLIC Zydis kiln_lzma kiln_mspack kiln_archive z)
+# blast (zlib licence, Mark Adler): PKWARE DCL "implode" data, for InstallShield 3 installers (src/is3.cpp)
+add_library(kiln_blast STATIC ../third_party/blast/blast.c)
+target_include_directories(kiln_blast PUBLIC ../third_party/blast)
+target_link_libraries(kiln_core PUBLIC Zydis kiln_lzma kiln_mspack kiln_archive kiln_blast z)
 
 option(KILN_BUILD_TOOLS "Build host command-line tools" ON)
 if(KILN_BUILD_TOOLS AND NOT ANDROID)
@@ -111,7 +115,7 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_d3dx9_shader.cpp
         runtime/rt_d3dx9_effect.cpp
         runtime/rt_more.cpp
-        runtime/rt_gui.cpp
+        runtime/rt_gui.cpp runtime/rt_plmpeg.c
         runtime/rt_start.cpp
     )
     target_include_directories(kiln_runtime PUBLIC runtime include)
