@@ -246,6 +246,7 @@ static MouseMotion g_motion;   // not yet read as raw motion
 static int g_wheel_msgs = 0;
 static uint32_t g_buttons_now = 0;
 static uint32_t g_btn_seen = 0, g_btn_hold_until = 0, g_btn_pop_frame = ~0u;
+static uint64_t g_btn_hold_ms = 0, g_btn_pop_ms = 0;   // the same in time, for windowed games that draw only on change
 static std::deque<uint32_t> g_btn_queue;
 static void mouse_pump() {
     kplat::Mouse m = kplat::mouse_take();
@@ -255,12 +256,18 @@ static void mouse_pump() {
     // item under it then), so a click in the same frame lands on the item it was over before. After a jump, button
     // changes wait a few frames, then come one per frame in the order they happened.
     uint32_t frame = g_presents.load();
-    if (m.abs) g_btn_hold_until = frame + 3;
+    // (Windowed GDI games present a frame only when something changed, so on a still screen frames may not come:
+    // 50 ms after a jump, and 20 ms between changes, count as well.)
+    uint64_t ms = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (m.abs) { g_btn_hold_until = frame + 3; g_btn_hold_ms = ms + 50; }
     if (m.buttons != g_btn_seen) { g_btn_seen = m.buttons; g_btn_queue.push_back(m.buttons); }
-    if (!g_btn_queue.empty() && (int32_t)(frame - g_btn_hold_until) >= 0 && frame != g_btn_pop_frame) {
+    bool by_frames = (int32_t)(frame - g_btn_hold_until) >= 0 && frame != g_btn_pop_frame;
+    bool by_time = ms >= g_btn_hold_ms && ms >= g_btn_pop_ms + 20;
+    if (!g_btn_queue.empty() && (by_frames || by_time)) {
         g_buttons_now = g_btn_queue.front();
         g_btn_queue.pop_front();
         g_btn_pop_frame = g_btn_queue.empty() ? frame - 1 : frame;   // a lone change goes through at once
+        g_btn_pop_ms = g_btn_queue.empty() ? 0 : ms;
     }
     int w = g_win_w > 0 ? g_win_w : 640, h = g_win_h > 0 ? g_win_h : 480;
     if (g_cur_x < 0) { g_cur_x = w / 2; g_cur_y = h / 2; }

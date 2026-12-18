@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC: a quick tap is no longer lost on a still screen in windowed (GDI) games such as Avernum 3 and WWF With
+  Authority!. Button presses waited for the game's next frames, and these games draw only when something changes;
+  now a short time counts as well. With Authority! played through a full Play Computer match (X-Pac, pin, result
+  screen, back to the menu) with both entrance videos.
 - New PC game: **WWF With Authority!** (2001, Genetic Anomalies / THQ), played offline: Learn to Play, Play
   Computer and the missions. Install it from its installer (WWF-With-Authority_Win_EN.exe), then its update when
   asked (WWF-With-Authority_Patch_Win_EN.exe).
