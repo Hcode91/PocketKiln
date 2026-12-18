@@ -1305,14 +1305,15 @@ static void FlsFree(KCpu* c) { ret(c, 1, 1); }
 
 // ------------------------------------------------------------------ more of KERNEL32 (Unreal Engine 2 games)
 // strings
-static void lstrlenA(KCpu* c) { ret(c, 1, A(0) ? (uint32_t)gstr(A(0)).size() : 0); }
+// the lstr* functions take strings of any length (WWF With Authority!'s card scripts run past 10 KB)
+static void lstrlenA(KCpu* c) { ret(c, 1, A(0) ? (uint32_t)strnlen((const char*)KMEM + A(0), GSTR_ALL) : 0); }
 static int ci_cmp(const std::string& a, const std::string& b) {
     for (size_t k = 0;; ++k) {
         int x = k < a.size() ? tolower((unsigned char)a[k]) : 0, y = k < b.size() ? tolower((unsigned char)b[k]) : 0;
         if (x != y || !x) return x - y;
     }
 }
-static void lstrcmpiA(KCpu* c) { int r = ci_cmp(gstr(A(0)), gstr(A(1))); ret(c, 2, (uint32_t)(r < 0 ? -1 : r > 0)); }
+static void lstrcmpiA(KCpu* c) { int r = ci_cmp(gstr(A(0), GSTR_ALL), gstr(A(1), GSTR_ALL)); ret(c, 2, (uint32_t)(r < 0 ? -1 : r > 0)); }
 static void lstrcmpiW(KCpu* c) { int r = ci_cmp(gwstr_utf8(A(0)), gwstr_utf8(A(1))); ret(c, 2, (uint32_t)(r < 0 ? -1 : r > 0)); }
 static void CompareStringA(KCpu* c) {   // (lcid, flags, s1, n1, s2, n2): 1 less, 2 equal, 3 greater
     int32_t n1 = (int32_t)A(3), n2 = (int32_t)A(5);
@@ -1876,17 +1877,16 @@ static void GetDiskFreeSpaceExA(KCpu* c) {   // (dir, free to caller, total, fre
     for (int k = 1; k <= 3; ++k) if (A(k)) { uint64_t v = k == 2 ? total : free_; wr32(A(k), (uint32_t)v); wr32(A(k) + 4, (uint32_t)(v >> 32)); }
     ret(c, 4, 1);
 }
-static void lstrcpyA(KCpu* c) { gputs(A(0), gstr(A(1))); ret(c, 2, A(0)); }
+static void lstrcpyA(KCpu* c) { gputs(A(0), gstr(A(1), GSTR_ALL)); ret(c, 2, A(0)); }
 static void lstrcpynA(KCpu* c) {   // (dst, src, n): at most n - 1 characters and the NUL
     int n = (int32_t)A(2);
     if (n <= 0 || !A(0)) { ret(c, 3, A(0)); return; }
-    std::string v = A(1) ? gstr(A(1)) : std::string();
-    if ((int)v.size() > n - 1) v.resize((size_t)(n - 1));
+    std::string v = A(1) ? gstr(A(1), (size_t)(n - 1)) : std::string();
     gputs(A(0), v);
     ret(c, 3, A(0));
 }
 static void lstrcmpA(KCpu* c) {
-    std::string a = A(0) ? gstr(A(0)) : std::string(), b = A(1) ? gstr(A(1)) : std::string();
+    std::string a = A(0) ? gstr(A(0), GSTR_ALL) : std::string(), b = A(1) ? gstr(A(1), GSTR_ALL) : std::string();
     int r = strcmp(a.c_str(), b.c_str());
     ret(c, 2, (uint32_t)(r < 0 ? -1 : r > 0));
 }

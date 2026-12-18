@@ -632,7 +632,7 @@ static int draw_text(Dc* d, std::string s, Rc r, uint32_t fmt, Rc* calc) {
 struct WClass { uint32_t proc = 0, style = 0, brush = 0, menu = 0, extra = 0, wndextra = 0, inst = 0, cursor = 0; };
 static std::map<std::string, WClass> g_classes;   // lower-case name, or "#atom"
 static uint32_t g_next_atom = 0xC100;
-enum CtlKind { C_NONE, C_BUTTON, C_STATIC, C_SCROLL, C_EDIT, C_DIALOG };
+enum CtlKind { C_NONE, C_BUTTON, C_STATIC, C_SCROLL, C_EDIT, C_DIALOG, C_MCI };
 // Rich text ("{\rtf1 ...") as plain text: what a RichEdit box would show, for edit boxes given RTF (games that
 // fall back to a plain edit box when riched32.dll isn't there, like WWF With Authority!'s licence)
 static std::string rtf_plain(const std::string& in) {
@@ -949,6 +949,7 @@ static void draw_control(uint32_t h, Dc* d) {
         else if (ss == 0xB || ss == 0xC) draw_text(d, w->text, r, 0x20, nullptr);
         return;
     }
+    if (w->ctl == C_MCI) { fill_solid(d, r, 0); return; }
     if (w->ctl == C_EDIT) {
         fill_solid(d, r, 0xFFFFFF); edge3d(d, r, true);
         d->text = 0;
@@ -1417,6 +1418,7 @@ static CtlKind builtin_kind(const std::string& cls) {
     if (cls == "static") return C_STATIC;
     if (cls == "scrollbar") return C_SCROLL;
     if (cls == "edit") return C_EDIT;
+    if (cls == "mciwndclass") return C_MCI;
     return C_NONE;
 }
 static void show(uint32_t h, bool on);
@@ -1724,6 +1726,21 @@ static uint32_t ctl_proc(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) {
     Win* w = win(h);
     if (!w) return 0;
     int x = (int16_t)(lp & 0xFFFF), y = (int16_t)(lp >> 16);
+    if (w->ctl == C_MCI) {   // an MCIWnd video window: no video is played here; it reports itself stopped at once
+        auto put = [&](const char* t) { if (lp && wp) { std::string v = t; if (v.size() >= wp) v.resize(wp - 1); gputs(lp, v); } };
+        uint32_t flags = w->longs.count(-300) ? (uint32_t)w->longs[-300] : 0;
+        switch (m) {
+        case 0x0464: return 0x4000u + h % 0x1000;                      // MCIWNDM_GETDEVICEID: its own device
+        case 0x0480: put(""); return 0;                                 // MCIWNDM_GETERRORA
+        case 0x046A: put("stopped"); return 525;                       // MCIWNDM_GETMODEA: MCI_MODE_STOP
+        case 0x0466: case 0x0467: case 0x0468: case 0x0469: return 0;   // position, start, length, end
+        case 0x0806: case 0x0807:                                       // MCI_PLAY, MCI_SEEK: done already
+            if (w->parent && (flags & 0x0100)) post(w->parent, 0x04C8, h, 525);   // MCIWNDM_NOTIFYMODE
+            return 0;
+        case 0x000F: case 0x0014: break;
+        default: if (m >= 0x0400 && m < 0x0500) return 0; if (m >= 0x0800 && m < 0x0900) return 0; break;
+        }
+    }
     if (w->ctl == C_EDIT && !(w->style & 0x800)) {   // an edit box: focus on a click, typed characters
         if (m == 0x0201 && g_focus != h) {
             uint32_t old = g_focus;
@@ -1985,6 +2002,42 @@ static void CreateWindowExA_(KCpu* c) {
     ret(c, 12, make_window(A(0), cn, title, A(3), (int32_t)A(4), (int32_t)A(5), (int32_t)A(6), (int32_t)A(7), A(8), A(9), A(10), A(11), cls, name));
 }
 static void DestroyWindow_(KCpu* c) { destroy(A(0)); ret(c, 1, 1); }
+// mciSendCommandA for windowed games: video and sound devices open, and every clip finishes as soon as it starts
+// (no MCI playback here); a play that asks to be told gets MM_MCINOTIFY "successful" (WWF With Authority!'s
+// entrance videos wait for it). Other games keep the stub that fails, so they skip their movies.
+static void mciSendCommandA_(KCpu* c) {   // (device, message, flags, parameters)
+    uint32_t dev = A(0), m = A(1), flags = A(2), p = A(3);
+    static uint32_t next_dev = 1;
+    switch (m) {
+    case 0x0803:   // MCI_OPEN: MCI_OPEN_PARMS { callback, device id (out), type, element, alias }
+        if (p) wr32(p + 4, next_dev++);
+        log("gui: MCI open %s -> device %u (plays nothing)", p && rd32(p + 12) && (flags & 0x200) ? gstr(rd32(p + 12)).c_str() : "", next_dev - 1);
+        ret(c, 4, 0); return;
+    case 0x0806:   // MCI_PLAY: done at once
+        if ((flags & 1) && p && rd32(p)) post(rd32(p), 0x03B9, 1, dev);   // MCI_NOTIFY -> MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL
+        ret(c, 4, 0); return;
+    case 0x0814:   // MCI_STATUS: MCI_STATUS_PARMS { callback, return (DWORD_PTR), item, track }
+        if (p) {
+            uint32_t item = rd32(p + 8);
+            wr32(p + 4, item == 4 ? 525u : item == 5 ? 1u : 0u);   // MCI_STATUS_MODE: stopped; READY: yes; length, position: 0
+        }
+        ret(c, 4, 0); return;
+    default:
+        if ((flags & 1) && p && rd32(p) && m != 0x0804) post(rd32(p), 0x03B9, 1, dev);   // (others asking to be told)
+        ret(c, 4, 0); return;
+    }
+}
+// MCIWndCreateA (msvfw32): a video window; it plays nothing here, but exists, so games that check its errors and
+// mode go on as if the clip had played (WWF With Authority!'s entrance videos)
+static void MCIWndCreateA_(KCpu* c) {   // (parent, instance, style: MCIWNDF_ flags low, window styles high, file)
+    uint32_t parent = A(0), st = A(2);
+    uint32_t ws = (st & 0xFFFF0000u) ? (st & 0xFFFF0000u) : (parent ? 0x50800000u : 0x10C00000u);   // WS_CHILD|WS_VISIBLE|WS_BORDER
+    uint32_t h = make_window(0, "MCIWndClass", "", ws, 0, 0, 160, 120, parent, 0, A(1), 0, 0, 0);
+    if (Win* w = win(h)) w->longs[-300] = (int32_t)(st & 0xFFFF);
+    log("gui: MCIWndCreate(\"%s\") -> %X (no video: shown stopped)", A(3) ? gstr(A(3)).c_str() : "", h);
+    ret_cdecl(c, h);   // (VFWAPIV: the caller takes its arguments off the stack)
+}
+
 static void ShowWindow_(KCpu* c) {
     Win* w = win(A(0));
     bool was = w && (w->style & 0x10000000);
@@ -3302,6 +3355,8 @@ void register_gui(int screen_w, int screen_h) {
     reg_import("user32.dll", "GetForegroundWindow", GetActiveWindow_);
     reg_import("user32.dll", "SetForegroundWindow", SetActiveWindow_);
     reg_import("user32.dll", "GetWindowDC", GetDC_);
+    reg_import("msvfw32.dll", "MCIWndCreateA", MCIWndCreateA_);
+    reg_import("winmm.dll", "mciSendCommandA", mciSendCommandA_);
     U(IsChild); U(GetWindowPlacement); U(SetWindowPlacement); U(LoadBitmapA); U(GetTabbedTextExtentA);
 #undef U
 #define G(n) reg_import("gdi32.dll", #n, n##_)

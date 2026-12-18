@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include <set>
 #include <cstring>
+#include <vector>
 #include "rt_host.h"
 #include "platform.h"
 #include "kiln/debug_switches.h"
@@ -452,7 +453,13 @@ static std::string win_sprintf(const std::string& f, uint32_t ap) {
         char conv = f[i];
         char buf[256];
         if (conv == '%') { r += '%'; continue; }
-        if (conv == 's') { std::string s = gstr(rd32(ap)); ap += 4; spec += 's'; snprintf(buf, sizeof buf, spec.c_str(), s.c_str()); }
+        if (conv == 's') {   // (any length: the whole output is cut at wsprintf's 1024 below)
+            std::string s = gstr(rd32(ap), 1024); ap += 4; spec += 's';
+            std::vector<char> big(s.size() + 300);
+            snprintf(big.data(), big.size(), spec.c_str(), s.c_str());
+            r += big.data();
+            continue;
+        }
         else if (conv == 'c') { spec += 'c'; snprintf(buf, sizeof buf, spec.c_str(), (int)rd32(ap)); ap += 4; }
         else {
             std::string sp;
@@ -463,6 +470,7 @@ static std::string win_sprintf(const std::string& f, uint32_t ap) {
         }
         r += buf;
     }
+    if (r.size() > 1023) r.resize(1023);   // Windows writes at most 1024 bytes, the NUL included
     return r;
 }
 static void wsprintfA(KCpu* c) {

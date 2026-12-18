@@ -60,6 +60,7 @@ uint32_t gsize_requested(uint32_t p);   // the size the block was asked for (wha
 void dump_guest_ring();   // the last guest functions entered (crash reports)
 inline uint8_t* hptr(uint32_t a) { return KMEM + a; }
 std::string gstr(uint32_t a, size_t max = 4096);          // read guest char*
+const size_t GSTR_ALL = 0x10000000;                       // (as max: the whole string, however long)
 std::u16string gwstr(uint32_t a, size_t max = 4096);      // read guest wchar_t*
 std::string gwstr_utf8(uint32_t a, size_t max = 4096);
 void gputs(uint32_t a, const std::string& s);              // write NUL-terminated

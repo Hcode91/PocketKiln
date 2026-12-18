@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PC: WWF With Authority! gets **into a match** (the first Learn to Play tutorial, The Rock against Triple H). Fixes:
+  - lstrlenA, lstrcpyA, lstrcatA, lstrcmpA/lstrcmpiA and lstrcpynA take strings of any length (they stopped at 4096
+    characters, which cut the game's 10 KB card and tutorial scripts short: "Mismatched open parenthesis").
+  - wsprintfA/wvsprintfA: a %s is no longer cut at 255 characters; the whole output stops at 1024, as on Windows.
+  - For windowed games, mciSendCommandA opens devices and every clip "finishes" at once (MM_MCINOTIFY to a
+    caller that asks), and MCIWndCreateA makes a real (black) video window that reports its device and mode; it
+    is a cdecl function (the caller takes its arguments off the stack). Entrance videos are not shown yet.
 - PC: **WWF With Authority! starts and plays offline** on the desktop runner: the "can't reach the server, play
   offline?" prompt, making a manager and the offline introduction. Fixes found on the way, for every game:
   - Winsock: wsock32.dll's functions 10-12 are inet_addr, inet_ntoa and ioctlsocket (ws2_32 numbers them 11, 12,

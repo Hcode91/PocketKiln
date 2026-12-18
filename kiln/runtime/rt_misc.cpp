@@ -1002,7 +1002,7 @@ static void GetProfileStringA(KCpu* c) {   // win.ini: nothing there, so the def
     ret(c, 5, (uint32_t)d.size());
 }
 static void lstrcatA(KCpu* c) {
-    if (A(0) && A(1)) gputs(A(0) + (uint32_t)gstr(A(0)).size(), gstr(A(1)));
+    if (A(0) && A(1)) gputs(A(0) + (uint32_t)strnlen((const char*)KMEM + A(0), GSTR_ALL), gstr(A(1), GSTR_ALL));
     ret(c, 2, A(0));
 }
 static void SHGetSpecialFolderPathA(KCpu* c) { gputs(A(1), "C:\\Game\\UserData"); ret(c, 4, 1); }
@@ -1190,7 +1190,6 @@ void register_misc_more() {
         {"gdi32.dll", "SetSystemPaletteUse", 2, 1}, {"winmm.dll", "mciGetDeviceIDA", 1, 0},
         {"gdi32.dll", "CreatePalette", 1, 0x00080001}, {"gdi32.dll", "SetPaletteEntries", 4, 1}, {"gdi32.dll", "GetPaletteEntries", 4, 0},
         {"shell32.dll", "FindExecutableA", 3, 31}, {"shell32.dll", "SHBrowseForFolderA", 1, 0}, {"shell32.dll", "SHGetMalloc", 1, 0x80004005u},
-        {"msvfw32.dll", "MCIWndCreateA", 4, 0},
         // Devil May Cry 4 Special Edition: window menus and hot keys, the IME, network adapters
         {"user32.dll", "RegisterHotKey", 4, 1}, {"user32.dll", "FindWindowW", 2, 0}, {"user32.dll", "DeleteMenu", 3, 1},
         {"user32.dll", "EnableMenuItem", 3, 0}, {"user32.dll", "GetSystemMenu", 2, 0x60001}, {"user32.dll", "LoadAcceleratorsA", 2, 0x60002},
