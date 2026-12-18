@@ -102,6 +102,11 @@ public class DesktopHarness implements Platform {
         System.out.println(b);
     }
     @Override public void hideForm() { form = null; }
+    @Override public long playMedia(int id, byte[] data, String type, int loops, int volume) {
+        System.out.println("media: " + type + ", " + data.length + " bytes, loops " + loops + ", volume " + volume);
+        return -1;
+    }
+    @Override public void playSound(int id, short[] pcm, int rate, int loops) { System.out.println("sound: " + pcm.length + " samples at " + rate + " Hz"); }
 
     void shot(File f) throws Exception {
         int[] p = last;

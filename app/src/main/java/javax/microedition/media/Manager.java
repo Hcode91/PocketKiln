@@ -54,6 +54,64 @@ public final class Manager {
         J2me.platform.playSound(ids.incrementAndGet(), pcm, rate, 1);
     }
 
+    static final int TONE_RATE = 22050;
+
+    /**
+     * A tone sequence (ToneControl) as PCM: VERSION, then optional TEMPO (beats per minute / 4) and RESOLUTION (notes
+     * per whole note), block definitions, then the events: a note (or SILENCE) and its duration, PLAY_BLOCK, SET_VOLUME,
+     * REPEAT. Notes are square waves.
+     */
+    static short[] toneSequence(byte[] seq) {
+        java.util.ArrayList<Short> out = new java.util.ArrayList<>();
+        if (seq == null || seq.length < 2) return new short[0];
+        int tempo = 30 * 4, resolution = 64, volume = 100;
+        int[] blockStart = new int[128];
+        java.util.Arrays.fill(blockStart, -1);
+        int p = 2;   // past VERSION, 1
+        java.util.ArrayDeque<int[]> calls = new java.util.ArrayDeque<>();   // (return position, block) of PLAY_BLOCKs
+        int guard = 0;
+        try {
+            while (p + 1 < seq.length && guard++ < 100000) {
+                int ev = seq[p], arg = seq[p + 1];
+                if (ev == javax.microedition.media.control.ToneControl.TEMPO) { tempo = (arg & 0xff) * 4; p += 2; continue; }
+                if (ev == javax.microedition.media.control.ToneControl.RESOLUTION) { resolution = Math.max(1, arg & 0xff); p += 2; continue; }
+                if (ev == javax.microedition.media.control.ToneControl.BLOCK_START) {
+                    blockStart[arg & 127] = p + 2;
+                    int q = p + 2;   // skip to its end: it plays when PLAY_BLOCK asks
+                    while (q + 1 < seq.length && !(seq[q] == javax.microedition.media.control.ToneControl.BLOCK_END && seq[q + 1] == arg)) q += 2;
+                    p = q + 2;
+                    continue;
+                }
+                if (ev == javax.microedition.media.control.ToneControl.BLOCK_END) {
+                    if (calls.isEmpty()) { p += 2; continue; }
+                    p = calls.pop()[0];
+                    continue;
+                }
+                if (ev == javax.microedition.media.control.ToneControl.PLAY_BLOCK) {
+                    int at = blockStart[arg & 127];
+                    if (at >= 0 && calls.size() < 32) { calls.push(new int[]{p + 2, arg}); p = at; } else p += 2;
+                    continue;
+                }
+                if (ev == javax.microedition.media.control.ToneControl.SET_VOLUME) { volume = Math.max(0, Math.min(100, arg)); p += 2; continue; }
+                int repeat = 1;
+                if (ev == javax.microedition.media.control.ToneControl.REPEAT) { repeat = Math.max(1, arg & 0xff); p += 2; if (p + 1 >= seq.length) break; ev = seq[p]; arg = seq[p + 1]; }
+                if (ev < -1) { p += 2; continue; }   // anything else unknown
+                int dur = arg & 0xff;
+                long ms = (long) dur * 60000L * 4 / Math.max(1, (long) tempo * resolution);
+                int n = (int) Math.min(TONE_RATE * 10L, TONE_RATE * ms / 1000);
+                double f = ev == javax.microedition.media.control.ToneControl.SILENCE ? 0 : 440 * Math.pow(2, (ev - 69) / 12.0);
+                short amp = (short) (volume * 80);
+                for (int r = 0; r < repeat; r++)
+                    for (int i = 0; i < n; i++) out.add(f == 0 ? 0 : ((int) (i * f * 2 / TONE_RATE) & 1) == 0 ? amp : (short) -amp);
+                p += 2;
+                if (out.size() > TONE_RATE * 120) break;   // two minutes at most
+            }
+        } catch (RuntimeException e) { /* what was read so far */ }
+        short[] r = new short[out.size()];
+        for (int i = 0; i < r.length; i++) r[i] = out.get(i);
+        return r;
+    }
+
     /** The one kind of player: a sound held in memory. */
     static final class SoundPlayer implements Player, javax.microedition.media.control.VolumeControl, javax.microedition.media.control.ToneControl {
         private final byte[] data;
@@ -164,7 +222,13 @@ public final class Manager {
             if (state == STARTED) return;
             state = STARTED;
             startedAt = System.currentTimeMillis();
-            if (pcm != null && !muted && level > 0) J2me.platform.playSound(id, scaled(), rate, loops < 0 ? 0 : loops);
+            int n = loops < 0 ? 0 : loops;
+            if (pcm != null) { if (!muted && level > 0) J2me.platform.playSound(id, scaled(), rate, n); }
+            else if (data.length > 0) {
+                // MIDI, MP3, AMR...: the phone's own player (its length, when it can tell, for the end-of-media event)
+                long l = J2me.platform.playMedia(id, data, type, n, muted ? 0 : level);
+                if (l > 0 && length <= 0) length = l;
+            }
             tell(PlayerListener.STARTED, 0L);
             if (loops > 0) {
                 final long ms = Math.max(1, (length > 0 ? length : 1000000) / 1000) * loops;
@@ -209,10 +273,19 @@ public final class Manager {
             return t.endsWith("VolumeControl") || t.endsWith("ToneControl") ? this : null;
         }
         // VolumeControl, ToneControl
-        @Override public void setMute(boolean mute) { muted = mute; if (mute) J2me.platform.stopSound(id); }
+        @Override public void setMute(boolean mute) { muted = mute; J2me.platform.setVolume(id, mute ? 0 : level); if (mute && pcm != null) J2me.platform.stopSound(id); }
         @Override public boolean isMuted() { return muted; }
-        @Override public int setLevel(int l) { level = Math.max(0, Math.min(100, l)); tell(PlayerListener.VOLUME_CHANGED, this); return level; }
+        @Override public int setLevel(int l) {
+            level = Math.max(0, Math.min(100, l));
+            if (!muted) J2me.platform.setVolume(id, level);
+            tell(PlayerListener.VOLUME_CHANGED, this);
+            return level;
+        }
         @Override public int getLevel() { return level; }
-        @Override public void setSequence(byte[] sequence) {}
+        @Override public void setSequence(byte[] sequence) {
+            pcm = toneSequence(sequence);
+            rate = TONE_RATE;
+            length = pcm.length * 1000000L / TONE_RATE;
+        }
     }
 }

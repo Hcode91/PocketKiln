@@ -322,6 +322,54 @@ class J2meGameActivity : Activity(), Platform {
 
     override fun stopSound(id: Int) {
         synchronized(sounds) { sounds.remove(id)?.let { runCatching { it.stop() }; it.release() } }
+        synchronized(media) { media.remove(id)?.let { runCatching { it.stop() }; it.release() } }
+    }
+
+    // ---- media the phone plays itself (MIDI music, MP3, AMR): Android's MediaPlayer, which has a MIDI synthesizer ----
+
+    private val media = HashMap<Int, android.media.MediaPlayer>()
+    private val mediaPausedByApp = HashSet<Int>()
+
+    override fun playMedia(id: Int, data: ByteArray, type: String, loops: Int, volume: Int): Long {
+        if (data.isEmpty()) return -1
+        val ext = when {
+            type.contains("midi") || type.contains("mid") -> "mid"
+            type.contains("mpeg") || type.contains("mp3") -> "mp3"
+            type.contains("amr") -> "amr"
+            type.contains("wav") -> "wav"
+            else -> "bin"
+        }
+        return runCatching {
+            val f = java.io.File(cacheDir, "j2me_media_$id.$ext")
+            f.writeBytes(data)
+            val p = android.media.MediaPlayer()
+            p.setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_GAME)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            p.setDataSource(f.path)
+            p.prepare()
+            val v = volume.coerceIn(0, 100) / 100f
+            p.setVolume(v, v)
+            // loops: how many times it plays (0 forever)
+            if (loops == 0) p.isLooping = true
+            else if (loops > 1) {
+                var left = loops - 1
+                p.setOnCompletionListener { mp -> if (left-- > 0) { mp.seekTo(0); mp.start() } }
+            }
+            synchronized(media) {
+                media.remove(id)?.let { runCatching { it.stop() }; it.release() }
+                media[id] = p
+            }
+            p.start()
+            p.duration.toLong().takeIf { it > 0 }?.times(1000) ?: -1L
+        }.getOrElse {
+            android.util.Log.w("PocketKiln", "J2ME: can't play $type media: $it")
+            -1L
+        }
+    }
+
+    override fun setVolume(id: Int, volume: Int) {
+        val v = volume.coerceIn(0, 100) / 100f
+        synchronized(media) { media[id]?.setVolume(v, v) }
     }
 
     // ---- keys ----
@@ -391,6 +439,7 @@ class J2meGameActivity : Activity(), Platform {
         for (k in padHeld.toList()) { val name = k.drop(1); if (k[0] == 's') key(name, false) }
         padHeld.clear()
         if (started) { Runner.paused(true); wasPaused = true }
+        synchronized(media) { for ((id, p) in media) if (runCatching { p.isPlaying }.getOrDefault(false)) { p.pause(); mediaPausedByApp.add(id) } }
         super.onPause()
     }
 
@@ -398,6 +447,7 @@ class J2meGameActivity : Activity(), Platform {
         super.onResume()
         hideSystemUi()
         if (wasPaused) { wasPaused = false; Runner.paused(false) }
+        synchronized(media) { for (id in mediaPausedByApp) media[id]?.let { runCatching { it.start() } }; mediaPausedByApp.clear() }
     }
 
     @Deprecated("Deprecated in Java")

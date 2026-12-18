@@ -11,8 +11,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - **J2ME runtime fixes** (found running games on the desktop test harness):
   - A game's files now read as a phone's do: `available()` gives the rest of the file (a stream from the .jar said 0
     or 1, so games that size their buffers by it read nothing and stalled on their loading screens).
-  - The media API (javax.microedition.media: Manager, Player, PlayerListener, volume and tone controls). WAV sounds
-    play; MIDI and tones are silent for now, but players still start, end and tell their listeners, as games wait for.
+  - The media API (javax.microedition.media: Manager, Player, PlayerListener, volume and tone controls), with sound:
+    WAV through PocketKiln's own sound output, **MIDI music** (and MP3, AMR) through Android's MediaPlayer and its
+    MIDI synthesizer (looping, volume, paused with the app), tone sequences rendered as square waves. Players start,
+    end and tell their listeners, as games wait for.
   - List (shown as a form whose buttons are its entries), ChoiceGroup, Gauge and DateField; the SMS API's types
     (sending fails: no network); HttpsConnection, PushRegistry, VideoControl.
   - **Alerts** are shown (as forms: picture, text, their commands as buttons); they go on to the next screen when

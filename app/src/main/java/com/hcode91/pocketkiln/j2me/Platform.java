@@ -51,5 +51,13 @@ public interface Platform {
      * sound with the same id replaces it.
      */
     default void playSound(int id, short[] pcm, int rate, int loops) {}
+    /** Stops a sound or media ([playSound], [playMedia]) by its id. */
     default void stopSound(int id) {}
+    /**
+     * Media the phone plays itself: a MIDI file, MP3, AMR... ([type] its MIME type), [loops] times (0: forever), at
+     * [volume] 0..100. Returns its length in microseconds, or -1 if not known (or it can't be played).
+     */
+    default long playMedia(int id, byte[] data, String type, int loops, int volume) { return -1; }
+    /** A playing sound's volume, 0..100. */
+    default void setVolume(int id, int volume) {}
 }
