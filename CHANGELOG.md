@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+## 0.20.0
+
 - iPhone: **sound in Sonic Spinball** (issue #4) and other games that play OpenAL "static" buffers. Apple's
   `alBufferDataStatic` plays the game's own memory as it changes. Spinball loops a small ring buffer and keeps writing
   the Mega Drive's sound into it just ahead of the play position. OpenAL Soft copies buffers once, so it looped a
