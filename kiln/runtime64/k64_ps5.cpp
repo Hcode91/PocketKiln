@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MIT
 #include "k64_host.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -689,6 +690,70 @@ template <bool Sce> void getdents_(K64* c) {   // (fd, buffer, size)
     }
     ret(c, used);
 }
+// ---- libkernel: reader/writer locks (handles as for mutexes)
+struct RwLock { pthread_rwlock_t l; };
+RwLock* rw_of(uint64_t h) {
+    if (!h) return nullptr;
+    if (uint64_t v = m64(h)) return (RwLock*)(uintptr_t)v;
+    auto* r = new RwLock;
+    pthread_rwlock_init(&r->l, nullptr);
+    uint64_t expect = 0;
+    if (__atomic_compare_exchange_n((uint64_t*)(uintptr_t)h, &expect, (uint64_t)(uintptr_t)r, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return r;
+    pthread_rwlock_destroy(&r->l);
+    delete r;
+    return (RwLock*)(uintptr_t)expect;
+}
+template <int Op> int rw_op(uint64_t h) {
+    if (Op == 0) { if (!h) return EINVAL; w64(h, 0); rw_of(h); return 0; }   // init
+    if (Op == 1) {   // destroy
+        if (!h) return EINVAL;
+        if (uint64_t v = m64(h)) { auto* r = (RwLock*)(uintptr_t)v; pthread_rwlock_destroy(&r->l); delete r; w64(h, 0); }
+        return 0;
+    }
+    RwLock* r = rw_of(h);
+    if (!r) return EINVAL;
+    switch (Op) {
+    case 2: return pthread_rwlock_rdlock(&r->l);
+    case 3: return pthread_rwlock_wrlock(&r->l);
+    case 4: return pthread_rwlock_unlock(&r->l);
+    case 5: return pthread_rwlock_tryrdlock(&r->l);
+    default: return pthread_rwlock_trywrlock(&r->l);
+    }
+}
+template <int Op> void sce_rw(K64* c) { sce(c, rw_op<Op>(pa(c, 0))); }
+template <int Op> void px_rw(K64* c) { px(c, rw_op<Op>(pa(c, 0))); }
+
+// ---- libkernel: asynchronous file reads and writes, done at once (the request is complete when submitted)
+// a request: offset (8), length (8), buffer (8), result (8: -> {value (8), state (4)}), fd (4)
+template <bool Write> void aio_submit(K64* c) {   // (requests, count, priority, ids out)
+    uint64_t req = pa(c, 0), n = pa(c, 1), ids = pa(c, 3);
+    static std::atomic<uint32_t> next_id{1};
+    for (uint64_t k = 0; k < n; ++k) {
+        uint64_t r = req + 40 * k;
+        uint64_t off = m64(r), len = m64(r + 8), buf = m64(r + 16), res = m64(r + 24);
+        int fd = (int)m32(r + 32);
+        int64_t v = Write ? ::pwrite(fd, (const void*)(uintptr_t)buf, len, (off_t)off) : ::pread(fd, (void*)(uintptr_t)buf, len, (off_t)off);
+        if (v < 0) v = (int64_t)sce_err(bsd_errno(errno));
+        if (res) { w64(res, (uint64_t)v); w32(res + 8, 3); }   // completed
+        if (ids) w32(ids + 4 * k, next_id++);
+    }
+    ret(c, 0);
+}
+void aio_wait(K64* c) { if (pa(c, 1)) w32(pa(c, 1), 3); ret(c, 0); }   // (id, state out, timeout): done
+void aio_wait_many(K64* c) {   // (ids, count, states out, mode, timeout)
+    for (uint64_t k = 0; k < pa(c, 1); ++k) if (pa(c, 2)) w32(pa(c, 2) + 4 * k, 3);
+    ret(c, 0);
+}
+void aio_init_param(K64* c) { if (pa(c, 0)) std::memset((void*)(uintptr_t)pa(c, 0), 0, 0x40); ret(c, 0); }
+
+// ---- the app's content: the temporary data folder is /temp0 (under the save folder, as all of the console's)
+void sceAppContentTemporaryDataMount2(K64* c) {   // (option, mount point out: 16 bytes)
+    if (uint64_t o = pa(c, 1)) { std::memset((void*)(uintptr_t)o, 0, 16); std::memcpy((void*)(uintptr_t)o, "/temp0", 6); }
+    host_path("/temp0/x");
+    ret(c, 0);
+}
+
 // ---- libkernel: time and the process
 int bsd_clock(int id) {   // FreeBSD clock ids
     switch (id) {
@@ -997,6 +1062,32 @@ void register_ps5() {
     reg("libkernel", "sceKernelRename", rename_<true>); reg("libkernel", "sceKernelFsync", fsync_<true>);
     reg("libkernel", "sceKernelFtruncate", ftruncate_<true>); reg("libkernel", "sceKernelGetdents", getdents_<true>);
     reg("libkernel", "sceKernelCheckReachability", sceKernelCheckReachability);
+    // reader/writer locks
+    reg("libkernel", "scePthreadRwlockInit", sce_rw<0>); reg("libkernel", "scePthreadRwlockDestroy", sce_rw<1>);
+    reg("libkernel", "scePthreadRwlockRdlock", sce_rw<2>); reg("libkernel", "scePthreadRwlockWrlock", sce_rw<3>);
+    reg("libkernel", "scePthreadRwlockUnlock", sce_rw<4>); reg("libkernel", "scePthreadRwlockTryrdlock", sce_rw<5>);
+    reg("libkernel", "scePthreadRwlockTrywrlock", sce_rw<6>);
+    for (const char* lib : {"libkernel", "libScePosix"}) {
+        reg(lib, "pthread_rwlock_init", px_rw<0>); reg(lib, "pthread_rwlock_destroy", px_rw<1>);
+        reg(lib, "pthread_rwlock_rdlock", px_rw<2>); reg(lib, "pthread_rwlock_wrlock", px_rw<3>);
+        reg(lib, "pthread_rwlock_unlock", px_rw<4>); reg(lib, "pthread_rwlock_tryrdlock", px_rw<5>);
+        reg(lib, "pthread_rwlock_trywrlock", px_rw<6>);
+    }
+    // asynchronous files
+    reg("libkernel", "sceKernelAioInitializeParam", aio_init_param); reg("libkernel", "sceKernelAioInitializeImpl", ret_zero);
+    reg("libkernel", "sceKernelAioSubmitReadCommands", aio_submit<false>);
+    reg("libkernel", "sceKernelAioSubmitReadCommandsMultiple", aio_submit<false>);
+    reg("libkernel", "sceKernelAioSubmitWriteCommands", aio_submit<true>);
+    reg("libkernel", "sceKernelAioSubmitWriteCommandsMultiple", aio_submit<true>);
+    reg("libkernel", "sceKernelAioWaitRequest", aio_wait); reg("libkernel", "sceKernelAioPollRequest", aio_wait);
+    reg("libkernel", "sceKernelAioWaitRequests", aio_wait_many); reg("libkernel", "sceKernelAioPollRequests", aio_wait_many);
+    reg("libkernel", "sceKernelAioDeleteRequest", ret_zero); reg("libkernel", "sceKernelAioDeleteRequests", ret_zero);
+    reg("libkernel", "sceKernelAioCancelRequest", ret_zero);
+    // system modules are all loaded already; the app's content
+    reg("libSceSysmodule", "sceSysmoduleLoadModule", ret_zero); reg("libSceSysmodule", "sceSysmoduleUnloadModule", ret_zero);
+    reg("libSceSysmodule", "sceSysmoduleIsLoaded", ret_zero); reg("libSceSysmodule", "sceSysmoduleLoadModuleInternal", ret_zero);
+    reg("libSceAppContent", "sceAppContentInitialize", ret_zero);
+    reg("libSceAppContent", "sceAppContentTemporaryDataMount2", sceAppContentTemporaryDataMount2);
     // time and the process
     for (const char* lib : {"libkernel", "libScePosix"}) {
         reg(lib, "clock_gettime", clock_gettime_<false>); reg(lib, "gettimeofday", gettimeofday_<false>);
