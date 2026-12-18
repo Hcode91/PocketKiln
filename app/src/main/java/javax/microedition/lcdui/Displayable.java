@@ -26,4 +26,5 @@ public abstract class Displayable {
     void shownChanged(boolean shown) {}
     /** A key (event thread). */
     void keyEvent(int code, boolean down) {}
+    void pointerEvent(int type, int x, int y) {}
 }

@@ -15,6 +15,8 @@ public final class J2me {
     public static int screenH = 208;
     /** Every game pixel is drawn as scale x scale pixels: text and lines at full detail, pictures enlarged by [filter]. */
     public static int scale = 1;
+    /** The game is played by touching its screen too (a touch phone's build): Canvas has pointer events. */
+    public static volatile boolean touch = false;
     /** How pictures are enlarged: one of Scaler's FILTER_ values (Scale2x/Scale3x unless the player picks another). */
     public static int filter = Scaler.FILTER_SCALEX;
 
@@ -51,6 +53,12 @@ public final class J2me {
     }
 
     /** The game is hidden (the app paused) or shown again. */
+    /** A touch on the game's screen, in its pixels: 0 pressed, 1 dragged, 2 released. */
+    public static void pointer(int type, int x, int y) {
+        javax.microedition.lcdui.Display d = javax.microedition.lcdui.Display.current();
+        if (d != null) d.pointer(type, x, y);
+    }
+
     public static void visible(boolean shown) {
         Display d = Display.current();
         if (d != null) d.visible(shown);

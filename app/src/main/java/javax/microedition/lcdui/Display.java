@@ -77,6 +77,10 @@ public class Display {
         post(() -> { Displayable d = current; if (d != null) d.keyEvent(code, down); });
     }
 
+    public void pointer(int type, int x, int y) {
+        post(() -> { Displayable d = current; if (d != null) d.pointerEvent(type, x, y); });
+    }
+
     public void visible(boolean on) {
         post(() -> {
             if (shown == on) return;

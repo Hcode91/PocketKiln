@@ -19,8 +19,8 @@ public abstract class Canvas extends Displayable {
     protected abstract void paint(Graphics g);
 
     public boolean isDoubleBuffered() { return true; }
-    public boolean hasPointerEvents() { return false; }
-    public boolean hasPointerMotionEvents() { return false; }
+    public boolean hasPointerEvents() { return J2me.touch; }
+    public boolean hasPointerMotionEvents() { return J2me.touch; }
     public boolean hasRepeatEvents() { return false; }
     public void setFullScreenMode(boolean on) {}
 
@@ -91,6 +91,11 @@ public abstract class Canvas extends Displayable {
     void keyEvent(int code, boolean down) {
         javax.microedition.lcdui.game.GameCanvas.keyState(this, code, down);
         if (down) keyPressed(code); else keyReleased(code);
+    }
+
+    @Override
+    void pointerEvent(int type, int x, int y) {
+        if (type == 0) pointerPressed(x, y); else if (type == 1) pointerDragged(x, y); else pointerReleased(x, y);
     }
 
     @Override

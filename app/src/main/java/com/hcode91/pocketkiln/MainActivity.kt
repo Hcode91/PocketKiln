@@ -37,6 +37,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
@@ -893,7 +894,7 @@ class MainActivity : Activity() {
                 "pictures are enlarged. Scale2x / Scale3x rounds off staircase edges; xBRZ gives smooth curves and clean diagonals " +
                 "(as in PPSSPP and RetroArch); HQx blends edges more softly; Smooth blurs like a scaled photo; Off keeps the original " +
                 "pixels. Takes effect the next time the game starts.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
-            p.addView(toggle("Landscape", prefs.getBoolean("j2me_landscape_${cfg.id}", false)) {
+            p.addView(toggle("Landscape", prefs.getBoolean("j2me_landscape_${cfg.id}", cfg.j2meLandscape)) {
                 prefs.edit().putBoolean("j2me_landscape_${cfg.id}", it).apply()
             })
             p.addView(Ui.text(this, "Off, the game plays upright like the phone it was made for: its screen across the top, as big as fits, and " +
@@ -2320,7 +2321,12 @@ class MainActivity : Activity() {
                     if (same != null) error("This is ${same.title}, but a different build from the one PocketKiln supports. J2ME games came in a " +
                         "different build for each phone, with its own screen size and keys.\n\nYou need ${same.version.ifEmpty { "the build listed on the game's page" }}." +
                         "\n\nYour copy's SHA-1: $hash")
-                    error(if (name != null) "$name isn't on PocketKiln's list of J2ME games yet." else "That file isn't a J2ME game (.jar) PocketKiln knows.")
+                    if (name == null) error("That file isn't a J2ME game (.jar) PocketKiln knows.")
+                    // not on the list: it can be added as the player's own, kept on this phone (see addOwnJar)
+                    val own = File(filesDir, "games/.own.jar")
+                    own.delete()
+                    if (!tmp.renameTo(own)) error("Couldn't keep the .jar.")
+                    throw OwnJar(own, uri, hash, J2meBuilder.manifest(own))
                 }
                 val dir = gameDir(cfg.id)
                 val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -2340,9 +2346,89 @@ class MainActivity : Activity() {
                 setIdle()
                 result.onSuccess { cfg -> section = "j2me"; refreshLibrary(); showSheet(cfg) }
                     .onFailure { e ->
+                        if (e is OwnJar) { offerOwnJar(e); return@onFailure }
                         AlertDialog.Builder(this).setTitle("Can't add this game").setMessage(e.message ?: e.toString())
                             .setPositiveButton("OK", null).show()
                     }
+            }
+        }
+    }
+
+    /** A J2ME game that isn't on PocketKiln's list, kept until the player decides whether to add it as their own. */
+    private class OwnJar(val jar: File, val uri: Uri, val hash: String, val manifest: Map<String, String>) : Exception()
+
+    /**
+     * A J2ME game that isn't on the list, added as the player's own: its config is made here and kept on this phone
+     * only (with the games being tried), never in PocketKiln's list. The player picks the screen size it was made for
+     * (a guess from its manifest first); the controls are a phone's keys: the d-pad, 5, 1, 3, 7 and 9, the soft keys,
+     * star, 0 and hash. A touch phone's build (no keypad, sideways) also gets taps on its screen.
+     */
+    private fun offerOwnJar(o: OwnJar) {
+        val name = o.manifest["MIDlet-Name"] ?: "J2ME game"
+        val sideways = o.manifest["Nokia-MIDlet-App-Orientation"].equals("landscape", true)
+        val noKeypad = o.manifest["Nokia-MIDlet-On-Screen-Keypad"].equals("no", true)
+        val sizes = mutableListOf(640 to 360, 360 to 640, 480 to 800, 800 to 480, 240 to 400, 400 to 240, 320 to 240,
+            240 to 320, 176 to 220, 176 to 208, 132 to 176, 128 to 160, 128 to 128)
+        val guess = when {
+            noKeypad && sideways -> 640 to 360
+            noKeypad -> 360 to 640
+            sideways -> 320 to 240
+            else -> 240 to 320
+        }
+        sizes.remove(guess); sizes.add(0, guess)
+        val labels = sizes.map { sz -> "${sz.first} x ${sz.second}" + if (sz == guess) "  (its manifest suggests this)" else "" }.toTypedArray()
+        var pick = 0
+        AlertDialog.Builder(this).setTitle("Add $name as your own game?")
+            .setSingleChoiceItems(labels, 0) { _, i -> pick = i }
+            .setPositiveButton("Add") { _, _ -> addOwnJar(o, name, sizes[pick], touch = noKeypad || sizes[pick].first >= 360 || sizes[pick].second >= 360) }
+            .setNegativeButton("Cancel") { _, _ -> o.jar.delete() }
+            .setOnCancelListener { o.jar.delete() }
+            .show()
+        Toast.makeText(this, "$name isn't on PocketKiln's list. Pick the screen size its build was made for: it stays on this phone only.", Toast.LENGTH_LONG).show()
+    }
+
+    private fun addOwnJar(o: OwnJar, name: String, size: Pair<Int, Int>, touch: Boolean) {
+        setBusy("Adding $name…")
+        io.execute {
+            val id = "j2me-own-" + o.hash.take(10)
+            fun btn(label: String, key: String, place: String, pad: String = "") =
+                JSONObject().put("label", label).put("key", key).put("place", place).put("pad", pad)
+            val buttons = JSONArray().put(btn("5", "5", "main", "A")).put(btn("1", "1", "main", "X")).put(btn("3", "3", "main", "B"))
+                .put(btn("7", "7", "main", "LB")).put(btn("9", "9", "main", "RB"))
+                .put(btn("Left soft", "soft_left", "top_left", "START")).put(btn("*", "*", "top_left", "LT"))
+                .put(btn("Right soft", "soft_right", "top_right", "BACK")).put(btn("0", "0", "top_right", "Y")).put(btn("#", "#", "top_right", "RT"))
+            val json = JSONObject()
+                .put("id", id).put("title", "$name (J2ME)").put("platform", "j2me").put("exe", J2meBuilder.JAR).put("sha1", o.hash)
+                .put("tried", true)
+                .put("version", "your own build" + (o.manifest["MIDlet-Version"]?.let { " (version $it)" } ?: "") + ", ${size.first}x${size.second}")
+                .put("notes", "Added by you: it isn't on PocketKiln's list, so its screen size and keys were set when you added it, " +
+                    "and it stays on this phone only. The on-screen keys are a phone's: the d-pad, 5, 1, 3, 7, 9, the soft keys, star, 0 and hash" +
+                    (if (touch) "; you can also tap the game's screen." else "."))
+                .put("j2me", JSONObject().put("screen", JSONArray().put(size.first).put(size.second)).put("keys", "nokia")
+                    .put("touch", touch).put("landscape", size.first > size.second).put("buttons", buttons))
+                .put("controls", JSONArray()
+                    .put(JSONObject().put("do", "D-pad").put("does", "The phone's d-pad (games that use 2, 4, 6 and 8 take it too)"))
+                    .put(JSONObject().put("do", "5, 1, 3, 7, 9, *, 0, #").put("does", "The phone's keys, as the game's help describes them"))
+                    .put(JSONObject().put("do", "Soft keys").put("does", "The keys under the phone's screen: menus, pause, back"))
+                    .apply { if (touch) put(JSONObject().put("do", "Tap the game").put("does", "Touches its screen, as on a touch phone")) })
+            GameDetect.save(filesDir, json)
+            catalog = GameCatalog.load(this)
+            val cfg = catalog.firstOrNull { it.id == id }
+            val ok = cfg != null && run {
+                val dir = gameDir(id)
+                dir.mkdirs()
+                File(dir, J2meBuilder.OUT).let { it.setWritable(true); it.delete() }
+                File(dir, "build.json").delete()
+                val dest = File(dir, J2meBuilder.JAR)
+                dest.delete()
+                o.jar.renameTo(dest)
+            }
+            if (ok) getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("tree_$id", o.uri.toString()).putString("sha1_$id", o.hash).apply()
+            o.jar.delete()
+            ui.post {
+                setIdle()
+                if (ok && cfg != null) { section = "j2me"; refreshLibrary(); showSheet(cfg) }
+                else AlertDialog.Builder(this).setTitle("Can't add this game").setMessage("Couldn't keep its .jar.").setPositiveButton("OK", null).show()
             }
         }
     }
@@ -2664,7 +2750,7 @@ class MainActivity : Activity() {
                 .putExtra(J2meGameActivity.EXTRA_DEX_JAR, built.path)
                 .putExtra(J2meGameActivity.EXTRA_SAVE_DIR, saveDir(cfg).path)
                 .putExtra(J2meGameActivity.EXTRA_FILTER, j2meFilter(getSharedPreferences(PREFS, MODE_PRIVATE), cfg.id))
-                .putExtra(J2meGameActivity.EXTRA_LANDSCAPE, getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("j2me_landscape_${cfg.id}", false)))
+                .putExtra(J2meGameActivity.EXTRA_LANDSCAPE, getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("j2me_landscape_${cfg.id}", cfg.j2meLandscape)))
         }
     }
 

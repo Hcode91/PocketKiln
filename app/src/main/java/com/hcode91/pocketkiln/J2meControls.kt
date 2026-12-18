@@ -23,7 +23,11 @@ class J2meControls(
     private val buttons: List<GameConfig.J2meButton>,
     private val landscape: Boolean,
     private val key: (String, Boolean) -> Unit,
+    /** A touch phone's game: a finger that doesn't start on a button touches the game's screen (0 down, 1 move, 2 up;
+     *  this view's pixels). Null: such fingers do nothing. */
+    private val touch: ((Int, Float, Float) -> Unit)? = null,
 ) : View(context) {
+    private var touchId = -1   // the finger touching the game's screen
     private val d = resources.displayMetrics.density
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2 * d }
@@ -203,10 +207,15 @@ class J2meControls(
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
-                set(e.getPointerId(i), keysAt(e.getX(i), e.getY(i)))
+                val keys = keysAt(e.getX(i), e.getY(i))
+                if (keys.isEmpty() && touch != null && touchId < 0) {
+                    touchId = e.getPointerId(i)
+                    touch.invoke(0, e.getX(i), e.getY(i))
+                } else set(e.getPointerId(i), keys)
             }
             MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) {
                 val id = e.getPointerId(i)
+                if (id == touchId) { touch?.invoke(1, e.getX(i), e.getY(i)); continue }
                 val was = held[id] ?: continue
                 // a finger on the d-pad slides between directions; one on a button stays on it
                 if (was.any { it in DIRS } && was.none { it !in DIRS }) {
@@ -214,8 +223,15 @@ class J2meControls(
                     set(id, if (now.all { it in DIRS }) now else emptySet())
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> set(e.getPointerId(e.actionIndex), emptySet())
-            MotionEvent.ACTION_CANCEL -> releaseAll()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val i = e.actionIndex
+                if (e.getPointerId(i) == touchId) { touch?.invoke(2, e.getX(i), e.getY(i)); touchId = -1 }
+                else set(e.getPointerId(i), emptySet())
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (touchId >= 0) { touch?.invoke(2, -1f, -1f); touchId = -1 }
+                releaseAll()
+            }
         }
         return true
     }

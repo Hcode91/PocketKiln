@@ -72,7 +72,8 @@ class J2meGameActivity : Activity(), Platform {
             override fun surfaceDestroyed(h: SurfaceHolder) { synchronized(lock) { holder = null } }
         })
         root.addView(surface)
-        controls = J2meControls(this, cfg.j2meButtons, landscape) { k, down -> key(k, down) }
+        controls = J2meControls(this, cfg.j2meButtons, landscape, { k, down -> key(k, down) },
+            if (cfg.j2meTouch) { type: Int, x: Float, y: Float -> touchGame(type, x, y) } else null)
         root.addView(controls, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         setContentView(root)
         hideSystemUi()
@@ -91,6 +92,7 @@ class J2meGameActivity : Activity(), Platform {
         J2me.screenW = sw
         J2me.screenH = sh
         J2me.scale = J2me.pickScale(maxOf(1, fit))
+        J2me.touch = cfg.j2meTouch
         J2me.filter = intent.getIntExtra(EXTRA_FILTER, com.hcode91.pocketkiln.j2me.Scaler.FILTER_SCALEX)
         MidpCanvas.codeUp = keys.getValue("up"); MidpCanvas.codeDown = keys.getValue("down")
         MidpCanvas.codeLeft = keys.getValue("left"); MidpCanvas.codeRight = keys.getValue("right")
@@ -124,6 +126,21 @@ class J2meGameActivity : Activity(), Platform {
         val vw = surface.width.takeIf { it > 0 } ?: if (landscape) long else short
         val vh = surface.height.takeIf { it > 0 } ?: if (landscape) short else long
         return if (landscape) Rect(0, 0, vw, vh) else Rect(0, 0, vw, (vh * 0.62f).toInt())
+    }
+
+    /** A finger on the game's screen (the controls' pixels, which are the window's): to the game's pixels, kept inside
+     *  its screen (a finger that slides off stays at the edge). */
+    private var lastTouch = 0 to 0
+    private fun touchGame(type: Int, x: Float, y: Float) {
+        if (!started) return
+        val r = gameRect(J2me.screenW * J2me.scale, J2me.screenH * J2me.scale)
+        if (type == 0 && !r.contains(x.toInt(), y.toInt())) return
+        if (x >= 0) {
+            val gx = ((x - r.left) * J2me.screenW / r.width()).toInt().coerceIn(0, J2me.screenW - 1)
+            val gy = ((y - r.top) * J2me.screenH / r.height()).toInt().coerceIn(0, J2me.screenH - 1)
+            lastTouch = gx to gy
+        }
+        J2me.pointer(type, lastTouch.first, lastTouch.second)
     }
 
     /** Where a w x h frame goes: as big as fits in the game's part of the screen, centred across (and down, in landscape). */

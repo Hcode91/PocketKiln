@@ -87,6 +87,10 @@ data class GameConfig(
     /** J2ME games: the phone screen the game was made for (its own pixels), and its phone's key codes ("siemens"). */
     val j2meScreen: Pair<Int, Int> = 176 to 208,
     val j2meKeys: String = "nokia",
+    /** J2ME: a touch phone's build, played by touching its screen (taps go to the game as pointer events). */
+    val j2meTouch: Boolean = false,
+    /** J2ME: made for a sideways screen; the Landscape switch starts on. */
+    val j2meLandscape: Boolean = false,
     /** J2ME games: the touch buttons beside the d-pad, each with the phone key it presses and the controller button
      *  that presses it too. */
     val j2meButtons: List<J2meButton> = emptyList(),
@@ -269,6 +273,8 @@ object GameCatalog {
             } ?: emptyMap(),
             j2meScreen = j.optJSONObject("j2me")?.optJSONArray("screen")?.let { it.getInt(0) to it.getInt(1) } ?: (176 to 208),
             j2meKeys = j.optJSONObject("j2me")?.optString("keys", "nokia") ?: "nokia",
+            j2meTouch = j.optJSONObject("j2me")?.optBoolean("touch", false) ?: false,
+            j2meLandscape = j.optJSONObject("j2me")?.optBoolean("landscape", false) ?: false,
             j2meButtons = j.optJSONObject("j2me")?.optJSONArray("buttons")?.let { a ->
                 (0 until a.length()).map { k -> a.getJSONObject(k).let {
                     GameConfig.J2meButton(it.getString("label"), it.getString("key"), it.optString("place", "main"), it.optString("pad"))

@@ -4,6 +4,14 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **J2ME: add any game as your own.** A .jar that isn't on PocketKiln's list can now be added anyway: pick the screen
+  size its build was made for (its manifest's guess comes first). Its settings are kept on your phone only, with the
+  games being tried; it never goes on the list. Its on-screen keys are a phone's: the d-pad, 5, 1, 3, 7 and 9, both
+  soft keys, star, 0 and hash.
+- **J2ME touch phones' builds**: games made for touch screens get taps on their picture as the phone's own touches
+  ("touch" in a J2ME game's config, on for your own games when the build has no keypad or a big screen), and a
+  sideways build's Landscape switch starts on ("landscape").
+
 - **PS5 groundwork** (desktop testing only for now; nothing in the app yet):
   - A PS5 game's eboot.bin and .prx modules are recompiled together and run: loaded, linked by NID, given their TLS,
     and started.
