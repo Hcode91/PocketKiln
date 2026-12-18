@@ -406,6 +406,10 @@ void Analyser::analyse_function(Function& f) {
                             fprintf(stderr, "table covering %08X: jmp at %08X table %08X count %u byte_table %08X bound %lld\n", a, va, table,
                                     count, byte_table, (long long)bound);
                     }
+                    if (const char* dump = kiln_switch("KILN_DUMP_TABLES")) {   // every table, for checking a game's switches
+                        static FILE* df = fopen(dump, "w");
+                        if (df) fprintf(df, "%08X %08X %u %08X %lld\n", va, table, count, byte_table, (long long)bound);
+                    }
                     if (!targets.empty()) {
                         JumpTable jt{va, table, count, byte_table, {}};
                         jt.targets = targets;
