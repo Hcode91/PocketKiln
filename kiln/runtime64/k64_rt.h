@@ -82,6 +82,9 @@ typedef struct K64 {
     int32_t lfk;
     uint32_t thread_id;
     void* host;
+    /* bits 128-255 of ymm0-15 (AVX). Windows games are told there's no AVX and leave them alone; PS5 games, built
+       for Zen 2, use them throughout. A VEX-encoded write to an xmm register clears its upper half, as on the CPU. */
+    KX xh[16];
 } K64;
 
 #define RAX c->r[0]
@@ -142,6 +145,11 @@ void k64_lods(K64* c, int size, int rep);
 int k64_udiv64(K64* c, uint64_t d);
 int k64_idiv64(K64* c, int64_t d);
 void k64_vec(K64* c, uint64_t va, int op, int dst, int a, int b, uint64_t ea, int has_imm, uint32_t imm, int mem_bits);
+/* 256-bit forms that cross the two 128-bit lanes (broadcasts, inserts and extracts, permutes, widening moves and
+   conversions, masks and tests, shifts by a register count, masked moves). Operands as for k64_vec; ymm 0-15. */
+void k64_vec256(K64* c, uint64_t va, int op, int dst, int a, int b, uint64_t ea, int has_imm, uint32_t imm, int mem_bits, int wide);
+/* swaps the low and high halves of every vector register: a lane-wise 256-bit op runs its 128-bit form twice */
+static inline void k64_swaph(K64* c) { for (int i = 0; i < 16; ++i) { KX t = c->x[i]; c->x[i] = c->xh[i]; c->xh[i] = t; } }
 void k64_x87(K64* c, uint64_t va, int op, uint64_t ea);
 
 /* ---------- lazy flags ---------- */

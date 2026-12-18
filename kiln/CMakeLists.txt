@@ -79,7 +79,7 @@ if(KILN_BUILD_TOOLS AND NOT ANDROID)
     # differential tester: runs instructions on the real CPU, so x86-64 hosts only
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         enable_language(ASM)
-        add_executable(kiln-fuzz64 tools/kiln_fuzz64.cpp tools/fuzz64_native.S runtime64/k64_cpu.cpp)
+        add_executable(kiln-fuzz64 tools/kiln_fuzz64.cpp tools/fuzz64_native.S runtime64/k64_cpu.cpp runtime64/k64_avx.cpp)
         target_include_directories(kiln-fuzz64 PRIVATE runtime64)
         target_link_libraries(kiln-fuzz64 PRIVATE kiln_core dl)
         set_target_properties(kiln-fuzz64 PROPERTIES ENABLE_EXPORTS ON)
@@ -147,6 +147,7 @@ if(KILN_BUILD_RUNTIME)
     add_library(kiln_runtime64 STATIC
         runtime64/k64_core.cpp
         runtime64/k64_cpu.cpp
+        runtime64/k64_avx.cpp
         runtime64/k64_kernel32.cpp
         runtime64/k64_user32.cpp
         runtime64/k64_misc.cpp

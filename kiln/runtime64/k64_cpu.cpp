@@ -385,6 +385,42 @@ void k64_vec(K64* c, uint64_t va, int op, int dst, int ai, int bi, uint64_t ea, 
     if (is("movddup")) { KX r; r.q[0] = r.q[1] = S.q[0]; D = r; return done(); }
     if (is("haddps")) { KX r; r.f[0] = A.f[0] + A.f[1]; r.f[1] = A.f[2] + A.f[3]; r.f[2] = B.f[0] + B.f[1]; r.f[3] = B.f[2] + B.f[3]; D = r; return done(); }
     if (is("haddpd")) { KX r; r.fd[0] = A.fd[0] + A.fd[1]; r.fd[1] = B.fd[0] + B.fd[1]; D = r; return done(); }
+    if (is("hsubps")) { KX r; r.f[0] = A.f[0] - A.f[1]; r.f[1] = A.f[2] - A.f[3]; r.f[2] = B.f[0] - B.f[1]; r.f[3] = B.f[2] - B.f[3]; D = r; return done(); }
+    if (is("hsubpd")) { KX r; r.fd[0] = A.fd[0] - A.fd[1]; r.fd[1] = B.fd[0] - B.fd[1]; D = r; return done(); }
+    if (is("addsubps")) { KX r; for (int i = 0; i < 4; ++i) r.f[i] = i & 1 ? A.f[i] + B.f[i] : A.f[i] - B.f[i]; D = r; return done(); }
+    if (is("addsubpd")) { KX r; r.fd[0] = A.fd[0] - B.fd[0]; r.fd[1] = A.fd[1] + B.fd[1]; D = r; return done(); }
+    // SSSE3 horizontal integer adds and subtracts: pairs from a, then pairs from b
+    if (is("phaddw") || is("phsubw") || is("phaddsw") || is("phsubsw")) {
+        bool sub = base[2] == 's', satv = base[5] == 's';
+        KX r;
+        for (int i = 0; i < 8; ++i) {
+            const KX& v = i < 4 ? A : B;
+            int k = (i & 3) * 2, x = sub ? v.sw[k] - v.sw[k + 1] : v.sw[k] + v.sw[k + 1];
+            r.sw[i] = satv ? sat<int16_t>(x) : (int16_t)x;
+        }
+        D = r;
+        return done();
+    }
+    if (is("phaddd") || is("phsubd")) {
+        bool sub = base[2] == 's';
+        KX r;
+        for (int i = 0; i < 4; ++i) {
+            const KX& v = i < 2 ? A : B;
+            int k = (i & 1) * 2;
+            r.d[i] = sub ? v.d[k] - v.d[k + 1] : v.d[k] + v.d[k + 1];
+        }
+        D = r;
+        return done();
+    }
+    if (is("phminposuw")) {   // the smallest unsigned word and its index; the rest zero
+        KX r{};
+        int at = 0;
+        for (int i = 1; i < 8; ++i) if (S.w[i] < S.w[at]) at = i;
+        r.w[0] = S.w[at];
+        r.w[1] = (uint16_t)at;
+        D = r;
+        return done();
+    }
     if (is("blendps")) { for (int i = 0; i < 4; ++i) if (imm >> i & 1) D.d[i] = B.d[i]; return done(); }
     if (is("blendpd")) { for (int i = 0; i < 2; ++i) if (imm >> i & 1) D.q[i] = B.q[i]; return done(); }
     if (is("blendvps")) { const KX& msk = c->x[0]; for (int i = 0; i < 4; ++i) if (msk.d[i] >> 31) D.d[i] = B.d[i]; return done(); }
@@ -445,10 +481,13 @@ void k64_vec(K64* c, uint64_t va, int op, int dst, int ai, int bi, uint64_t ea, 
             if (dbl) {
                 double prod = ops[o1]->fd[i] * ops[o2]->fd[i];
                 if (neg) prod = -prod;
-                r.fd[i] = std::fma(neg ? -ops[o1]->fd[i] : ops[o1]->fd[i], ops[o2]->fd[i], sub ? -ops[o3]->fd[i] : ops[o3]->fd[i]);
+                // a NaN keeps its sign: the CPU negates the product or addend, not a NaN passing through
+                auto ng = [](double v) { return std::isnan(v) ? v : -v; };
+                r.fd[i] = std::fma(neg ? ng(ops[o1]->fd[i]) : ops[o1]->fd[i], ops[o2]->fd[i], sub ? ng(ops[o3]->fd[i]) : ops[o3]->fd[i]);
                 (void)prod;
             } else {
-                r.f[i] = std::fma(neg ? -ops[o1]->f[i] : ops[o1]->f[i], ops[o2]->f[i], sub ? -ops[o3]->f[i] : ops[o3]->f[i]);
+                auto ng = [](float v) { return std::isnan(v) ? v : -v; };
+                r.f[i] = std::fma(neg ? ng(ops[o1]->f[i]) : ops[o1]->f[i], ops[o2]->f[i], sub ? ng(ops[o3]->f[i]) : ops[o3]->f[i]);
             }
         }
         c->x[dst & 15] = r;

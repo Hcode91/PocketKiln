@@ -225,6 +225,8 @@ private:
     std::string wr(const Insn& i, int k, const std::string& v);
     std::string goto_or_tail(uint64_t t);
     std::string emit_vec(const Insn& i, Recomp64Stats& st);
+    std::string emit_vec128(const Insn& i, Recomp64Stats& st);
+    std::string vec_operands(const Insn& i, int& d, int& va_, int& vb, bool& has_imm, uint32_t& imm, int& mem_bits);
 };
 
 int Func::mem_index(const Insn& i) const {
@@ -470,7 +472,7 @@ void Func::discover(std::vector<uint64_t>& calls, uint64_t& bad) {
 
 // ------------------------------------------------------------------ vector instructions
 
-std::string Func::emit_vec(const Insn& i, Recomp64Stats& st) {
+std::string Func::emit_vec128(const Insn& i, Recomp64Stats& st) {
     const auto m = i.d.mnemonic;
     const int nv = i.d.operand_count_visible;
     int mk = mem_index(i);
@@ -491,27 +493,22 @@ std::string Func::emit_vec(const Insn& i, Recomp64Stats& st) {
     uint32_t imm = 0;
     for (int k = 0; k < nv; ++k)
         if (i.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) imm = (uint32_t)i.o[k].imm.value.u;
-    bool ymm = false;     // 256-bit forms go to the runtime (the CPU we report has no AVX, so games shouldn't use them)
-    for (int k = 0; k < nv; ++k)
-        if ((i.o[k].type == ZYDIS_OPERAND_TYPE_REGISTER && i.o[k].reg.value >= ZYDIS_REGISTER_YMM0 && i.o[k].reg.value <= ZYDIS_REGISTER_YMM15) ||
-            (i.o[k].type == ZYDIS_OPERAND_TYPE_MEMORY && i.o[k].size == 256))
-            ymm = true;
     auto X = [](int r) { return fmt("c->x[%d]", r); };
     // VEX three-operand scalar/packed forms: dst = src1 op src2; SSE two-operand: dst = dst op src
     int a = vex && nv >= 3 ? src : dst;           // first source register
     int bsrc = vex && nv >= 3 ? src2 : src;       // second source register (if not memory)
     bool bmem = mk >= 0 && mk == (vex && nv >= 3 ? 2 : 1);
-    // VEX writes to an xmm register clear bits 128-255, which we don't keep, so nothing to do there
+    // (256-bit forms never come here: emit_vec splits them, and clears the upper half after VEX writes)
     std::string pre_copy = (vex && nv >= 3 && a != dst && a >= 0 && a < 16) ? fmt("{KX t_=%s;", X(a).c_str()) : "";
     (void)pre_copy;
-    if (ymm) goto runtime;
 
     switch (m) {
     case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVDQA: case ZYDIS_MNEMONIC_MOVDQU:
     case ZYDIS_MNEMONIC_MOVAPD: case ZYDIS_MNEMONIC_MOVUPD: case ZYDIS_MNEMONIC_LDDQU:
     case ZYDIS_MNEMONIC_VMOVAPS: case ZYDIS_MNEMONIC_VMOVUPS: case ZYDIS_MNEMONIC_VMOVDQA: case ZYDIS_MNEMONIC_VMOVDQU:
     case ZYDIS_MNEMONIC_VMOVAPD: case ZYDIS_MNEMONIC_VMOVUPD: case ZYDIS_MNEMONIC_MOVNTPS: case ZYDIS_MNEMONIC_MOVNTDQ:
-    case ZYDIS_MNEMONIC_VMOVNTDQ: case ZYDIS_MNEMONIC_MOVNTPD:
+    case ZYDIS_MNEMONIC_VMOVNTDQ: case ZYDIS_MNEMONIC_MOVNTPD: case ZYDIS_MNEMONIC_MOVNTDQA: case ZYDIS_MNEMONIC_VMOVNTDQA:
+    case ZYDIS_MNEMONIC_VMOVNTPS: case ZYDIS_MNEMONIC_VMOVNTPD:
         if (mk == 1) return fmt("m128(ea,&%s);", X(dst).c_str());
         if (mk == 0) return fmt("w128(ea,&%s);", X(src).c_str());
         return fmt("%s=%s;", X(dst).c_str(), X(src).c_str());
@@ -545,6 +542,15 @@ std::string Func::emit_vec(const Insn& i, Recomp64Stats& st) {
         if (mk == 0) return fmt("w64(ea,%s.q[1]);", X(src).c_str());
         if (mk == 1) return fmt("%s.q[1]=m64(ea);", X(dst).c_str());
         break;
+    case ZYDIS_MNEMONIC_VMOVLPS: case ZYDIS_MNEMONIC_VMOVLPD: case ZYDIS_MNEMONIC_VMOVHPS: case ZYDIS_MNEMONIC_VMOVHPD: {
+        bool h = m == ZYDIS_MNEMONIC_VMOVHPS || m == ZYDIS_MNEMONIC_VMOVHPD;
+        if (mk == 0) return fmt("w64(ea,%s.q[%d]);", X(src).c_str(), h ? 1 : 0);
+        if (mk == 2 && nv == 3)   // dst = the other half from src1, this half from memory
+            return fmt("{KX t_=%s;t_.q[%d]=m64(ea);%s=t_;}", X(src).c_str(), h ? 1 : 0, X(dst).c_str());
+        break;
+    }
+    case ZYDIS_MNEMONIC_VMOVLHPS: return fmt("{KX t_=%s;t_.q[1]=%s.q[0];%s=t_;}", X(src).c_str(), X(src2).c_str(), X(dst).c_str());
+    case ZYDIS_MNEMONIC_VMOVHLPS: return fmt("{KX t_=%s;t_.q[0]=%s.q[1];%s=t_;}", X(src).c_str(), X(src2).c_str(), X(dst).c_str());
     case ZYDIS_MNEMONIC_MOVLHPS: return fmt("%s.q[1]=%s.q[0];", X(dst).c_str(), X(src).c_str());
     case ZYDIS_MNEMONIC_MOVHLPS: return fmt("%s.q[0]=%s.q[1];", X(dst).c_str(), X(src).c_str());
     case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_PXOR:
@@ -689,10 +695,25 @@ std::string Func::emit_vec(const Insn& i, Recomp64Stats& st) {
         break;
     }
 runtime: {
-    // operands for k64_vec: dst, and the two sources a and b. xmm 0-15, GPR 100+i (32-bit) or 200+i (64-bit),
-    // -2 memory, -1 none. SSE two-operand forms read the destination as their first source; a VEX form with
-    // a single source register passes it as both.
     st.via_runtime[ZydisMnemonicGetString(m)]++;
+    int d, va_, vb, mem_bits;
+    bool has_imm;
+    uint32_t im;
+    vec_operands(i, d, va_, vb, has_imm, im, mem_bits);
+    std::string call = fmt("k64_vec(c,%s,%d,%d,%d,%d,%s,%d,%uu,%d);", hx(i.va).c_str(), (int)m, d, va_, vb, mk >= 0 ? "ea" : "0",
+                           has_imm ? 1 : 0, im, mem_bits);
+    if (m == ZYDIS_MNEMONIC_PTEST || m == ZYDIS_MNEMONIC_VPTEST) call += "K64FLOAD();";   // the helper sets the flags
+    return call;
+}
+}
+
+// operands for k64_vec / k64_vec256: dst, and the two sources a and b. xmm/ymm 0-15, GPR 100+i (32-bit) or 200+i
+// (64-bit), -2 memory, -1 none. SSE two-operand forms read the destination as their first source; a VEX form with
+// a single source register passes it as both.
+std::string Func::vec_operands(const Insn& i, int& d, int& va_, int& vb, bool& has_imm, uint32_t& imm, int& mem_bits) {
+    const int nv = i.d.operand_count_visible;
+    bool vex = i.d.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX || i.d.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX;
+    int mk = mem_index(i);
     auto code = [&](int k) -> int {
         const auto& o = i.o[k];
         if (o.type == ZYDIS_OPERAND_TYPE_MEMORY) return -2;
@@ -705,22 +726,116 @@ runtime: {
         return -1;
     };
     std::vector<int> srcs;
-    bool has_imm = false;
+    has_imm = false;
+    imm = 0;
     for (int k = 1; k < nv; ++k) {
-        if (i.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) { has_imm = true; continue; }
+        if (i.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) { has_imm = true; imm = (uint32_t)i.o[k].imm.value.u; continue; }
         srcs.push_back(code(k));
     }
-    int d = nv >= 1 ? code(0) : -1;
-    int va_ = -1, vb = -1;
+    d = nv >= 1 ? code(0) : -1;
+    va_ = -1;
+    vb = -1;
     if (srcs.empty()) va_ = d;
     else if (srcs.size() == 1) { vb = srcs[0]; va_ = vex ? srcs[0] : d; }
     else { va_ = srcs[0]; vb = srcs[1]; }
-    int mem_bits = mk >= 0 ? i.o[mk].size : 0;
-    std::string call = fmt("k64_vec(c,%s,%d,%d,%d,%d,%s,%d,%uu,%d);", hx(i.va).c_str(), (int)m, d, va_, vb, mk >= 0 ? "ea" : "0",
-                           has_imm ? 1 : 0, imm, mem_bits);
-    if (m == ZYDIS_MNEMONIC_PTEST || m == ZYDIS_MNEMONIC_VPTEST) call += "K64FLOAD();";   // the helper sets the flags
-    return call;
+    mem_bits = mk >= 0 ? i.o[mk].size : 0;
+    return "";
 }
+
+// replaces whole-word `from` in s
+static std::string replace_word(std::string s, const std::string& from, const std::string& to) {
+    std::string out;
+    auto word = [](char ch) { return std::isalnum((unsigned char)ch) || ch == '_'; };
+    for (size_t p = 0; p < s.size();) {
+        if (s.compare(p, from.size(), from) == 0 && (p == 0 || !word(s[p - 1])) && (p + from.size() >= s.size() || !word(s[p + from.size()]))) {
+            out += to;
+            p += from.size();
+        } else out += s[p++];
+    }
+    return out;
+}
+static std::string replace_all(std::string s, const std::string& from, const std::string& to) {
+    for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size()) s.replace(p, from.size(), to);
+    return s;
+}
+
+// Vector instructions. 128-bit forms: emit_vec128, then a VEX write to an xmm register clears its upper half.
+// 256-bit forms that work lane by lane (most) run their 128-bit form on each half: the high half reads and writes
+// c->xh and memory 16 bytes on. Those that cross lanes, and AVX-only instructions at either width, go to k64_vec256.
+std::string Func::emit_vec(const Insn& i, Recomp64Stats& st) {
+    const auto m = i.d.mnemonic;
+    const int nv = i.d.operand_count_visible;
+    if (m == ZYDIS_MNEMONIC_VZEROUPPER) return "memset(c->xh,0,sizeof c->xh);";
+    if (m == ZYDIS_MNEMONIC_VZEROALL) return "memset(c->x,0,sizeof c->x);memset(c->xh,0,sizeof c->xh);";
+    bool vex = i.d.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX || i.d.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX;
+    bool ymm = false;
+    for (int k = 0; k < nv; ++k)
+        if ((i.o[k].type == ZYDIS_OPERAND_TYPE_REGISTER && i.o[k].reg.value >= ZYDIS_REGISTER_YMM0 && i.o[k].reg.value <= ZYDIS_REGISTER_YMM15) ||
+            (i.o[k].type == ZYDIS_OPERAND_TYPE_MEMORY && i.o[k].size == 256))
+            ymm = true;
+    std::string name = ZydisMnemonicGetString(m);
+    std::string b = name.size() > 1 && name[0] == 'v' ? name.substr(1) : name;
+    static const std::set<std::string> avx_only = {
+        "broadcastss", "broadcastsd", "broadcastf128", "broadcasti128", "pbroadcastb", "pbroadcastw", "pbroadcastd", "pbroadcastq",
+        "insertf128", "inserti128", "extractf128", "extracti128", "perm2f128", "perm2i128", "permq", "permpd", "permd", "permps",
+        "permilps", "permilpd", "psllvd", "psllvq", "psrlvd", "psrlvq", "psravd", "pblendd", "maskmovps", "maskmovpd", "pmaskmovd",
+        "pmaskmovq", "testps", "testpd", "cvtph2ps", "cvtps2ph"};
+    static const std::set<std::string> cross = {   // 256-bit forms that don't split into two 128-bit ones
+        "ptest", "cvtps2pd", "cvtdq2pd", "cvtpd2ps", "cvttpd2dq", "cvtpd2dq", "movmskps", "movmskpd", "pmovmskb"};
+    bool shift_reg = (b == "psllw" || b == "pslld" || b == "psllq" || b == "psrlw" || b == "psrld" || b == "psrlq" || b == "psraw" ||
+                      b == "psrad") && nv >= 3 && i.o[2].type != ZYDIS_OPERAND_TYPE_IMMEDIATE;
+    if (m == ZYDIS_MNEMONIC_VBLENDVPS || m == ZYDIS_MNEMONIC_VBLENDVPD || m == ZYDIS_MNEMONIC_VPBLENDVB) {
+        // dst = mask element negative ? src2 : src1, mask in the fourth operand
+        int es = m == ZYDIS_MNEMONIC_VBLENDVPS ? 4 : m == ZYDIS_MNEMONIC_VBLENDVPD ? 8 : 1;
+        int d = xmm(i.o[0].reg.value), a1 = xmm(i.o[1].reg.value), mkx = xmm(i.o[3].reg.value);
+        bool mem2 = i.o[2].type == ZYDIS_OPERAND_TYPE_MEMORY;
+        int s2 = mem2 ? -1 : xmm(i.o[2].reg.value);
+        std::string code;
+        for (int h = 0; h < (ymm ? 2 : 1); ++h) {
+            const char* arr = h ? "xh" : "x";
+            std::string b2 = mem2 ? fmt("m128(%s,&b_);", h ? "ea+16" : "ea") : fmt("b_=c->%s[%d];", arr, s2);
+            code += fmt("{KX a_=c->%s[%d],b_,k_=c->%s[%d];%sfor(int e_=0;e_<%d;++e_)if(k_.b[e_*%d+%d]&0x80)memcpy(a_.b+e_*%d,b_.b+e_*%d,%d);c->%s[%d]=a_;}",
+                        arr, a1, arr, mkx, b2.c_str(), 16 / es, es, es - 1, es, es, es, arr, d);
+        }
+        if (!ymm) code += fmt("memset(&c->xh[%d],0,16);", d);
+        return code;
+    }
+    if (vex && (avx_only.count(b) || b.rfind("pmovzx", 0) == 0 || b.rfind("pmovsx", 0) == 0 || (ymm && (cross.count(b) || shift_reg)))) {
+        st.via_runtime[name + (ymm ? "/256" : "")]++;
+        int d, va_, vb, mem_bits;
+        bool has_imm;
+        uint32_t im;
+        vec_operands(i, d, va_, vb, has_imm, im, mem_bits);
+        std::string call = fmt("k64_vec256(c,%s,%d,%d,%d,%d,%s,%d,%uu,%d,%d);", hx(i.va).c_str(), (int)m, d, va_, vb,
+                               mem_index(i) >= 0 ? "ea" : "0", has_imm ? 1 : 0, im, mem_bits, ymm ? 1 : 0);
+        if (b == "ptest" || b == "testps" || b == "testpd") call += "K64FLOAD();";
+        return call;
+    }
+    if (!ymm) {
+        std::string code = emit_vec128(i, st);
+        if (vex && nv >= 1 && i.o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && i.o[0].reg.value >= ZYDIS_REGISTER_XMM0 &&
+            i.o[0].reg.value <= ZYDIS_REGISTER_XMM15 && (i.o[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE))
+            code += fmt("memset(&c->xh[%d],0,16);", (int)(i.o[0].reg.value - ZYDIS_REGISTER_XMM0));
+        return code;
+    }
+    // lane by lane: the 128-bit form on each half (immediates that hold a bit per element give the high half its bits)
+    Insn lo = i;
+    for (int k = 0; k < nv; ++k) {
+        auto& o = lo.o[k];
+        if (o.type == ZYDIS_OPERAND_TYPE_REGISTER && o.reg.value >= ZYDIS_REGISTER_YMM0 && o.reg.value <= ZYDIS_REGISTER_YMM15)
+            o.reg.value = (ZydisRegister)(ZYDIS_REGISTER_XMM0 + (o.reg.value - ZYDIS_REGISTER_YMM0));
+        if (o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.size == 256) o.size = 128;
+    }
+    Insn hi = lo;
+    int shift = b == "blendps" ? 4 : b == "blendpd" || b == "shufpd" ? 2 : b == "mpsadbw" ? 3 : 0;
+    if (shift)
+        for (int k = 0; k < nv; ++k)
+            if (hi.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) hi.o[k].imm.value.u >>= shift;
+    std::string cl = emit_vec128(lo, st), ch = emit_vec128(hi, st);
+    if (ch.find("k64_vec(") != std::string::npos || ch.find("k64_unimpl") != std::string::npos)
+        ch = "k64_swaph(c);" + replace_word(ch, "ea", "(ea+16)") + "k64_swaph(c);";   // the helper works on c->x
+    else ch = replace_word(replace_all(ch, "c->x[", "c->xh["), "ea", "(ea+16)");
+    return cl + ch;
 }
 
 // ------------------------------------------------------------------ main instruction emitter
@@ -762,6 +877,7 @@ std::string Func::emit_insn(const Insn& i, bool& term, Recomp64Stats& st) {
     case ZYDIS_ISA_EXT_SSE4: case ZYDIS_ISA_EXT_SSE4A: case ZYDIS_ISA_EXT_AVX: case ZYDIS_ISA_EXT_AVX2: case ZYDIS_ISA_EXT_FMA:
     case ZYDIS_ISA_EXT_F16C: case ZYDIS_ISA_EXT_MMX: case ZYDIS_ISA_EXT_AMD3DNOW: case ZYDIS_ISA_EXT_AMD3DNOW_PREFETCH:
     case ZYDIS_ISA_EXT_AES: case ZYDIS_ISA_EXT_PCLMULQDQ:
+        if (m == ZYDIS_MNEMONIC_POPCNT) break;   // SSE4 by extension, but a GPR instruction (emitted below)
         if (i.d.meta.category != ZYDIS_CATEGORY_STRINGOP && m != ZYDIS_MNEMONIC_MOVSD && m != ZYDIS_MNEMONIC_CMPSD)
             return "{" + pre + emit_vec(i, st) + "}";
         if (m == ZYDIS_MNEMONIC_MOVSD || m == ZYDIS_MNEMONIC_CMPSD)

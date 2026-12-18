@@ -38,8 +38,9 @@ struct State {
     uint8_t x[16][16];
     uint32_t mxcsr;
     uint32_t pad;
+    uint8_t xh[16][16];   // bits 128-255 of the ymm registers
 };
-static_assert(offsetof(State, flags) == 128 && offsetof(State, x) == 136 && offsetof(State, mxcsr) == 392, "layout");
+static_assert(offsetof(State, flags) == 128 && offsetof(State, x) == 136 && offsetof(State, mxcsr) == 392 && offsetof(State, xh) == 400, "layout");
 
 // the K64 layout as the generated C sees it (must match k64_rt.h)
 struct K64 {
@@ -54,6 +55,7 @@ struct K64 {
     int32_t lfk;
     uint32_t thread_id;
     void* host;
+    uint8_t xh[16][16];
 };
 
 constexpr uint64_t SCRATCH = 0x7e0000000000ull;
@@ -121,9 +123,12 @@ int main(int argc, char** argv) {
             std::string key = ZydisMnemonicGetString(in.mnemonic);
             // popf can set the trap flag from random stack data; privileged and I/O instructions fault anyway
             if (in.mnemonic == ZYDIS_MNEMONIC_RSQRTSS || in.mnemonic == ZYDIS_MNEMONIC_RSQRTPS || in.mnemonic == ZYDIS_MNEMONIC_RCPSS ||
-                in.mnemonic == ZYDIS_MNEMONIC_RCPPS || in.meta.isa_ext == ZYDIS_ISA_EXT_AVX || in.meta.isa_ext == ZYDIS_ISA_EXT_AVX2 ||
-                in.mnemonic == ZYDIS_MNEMONIC_PCMPISTRI || in.mnemonic == ZYDIS_MNEMONIC_PCMPISTRM || in.mnemonic == ZYDIS_MNEMONIC_FEMMS)
-                continue;   // approximations, and extensions the CPU we report doesn't have
+                in.mnemonic == ZYDIS_MNEMONIC_RCPPS || in.mnemonic == ZYDIS_MNEMONIC_VRSQRTSS || in.mnemonic == ZYDIS_MNEMONIC_VRSQRTPS ||
+                in.mnemonic == ZYDIS_MNEMONIC_VRCPSS || in.mnemonic == ZYDIS_MNEMONIC_VRCPPS ||
+                (!ps5 && (in.meta.isa_ext == ZYDIS_ISA_EXT_AVX || in.meta.isa_ext == ZYDIS_ISA_EXT_AVX2)) ||
+                in.mnemonic == ZYDIS_MNEMONIC_PCMPISTRI || in.mnemonic == ZYDIS_MNEMONIC_PCMPISTRM || in.mnemonic == ZYDIS_MNEMONIC_FEMMS ||
+                in.mnemonic == ZYDIS_MNEMONIC_VPCMPISTRI || in.mnemonic == ZYDIS_MNEMONIC_VPCMPISTRM)
+                continue;   // approximations, and extensions the CPU we report doesn't have (a PS5 module: AVX/AVX2 are tested)
             if (in.mnemonic == ZYDIS_MNEMONIC_XGETBV || in.mnemonic == ZYDIS_MNEMONIC_LDMXCSR || in.mnemonic == ZYDIS_MNEMONIC_VLDMXCSR)
                 continue;   // deliberate differences: no AVX state reported; random MXCSR values fault
             if (in.mnemonic == ZYDIS_MNEMONIC_MOV && (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(ops[0].reg.value) == ZYDIS_REGCLASS_SEGMENT ||
@@ -201,7 +206,7 @@ int main(int argc, char** argv) {
     std::fwrite(src.data(), 1, src.size(), o);
     std::fclose(o);
     const char* inc = std::getenv("K64_INCLUDE");
-    std::string cmd = "clang -O1 -w -shared -fPIC -I" + std::string(inc ? inc : ".") + " " + dir + "/tests.c -o " + dir + "/tests.so";
+    std::string cmd = "clang -O1 -w -shared -fPIC -I" + std::string(inc ? inc : ".") + " " + dir + "/tests.c -o " + dir + "/tests.so -latomic";
     if (std::system(cmd.c_str()) != 0) { std::fprintf(stderr, "compile failed: %s\n", cmd.c_str()); return 1; }
     void* so = dlopen((dir + "/tests.so").c_str(), RTLD_NOW);
     if (!so) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
@@ -266,6 +271,7 @@ int main(int argc, char** argv) {
             s.r[4] = STACKPTR - (rng() % 256) * 16;
             s.flags = 0x202 | (rng() & FLAGMASK);
             for (int k = 0; k < 16; ++k) rand_xmm(s.x[k]);
+            for (int k = 0; k < 16; ++k) rand_xmm(s.xh[k]);
             s.mxcsr = 0x1F80;
             for (size_t k = 0; k < SCRATCH_SIZE; k += 8) { uint64_t v = rng(); std::memcpy(&mem_init[k], &v, 8); }
 
@@ -282,6 +288,7 @@ int main(int argc, char** argv) {
             K64 k {};
             std::memcpy(k.r, s.r, sizeof k.r);
             std::memcpy(k.x, s.x, sizeof k.x);
+            std::memcpy(k.xh, s.xh, sizeof k.xh);
             k.mxcsr = 0x1F80;
             k.df = 0;
             k.lfk = 8 * 4 + 3;   // KF64(K64F_EAGER, 3)
@@ -310,6 +317,8 @@ int main(int argc, char** argv) {
             }
             for (int x = 0; x < 16; ++x)
                 if (std::memcmp(n.x[x], k.x[x], 16) != 0) diff += "xmm" + std::to_string(x) + " ";
+            for (int x = 0; x < 16; ++x)
+                if (std::memcmp(n.xh[x], k.xh[x], 16) != 0) diff += "ymm" + std::to_string(x) + "-high ";
             if (std::memcmp(mem_native.data(), mem, SCRATCH_SIZE) != 0) diff += "memory ";
             if (!diff.empty()) {
                 if (fail_by_key[c.key]++ < 2) {
