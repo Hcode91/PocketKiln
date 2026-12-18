@@ -87,6 +87,9 @@ InstallShield 3 installers (`kiln/src/is3.cpp`, PocketKiln's own code) are unpac
 MPEG-1 videos in windowed PC games' MCI video windows are decoded with pl_mpeg by Dominic Szablewski (MIT licence,
 `third_party/pl_mpeg`).
 
+64-bit iPhone games (`ios64/`, work in progress) are loaded by PocketKiln's own Mach-O loader, written from
+Apple's published Mach-O format headers; their libc++ imports are bound to the NDK's libc++.
+
 The iPhone recompiler and player come from PocketPear's Compile to Native (same author),
 included here under PocketKiln's MIT licence.
 
