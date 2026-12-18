@@ -8,6 +8,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   size its build was made for (its manifest's guess comes first). Its settings are kept on your phone only, with the
   games being tried; it never goes on the list. Its on-screen keys are a phone's: the d-pad, 5, 1, 3, 7 and 9, both
   soft keys, star, 0 and hash.
+- **J2ME runtime fixes** (found running games on the desktop test harness):
+  - A game's files now read as a phone's do: `available()` gives the rest of the file (a stream from the .jar said 0
+    or 1, so games that size their buffers by it read nothing and stalled on their loading screens).
+  - The media API (javax.microedition.media: Manager, Player, PlayerListener, volume and tone controls). WAV sounds
+    play; MIDI and tones are silent for now, but players still start, end and tell their listeners, as games wait for.
+  - List (shown as a form whose buttons are its entries), ChoiceGroup, Gauge and DateField; the SMS API's types
+    (sending fails: no network); HttpsConnection, PushRegistry, VideoControl.
+  - Classes with broken local variable tables (left by obfuscators) load: those debug tables are dropped.
+  - The desktop harness takes touches (`touch`, `down`, `drag`, `up`), and KILN_J2ME_TRACE=1 lists the files a game asks for.
 - **J2ME touch phones' builds**: games made for touch screens get taps on their picture as the phone's own touches
   ("touch" in a J2ME game's config, on for your own games when the build has no keypad or a big screen), and a
   sideways build's Landscape switch starts on ("landscape").

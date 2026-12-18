@@ -38,6 +38,9 @@ public class Form extends Screen {
                 Image im = ((ImageItem) i).getImage();
                 if (im != null) v.picture(im.px, im.w * im.s, im.h * im.s);
             } else if (i instanceof StringItem) v.text(i.getLabel(), ((StringItem) i).getText());
+            else if (i instanceof ChoiceGroup) v.text(i.getLabel(), ((ChoiceGroup) i).shownText());
+            else if (i instanceof Gauge) v.text(i.getLabel(), ((Gauge) i).shownText());
+            else if (i instanceof DateField) v.text(i.getLabel(), ((DateField) i).shownText());
             else if (i instanceof TextField) {
                 TextField t = (TextField) i;
                 fields.add(t);

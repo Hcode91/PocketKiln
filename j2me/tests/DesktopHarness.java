@@ -24,7 +24,9 @@ import javax.imageio.ImageIO;
  *   java DesktopHarness game.jar outDir scale filter(0 off|1 scaleNx|2 xbrz|3 hqx|4 bilinear) script.txt
  *   (KILN_J2ME_SCREEN=176x208 for another phone screen than 132x176, KILN_J2ME_KEYS=nokia for Nokia key codes)
  *
- * Script lines: "<ms> tap <keycode>", "<ms> press <keycode>", "<ms> release <keycode>", "<ms> shot <name>", "<ms> end".
+ * Script lines: "<ms> tap <keycode>", "<ms> press <keycode>", "<ms> release <keycode>", "<ms> shot <name>", "<ms> end",
+ * and for touch phones' builds (KILN_J2ME_TOUCH=1) "<ms> touch <x> <y>" (pressed and released), "<ms> down|drag|up <x> <y>"
+ * in the game's pixels.
  * Times are from the start.
  */
 public class DesktopHarness implements Platform {
@@ -116,6 +118,7 @@ public class DesktopHarness implements Platform {
             javax.microedition.lcdui.Canvas.codeLeft = -3; javax.microedition.lcdui.Canvas.codeRight = -4; javax.microedition.lcdui.Canvas.codeFire = -5; }
         if ("motorola".equals(keys)) { javax.microedition.lcdui.Canvas.codeUp = -1; javax.microedition.lcdui.Canvas.codeDown = -6;
             javax.microedition.lcdui.Canvas.codeLeft = -2; javax.microedition.lcdui.Canvas.codeRight = -5; javax.microedition.lcdui.Canvas.codeFire = -20; }
+        J2me.touch = "1".equals(System.getenv("KILN_J2ME_TOUCH"));
         J2me.scale = Integer.parseInt(a[2]);
         J2me.filter = Integer.parseInt(a[3]);   // Scaler.FILTER_*: 0 off, 1 Scale2x/3x, 2 xBRZ, 3 HQx, 4 bilinear
         // the game's classes patched as the app's builder patches them (ClassPatch), its files from the .jar
@@ -144,6 +147,10 @@ public class DesktopHarness implements Platform {
                 case "press": J2me.key(Integer.parseInt(p[2]), true); break;
                 case "release": J2me.key(Integer.parseInt(p[2]), false); break;
                 case "shot": h.shot(new File(out, p[2] + ".png")); break;
+                case "touch": { int x = Integer.parseInt(p[2]), y = Integer.parseInt(p[3]); J2me.pointer(0, x, y); Thread.sleep(100); J2me.pointer(2, x, y); break; }
+                case "down": J2me.pointer(0, Integer.parseInt(p[2]), Integer.parseInt(p[3])); break;
+                case "drag": J2me.pointer(1, Integer.parseInt(p[2]), Integer.parseInt(p[3])); break;
+                case "up": J2me.pointer(2, Integer.parseInt(p[2]), Integer.parseInt(p[3])); break;
                 case "end": System.out.println("end, " + h.frames + " frames"); System.exit(0);
             }
         }

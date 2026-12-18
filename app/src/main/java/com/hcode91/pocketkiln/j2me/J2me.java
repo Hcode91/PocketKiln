@@ -22,12 +22,30 @@ public final class J2me {
 
     /** The class loader the game's classes and files come from. */
     public static volatile ClassLoader gameLoader;
+    /** Logs the files the game asks for (desktop testing: KILN_J2ME_TRACE=1). */
+    static final boolean TRACE = "1".equals(System.getenv("KILN_J2ME_TRACE"));
 
     /** One of the game's files ("/RP1"), or null. */
     public static java.io.InputStream resource(String name) {
         ClassLoader l = gameLoader;
         if (l == null || name == null) return null;
-        return l.getResourceAsStream(name.startsWith("/") ? name.substring(1) : name);
+        return inMemory(l.getResourceAsStream(name.startsWith("/") ? name.substring(1) : name));
+    }
+
+    /**
+     * A file read whole, as a phone's stream: available() is all that's left (games size their buffers by it; a
+     * stream from a .jar says 0 or 1 until its end), and skip, mark and reset work fully.
+     */
+    static java.io.InputStream inMemory(java.io.InputStream in) {
+        if (in == null) return null;
+        try (java.io.InputStream s = in) {
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            for (int n; (n = s.read(buf)) > 0; ) b.write(buf, 0, n);
+            return new java.io.ByteArrayInputStream(b.toByteArray());
+        } catch (java.io.IOException e) {
+            return null;
+        }
     }
 
     /**
@@ -42,7 +60,8 @@ public final class J2me {
             if (dot > 0 && !cn.startsWith("java.")) name = cn.substring(0, dot).replace('.', '/') + "/" + name;
         }
         java.io.InputStream in = resource(name);
-        if (in == null && c != null && c.getClassLoader() != null) in = c.getResourceAsStream(name.startsWith("/") ? name : "/" + name);
+        if (in == null && c != null && c.getClassLoader() != null) in = inMemory(c.getResourceAsStream(name.startsWith("/") ? name : "/" + name));
+        if (TRACE) System.err.println("j2me: resource " + name + (in == null ? " (not found)" : ""));
         return in;
     }
 

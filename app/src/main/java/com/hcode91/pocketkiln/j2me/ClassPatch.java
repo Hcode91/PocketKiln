@@ -18,9 +18,71 @@ public final class ClassPatch {
     private static final String NEW_CLASS = "com/hcode91/pocketkiln/j2me/J2me", NEW_NAME = "classResource",
         NEW_DESC = "(Ljava/lang/Class;Ljava/lang/String;)Ljava/io/InputStream;";
 
-    /** The class with its getResourceAsStream calls redirected; the same array when it has none. */
+    /** The class with its getResourceAsStream calls redirected; the same array when it has none. Its local variable
+     *  tables (debug information only) are dropped too: obfuscators left broken ones in some games, which the class
+     *  loader and the converter refuse, though the code is fine. */
     public static byte[] patch(byte[] c) {
-        try { return patchOrThrow(c); } catch (RuntimeException e) { return c; }
+        try { c = patchOrThrow(c); } catch (RuntimeException e) { /* as it was */ }
+        try { return stripLocals(c); } catch (RuntimeException e) { return c; }
+    }
+
+    /** The class without LocalVariableTable / LocalVariableTypeTable in its methods' code (the same array if it has none). */
+    static byte[] stripLocals(byte[] c) {
+        if (u4(c, 0) != 0xCAFEBABE) return c;
+        int count = u2(c, 8), p = 10;
+        int[] start = new int[count];
+        for (int i = 1; i < count; i++) {
+            start[i] = p;
+            switch (c[p] & 0xff) {
+                case 1: p += 3 + u2(c, p + 1); break;
+                case 3: case 4: case 9: case 10: case 11: case 12: case 17: case 18: p += 5; break;
+                case 5: case 6: p += 9; i++; break;
+                case 7: case 8: case 16: case 19: case 20: p += 3; break;
+                case 15: p += 4; break;
+                default: return c;
+            }
+        }
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(c.length);
+        out.write(c, 0, p);                             // header and constant pool
+        out.write(c, p, 6); p += 6;                     // access, this, super
+        int ifs = u2(c, p); out.write(c, p, 2 + 2 * ifs); p += 2 + 2 * ifs;
+        int fe = skipMembers(c, p); out.write(c, p, fe - p); p = fe;   // fields, as they are
+        int methods = u2(c, p); out.write(c, p, 2); p += 2;
+        boolean changed = false;
+        for (int m = 0; m < methods; m++) {
+            out.write(c, p, 6); p += 6;
+            int attrs = u2(c, p); out.write(c, p, 2); p += 2;
+            for (int a = 0; a < attrs; a++) {
+                String name = utf(c, start, u2(c, p));
+                int len = u4(c, p + 2);
+                if (!"Code".equals(name)) { out.write(c, p, 6 + len); p += 6 + len; continue; }
+                int q = p + 6, end = q + len;
+                java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream(len);
+                int codeLen = u4(c, q + 4);
+                body.write(c, q, 8 + codeLen); q += 8 + codeLen;               // max stack, max locals, code
+                int ex = u2(c, q); body.write(c, q, 2 + 8 * ex); q += 2 + 8 * ex;   // exception table
+                int sub = u2(c, q); q += 2;
+                java.io.ByteArrayOutputStream kept = new java.io.ByteArrayOutputStream();
+                int keptN = 0;
+                for (int k = 0; k < sub; k++) {
+                    String sn = utf(c, start, u2(c, q));
+                    int sl = u4(c, q + 2);
+                    if ("LocalVariableTable".equals(sn) || "LocalVariableTypeTable".equals(sn)) changed = true;
+                    else { kept.write(c, q, 6 + sl); keptN++; }
+                    q += 6 + sl;
+                }
+                if (q != end) return c;   // not laid out as expected: leave the class alone
+                body.write(keptN >> 8); body.write(keptN);
+                byte[] kb = kept.toByteArray(); body.write(kb, 0, kb.length);
+                byte[] b = body.toByteArray();
+                out.write(c, p, 2);
+                out.write(b.length >>> 24); out.write(b.length >>> 16); out.write(b.length >>> 8); out.write(b.length);
+                out.write(b, 0, b.length);
+                p = end;
+            }
+        }
+        out.write(c, p, c.length - p);                  // the class's own attributes
+        return changed ? out.toByteArray() : c;
     }
 
     private static int u2(byte[] b, int p) { return (b[p] & 0xff) << 8 | (b[p + 1] & 0xff); }
