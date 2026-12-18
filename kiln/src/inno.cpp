@@ -428,10 +428,11 @@ struct Plan {
     uint64_t out_bytes = 0;  // bytes of files written
 };
 
-void make_plan(const Installer& in, Plan& plan) {
+void make_plan(const Installer& in, Plan& plan, const std::string& only = "") {
     struct Pick { int score; std::vector<std::pair<uint32_t, uint64_t>> parts; bool galaxy; };   // (data entry, size)
     std::map<std::string, Pick> chosen;
     auto offer = [&](const std::string& path, Pick&& pk) {
+        if (!only.empty() && path.compare(0, only.size(), only) != 0) return;   // (only the files under that folder)
         auto it = chosen.find(path);
         if (it == chosen.end() || pk.score > it->second.score) chosen[path] = std::move(pk);
     };
@@ -606,7 +607,8 @@ bool inno_read_info(const std::string& setup_exe, InnoInfo& info, std::string& e
 }
 
 static bool inno_extract_files(const std::string& setup_exe, const std::string& out_dir, std::string& err,
-                               const std::function<bool(uint64_t, uint64_t, const std::string&)>& progress, bool rar);
+                               const std::function<bool(uint64_t, uint64_t, const std::string&)>& progress, bool rar,
+                               const std::string& only = "");
 
 bool inno_extract(const std::string& setup_exe, const std::string& out_dir, std::string& err,
                   const std::function<bool(uint64_t, uint64_t, const std::string&)>& progress) {
@@ -626,8 +628,14 @@ bool inno_extract(const std::string& setup_exe, const std::string& out_dir, std:
     return true;
 }
 
+// Just the files under one folder of the game's (such as "__redist/", for an install made before that was kept)
+bool inno_extract_folder(const std::string& setup_exe, const std::string& out_dir, const std::string& folder, std::string& err) {
+    return inno_extract_files(setup_exe, out_dir, err, nullptr, false, folder);
+}
+
 static bool inno_extract_files(const std::string& setup_exe, const std::string& out_dir, std::string& err,
-                               const std::function<bool(uint64_t, uint64_t, const std::string&)>& progress, bool rar) {
+                               const std::function<bool(uint64_t, uint64_t, const std::string&)>& progress, bool rar,
+                               const std::string& only) {
     Installer in;
     File setup;
     if (!open_installer(setup_exe, in, setup, err)) return false;
@@ -637,8 +645,9 @@ static bool inno_extract_files(const std::string& setup_exe, const std::string& 
         return false;
     }
     Plan plan;
-    make_plan(in, plan);
+    make_plan(in, plan, only);
     if (plan.paths.empty()) {
+        if (!only.empty()) { err = "The installer has no " + only + " files."; return false; }
         if (rar) { if (progress) progress(0, 0, ""); return true; }
         err = "This installer has no game files PocketKiln recognises.";
         return false;

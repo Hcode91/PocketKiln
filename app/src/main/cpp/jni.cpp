@@ -164,6 +164,14 @@ Java_com_hcode91_pocketkiln_Kiln_innoExtract(JNIEnv* env, jclass, jstring setupP
     return env->NewStringUTF(ok ? "" : err.c_str());
 }
 
+// Only the files under one folder of a GOG installer's game ("__redist/") into [outDir]. "" on success, else the error.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_innoExtractFolder(JNIEnv* env, jclass, jstring setupPath, jstring outDir, jstring folder) {
+    std::string err;
+    bool ok = kiln::inno_extract_folder(jstr(env, setupPath), jstr(env, outDir), jstr(env, folder), err);
+    return env->NewStringUTF(ok ? "" : err.c_str());
+}
+
 // A game's CD image (.ccd + .img, .cue + .bin, or .iso): its files into [outDir], and the audio tracks for CD music.
 // "" on success, else the error.
 extern "C" JNIEXPORT jstring JNICALL

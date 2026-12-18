@@ -159,6 +159,24 @@ object GameBuilder {
         return cur
     }
 
+    /** The GOG installer a game folder was installed from: an Inno Setup .exe in Download, Downloads or Documents (or
+     *  a folder in them, or next to the game) whose game name is the folder's name, as installing names it. */
+    private fun findGogInstaller(gameFolder: File): File? {
+        val root = android.os.Environment.getExternalStorageDirectory()
+        val dirs = listOf("Download", "Downloads", "Documents").map { File(root, it) } + listOfNotNull(gameFolder.parentFile)
+        val candidates = dirs.flatMap { d ->
+            (d.listFiles() ?: emptyArray()).flatMap { f -> if (f.isDirectory && f != gameFolder) (f.listFiles() ?: emptyArray()).toList() else listOf(f) }
+        }.filter { it.isFile && it.extension.equals("exe", true) && it.length() > 1_000_000 }
+        for (exe in candidates.sortedByDescending { it.name.startsWith("setup_", true) }) {
+            val info = runCatching { Kiln.innoInfo(exe.path) }.getOrNull() ?: continue
+            if (info.startsWith("!")) continue
+            val title = info.split('\t')[0]
+            val name = title.replace(Regex("[^A-Za-z0-9 ._-]"), "").trim()
+            if (name.equals(gameFolder.name, true)) return exe
+        }
+        return null
+    }
+
     /** Takes the DLLs the game needs out of the redistributable installer in its folder, unless they're there already. */
     private fun unpackRedist(cfg: GameConfig, gameFolder: File, fallbackDir: File, progress: (String, Int) -> Unit) {
         for (r in cfg.redist) {
@@ -169,8 +187,26 @@ object GameBuilder {
             val installer = candidates.map { findFileIgnoreCase(it, r.installer) }.firstOrNull { it.exists() }
                 ?: findFileIgnoreCase(gameFolder, r.installer)
             android.util.Log.i("PocketKiln", "redist: gameFolder=${gameFolder.path} to=${to.path} installer=${installer.path} exists=${installer.exists()}")
+            // installed before PocketKiln kept the installer's __redist files: they're taken from the game's own GOG
+            // installer (in Download or wherever it was installed from), in seconds rather than a whole reinstall
+            if (!installer.exists() && r.installer.startsWith("__redist/")) {
+                val setup = findGogInstaller(gameFolder)
+                if (setup != null) {
+                    progress("Getting ${File(r.installer).name} from ${setup.name}", 1)
+                    val e = Kiln.innoExtractFolder(setup.path, gameFolder.path, "__redist/")
+                    android.util.Log.i("PocketKiln", "redist: from ${setup.path}: ${e.ifEmpty { "ok" }}")
+                }
+            }
+            val installerNow = findFileIgnoreCase(gameFolder, r.installer)
+            if (!installer.exists() && installerNow.exists()) {
+                to.mkdirs()
+                val names = r.files.keys.toTypedArray()
+                val err = Kiln.redistExtract(installerNow.path, to.path, names.map { r.files.getValue(it).lowercase() }.toTypedArray(), names)
+                if (err.isNotEmpty()) throw Failed("Couldn't get ${r.files.keys.joinToString(" and ")} from ${r.installer}: $err")
+                continue
+            }
             if (!installer.exists())
-                throw Failed("The game needs ${r.files.keys.joinToString(" and ")}, from ${r.installer} in its folder, which is missing (looked at ${installer.path}). Install the game again with its installer, or add the whole folder.")
+                throw Failed("The game needs ${r.files.keys.joinToString(" and ")}, from ${r.installer} in its folder, which is missing (looked at ${installer.path}). Put the game's GOG installer (and its .bin files) in Download and build again, or install the game again with it.")
             to.mkdirs()
             val names = r.files.keys.toTypedArray()
             val err = Kiln.redistExtract(installer.path, to.path, names.map { r.files.getValue(it).lowercase() }.toTypedArray(), names)

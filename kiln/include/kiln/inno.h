@@ -28,6 +28,9 @@ bool inno_read_info(const std::string& setup_exe, InnoInfo& info, std::string& e
 bool inno_extract(const std::string& setup_exe, const std::string& out_dir, std::string& err,
                   const std::function<bool(uint64_t done, uint64_t total, const std::string& file)>& progress);
 
+// Unpacks only the files under one folder of the game ("__redist/"), into out_dir.
+bool inno_extract_folder(const std::string& setup_exe, const std::string& out_dir, const std::string& folder, std::string& err);
+
 // Older GOG installers keep the game in a RAR archive in the .bin parts (unpacked by the installer's own script);
 // inno_read_info and inno_extract include it. (gog_rar.cpp)
 bool gog_rar_present(const std::string& setup_exe);

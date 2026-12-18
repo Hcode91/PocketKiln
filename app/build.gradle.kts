@@ -30,6 +30,9 @@ android {
         // A game built by an older recompiler can be rebuilt for the improvements (optional; the runtime decides
         // whether an old build still runs at all).
         buildConfigField("int", "RECOMP_VERSION", "$recompilerVersion")
+        // the commit a build was made from (GitHub Actions sets GITHUB_SHA), shown in the log report: dev builds all
+        // share one version number
+        buildConfigField("String", "COMMIT", "\"${(System.getenv("GITHUB_SHA") ?: "local").take(7)}\"")
         buildConfigField("int", "ARM_RECOMP_VERSION", "$armRecompilerVersion")
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {

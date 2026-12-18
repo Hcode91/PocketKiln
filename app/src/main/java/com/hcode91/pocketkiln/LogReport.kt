@@ -58,7 +58,7 @@ object LogReport {
         val out = File(outDir, "PocketKiln-log-$stamp.txt")
         val pkg = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
         out.bufferedWriter().use { w ->
-            w.appendLine("PocketKiln ${pkg.versionName} (${pkg.longVersionCode})")
+            w.appendLine("PocketKiln ${pkg.versionName} (${pkg.longVersionCode}), commit ${BuildConfig.COMMIT}")
             w.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
             w.appendLine(Gpu.describe() + ", memory pages ${android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) / 1024} KB")
             if (Build.VERSION.SDK_INT >= 31) w.appendLine("SoC: ${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}")

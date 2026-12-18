@@ -28,6 +28,10 @@ object Kiln {
     @JvmStatic
     external fun innoExtract(setupPath: String, outDir: String, listener: ProgressListener?): String
 
+    /** Unpacks only the files under [folder] ("__redist/") of a GOG installer's game into [outDir]. "" or the error. */
+    @JvmStatic
+    external fun innoExtractFolder(setupPath: String, outDir: String, folder: String): String
+
     /** A game's CD image (.ccd with its .img, .cue with one .bin, or .iso): the disc's files into [outDir], plus
      *  cdda.bin and cdda.toc when it has music tracks. "" or the error. */
     @JvmStatic
