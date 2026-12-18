@@ -1,5 +1,6 @@
 // PocketKiln - differential tester for the x86-64 recompiler (runs on an x86-64 Linux host).
 // Usage: kiln-fuzz64 <game.exe> [samples per form] [rounds] [filter mnemonic]
+// (a PS5 module, eboot.bin or .prx, is taken too: it's read with Pe64Image::load_ps5)
 //
 // Takes the kinds of instruction the game actually uses (mnemonic + operand forms), runs each one on the
 // real CPU and as recompiled C from the same random registers, flags, xmm registers and memory, and
@@ -95,7 +96,10 @@ int main(int argc, char** argv) {
     int rounds = argc > 3 ? std::atoi(argv[3]) : 40;
     std::string only = argc > 4 ? argv[4] : "";
     kiln::Pe64Image pe;
-    if (!pe.load(argv[1])) { std::fprintf(stderr, "error: %s\n", pe.error().c_str()); return 1; }
+    std::string in = argv[1];
+    auto ends = [&](const char* x) { size_t n = std::strlen(x); return in.size() >= n && in.compare(in.size() - n, n, x) == 0; };
+    bool ps5 = ends(".bin") || ends(".prx") || ends(".sprx") || ends(".elf");
+    if (!(ps5 ? pe.load_ps5(in, 0x800000000ull) : pe.load(in))) { std::fprintf(stderr, "error: %s\n", pe.error().c_str()); return 1; }
 
     ZydisDecoder dec;
     ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);

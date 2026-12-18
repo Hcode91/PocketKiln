@@ -329,13 +329,40 @@ void Func::find_table(uint64_t jmp_va) {
     }
     if (!load) return;
     uint64_t table = base + (uint64_t)load->o[1].mem.disp.value;
+    // clang (PIC): `lea rB, [rip + table]; movsxd rA, [rB + idx*4]; add rA, rB; jmp rA`: entries are offsets from the table
+    bool rel = false;
+    if (load->o[1].mem.base != ZYDIS_REGISTER_NONE && load->o[1].mem.disp.value == 0) {
+        bool after_load = false;
+        for (const Insn* in : prev) {
+            if (in == load) { after_load = true; continue; }
+            if (!after_load) continue;
+            uint64_t a;
+            if (in->d.mnemonic == ZYDIS_MNEMONIC_LEA && in->o[0].reg.value == load->o[1].mem.base && rip_abs(*in, in->o[1], a)) {
+                table = a;
+                rel = true;
+                break;
+            }
+            if (in->o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && in->o[0].reg.value == load->o[1].mem.base) break;   // set some other way
+        }
+        if (!rel) return;
+        // its size: the `cmp idx, n; ja` guarding it, on the index register (or its 32-bit half)
+        bound = -1;
+        ZydisRegister idx = load->o[1].mem.index;
+        auto same = [&](ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r) == ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, idx); };
+        for (const Insn* in : prev) {
+            if (in->d.mnemonic == ZYDIS_MNEMONIC_CMP && in->o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && same(in->o[0].reg.value) &&
+                in->o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) { bound = (int64_t)in->o[1].imm.value.u; break; }
+            if (in->d.mnemonic == ZYDIS_MNEMONIC_CALL) break;
+        }
+        if (bound < 0 || bound > 4095) return;   // no bound: better left to the runtime than guessed
+    }
     std::vector<uint64_t> targets;
     auto entry = [&](uint64_t k, uint64_t& t) -> bool {
         const uint8_t* q = p_.pe.ptr_va(table + 4 * k);
         if (!q) return false;
         uint32_t rva;
         std::memcpy(&rva, q, 4);
-        t = base + rva;
+        t = rel ? table + (uint64_t)(int64_t)(int32_t)rva : base + rva;
         return p_.code(t);
     };
     // the function (from .pdata) holding the jump: every real target lies inside it
@@ -364,7 +391,7 @@ void Func::find_table(uint64_t jmp_va) {
             if (!q) return;
             n = std::max<uint64_t>(n, *q + 1ull);
         }
-    } else if (bound >= 0 && bound < 4096 && !fhi) {
+    } else if (bound >= 0 && bound < 4096 && (!fhi || rel)) {
         n = (uint64_t)bound + 1;
     } else {
         n = 4096;   // no bound found: entries up to the first that isn't code
@@ -379,7 +406,7 @@ void Func::find_table(uint64_t jmp_va) {
         }
         targets.push_back(t);
     }
-    if (!bytes && bound >= 0 && targets.size() == (uint64_t)bound + 1 && fhi) {
+    if (!rel && !bytes && bound >= 0 && targets.size() == (uint64_t)bound + 1 && fhi) {
         // the bound found may belong to other code: keep reading while entries still point into the function
         for (uint64_t k = targets.size(); k < 4096; ++k) {
             uint64_t t;
@@ -775,6 +802,8 @@ std::string Func::emit_insn(const Insn& i, bool& term, Recomp64Stats& st) {
             st.jump_tables++;
         } else {
             st.unresolved_jumps++;
+            static const bool dump = std::getenv("KILN_DUMP_UNRESOLVED") != nullptr;   // va and operand kind, for finding missed tables
+            if (dump) std::fprintf(stderr, "unresolved %llx %s\n", (unsigned long long)i.va, i.o[0].type == ZYDIS_OPERAND_TYPE_REGISTER ? "reg" : "mem");
         }
         return b + "k64_jump(c,t);return;}";
     }
@@ -1048,6 +1077,60 @@ std::string Func::emit_insn(const Insn& i, bool& term, Recomp64Stats& st) {
         std::string r = m == ZYDIS_MNEMONIC_BSF ? "__builtin_ctzll(v_)" : fmt("63-__builtin_clzll(v_)");
         b = fmt("{uint64_t v_=%s&%s;uint64_t ef=k64eflags(fk,fa,fb,fr,fx);if(!v_){ef|=KFL_ZF;}else{ef&=~(uint64_t)KFL_ZF;%s}fx=ef;fk=KF64(K64F_EAGER,3);}",
                 R(1).c_str(), hx(mask_of(bb)).c_str(), W(0, r).c_str());
+        break;
+    }
+    // BMI1 / BMI2 (PS5 games are built for Zen 2, which has them). Flags as Intel documents each.
+    case ZYDIS_MNEMONIC_ANDN: case ZYDIS_MNEMONIC_BEXTR: case ZYDIS_MNEMONIC_BZHI:
+    case ZYDIS_MNEMONIC_BLSI: case ZYDIS_MNEMONIC_BLSR: case ZYDIS_MNEMONIC_BLSMSK: {
+        int bb = i.o[0].size;
+        std::string mk_ = hx(mask_of(bb)), top = hx(1ull << (bb - 1));
+        std::string a = "(" + R(1) + "&" + mk_ + ")";
+        std::string r, cf;
+        if (m == ZYDIS_MNEMONIC_ANDN) { r = "(~" + a + "&" + R(2) + ")&" + mk_; cf = "0"; }
+        else if (m == ZYDIS_MNEMONIC_BEXTR)
+            r = fmt("({uint32_t s_=(uint32_t)%s&255,l_=((uint32_t)%s>>8)&255;uint64_t v_=s_<%d?%s>>s_:0;l_<64?v_&((1ull<<l_)-1):v_;})&%s",
+                    R(2).c_str(), R(2).c_str(), bb, a.c_str(), mk_.c_str()), cf = "0";
+        else if (m == ZYDIS_MNEMONIC_BZHI)
+            r = fmt("({uint32_t n_=(uint32_t)%s&255;n_<%d?%s&((1ull<<n_)-1):%s;})", R(2).c_str(), bb, a.c_str(), a.c_str()),
+            cf = fmt("(((uint32_t)%s&255)>%d)", R(2).c_str(), bb - 1);
+        else if (m == ZYDIS_MNEMONIC_BLSI) r = "(" + a + "&(0-" + a + "))&" + mk_, cf = "(" + a + "!=0)";
+        else if (m == ZYDIS_MNEMONIC_BLSR) r = "(" + a + "&(" + a + "-1))&" + mk_, cf = "(" + a + "==0)";
+        else r = "(" + a + "^(" + a + "-1))&" + mk_, cf = "(" + a + "==0)";
+        b = fmt("{uint64_t r_=%s;fx=(r_==0?KFL_ZF:0)|((r_&%s)?KFL_SF:0)|(%s?KFL_CF:0);fk=KF64(K64F_EAGER,3);%s}", r.c_str(), top.c_str(),
+                cf.c_str(), W(0, "r_").c_str());
+        break;
+    }
+    case ZYDIS_MNEMONIC_RORX: {
+        int bb = i.o[0].size;
+        unsigned n = (unsigned)i.o[2].imm.value.u & (bb - 1);
+        std::string a = "(" + R(1) + "&" + hx(mask_of(bb)) + ")";
+        b = n ? W(0, fmt("((%s>>%u)|(%s<<%u))&%s", a.c_str(), n, a.c_str(), bb - n, hx(mask_of(bb)).c_str())) : W(0, a);
+        break;
+    }
+    case ZYDIS_MNEMONIC_MULX: {   // hi:lo = rdx * src, no flags; the low half first, so hi wins when they're the same register
+        if (i.o[0].size == 64)
+            b = fmt("{unsigned __int128 q_=(unsigned __int128)c->r[2]*(uint64_t)%s;%s%s}", R(2).c_str(), W(1, "(uint64_t)q_").c_str(),
+                    W(0, "(uint64_t)(q_>>64)").c_str());
+        else
+            b = fmt("{uint64_t q_=(uint64_t)(uint32_t)c->r[2]*(uint32_t)%s;%s%s}", R(2).c_str(), W(1, "(uint32_t)q_").c_str(),
+                    W(0, "(q_>>32)").c_str());
+        break;
+    }
+    case ZYDIS_MNEMONIC_MOVBE: {
+        int bb = i.o[0].size;
+        std::string v = bb == 64 ? "__builtin_bswap64(" + R(1) + ")" : bb == 32 ? "__builtin_bswap32((uint32_t)" + R(1) + ")"
+                                                                             : "__builtin_bswap16((uint16_t)" + R(1) + ")";
+        b = W(0, v);
+        break;
+    }
+    case ZYDIS_MNEMONIC_ADCX: case ZYDIS_MNEMONIC_ADOX: {   // add with carry through CF (ADCX) or OF (ADOX) only
+        int bb = i.o[0].size;
+        uint32_t bit = m == ZYDIS_MNEMONIC_ADCX ? 0x001u : 0x800u;
+        std::string mk_ = hx(mask_of(bb));
+        b = fmt("{uint64_t ef_=k64eflags(fk,fa,fb,fr,fx);uint64_t a_=%s&%s,s_=%s&%s,ci_=(ef_&%uu)?1:0;uint64_t r_=(a_+s_+ci_)&%s;"
+                "int co_=%s;fx=(ef_&~(uint64_t)%uu)|(co_?%uu:0);fk=KF64(K64F_EAGER,3);%s}",
+                R(0).c_str(), mk_.c_str(), R(1).c_str(), mk_.c_str(), bit, mk_.c_str(),
+                bb == 64 ? "r_<a_||(ci_&&r_==a_)" : fmt("((a_+s_+ci_)>>%d)!=0", bb).c_str(), bit, bit, W(0, "r_").c_str());
         break;
     }
     case ZYDIS_MNEMONIC_TZCNT: case ZYDIS_MNEMONIC_LZCNT: case ZYDIS_MNEMONIC_POPCNT: {
