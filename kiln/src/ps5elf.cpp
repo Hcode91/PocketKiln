@@ -203,6 +203,14 @@ bool Pe64Image::load_ps5(const std::string& path, uint64_t base) {
     }
     if (uint64_t v = tag(12)) ps5_.init_va = base + v;
     if (uint64_t v = tag(13)) ps5_.fini_va = base + v;
+    // the runtime calls these: listed as exports so the recompiler makes functions of them (they aren't in .eh_frame)
+    for (auto [nm, v] : {std::pair<const char*, uint64_t>{"<init>", tag(12)}, {"<fini>", tag(13)}, {"<entry>", entry}})
+        if (v && v < size_of_image_) {
+            Pe64Export x;
+            x.name = nm;
+            x.rva = (uint32_t)v;
+            exports_.push_back(x);
+        }
     if (uint64_t v = tag(25)) { ps5_.init_array_va = base + v; ps5_.init_array_n = tag(27) / 8; }
 
     // symbols: "<NID>#<lib>#<module>"

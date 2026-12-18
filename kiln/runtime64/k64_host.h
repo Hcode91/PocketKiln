@@ -49,6 +49,8 @@ inline void retf(K64* c, double v) { c->x[0].fd[0] = v; }
 
 // Calls game code at [fn] with up to 8 integer arguments on the current thread; returns RAX.
 uint64_t call_guest(uint64_t fn, std::initializer_list<uint64_t> args);
+uint64_t call_guest_sysv(uint64_t fn, std::initializer_list<uint64_t> args);   // a PS5 game's functions (SysV order)
+extern bool g_ps5;                                                            // the game is a PS5 one
 K64* cur();                       // this thread's guest CPU
 
 // ---------- threads ----------

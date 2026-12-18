@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdio>
 #include <dirent.h>
+#include <functional>
 
 namespace kiln {
 
@@ -96,10 +97,18 @@ bool load_game_modules64(const std::string& exe_path, const std::vector<std::str
     return true;
 }
 
+static bool recompile_modules(const std::vector<GameModule64>& mods, Recomp64Options opt, Modules64Stats& stats, std::string& err,
+                              bool eh);
+
 bool recompile_game_modules64(const std::string& exe_path, const std::vector<std::string>& dlls, Recomp64Options opt,
                               Modules64Stats& stats, std::string& err) {
     std::vector<GameModule64> mods;
     if (!load_game_modules64(exe_path, dlls, mods, err)) return false;
+    return recompile_modules(mods, opt, stats, err, true);
+}
+
+static bool recompile_modules(const std::vector<GameModule64>& mods, Recomp64Options opt, Modules64Stats& stats, std::string& err,
+                              bool eh) {
     stats.modules = mods.size();
     auto progress = opt.progress;
     for (size_t k = 0; k < mods.size(); ++k) {
@@ -107,7 +116,7 @@ bool recompile_game_modules64(const std::string& exe_path, const std::vector<std
         Recomp64Options o = opt;
         o.module = m.stem;
         o.import_base = m.import_base;
-        o.eh = true;     // games split over DLLs are newer: their C++ and IL2CPP code throws and catches
+        o.eh = eh;       // games split over DLLs are newer: their C++ and IL2CPP code throws and catches (Windows exceptions)
         // hooks are given for the exe's addresses; a DLL's are its own
         if (k) { o.hooks.clear(); o.extra_decls.clear(); }
         if (progress)
@@ -136,6 +145,57 @@ bool recompile_game_modules64(const std::string& exe_path, const std::vector<std
     std::fclose(f);
     stats.total.files++;
     return true;
+}
+
+bool load_ps5_modules(const std::string& game_dir, std::vector<GameModule64>& out, std::string& err) {
+    out.clear();
+    std::vector<std::string> files;   // relative paths
+    std::function<void(const std::string&, int)> walk = [&](const std::string& rel, int depth) {
+        DIR* d = opendir((game_dir + (rel.empty() ? "" : "/" + rel)).c_str());
+        if (!d) return;
+        std::vector<std::pair<std::string, bool>> ents;
+        while (dirent* e = readdir(d)) {
+            std::string n = e->d_name;
+            if (n == "." || n == "..") continue;
+            ents.push_back({n, e->d_type == DT_DIR});
+        }
+        closedir(d);
+        for (auto& [n, dir] : ents) {
+            std::string r = rel.empty() ? n : rel + "/" + n;
+            if (dir) { if (lower(n) != "sce_sys" && depth < 6) walk(r, depth + 1); continue; }
+            std::string l = lower(n);
+            bool mod = l.size() > 4 && (l.compare(l.size() - 4, 4, ".prx") == 0 || (l.size() > 5 && l.compare(l.size() - 5, 5, ".sprx") == 0));
+            if (mod) files.push_back(r);
+        }
+    };
+    walk("", 0);
+    std::sort(files.begin(), files.end());
+    std::string eboot = find_ci(game_dir, "eboot.bin");
+    if (eboot.empty()) { err = "the game folder has no eboot.bin"; return false; }
+    files.insert(files.begin(), "eboot.bin");
+    uint64_t at = kPs5Base;
+    for (size_t k = 0; k < files.size(); ++k) {
+        GameModule64 m;
+        m.file = files[k];
+        m.name = lower(files[k].substr(files[k].find_last_of('/') == std::string::npos ? 0 : files[k].find_last_of('/') + 1));
+        m.stem = k ? stem_of(files[k]) : "";
+        m.path = k ? game_dir + "/" + files[k] : eboot;
+        for (auto& o : out)
+            if (!m.stem.empty() && o.stem == m.stem) { err = files[k] + ": two modules named " + m.stem; return false; }
+        m.pe = std::make_shared<Pe64Image>();
+        if (!m.pe->load_ps5(m.path, at)) { err = files[k] + ": " + m.pe->error(); return false; }
+        at = (at + m.pe->size_of_image() + 0xFFFFFF) & ~0xFFFFFFull;
+        out.push_back(std::move(m));
+    }
+    uint32_t n = 0;
+    for (auto& m : out) { m.import_base = n; n += (uint32_t)m.pe->imports().size(); }
+    return true;
+}
+
+bool recompile_ps5_modules(const std::string& game_dir, Recomp64Options opt, Modules64Stats& stats, std::string& err) {
+    std::vector<GameModule64> mods;
+    if (!load_ps5_modules(game_dir, mods, err)) return false;
+    return recompile_modules(mods, opt, stats, err, false);
 }
 
 } // namespace kiln

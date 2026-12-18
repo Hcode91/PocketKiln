@@ -1,6 +1,7 @@
 // PocketKiln - host command-line recompiler for 64-bit Windows games
 // Usage: kiln-recomp64 <game.exe> <out_dir> [--gm <data.win>] [--hook <hex va> <C code>]... [--decl <C declaration>]...
 // --dll <file>: a DLL of the game, recompiled with it (path relative to the exe's folder; repeat for each)
+// --ps5-game: the input is a PS5 game's folder (eboot.bin and its .prx modules), recompiled together
 // --ps5 <hex base>: the input is a PS5 module (eboot.bin, .prx; fake-signed SELF or ELF), laid out at that base
 // --gm: a GameMaker game: its bytecode is translated to C too (gm_native_*.c) and the runner's interpreter runs it
 // SPDX-License-Identifier: MIT
@@ -17,6 +18,24 @@
 
 int main(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: %s <game.exe> <out_dir> [--hook <hex va> <C code>]... [--decl <C>]...\n", argv[0]); return 2; }
+    for (int a = 3; a < argc; ++a)
+        if (std::string(argv[a]) == "--ps5-game") {
+            kiln::Recomp64Options opt;
+            opt.out_dir = argv[2];
+            kiln::Modules64Stats ms;
+            std::string err;
+            auto t0 = std::chrono::steady_clock::now();
+            if (!kiln::recompile_ps5_modules(argv[1], opt, ms, err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
+            const auto& st = ms.total;
+            std::printf("%zu modules: %llu functions, %llu instructions, %llu files, %llu jump tables, %llu unresolved jumps, %llu bad decodes (%.1fs)\n",
+                        ms.modules, (unsigned long long)st.functions, (unsigned long long)st.instructions, (unsigned long long)st.files,
+                        (unsigned long long)st.jump_tables, (unsigned long long)st.unresolved_jumps, (unsigned long long)st.bad_decodes,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            std::printf("unimplemented:");
+            for (auto& [n, c] : st.unimplemented) std::printf(" %s=%llu", n.c_str(), (unsigned long long)c);
+            std::printf("\n");
+            return 0;
+        }
     kiln::Pe64Image pe;
     uint64_t ps5_base = 0;
     for (int a = 3; a + 1 < argc; ++a) if (std::string(argv[a]) == "--ps5") ps5_base = std::strtoull(argv[a + 1], nullptr, 16);

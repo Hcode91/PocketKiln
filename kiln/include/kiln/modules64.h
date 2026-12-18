@@ -28,6 +28,11 @@ struct GameModule64 {
 bool load_game_modules64(const std::string& exe_path, const std::vector<std::string>& dlls, std::vector<GameModule64>& out,
                          std::string& err);
 
+// A PS5 game (a dump's folder): eboot.bin first, then the game's own modules (every .prx / .sprx outside sce_sys,
+// in name order), each laid out after the last from kPs5Base, 16 MB aligned. Imports numbered in this order, as above.
+constexpr uint64_t kPs5Base = 0x800000000ull;
+bool load_ps5_modules(const std::string& game_dir, std::vector<GameModule64>& out, std::string& err);
+
 struct Modules64Stats {
     Recomp64Stats total;
     size_t modules = 0;
@@ -36,5 +41,7 @@ struct Modules64Stats {
 // k64_modules.c, which lists the DLLs' function tables for the runtime.
 bool recompile_game_modules64(const std::string& exe_path, const std::vector<std::string>& dlls, Recomp64Options opt,
                               Modules64Stats& st, std::string& err);
+// The same for a PS5 game folder (load_ps5_modules): the eboot as k64_*.c, each module as k64_<stem>_*.c.
+bool recompile_ps5_modules(const std::string& game_dir, Recomp64Options opt, Modules64Stats& st, std::string& err);
 
 } // namespace kiln

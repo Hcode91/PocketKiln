@@ -108,6 +108,7 @@ uint64_t make_thunk(const std::string& name, HostFn fn) {
     g_thunk_name.push_back(name);
     return g_thunk_base + (g_thunk_fn.size() - 1) * 16;
 }
+bool g_ps5 = false;   // a PS5 game (eboot.bin): SysV calls, PS5 TLS, functions linked by NID
 static int import_enter(int i);   // the thread's current host function, for the stall report
 static void import_leave(int prev);
 bool is_thunk(uint64_t a) { return a >= g_thunk_base && a < g_thunk_base + THUNK_MAX * 16; }
@@ -120,8 +121,11 @@ static inline void run_thunk(K64* c, uint64_t a) {
         std::lock_guard<std::mutex> lk(mu);
         if (seen[i]++ < 3) log("called %s, which isn't implemented: returning 0", g_thunk_name[i].c_str());
     }
-    if (g_trace_imports) log("-> %s(%#llx, %#llx, %#llx, %#llx)", g_thunk_name[i].c_str(), (unsigned long long)c->r[1],
-                             (unsigned long long)c->r[2], (unsigned long long)c->r[8], (unsigned long long)c->r[9]);
+    if (g_trace_imports) {
+        int a0 = g_ps5 ? 7 : 1, a1 = g_ps5 ? 6 : 2, a2 = g_ps5 ? 2 : 8, a3 = g_ps5 ? 1 : 9;   // SysV or Windows argument order
+        log("-> %s(%#llx, %#llx, %#llx, %#llx)", g_thunk_name[i].c_str(), (unsigned long long)c->r[a0], (unsigned long long)c->r[a1],
+            (unsigned long long)c->r[a2], (unsigned long long)c->r[a3]);
+    }
     int prev = import_enter((int)i);
     g_thunk_fn[i](c);
     import_leave(prev);
@@ -678,6 +682,7 @@ bool stack_region_at(uint64_t a, uint64_t* guard, uint64_t* lo, uint64_t* hi) {
     return false;
 }
 
+uint64_t ps5_tls_new();   // below
 static ThreadInfo* new_thread_info(uint64_t stack_size) {
     auto* t = new ThreadInfo;
     t->tid = g_next_tid.fetch_add(4);
@@ -699,7 +704,8 @@ static ThreadInfo* new_thread_info(uint64_t stack_size) {
     t->cpu.thread_id = t->tid;
     t->cpu.r[4] = t->stack + stack_size - 0x100;
     t->cpu.host = t;
-    setup_tls(t);
+    if (g_ps5) t->cpu.fs_base = ps5_tls_new();
+    else setup_tls(t);
     return t;
 }
 
@@ -714,6 +720,28 @@ uint64_t call_guest(uint64_t fn, std::initializer_list<uint64_t> args) {
     for (uint64_t a : args) {
         if (k < 4) c->r[regs[k]] = a;
         w64(sp + 8 * k, a);             // home slots / stack arguments
+        ++k;
+    }
+    c->r[4] = sp - 8;
+    w64(c->r[4], RET_MAGIC);
+    dispatch(c, fn, "callback");
+    uint64_t r = c->r[0];
+    c->r[4] = saved_rsp;
+    return r;
+}
+
+// the same in the SysV order (PS5): rdi, rsi, rdx, rcx, r8, r9, then the stack; no home slots
+uint64_t call_guest_sysv(uint64_t fn, std::initializer_list<uint64_t> args) {
+    K64* c = cur();
+    if (!c) fatal("game code called from a thread that isn't a game thread");
+    static const int regs[6] = {7, 6, 2, 1, 8, 9};
+    uint64_t saved_rsp = c->r[4];
+    size_t n = args.size(), extra = n > 6 ? n - 6 : 0;
+    uint64_t sp = (c->r[4] - 0x80 - 8 * extra) & ~15ull;
+    size_t k = 0;
+    for (uint64_t a : args) {
+        if (k < 6) c->r[regs[k]] = a;
+        else w64(sp + 8 * (k - 6), a);
         ++k;
     }
     c->r[4] = sp - 8;
@@ -996,8 +1024,14 @@ uint64_t game_module_load(const std::string& name) {
 }
 
 // ---------------------------------------------------------------- loading and running the game
+static int run_ps5(const std::string& game_dir, const std::string& save_dir);
 int run_game(const std::string& exe, const std::string& game_dir, const std::string& save_dir) {
     g_trace_imports = std::getenv("KILN_TRACE") ? 1 : 0;
+    {
+        std::string low = exe;
+        for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
+        if (low.size() >= 9 && low.compare(low.size() - 9, 9, "eboot.bin") == 0) return run_ps5(game_dir, save_dir);
+    }
     g_proc.exe_path = exe;
     g_proc.game_dir = game_dir;
     g_proc.save_dir = save_dir;
@@ -1181,6 +1215,169 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     run_tls_callbacks(g_mods[0], 1);    // DLL_PROCESS_ATTACH
     g_mods[0]->state = 2;
     uint64_t code = call_guest(g_proc.entry, {});
+    log("the game's entry point returned %llu", (unsigned long long)code);
+    return (int)code;
+}
+
+
+// ---------------------------------------------------------------- PS5 games
+// The modules (load_ps5_modules: the eboot, then the game's .prx) mapped at their places; imports bound to another
+// module's export of the same library and NID, else to a host function registered for that NID (k64_ps5.cpp), else
+// to a stand-in that logs and returns 0. Static TLS, variant II as on FreeBSD: each module's block below the thread
+// pointer (fs:0, which points to itself). Then each module's entry (module_start), then the eboot's.
+struct Ps5Tls { uint64_t image = 0, filesz = 0, memsz = 0, off = 0; };
+static std::vector<Ps5Tls> g_ps5_tls;     // by TLS module id - 1
+static uint64_t g_ps5_tls_size = 0;       // all blocks, 64-byte aligned
+static std::unordered_map<std::string, HostFn> g_ps5_fns;   // "lib:NID" and "NID"
+static uint64_t g_ps5_proc_param = 0;
+
+uint64_t ps5_tls_new() {
+    uint64_t block = vmalloc(g_ps5_tls_size + 0x400), tp = block + g_ps5_tls_size;
+    for (const auto& t : g_ps5_tls)
+        if (t.filesz) std::memcpy((void*)(uintptr_t)(tp - t.off), (const void*)(uintptr_t)t.image, t.filesz);
+    w64(tp, tp);   // the TCB's self pointer (fs:0)
+    return tp;
+}
+uint64_t ps5_proc_param() { return g_ps5_proc_param; }
+
+void reg_ps5(const char* lib, const char* nid, HostFn fn) {
+    g_ps5_fns[std::string(lib) + ":" + nid] = fn;
+    g_ps5_fns.emplace(nid, fn);
+}
+
+static void ps5_tls_get_addr(K64* c) {   // __tls_get_addr(tls_index { module, offset })
+    uint64_t ti = c->r[7], mod = m64(ti), off = m64(ti + 8);
+    if (mod == 0 || mod > g_ps5_tls.size()) fatal("__tls_get_addr: module %llu", (unsigned long long)mod);
+    ret(c, c->fs_base - g_ps5_tls[mod - 1].off + off);
+}
+static void ps5_exit(K64* c) {
+    log("the game called its exit function (%llu)", (unsigned long long)c->r[7]);
+    std::_Exit((int)c->r[7]);
+}
+
+void register_ps5();   // k64_ps5.cpp
+static int run_ps5(const std::string& game_dir, const std::string& save_dir) {
+    g_ps5 = true;
+    g_proc.game_dir = game_dir;
+    g_proc.save_dir = save_dir;
+    for (size_t k = 1; k <= save_dir.size(); ++k)
+        if (k == save_dir.size() || save_dir[k] == '/') ::mkdir(save_dir.substr(0, k).c_str(), 0755);
+    g_proc.exe_name = g_proc.exe_rel = "eboot.bin";
+    g_proc.exe_path = game_dir + "/eboot.bin";
+    std::vector<kiln::GameModule64> loaded;
+    std::string err;
+    if (!kiln::load_ps5_modules(game_dir, loaded, err)) fatal("can't load the game: %s", err.c_str());
+    g_proc.image_base = loaded[0].pe->image_base();
+    g_proc.image_size = loaded[0].pe->size_of_image();
+    g_proc.entry = loaded[0].pe->entry_va();
+    thunks_init();
+    register_ps5();
+
+    std::unordered_map<std::string, uint64_t> exports;   // "lib:NID" -> address, every module's
+    for (auto& lm : loaded) {
+        void* want = (void*)(uintptr_t)lm.pe->image_base();
+        size_t size = ((uint64_t)lm.pe->size_of_image() + 0xFFFF) & ~0xFFFFull;
+        void* got = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got != want) fatal("can't map %s at %#llx (got %p)", lm.file.c_str(), (unsigned long long)lm.pe->image_base(), got);
+        std::memcpy(got, lm.pe->mapped(), lm.pe->size_of_image());
+        auto* m = new GuestModule;
+        m->file = lm.file;
+        m->name = lm.name;
+        m->base = lm.pe->image_base();
+        m->size = lm.pe->size_of_image();
+        m->entry = lm.pe->entry_va();
+        m->dll = &lm != &loaded[0];
+        g_mods.push_back(m);
+        for (const auto& e : lm.pe->exports()) exports.emplace(e.name, m->base + e.rva);
+        const auto& p = lm.pe->ps5();
+        if (p.proc_param_va && !g_ps5_proc_param) g_ps5_proc_param = p.proc_param_va;
+    }
+    // TLS layout: module ids in load order of those that have TLS
+    std::vector<int> tls_id(loaded.size(), 0);
+    for (size_t k = 0; k < loaded.size(); ++k) {
+        const auto& p = loaded[k].pe->ps5();
+        if (!p.tls_memsz) continue;
+        uint64_t al = std::max<uint64_t>(p.tls_align, 16);
+        g_ps5_tls_size = (g_ps5_tls_size + p.tls_memsz + al - 1) & ~(al - 1);
+        g_ps5_tls.push_back({p.tls_va, p.tls_filesz, p.tls_memsz, g_ps5_tls_size});
+        tls_id[k] = (int)g_ps5_tls.size();
+    }
+    g_ps5_tls_size = (g_ps5_tls_size + 63) & ~63ull;
+    for (size_t k = 0; k < loaded.size(); ++k)
+        for (const auto& t : loaded[k].pe->ps5().tls_relocs) {
+            uint64_t at = loaded[k].pe->image_base() + t.rva;
+            if (!t.lib.empty()) { log("%s: thread-local %s:%s from another module isn't supported", loaded[k].file.c_str(), t.lib.c_str(), t.nid.c_str()); continue; }
+            int id = tls_id[k];
+            if (!id) { log("%s: TLS relocation without a TLS segment", loaded[k].file.c_str()); continue; }
+            if (t.type == 16) w64(at, (uint64_t)id);
+            else if (t.type == 17) w64(at, t.value);
+            else w64(at, t.value - g_ps5_tls[id - 1].off);   // TPOFF64: from the thread pointer, negative
+        }
+    reg_ps5("libkernel", "vNe1w4diLCs", ps5_tls_get_addr);   // __tls_get_addr
+
+    // imports
+    std::unordered_map<std::string, int> missing;
+    for (size_t k = 0; k < loaded.size(); ++k) {
+        if (g_import_thunks.size() != loaded[k].import_base) fatal("import numbering is off for %s", loaded[k].file.c_str());
+        for (const auto& im : loaded[k].pe->imports()) {
+            std::string key = im.dll + ":" + im.name;
+            uint64_t th = 0;
+            auto ex = exports.find(key);
+            if (ex != exports.end()) th = ex->second + (uint64_t)im.addend;
+            else if (im.data) {
+                missing[key + " (data)"]++;
+                static std::unordered_map<std::string, uint64_t> blocks;   // one zeroed block per missing data symbol
+                uint64_t& b = blocks[key];
+                if (!b) b = vmalloc(0x10000);
+                th = b + (uint64_t)im.addend;
+            } else {
+                auto f = g_ps5_fns.find(key);
+                if (f == g_ps5_fns.end()) f = g_ps5_fns.find(im.name);
+                if (f != g_ps5_fns.end()) th = make_thunk(key, f->second);
+                else {
+                    missing[key]++;
+                    th = make_thunk(key + " (missing)", [](K64* c) { ret(c, 0); });
+                }
+            }
+            g_import_thunks.push_back(th);
+            w64(im.iat_va, th);
+        }
+    }
+    if (!missing.empty()) {
+        log("%zu PS5 functions not implemented yet (library:NID):", missing.size());
+        std::string line;
+        for (const auto& [n, cnt] : missing) {
+            if (line.size() + n.size() > 1500) { log("  %s", line.c_str()); line.clear(); }
+            line += (line.empty() ? "" : ", ") + n;
+        }
+        if (!line.empty()) log("  %s", line.c_str());
+    }
+
+    ThreadInfo* t = new_thread_info(16 << 20);
+    t_self = t;
+    t_self->os_tid.store((int)gettid());
+    note_native_stack();
+    threads_add(t);
+    g_main_tid = t->tid;
+    log("PS5 game: %zu modules, eboot at %#llx, entry %#llx, %llu functions, TLS %llu bytes", loaded.size(),
+        (unsigned long long)g_proc.image_base, (unsigned long long)g_proc.entry, (unsigned long long)k64_nfuncs,
+        (unsigned long long)g_ps5_tls_size);
+    // the modules' initialisers, then the eboot's entry: _start(params { argc, pad, argv[] }, exit function)
+    // a .prx has no ELF entry: its DT_INIT runs its constructors and starts it (the eboot's _start does its own)
+    for (size_t k = 1; k < loaded.size(); ++k) {
+        uint64_t init = loaded[k].pe->ps5().init_va;
+        if (!init) continue;
+        log("starting %s", loaded[k].file.c_str());
+        uint64_t r = call_guest_sysv(init, {0, 0, 0});
+        log("%s started (%lld)", loaded[k].file.c_str(), (long long)(int32_t)r);
+        if (std::getenv("KILN_PS5_MODULES_ONLY") && k + 1 == loaded.size()) { log("KILN_PS5_MODULES_ONLY: stopping"); return 0; }
+    }
+    uint64_t params = vmalloc(0x1000), name = params + 0x800;
+    put_str(name, 64, "eboot.bin");
+    w32(params, 1);
+    w64(params + 8, name);
+    uint64_t exitfn = make_thunk("exit", ps5_exit);
+    uint64_t code = call_guest_sysv(g_proc.entry, {params, exitfn});
     log("the game's entry point returned %llu", (unsigned long long)code);
     return (int)code;
 }

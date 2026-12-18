@@ -149,6 +149,7 @@ if(KILN_BUILD_RUNTIME)
         runtime64/k64_core.cpp
         runtime64/k64_cpu.cpp
         runtime64/k64_avx.cpp
+        runtime64/k64_ps5.cpp
         runtime64/k64_kernel32.cpp
         runtime64/k64_user32.cpp
         runtime64/k64_misc.cpp
