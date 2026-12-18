@@ -18,9 +18,14 @@ The first game is **Sonic Dream Team** (Unity 2022.3, IL2CPP, Metal). All of its
 2. **libc++** (`runtime/cxx.cpp`), done: Apple's `std::__1` symbols are bound to the NDK's `std::__ndk1`, the same
    libc++ under another name. All 127 of Sonic Dream Team's libc++ imports are found. Known difference:
    `mbstate_t` is 128 bytes on Apple and 4 on Android, which matters for `std::fstream`.
-3. **libSystem** (about 360 imports), to do. Most are POSIX and bionic has them. Apple's variadic functions take
-   their variable arguments on the stack, so `printf`-style imports need wrappers. Also needed: `dispatch_*`,
-   `os_log`, mach time and thread calls, and the BSD `__error` / `__stack_chk_*` names.
+3. **libSystem** (`runtime/libsystem.cpp`, `dispatch.cpp`, `dyld.cpp`), done. All of Sonic Dream Team's libSystem
+   imports are bound. Most are bionic's own functions. Wrappers cover where Apple differs:
+   - error numbers, and open, fcntl and mmap flags;
+   - the stat, dirent, statvfs and jmp_buf layouts;
+   - pthread static initialisers;
+   - variadic arguments, which Apple passes on the stack: printf-style imports come in through a small entry that
+     makes an AAPCS va_list;
+   - blocks and a small libdispatch (queues, semaphores, timers).
 4. **Objective-C runtime**, to do. It reads the image's own classes, selectors and categories (Apple's runtime
    layout), runs `+load`, and provides `objc_msgSend`. The system classes (NSString, NSBundle, UIApplication,
    UIView, CADisplayLink...) are implemented on top of it.
