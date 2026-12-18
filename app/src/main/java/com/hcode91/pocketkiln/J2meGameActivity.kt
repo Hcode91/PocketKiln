@@ -97,6 +97,7 @@ class J2meGameActivity : Activity(), Platform {
         MidpCanvas.codeUp = keys.getValue("up"); MidpCanvas.codeDown = keys.getValue("down")
         MidpCanvas.codeLeft = keys.getValue("left"); MidpCanvas.codeRight = keys.getValue("right")
         MidpCanvas.codeFire = keys.getValue("ok")
+        MidpCanvas.codeSoftLeft = keys.getValue("soft_left"); MidpCanvas.codeSoftRight = keys.getValue("soft_right")
         gameRect(sw * J2me.scale, sh * J2me.scale).let { controls.setGame(it.width(), it.bottom) }
         val cls = Runner.midletClass(manifest["MIDlet-1"])
         if (cls == null) { crashed(IllegalStateException("The .jar's manifest doesn't say which class starts the game.")); return }

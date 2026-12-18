@@ -26,7 +26,7 @@ import javax.imageio.ImageIO;
  *
  * Script lines: "<ms> tap <keycode>", "<ms> press <keycode>", "<ms> release <keycode>", "<ms> shot <name>", "<ms> end",
  * and for touch phones' builds (KILN_J2ME_TOUCH=1) "<ms> touch <x> <y>" (pressed and released), "<ms> down|drag|up <x> <y>"
- * in the game's pixels.
+ * in the game's pixels, and "<ms> pick <n>": the form showing (logged as "form: ...") gets its button n pressed.
  * Times are from the start.
  */
 public class DesktopHarness implements Platform {
@@ -92,6 +92,17 @@ public class DesktopHarness implements Platform {
     @Override public String appProperty(String k) { return manifest.getMainAttributes().getValue(k); }
     @Override public void exit() { System.out.println("game asked to exit"); System.exit(0); }
 
+    // forms the game shows (Alerts, Lists, text entry): logged, and answered by the script's "pick <n>"
+    volatile com.hcode91.pocketkiln.j2me.FormView form;
+    @Override public void showForm(com.hcode91.pocketkiln.j2me.FormView f) {
+        form = f;
+        StringBuilder b = new StringBuilder("form: " + f.title);
+        for (Object o : f.parts) if (o instanceof com.hcode91.pocketkiln.j2me.FormView.Text) b.append(" | ").append(((com.hcode91.pocketkiln.j2me.FormView.Text) o).text);
+        b.append(" | buttons ").append(f.commands);
+        System.out.println(b);
+    }
+    @Override public void hideForm() { form = null; }
+
     void shot(File f) throws Exception {
         int[] p = last;
         if (p == null) { System.out.println("no frame yet for " + f); return; }
@@ -115,9 +126,11 @@ public class DesktopHarness implements Platform {
         // the phone's d-pad codes: KILN_J2ME_KEYS=nokia (-1..-5) or motorola; Siemens by default
         String keys = System.getenv("KILN_J2ME_KEYS");
         if ("nokia".equals(keys)) { javax.microedition.lcdui.Canvas.codeUp = -1; javax.microedition.lcdui.Canvas.codeDown = -2;
-            javax.microedition.lcdui.Canvas.codeLeft = -3; javax.microedition.lcdui.Canvas.codeRight = -4; javax.microedition.lcdui.Canvas.codeFire = -5; }
+            javax.microedition.lcdui.Canvas.codeLeft = -3; javax.microedition.lcdui.Canvas.codeRight = -4; javax.microedition.lcdui.Canvas.codeFire = -5;
+            javax.microedition.lcdui.Canvas.codeSoftLeft = -6; javax.microedition.lcdui.Canvas.codeSoftRight = -7; }
         if ("motorola".equals(keys)) { javax.microedition.lcdui.Canvas.codeUp = -1; javax.microedition.lcdui.Canvas.codeDown = -6;
-            javax.microedition.lcdui.Canvas.codeLeft = -2; javax.microedition.lcdui.Canvas.codeRight = -5; javax.microedition.lcdui.Canvas.codeFire = -20; }
+            javax.microedition.lcdui.Canvas.codeLeft = -2; javax.microedition.lcdui.Canvas.codeRight = -5; javax.microedition.lcdui.Canvas.codeFire = -20;
+            javax.microedition.lcdui.Canvas.codeSoftLeft = -21; javax.microedition.lcdui.Canvas.codeSoftRight = -22; }
         J2me.touch = "1".equals(System.getenv("KILN_J2ME_TOUCH"));
         J2me.scale = Integer.parseInt(a[2]);
         J2me.filter = Integer.parseInt(a[3]);   // Scaler.FILTER_*: 0 off, 1 Scale2x/3x, 2 xBRZ, 3 HQx, 4 bilinear
@@ -147,6 +160,12 @@ public class DesktopHarness implements Platform {
                 case "press": J2me.key(Integer.parseInt(p[2]), true); break;
                 case "release": J2me.key(Integer.parseInt(p[2]), false); break;
                 case "shot": h.shot(new File(out, p[2] + ".png")); break;
+                case "pick": {
+                    com.hcode91.pocketkiln.j2me.FormView f = h.form;
+                    if (f != null && f.done != null) { h.form = null; f.done.done(new String[0], Integer.parseInt(p[2])); System.out.println("picked " + p[2]); }
+                    else System.out.println("pick: no form showing");
+                    break;
+                }
                 case "touch": { int x = Integer.parseInt(p[2]), y = Integer.parseInt(p[3]); J2me.pointer(0, x, y); Thread.sleep(100); J2me.pointer(2, x, y); break; }
                 case "down": J2me.pointer(0, Integer.parseInt(p[2]), Integer.parseInt(p[3])); break;
                 case "drag": J2me.pointer(1, Integer.parseInt(p[2]), Integer.parseInt(p[3])); break;

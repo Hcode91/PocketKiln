@@ -7,7 +7,10 @@ package javax.microedition.io;
 public class Connector {
     public static final int READ = 1, WRITE = 2, READ_WRITE = 3;
     private Connector() {}
-    public static Connection open(String name) throws java.io.IOException { throw new ConnectionNotFoundException("no network: " + name); }
+    public static Connection open(String name) throws java.io.IOException {
+        if ("1".equals(System.getenv("KILN_J2ME_TRACE"))) System.err.println("j2me: connection to " + name + " (no network)");
+        throw new ConnectionNotFoundException("no network: " + name);
+    }
     public static Connection open(String name, int mode) throws java.io.IOException { return open(name); }
     public static Connection open(String name, int mode, boolean timeouts) throws java.io.IOException { return open(name); }
     public static java.io.InputStream openInputStream(String name) throws java.io.IOException { open(name); return null; }

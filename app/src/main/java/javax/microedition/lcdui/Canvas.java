@@ -10,6 +10,8 @@ public abstract class Canvas extends Displayable {
 
     /** The key codes of the phone the game was made for: the d-pad and its centre (Siemens by default). */
     public static int codeUp = -59, codeDown = -60, codeLeft = -61, codeRight = -62, codeFire = -26;
+    /** The phone's soft keys: with commands on the screen they choose them, as the phone showed them over these keys. */
+    public static int codeSoftLeft = -1, codeSoftRight = -4;
 
     private Image screen;
     private volatile boolean paintPending;
@@ -89,8 +91,29 @@ public abstract class Canvas extends Displayable {
 
     @Override
     void keyEvent(int code, boolean down) {
+        // a soft key while the screen has commands: the command shown over it (Nokia's way: the right one takes Back,
+        // Exit, Cancel or Stop; the left the rest, the most important first)
+        if ((code == codeSoftLeft || code == codeSoftRight) && listener != null && !commands.isEmpty()) {
+            if (down) {
+                Command c = softCommand(code == codeSoftRight);
+                if (c != null) { listener.commandAction(c, this); return; }
+            } else if (softCommand(code == codeSoftRight) != null) return;
+        }
         javax.microedition.lcdui.game.GameCanvas.keyState(this, code, down);
         if (down) keyPressed(code); else keyReleased(code);
+    }
+
+    private Command softCommand(boolean right) {
+        Command best = null;
+        for (Command c : commands) {
+            int t = c.getCommandType();
+            boolean negative = t == Command.BACK || t == Command.EXIT || t == Command.CANCEL || t == Command.STOP;
+            if (negative != right) continue;
+            if (best == null || c.getPriority() < best.getPriority()) best = c;
+        }
+        // one command only: whichever soft key is pressed
+        if (best == null && commands.size() == 1) best = commands.get(0);
+        return best;
     }
 
     @Override

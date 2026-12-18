@@ -15,6 +15,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
     play; MIDI and tones are silent for now, but players still start, end and tell their listeners, as games wait for.
   - List (shown as a form whose buttons are its entries), ChoiceGroup, Gauge and DateField; the SMS API's types
     (sending fails: no network); HttpsConnection, PushRegistry, VideoControl.
+  - **Alerts** are shown (as forms: picture, text, their commands as buttons); they go on to the next screen when
+    dismissed or timed out. Before, an Alert was never shown, so a game waiting on one (an ad library's "connection
+    unavailable: Retry / Exit") stood still.
+  - **Soft keys choose a screen's commands** (Canvas.addCommand), as phones showed them over those keys: the right
+    one takes Back/Exit/Cancel/Stop, the left the others. Games with commands on their game screen couldn't be
+    answered before.
   - Classes with broken local variable tables (left by obfuscators) load: those debug tables are dropped.
   - The desktop harness takes touches (`touch`, `down`, `drag`, `up`), and KILN_J2ME_TRACE=1 lists the files a game asks for.
 - **J2ME touch phones' builds**: games made for touch screens get taps on their picture as the phone's own touches

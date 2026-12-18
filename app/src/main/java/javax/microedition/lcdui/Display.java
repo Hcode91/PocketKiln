@@ -41,6 +41,8 @@ public class Display {
         if (next == null) return;
         post(() -> {
             Displayable old = current;
+            // an alert shown on its own goes back to the screen before it
+            if (next instanceof Alert && ((Alert) next).next == null && old != next) ((Alert) next).next = old;
             if (old == next) return;
             current = next;
             if (old != null) old.shownChanged(false);
@@ -48,7 +50,11 @@ public class Display {
         });
     }
 
-    public void setCurrent(Alert a, Displayable next) { setCurrent(next); }
+    public void setCurrent(Alert a, Displayable next) {
+        if (a == null) { setCurrent(next); return; }
+        a.next = next;
+        setCurrent(a);
+    }
 
     public boolean isColor() { return true; }
     public int numColors() { return 1 << 16; }
