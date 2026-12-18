@@ -1648,7 +1648,10 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
     const uint64_t per_bucket = opt.selective ? (funcs.size() + opt.buckets - 1) / std::max<uint32_t>(opt.buckets, 1) : 0;
     uint64_t index = 0;
     for (auto& [va, f] : funcs) {
-        if (f->insns().empty()) continue;
+        if (f->insns().empty()) {   // nothing decodable there: something calls it, so it reports itself if reached
+            cur += "void " + fname(va) + "(K64* c){k64_unimpl(c," + hx(va) + ",\"a function with no decodable code\");}\n";
+            continue;
+        }
         if (opt.selective) {
             if (index && index % per_bucket == 0 && !flush()) return false;
             ++index;

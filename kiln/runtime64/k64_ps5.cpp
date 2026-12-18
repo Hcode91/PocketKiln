@@ -24,7 +24,9 @@
 #include <map>
 #include <fcntl.h>
 #include <linux/falloc.h>
+#include <dirent.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 
 namespace k64 {
@@ -549,8 +551,73 @@ thread_local int32_t t_errno = 0;
 void error_(K64* c) { ret(c, (uint64_t)(uintptr_t)&t_errno); }   // __error: where errno is
 
 void gputs(int stream, const std::string& s);
-// ---- libkernel: files (standard output and error go to the log)
-void write_(K64* c) {   // (fd, buffer, count)
+// ---- libkernel: files. The console's paths, mapped to folders here:
+//   /app0 (and /hostapp): the game's folder, read-only; matched without regard to case when the exact name isn't there
+//   anything else (/data, /download0, /temp0, /savedata0, ...): under the save folder, by the same path
+std::string lower_s(std::string v) { for (auto& ch : v) ch = (char)tolower((unsigned char)ch); return v; }
+std::string find_nocase(const std::string& root, const std::string& rel) {   // root + rel, each part matched in any case
+    std::string at = root;
+    size_t p = 0;
+    while (p < rel.size()) {
+        size_t q = rel.find('/', p);
+        std::string part = rel.substr(p, q == std::string::npos ? std::string::npos : q - p);
+        p = q == std::string::npos ? rel.size() : q + 1;
+        if (part.empty() || part == ".") continue;
+        struct stat st;
+        if (::stat((at + "/" + part).c_str(), &st) == 0) { at += "/" + part; continue; }
+        std::string found;
+        if (DIR* d = opendir(at.c_str())) {
+            std::string want = lower_s(part);
+            while (dirent* e = readdir(d)) if (lower_s(e->d_name) == want) { found = e->d_name; break; }
+            closedir(d);
+        }
+        at += "/" + (found.empty() ? part : found);
+    }
+    return at;
+}
+std::string host_path(const std::string& g) {
+    std::string p = g;
+    if (p.empty()) return "";
+    if (p[0] != '/') p = "/app0/" + p;
+    auto under = [&](const char* pre) { size_t n = std::strlen(pre); return p.compare(0, n, pre) == 0 && (p.size() == n || p[n] == '/'); };
+    if (under("/app0")) return find_nocase(g_proc.game_dir, p.substr(5));
+    if (under("/hostapp")) return find_nocase(g_proc.game_dir, p.substr(8));
+    std::string h = g_proc.save_dir + "/ps5" + p;
+    // folders are made as needed, as the console's always exist
+    for (size_t k = g_proc.save_dir.size() + 1; k < h.size(); ++k)
+        if (h[k] == '/') ::mkdir(h.substr(0, k).c_str(), 0755);
+    return h;
+}
+int host_open_flags(int f) {   // FreeBSD's open flags
+    int h = (f & 3) == 1 ? O_WRONLY : (f & 3) == 2 ? O_RDWR : O_RDONLY;
+    if (f & 0x8) h |= O_APPEND;
+    if (f & 0x200) h |= O_CREAT;
+    if (f & 0x400) h |= O_TRUNC;
+    if (f & 0x800) h |= O_EXCL;
+    if (f & 0x20000) h |= O_DIRECTORY;
+    return h | O_CLOEXEC;
+}
+// the result of a call that returns -1 and sets errno (POSIX names) or an SCE error (sce*)
+void fret(K64* c, bool sce_style, int64_t v) {
+    if (v >= 0) { ret(c, (uint64_t)v); return; }
+    int e = bsd_errno(errno);
+    if (sce_style) ret(c, sce_err(e));
+    else { t_errno = e; ret(c, (uint64_t)-1); }
+}
+int64_t do_open(uint64_t path, int flags, int mode) {
+    std::string g = gstr(path, 1024), h = host_path(g);
+    int fd = ::open(h.c_str(), host_open_flags(flags), mode ? mode : 0644);
+    if (fd < 0 && (flags & 3) != 0 && g.compare(0, 5, "/app0") == 0) errno = EROFS;
+    log("PS5 open %s (%#x) -> %d", g.c_str(), flags, fd);
+    return fd;
+}
+template <bool Sce> void open_(K64* c) { fret(c, Sce, do_open(pa(c, 0), (int)pa(c, 1), (int)pa(c, 2))); }
+template <bool Sce> void close_(K64* c) { int fd = (int)pa(c, 0); fret(c, Sce, fd > 2 ? ::close(fd) : 0); }
+template <bool Sce> void read_(K64* c) { fret(c, Sce, ::read((int)pa(c, 0), (void*)(uintptr_t)pa(c, 1), pa(c, 2))); }
+template <bool Sce> void pread_(K64* c) { fret(c, Sce, ::pread((int)pa(c, 0), (void*)(uintptr_t)pa(c, 1), pa(c, 2), (off_t)pa(c, 3))); }
+template <bool Sce> void pwrite_(K64* c) { fret(c, Sce, ::pwrite((int)pa(c, 0), (const void*)(uintptr_t)pa(c, 1), pa(c, 2), (off_t)pa(c, 3))); }
+template <bool Sce> void lseek_(K64* c) { fret(c, Sce, ::lseek((int)pa(c, 0), (off_t)pa(c, 1), (int)pa(c, 2))); }
+template <bool Sce> void write_(K64* c) {   // (fd, buffer, count): standard output and error go to the log
     int fd = (int)pa(c, 0);
     uint64_t buf = pa(c, 1), n = pa(c, 2);
     if (fd == 1 || fd == 2) {
@@ -560,8 +627,106 @@ void write_(K64* c) {   // (fd, buffer, count)
         ret(c, n);
         return;
     }
-    t_errno = 9;   // EBADF
-    ret(c, (uint64_t)-1);
+    fret(c, Sce, ::write(fd, (const void*)(uintptr_t)buf, n));
+}
+// FreeBSD's struct stat (120 bytes)
+void write_stat(uint64_t o, const struct stat& st) {
+    std::memset((void*)(uintptr_t)o, 0, 120);
+    w32(o + 0, (uint32_t)st.st_dev); w32(o + 4, (uint32_t)st.st_ino);
+    w16(o + 8, (uint16_t)st.st_mode); w16(o + 10, (uint16_t)st.st_nlink);
+    w32(o + 12, st.st_uid); w32(o + 16, st.st_gid);
+    auto ts = [&](uint64_t at, const timespec& t) { w64(at, (uint64_t)t.tv_sec); w64(at + 8, (uint64_t)t.tv_nsec); };
+    ts(o + 24, st.st_atim); ts(o + 40, st.st_mtim); ts(o + 56, st.st_ctim);
+    w64(o + 72, (uint64_t)st.st_size); w64(o + 80, (uint64_t)st.st_blocks);
+    w32(o + 88, 0x10000);   // blksize
+    ts(o + 104, st.st_mtim);   // birth time
+}
+template <bool Sce> void stat_(K64* c) {
+    std::string g = gstr(pa(c, 0), 1024);
+    struct stat st;
+    int r = ::stat(host_path(g).c_str(), &st);
+    if (r == 0) write_stat(pa(c, 1), st);
+    fret(c, Sce, r);
+}
+template <bool Sce> void fstat_(K64* c) {
+    struct stat st;
+    int r = ::fstat((int)pa(c, 0), &st);
+    if (r == 0) write_stat(pa(c, 1), st);
+    fret(c, Sce, r);
+}
+template <bool Sce> void mkdir_(K64* c) { fret(c, Sce, ::mkdir(host_path(gstr(pa(c, 0), 1024)).c_str(), 0755)); }
+template <bool Sce> void rmdir_(K64* c) { fret(c, Sce, ::rmdir(host_path(gstr(pa(c, 0), 1024)).c_str())); }
+template <bool Sce> void unlink_(K64* c) { fret(c, Sce, ::unlink(host_path(gstr(pa(c, 0), 1024)).c_str())); }
+template <bool Sce> void rename_(K64* c) {
+    fret(c, Sce, ::rename(host_path(gstr(pa(c, 0), 1024)).c_str(), host_path(gstr(pa(c, 1), 1024)).c_str()));
+}
+template <bool Sce> void fsync_(K64* c) { fret(c, Sce, ::fsync((int)pa(c, 0))); }
+template <bool Sce> void ftruncate_(K64* c) { fret(c, Sce, ::ftruncate((int)pa(c, 0), (off_t)pa(c, 1))); }
+// directory entries, FreeBSD's layout: fileno (4), record length (2), type (1), name length (1), name, 0, to 4 bytes
+std::mutex g_dir_lock;
+std::map<int, DIR*> g_dirs;   // fd -> its listing
+template <bool Sce> void getdents_(K64* c) {   // (fd, buffer, size)
+    int fd = (int)pa(c, 0);
+    uint64_t buf = pa(c, 1), size = pa(c, 2), used = 0;
+    std::lock_guard<std::mutex> l(g_dir_lock);
+    DIR*& d = g_dirs[fd];
+    if (!d) { int dup = ::dup(fd); d = dup >= 0 ? fdopendir(dup) : nullptr; }
+    if (!d) { fret(c, Sce, -1); return; }
+    while (true) {
+        long here = telldir(d);
+        dirent* e = readdir(d);
+        if (!e) break;
+        size_t nl = std::min<size_t>(std::strlen(e->d_name), 255), rl = (8 + nl + 1 + 3) & ~3ull;
+        if (used + rl > size) { seekdir(d, here); break; }
+        uint64_t o = buf + used;
+        std::memset((void*)(uintptr_t)o, 0, rl);
+        w32(o, (uint32_t)e->d_ino);
+        w16(o + 4, (uint16_t)rl);
+        w8(o + 6, e->d_type);   // (the same numbers: DT_DIR 4, DT_REG 8)
+        w8(o + 7, (uint8_t)nl);
+        std::memcpy((void*)(uintptr_t)(o + 8), e->d_name, nl);
+        used += rl;
+    }
+    ret(c, used);
+}
+// ---- libkernel: time and the process
+int bsd_clock(int id) {   // FreeBSD clock ids
+    switch (id) {
+    case 0: return CLOCK_REALTIME;
+    case 4: case 13: return CLOCK_MONOTONIC;    // MONOTONIC, MONOTONIC_PRECISE
+    case 5: case 14: return CLOCK_MONOTONIC;    // UPTIME
+    case 15: return CLOCK_PROCESS_CPUTIME_ID;
+    case 16: return CLOCK_THREAD_CPUTIME_ID;
+    default: return id == 9 || id == 10 ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+    }
+}
+template <bool Sce> void clock_gettime_(K64* c) {
+    timespec ts;
+    int r = ::clock_gettime(bsd_clock((int)pa(c, 0)), &ts);
+    if (r == 0 && pa(c, 1)) { w64(pa(c, 1), (uint64_t)ts.tv_sec); w64(pa(c, 1) + 8, (uint64_t)ts.tv_nsec); }
+    fret(c, Sce, r);
+}
+template <bool Sce> void gettimeofday_(K64* c) {
+    timespec ts;
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    if (pa(c, 0)) { w64(pa(c, 0), (uint64_t)ts.tv_sec); w64(pa(c, 0) + 8, (uint64_t)(ts.tv_nsec / 1000)); }
+    if (pa(c, 1)) { w32(pa(c, 1), 0); w32(pa(c, 1) + 4, 0); }
+    ret(c, 0);
+}
+template <bool Sce> void nanosleep_(K64* c) {
+    timespec ts{(time_t)m64(pa(c, 0)), (long)m64(pa(c, 0) + 8)};
+    fret(c, Sce, ::nanosleep(&ts, nullptr));
+}
+void usleep_(K64* c) { ::usleep((useconds_t)pa(c, 0)); ret(c, 0); }
+void getpid_(K64* c) { ret(c, 100); }   // (one process: the game)
+void sceKernelGetCurrentCpu(K64* c) { ret(c, (uint32_t)std::max(0, sched_getcpu()) % 13); }
+void getrusage_(K64* c) { if (pa(c, 1)) std::memset((void*)(uintptr_t)pa(c, 1), 0, 144); ret(c, 0); }
+void sigprocmask_(K64* c) { if (pa(c, 2)) std::memset((void*)(uintptr_t)pa(c, 2), 0, 16); ret(c, 0); }
+void ret_one(K64* c) { ret(c, 1); }
+
+void sceKernelCheckReachability(K64* c) {
+    struct stat st;
+    ret(c, ::stat(host_path(gstr(pa(c, 0), 1024)).c_str(), &st) == 0 ? 0 : sce_err(2));
 }
 
 // ---- libc start-up: what the system's libc hands the kernel (kept; the game's exit runs them)
@@ -812,8 +977,37 @@ void register_ps5() {
         reg(lib, "pthread_key_create", pthread_key_create_); reg(lib, "pthread_key_delete", scePthreadKeyDelete);
         reg(lib, "pthread_setspecific", scePthreadSetspecific); reg(lib, "pthread_getspecific", scePthreadGetspecific);
     }
-    for (const char* n : {"_write", "write", "sceKernelWrite"}) reg("libkernel", n, write_);
-    reg("libScePosix", "write", write_);
+    // files: sce* names return SCE errors, the others -1 and errno
+    for (const char* lib : {"libkernel", "libScePosix"}) {
+        for (const char* n : {"open", "_open"}) reg(lib, n, open_<false>);
+        for (const char* n : {"close", "_close"}) reg(lib, n, close_<false>);
+        for (const char* n : {"read", "_read"}) reg(lib, n, read_<false>);
+        for (const char* n : {"write", "_write"}) reg(lib, n, write_<false>);
+        reg(lib, "pread", pread_<false>); reg(lib, "pwrite", pwrite_<false>); reg(lib, "lseek", lseek_<false>);
+        reg(lib, "stat", stat_<false>); reg(lib, "fstat", fstat_<false>); reg(lib, "mkdir", mkdir_<false>);
+        reg(lib, "rmdir", rmdir_<false>); reg(lib, "unlink", unlink_<false>); reg(lib, "rename", rename_<false>);
+        reg(lib, "fsync", fsync_<false>); reg(lib, "ftruncate", ftruncate_<false>); reg(lib, "getdents", getdents_<false>);
+    }
+    reg("libkernel", "sceKernelOpen", open_<true>); reg("libkernel", "sceKernelClose", close_<true>);
+    reg("libkernel", "sceKernelRead", read_<true>); reg("libkernel", "sceKernelWrite", write_<true>);
+    reg("libkernel", "sceKernelPread", pread_<true>); reg("libkernel", "sceKernelPwrite", pwrite_<true>);
+    reg("libkernel", "sceKernelLseek", lseek_<true>); reg("libkernel", "sceKernelStat", stat_<true>);
+    reg("libkernel", "sceKernelFstat", fstat_<true>); reg("libkernel", "sceKernelMkdir", mkdir_<true>);
+    reg("libkernel", "sceKernelRmdir", rmdir_<true>); reg("libkernel", "sceKernelUnlink", unlink_<true>);
+    reg("libkernel", "sceKernelRename", rename_<true>); reg("libkernel", "sceKernelFsync", fsync_<true>);
+    reg("libkernel", "sceKernelFtruncate", ftruncate_<true>); reg("libkernel", "sceKernelGetdents", getdents_<true>);
+    reg("libkernel", "sceKernelCheckReachability", sceKernelCheckReachability);
+    // time and the process
+    for (const char* lib : {"libkernel", "libScePosix"}) {
+        reg(lib, "clock_gettime", clock_gettime_<false>); reg(lib, "gettimeofday", gettimeofday_<false>);
+        reg(lib, "nanosleep", nanosleep_<false>); reg(lib, "_nanosleep", nanosleep_<false>); reg(lib, "usleep", usleep_);
+        reg(lib, "getpid", getpid_); reg(lib, "getrusage", getrusage_); reg(lib, "_sigprocmask", sigprocmask_);
+        reg(lib, "sigprocmask", sigprocmask_);
+    }
+    reg("libkernel", "sceKernelClockGettime", clock_gettime_<true>); reg("libkernel", "sceKernelGettimeofday", gettimeofday_<true>);
+    reg("libkernel", "sceKernelNanosleep", nanosleep_<true>); reg("libkernel", "sceKernelGetCurrentCpu", sceKernelGetCurrentCpu);
+    reg("libkernel", "sceKernelIsNeoMode", ret_zero); reg("libkernel", "sceKernelIsAddressSanitizerEnabled", ret_zero);
+    reg("libkernel", "sceKernelGetSanitizerMallocReplaceExternal", ret_zero);
     reg("libkernel", "sceKernelGetDirectMemorySize", sceKernelGetDirectMemorySize);
     reg("libkernel", "sceKernelAllocateDirectMemory", sceKernelAllocateDirectMemory);
     reg("libkernel", "sceKernelAllocateMainDirectMemory", sceKernelAllocateMainDirectMemory);

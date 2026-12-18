@@ -15,6 +15,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
     for the console's direct memory), batch maps, time, printf and the C library basics, libc start-up hooks. Error
     numbers are translated to the console's (FreeBSD's).
   - Threads (create, join, detach, exit, attributes, once, thread-specific keys), with the SCE and POSIX names.
+  - Files: /app0 is the game's folder (names matched in any case), the console's other folders are kept under the
+    save folder; open/read/write/seek/stat/directory listings with FreeBSD's flags and structures. Clocks, sleeps.
   - Selected builds also take the eboot's global constructors, and (--siblings) the other functions in the same
     tables of function pointers as a reached one, so fewer steps are needed.
 - **SSE4.2 string compares** (pcmpistri, pcmpestri, pcmpistrm, pcmpestrm, and their VEX forms) for 64-bit games. They
