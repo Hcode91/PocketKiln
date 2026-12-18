@@ -212,7 +212,7 @@ object GameCatalog {
             modules = j.optJSONArray("modules")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
             is3 = j.optJSONObject("is3_install")?.let { o ->
                 val g = o.optJSONObject("groups")
-                Is3Install(g?.keys()?.asSequence()?.joinToString("\n") { "$it=${g.getString(it)}" } ?: "",
+                GameConfig.Is3Install(g?.keys()?.asSequence()?.joinToString("\n") { "$it=${g.getString(it)}" } ?: "",
                     o.optString("patch", ""),
                     o.optJSONArray("keep")?.let { a -> (0 until a.length()).joinToString("\n") { a.getString(it).lowercase() } } ?: "")
             },
