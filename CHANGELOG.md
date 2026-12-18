@@ -22,6 +22,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
     thread. Event queues with user events; reader/writer locks; asynchronous file requests; memory queries.
   - Selected builds also take the eboot's global constructors, and (--siblings) the other functions in the same
     tables of function pointers as a reached one, so fewer steps are needed.
+- **More jump tables found** in 64-bit games: a switch's bounds check can be on a register the index was copied from
+  (`mov ebx, edi; cmp edi, 5; ja ...; mov eax, ebx`), which left the switch to the runtime and stopped the game when
+  it jumped to a case. PC ports are rebuilt once for this (recompiler version 10).
 - **SSE4.2 string compares** (pcmpistri, pcmpestri, pcmpistrm, pcmpestrm, and their VEX forms) for 64-bit games. They
   were missing. All four match a real CPU on every immediate value (153,600 cases), flags included. PC ports are
   rebuilt once for this (recompiler version 9).

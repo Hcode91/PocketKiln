@@ -347,12 +347,26 @@ void Func::find_table(uint64_t jmp_va) {
             if (in->o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && in->o[0].reg.value == load->o[1].mem.base) break;   // set some other way
         }
         if (!rel) return;
-        // its size: the `cmp idx, n; ja` guarding it, on the index register (or its 32-bit half)
+        // its size: the `cmp idx, n; ja` guarding it, on the index register (or its 32-bit half), or on a register the
+        // index was copied from (`mov ebx, edi; ... mov eax, ebx`: the cmp may be on edi)
         bound = -1;
-        ZydisRegister idx = load->o[1].mem.index;
-        auto same = [&](ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r) == ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, idx); };
-        for (const Insn* in : prev) {
-            if (in->d.mnemonic == ZYDIS_MNEMONIC_CMP && in->o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && same(in->o[0].reg.value) &&
+        auto full = [](ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r); };
+        std::set<ZydisRegister> alias = {full(load->o[1].mem.index)};
+        std::vector<const Insn*> before;   // the instructions before the load, nearest first
+        for (size_t k = 0; k < prev.size(); ++k) if (prev[k] == load) { before.assign(prev.begin() + k + 1, prev.end()); break; }
+        for (bool grew = true; grew;) {   // every register the index was copied through
+            grew = false;
+            for (const Insn* in : before) {
+                auto m = in->d.mnemonic;
+                if ((m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_MOVZX) &&
+                    in->o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && in->o[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                    alias.count(full(in->o[0].reg.value)) && alias.insert(full(in->o[1].reg.value)).second)
+                    grew = true;
+            }
+        }
+        for (const Insn* in : before) {
+            const auto& o0 = in->o[0];
+            if (in->d.mnemonic == ZYDIS_MNEMONIC_CMP && o0.type == ZYDIS_OPERAND_TYPE_REGISTER && alias.count(full(o0.reg.value)) &&
                 in->o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) { bound = (int64_t)in->o[1].imm.value.u; break; }
             if (in->d.mnemonic == ZYDIS_MNEMONIC_CALL) break;
         }
