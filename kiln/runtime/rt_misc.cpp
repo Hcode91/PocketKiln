@@ -947,6 +947,9 @@ static void CryptGenRandom(KCpu* c) {
 }
 static void CryptAcquireContextA(KCpu* c) { if (A(0)) wr32(A(0), 0x70003); ret(c, 5, 1); }
 // winmm timers: periods accepted; timer events and wave output aren't available
+// the wave output's volume: full on both channels (games keep their own volume in their own settings)
+static void waveOutGetVolume(KCpu* c) { if (arg(c, 1)) wr32(arg(c, 1), 0xFFFFFFFFu); ret(c, 2, 0); }
+static void waveOutSetVolume(KCpu* c) { ret(c, 2, 0); }
 static void timeGetDevCaps(KCpu* c) { if (A(0)) { wr32(A(0), 1); wr32(A(0) + 4, 1000000); } ret(c, 2, 0); }
 // COM bits
 static void CoCreateGuid(KCpu* c) {
@@ -1085,6 +1088,9 @@ static void register_misc_gmotor() {
         {"winmm.dll", "midiOutOpen", 5, 2}, {"winmm.dll", "midiOutClose", 1, 0}, {"winmm.dll", "midiOutShortMsg", 2, 0},
         {"winmm.dll", "midiOutLongMsg", 3, 0}, {"winmm.dll", "midiOutReset", 1, 0}, {"winmm.dll", "midiOutPrepareHeader", 3, 0},
         {"winmm.dll", "midiOutUnprepareHeader", 3, 0}, {"winmm.dll", "mciSendCommandA", 4, 0x113},
+        // joysticks: none plugged in (touch and pads reach games as keys); JOYERR_UNPLUGGED
+        {"winmm.dll", "joyGetNumDevs", 0, 0}, {"winmm.dll", "joyGetDevCapsA", 3, 167}, {"winmm.dll", "joyGetPosEx", 2, 167},
+        {"winmm.dll", "joyGetPos", 2, 167},
         {"winmm.dll", "mixerGetNumDevs", 0, 0}, {"winmm.dll", "mixerOpen", 5, 2}, {"winmm.dll", "mixerClose", 1, 0},
         {"winmm.dll", "mixerGetLineInfoA", 3, 2}, {"winmm.dll", "mixerGetLineControlsA", 3, 2},
         {"winmm.dll", "mixerGetControlDetailsA", 3, 2}, {"winmm.dll", "mixerSetControlDetails", 3, 2},
@@ -1145,6 +1151,8 @@ void register_misc_more() {
     reg_import("advapi32.dll", "CryptGenRandom", CryptGenRandom);
     reg_import("advapi32.dll", "CryptAcquireContextA", CryptAcquireContextA);
     reg_import("winmm.dll", "timeGetDevCaps", timeGetDevCaps);
+    reg_import("winmm.dll", "waveOutGetVolume", waveOutGetVolume);
+    reg_import("winmm.dll", "waveOutSetVolume", waveOutSetVolume);
     reg_import("ole32.dll", "CoCreateGuid", CoCreateGuid);
     reg_import("gdi32.dll", "GetDeviceCaps", GetDeviceCaps);
     reg_import("gdi32.dll", "CreateDIBSection", Gdi_CreateDIBSection);

@@ -1,0 +1,33 @@
+{
+ "id": "virtua-fighter-pc",
+ "title": "Virtua Fighter PC",
+ "platform": "win32-x86",
+ "exe": "VFPC/VFPC.EXE",
+ "sha1": "b66a3b740898b086366d8221e26d5c604a0104fc",
+ "version": "the 1996 Windows 95 CD (version 1.01), added from its CD image (.ccd or .cue with the .img or .bin): the game folder is the CD's files, with the music tracks beside them",
+ "gui": {
+  "screen": [640, 480],
+  "ddraw": true
+ },
+ "touch_layout": "pad",
+ "pad_buttons": [
+  {"label": "Guard", "button": "X"},
+  {"label": "Punch", "button": "A"},
+  {"label": "Kick", "button": "B"},
+  {"label": "Start", "button": "START"},
+  {"label": "Options", "button": "BACK"}
+ ],
+ "pad_win_keys": {
+  "UP": "w", "DOWN": "s", "LEFT": "a", "RIGHT": "d",
+  "X": "v", "A": "g", "B": "h", "START": "z", "BACK": "f7"
+ },
+ "notes": "Sega AM2's 1996 PC version of Virtua Fighter Remix: DirectDraw in 256 colours, its music played from the CD's audio tracks. Player 1's keys are W A S D to move, V guard, G punch, H kick, Z start; F5 sets keys, F6 the screen, F7 brightness, camera and volume, F8 resets the game.",
+ "controls": [
+  {"do": "D-pad (left thumb)", "does": "Move, crouch and jump; and the menus"},
+  {"do": "Guard", "does": "Guard (with Punch: throws)"},
+  {"do": "Punch", "does": "Punch; choose in menus"},
+  {"do": "Kick", "does": "Kick"},
+  {"do": "Start", "does": "Start, join in, and pause"},
+  {"do": "Options", "does": "Brightness, camera and volume (F7)"}
+ ]
+}

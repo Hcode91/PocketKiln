@@ -21,6 +21,7 @@ add_library(kiln_core STATIC
     src/ios_recomp.cpp
     src/pe64.cpp
     src/ps5elf.cpp
+    src/disc.cpp
     src/gm.cpp
     src/gm_native.cpp
     src/recomp64.cpp
@@ -105,7 +106,7 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_misc.cpp
         runtime/rt_menutouch.cpp
         runtime/rt_achieve.cpp
-        runtime/rt_dsound.cpp runtime/rt_fmod3.cpp runtime/rt_xaudio2.cpp runtime/rt_glu.cpp
+        runtime/rt_dsound.cpp runtime/rt_ddraw.cpp runtime/rt_cdaudio.cpp runtime/rt_fmod3.cpp runtime/rt_xaudio2.cpp runtime/rt_glu.cpp
         runtime/rt_winsock.cpp runtime/rt_netstub.cpp
         runtime/rt_d3d9.cpp
         runtime/rt_dxvk9.cpp

@@ -647,6 +647,64 @@ static void SetEndOfFile(KCpu* c) {
 }
 static void SetFileTime(KCpu* c) { ret(c, 4, 1); }
 static void CloseHandle(KCpu* c) { handle_close(A(0)); ret(c, 1, 1); }
+// The 16-bit file functions Windows 95 games still call (_lopen and friends, OpenFile), on the same file objects.
+// HFILE_ERROR is -1. Mode / style: 0 read, 1 write, 2 read and write.
+static uint32_t hfile_open(const std::string& name, uint32_t mode, bool create) {
+    uint32_t access = (mode & 3) == 0 ? 0x80000000u : (mode & 3) == 1 ? 0x40000000u : 0xC0000000u;
+    uint32_t h = open_file(name, access, create ? 2 : 3);
+    return h ? h : 0xFFFFFFFFu;
+}
+static int64_t hfile_read(uint32_t h, uint32_t buf, uint32_t n) {
+    FileObj* f = fobj(h);
+    if (!f || f->std_kind) return -1;
+    if (f->map) {
+        uint64_t k = f->pos < f->size ? std::min<uint64_t>(n, f->size - f->pos) : 0;
+        memcpy(KMEM + buf, f->map + f->pos, (size_t)k);
+        f->pos += k;
+        return (int64_t)k;
+    }
+    ssize_t r = ::read(f->fd, KMEM + buf, n);
+    return r < 0 ? -1 : r;
+}
+static void _lopen(KCpu* c) { ret(c, 2, hfile_open(gstr(A(0)), A(1), false)); }
+static void _lcreat(KCpu* c) { ret(c, 2, hfile_open(gstr(A(0)), 2, true)); }
+static void _lread(KCpu* c) { ret(c, 3, (uint32_t)hfile_read(A(0), A(1), A(2))); }
+static void _lwrite(KCpu* c) {
+    FileObj* f = fobj(A(0));
+    ssize_t r = f && !f->std_kind && f->fd >= 0 ? ::write(f->fd, KMEM + A(1), A(2)) : -1;
+    ret(c, 3, (uint32_t)(r < 0 ? -1 : r));
+}
+static void _llseek(KCpu* c) {
+    FileObj* f = fobj(A(0));
+    int64_t dist = (int32_t)A(1);
+    uint32_t method = A(2);
+    if (!f || f->std_kind) { ret(c, 3, 0xFFFFFFFFu); return; }
+    if (f->map) {
+        int64_t to = (method == 0 ? 0 : method == 1 ? (int64_t)f->pos : (int64_t)f->size) + dist;
+        if (to < 0) { ret(c, 3, 0xFFFFFFFFu); return; }
+        f->pos = (uint64_t)to;
+        ret(c, 3, (uint32_t)to);
+        return;
+    }
+    off_t r = lseek(f->fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
+    ret(c, 3, (uint32_t)(r < 0 ? -1 : r));
+}
+static void _lclose(KCpu* c) { handle_close(A(0)); ret(c, 1, 0); }
+// OpenFile (name, OFSTRUCT*, style): OF_EXIST (0x4000) checks and closes; OF_CREATE (0x1000) creates
+static void OpenFile(KCpu* c) {
+    std::string name = gstr(A(0));
+    uint32_t of = A(1), style = A(2);
+    uint32_t h = hfile_open(name, style & 3, (style & 0x1000) != 0);
+    if (of) {
+        memset(KMEM + of, 0, 136);
+        KMEM[of] = 136;
+        KMEM[of + 1] = 1;   // fFixedDisk
+        if (h == 0xFFFFFFFFu) wr16(of + 2, 2);   // ERROR_FILE_NOT_FOUND
+        gputs(of + 8, name.substr(0, 127));
+    }
+    if (h != 0xFFFFFFFFu && (style & 0x4000)) { handle_close(h); h = 1; }
+    ret(c, 3, h);
+}
 static void DeleteFileA(KCpu* c) {
     std::string hp = host_path(gstr(A(0)));
     bool ok = !hp.empty() && hp.rfind(g_proc.save_dir, 0) == 0 && ::unlink(hp.c_str()) == 0;
@@ -1848,6 +1906,9 @@ void register_kernel32_more() {
     R(GetFileInformationByHandle); R(DeleteFileW); R(MoveFileW); R(CopyFileA); R(CopyFileW); R(CreateDirectoryW);
     R(RemoveDirectoryA); R(RemoveDirectoryW); R(FindFirstFileW); R(FindNextFileW); R(GetFullPathNameW);
     R(GetCurrentDirectoryW); R(SetCurrentDirectoryW); R(LockFile); R(UnlockFile); R(LockFileEx); R(UnlockFileEx);
+    R(_lopen); R(_lcreat); R(_lread); R(_lwrite); R(_llseek); R(_lclose); R(OpenFile);
+    reg_import("kernel32.dll", "_hread", _lread);
+    reg_import("kernel32.dll", "_hwrite", _lwrite);
     R(GetTempPathA); R(GetTempFileNameA); R(GetDiskFreeSpaceA); R(GetDiskFreeSpaceExW); R(GetDriveTypeA); R(GetDriveTypeW);
     R(GetLogicalDrives); R(GetVolumeInformationA); R(GetSystemDirectoryA); R(GetSystemDirectoryW); R(GetWindowsDirectoryA);
     R(GetWindowsDirectoryW);

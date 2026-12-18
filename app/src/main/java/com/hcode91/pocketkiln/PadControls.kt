@@ -180,6 +180,8 @@ class PadControls(
     companion object {
         const val UP = 0x0001; const val DOWN = 0x0002; const val LEFT = 0x0004; const val RIGHT = 0x0008
         const val LT_BIT = 0x10000; const val RT_BIT = 0x20000
+        /** A button's bit in the state reported (as named in "pad_buttons"), 0 if unknown. */
+        fun bitOf(name: String): Int = BITS[name.uppercase()] ?: 0
         private val BITS = mapOf(
             "UP" to UP, "DOWN" to DOWN, "LEFT" to LEFT, "RIGHT" to RIGHT, "START" to 0x0010, "BACK" to 0x0020,
             "LS" to 0x0040, "RS" to 0x0080, "LB" to 0x0100, "RB" to 0x0200, "A" to 0x1000, "B" to 0x2000, "X" to 0x4000,

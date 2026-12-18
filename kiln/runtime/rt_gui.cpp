@@ -116,6 +116,7 @@ struct Bmp {
     uint32_t bits = 0;            // guest address of the pixels
     bool topdown = false;
     bool dib = false;
+    bool ddraw = false;           // a DirectDraw surface's pixels (GetDC): 256-colour copies keep palette indices
     uint32_t rmask = 0xFF0000, gmask = 0xFF00, bmask = 0xFF;   // 16 / 32 bits
     std::vector<uint32_t> pal;    // 0x00RRGGBB, <= 8 bits
     uint8_t* row(int y) const { return KMEM + bits + (uint32_t)((topdown ? y : h - 1 - y) * stride); }
@@ -378,6 +379,24 @@ static void blit(Dc* d, int x, int y, int w, int h, Dc* sd, int sx, int sy, int 
                 bool vis_src = true;
                 if (!st.vis.empty() && sd->kind == 1) { (void)vis_src; }
                 memmove(t.b->row(yy) + 4 * x0, st.b->row(syy) + 4 * sx0, (size_t)(x1 - x0) * 4);
+            }
+            continue;
+        }
+        // a plain copy (stretched or not) from a 256-colour bitmap onto a 256-colour DirectDraw surface keeps the
+        // palette indices, as games drawing into one expect (their DIB and the screen share one palette, often set
+        // later: Virtua Fighter PC's stage backdrops)
+        if (op == 0xCC && use_src && t.b->bpp == 8 && st.b->bpp == 8 && t.b->ddraw) {
+            for (int yy = a.t; yy < a.b; ++yy) {
+                int ry = yy - dr.t;
+                int syy = (same ? ry + sy : sy + (int)((int64_t)(flipy ? h - 1 - ry : ry) * sh / h)) + soy;
+                if (syy < 0 || syy >= st.b->h) continue;
+                const uint8_t* sr = st.b->row(syy);
+                uint8_t* drow = t.b->row(yy);
+                for (int xx = a.l; xx < a.r; ++xx) {
+                    int rx = xx - dr.l;
+                    int sxx = (same ? rx + sx : sx + (int)((int64_t)(flipx ? w - 1 - rx : rx) * sw / w)) + sox;
+                    if (sxx >= 0 && sxx < st.b->w) drow[xx] = sr[sxx];
+                }
             }
             continue;
         }
@@ -700,6 +719,7 @@ static uint32_t g_main = 0, g_focus = 0, g_capture = 0;
 static const uint32_t TYPED_LP = 0x00FF0001;   // a key press made for typed text: its character is sent with it
 static const uint32_t DESKTOP = 0x00010014;
 static int g_sw = 800, g_sh = 600;   // the screen
+static int g_screen_bpp = 32;        // its depth: a DirectDraw display mode can make it 8 (a palette device)
 static uint32_t g_proc_def = 0, g_proc_dlg = 0, g_proc_ctl = 0;   // thunks of the built-in window procedures
 static bool g_screen_dirty = true;
 
@@ -1113,7 +1133,13 @@ static void gl_setup() {
     g_screen.assign((size_t)g_sw * g_sh, 0);
 }
 static void menu_draw();
+// DirectDraw's exclusive full screen (rt_ddraw.cpp): when it draws the screen, windows aren't composed
+static bool (*g_fullscreen_src)(uint32_t* screen, int w, int h) = nullptr;
 static void compose() {
+    if (g_fullscreen_src && g_fullscreen_src(g_screen.data(), g_sw, g_sh)) {
+        if (g_menu_open) menu_draw();
+        return;
+    }
     std::fill(g_screen.begin(), g_screen.end(), 0);
     for (uint32_t h : g_z) {
         Win* w = win(h);
@@ -1130,6 +1156,12 @@ static void present_tick(bool force = false) {
     g_last_tick = now;
     gl_setup();
     if (now - g_last_full > std::chrono::milliseconds(500)) { g_screen_dirty = true; g_last_full = now; }
+    if (g_screen.size() != (size_t)g_sw * g_sh) {   // the display mode changed (DirectDraw)
+        g_screen.assign((size_t)g_sw * g_sh, 0);
+        glBindTexture(GL_TEXTURE_2D, g_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_sw, g_sh, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        g_screen_dirty = true;
+    }
     if (g_screen_dirty) {
         g_screen_dirty = false;
         compose();
@@ -1156,6 +1188,7 @@ static void present_tick(bool force = false) {
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         kplat::gl_swap();
     }
+    cdaudio_poll();
     g_bb_w = g_sw; g_bb_h = g_sh;
     g_presents++;
     kplat::on_frame(g_frame++);
@@ -2179,8 +2212,10 @@ static void mciSendCommandA_(KCpu* c) {   // (device, message, flags, parameters
             ret(c, 4, 0); return;
         }
     }
+    if (cdaudio_is(dev)) { ret(c, 4, cdaudio_command(m, flags, p)); return; }   // the CD's audio tracks (rt_cdaudio.cpp)
     switch (m) {
     case 0x0803:   // MCI_OPEN: MCI_OPEN_PARMS { callback, device id (out), type, element, alias }
+        if (p && cdaudio_open(flags, p, next_dev)) { wr32(p + 4, next_dev++); ret(c, 4, 0); return; }
         if (p) wr32(p + 4, next_dev++);
         log("gui: MCI open %s -> device %u (plays nothing)", p && rd32(p + 12) && (flags & 0x200) ? gstr(rd32(p + 12)).c_str() : "", next_dev - 1);
         ret(c, 4, 0); return;
@@ -2656,12 +2691,12 @@ static void GetDeviceCaps_(KCpu* c) {
     case 4: v = 320; break; case 6: v = 240; break;   // HORZSIZE / VERTSIZE (mm)
     case 8: v = (uint32_t)g_sw; break;          // HORZRES
     case 10: v = (uint32_t)g_sh; break;         // VERTRES
-    case 12: v = bo && bo->bmp ? (uint32_t)bo->bmp->bpp : 32; break;   // BITSPIXEL
+    case 12: v = bo && bo->bmp ? (uint32_t)bo->bmp->bpp : (uint32_t)g_screen_bpp; break;   // BITSPIXEL
     case 14: v = 1; break;                      // PLANES
-    case 24: v = 0xFFFFFFFFu; break;            // NUMCOLORS
-    case 38: v = 0x7E99; break;                 // RASTERCAPS
+    case 24: v = !bo && g_screen_bpp == 8 ? 20 : 0xFFFFFFFFu; break;   // NUMCOLORS
+    case 38: v = 0x7E99 | (!bo && g_screen_bpp == 8 ? 0x100 : 0); break;   // RASTERCAPS (RC_PALETTE in 256 colours)
     case 88: case 90: v = 96; break;            // LOGPIXELSX / Y
-    case 104: v = 0; break;                     // SIZEPALETTE
+    case 104: v = !bo && g_screen_bpp == 8 ? 256 : 0; break;   // SIZEPALETTE
     case 108: v = 24; break;                    // COLORRES
     case 116: v = 60; break;                    // VREFRESH
     case 117: v = (uint32_t)g_sw; break; case 118: v = (uint32_t)g_sh; break;   // DESKTOPVERTRES / HORZRES
@@ -3490,6 +3525,38 @@ static void GetSaveFileNameA_(KCpu* c) { ret(c, 1, file_dialog(c, true)); }
 static void CommDlgExtendedError_(KCpu* c) { ret(c, 0, 0); }
 
 } // namespace
+
+// ================================================================== for DirectDraw (rt_ddraw.cpp)
+void gui_set_fullscreen(bool (*src)(uint32_t* screen, int w, int h)) { g_fullscreen_src = src; g_screen_dirty = true; }
+void gui_set_screen_bpp(int bpp) { g_screen_bpp = bpp; }
+void gui_set_screen_size(int w, int h) {
+    if (w <= 0 || h <= 0 || (w == g_sw && h == g_sh)) return;
+    g_sw = w; g_sh = h;
+    user32_screen_size(w, h);
+    g_screen_dirty = true;
+}
+void gui_post_message(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) { post(h, m, wp, lp); }
+void gui_frame_ready() { g_screen_dirty = true; present_tick(); }   // a DirectDraw flip: shown at the next tick
+// A DC drawing into a DirectDraw surface's pixels (top-down, `stride` bytes a row); pal: 256 0x00RRGGBB for 8 bits
+uint32_t gui_surface_dc(uint32_t bits, int w, int h, int bpp, int stride, const uint32_t* pal, uint32_t rmask, uint32_t gmask, uint32_t bmask) {
+    auto b = std::make_shared<Bmp>();
+    b->w = w; b->h = h; b->bpp = bpp; b->stride = stride; b->bits = bits; b->topdown = true; b->dib = true; b->ddraw = true;
+    if (bpp == 16 || bpp == 32) { b->rmask = rmask; b->gmask = gmask; b->bmask = bmask; }
+    if (bpp <= 8 && pal) b->pal.assign(pal, pal + 256);
+    Obj o; o.kind = K_BMP; o.bmp = b;
+    uint32_t hb = obj_new(o);
+    Dc* d = new Dc();
+    d->kind = 0;
+    uint32_t hdc = dc_new(d);
+    d->bmp_h = hb;
+    return hdc;
+}
+void gui_surface_dc_release(uint32_t hdc) {
+    Dc* d = dch(hdc);
+    if (!d) return;
+    if (Obj* o = obj(d->bmp_h, K_BMP)) { o->bmp->bits = 0; g_objs.erase(d->bmp_h); }   // the pixels are the surface's
+    dc_free(hdc);
+}
 
 // ================================================================== setup
 void register_gui(int screen_w, int screen_h) {

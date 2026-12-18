@@ -75,6 +75,9 @@ struct GameConfig {
     // of this size
     bool gui = false;
     int gui_w = 800, gui_h = 600;
+    // "gui": { "ddraw": true }: DirectDraw (rt_ddraw.cpp) for a game that draws through it; without it
+    // DirectDrawCreate fails, and games that can draw with GDI instead do so
+    bool ddraw = false;
     // "first_open_set": settings changed in a game's own save files (Key="value" lines, as gMotor2's .PLR profiles
     // have) once per file: the first time the game opens it for reading, and only if every "if" line still has its
     // value (the game's defaults). Each file is then listed in the save folder's kiln_first_open_set.txt and left

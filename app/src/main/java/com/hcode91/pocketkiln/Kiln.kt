@@ -28,6 +28,11 @@ object Kiln {
     @JvmStatic
     external fun innoExtract(setupPath: String, outDir: String, listener: ProgressListener?): String
 
+    /** A game's CD image (.ccd with its .img, .cue with one .bin, or .iso): the disc's files into [outDir], plus
+     *  cdda.bin and cdda.toc when it has music tracks. "" or the error. */
+    @JvmStatic
+    external fun discExtract(imagePath: String, outDir: String, listener: ProgressListener?): String
+
     /** An InstallShield 3 installer (around 2000): "files\tbytes", then a "group\tname" line per file; or "!" and the error. */
     @JvmStatic
     external fun is3List(setupPath: String): String

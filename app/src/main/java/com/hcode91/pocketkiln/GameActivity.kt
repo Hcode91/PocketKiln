@@ -101,6 +101,7 @@ class GameActivity : Activity() {
         }
         else if (cfg?.touchLayout == "pad") PadControls(this, cfg?.padButtons ?: emptyList(), null) { b, x, y, rx, ry, lt, rt ->
             touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
+            padKeysChanged(b or (if (lt > 0) PadControls.LT_BIT else 0) or (if (rt > 0) PadControls.RT_BIT else 0))
         }
         else if (cfg?.touchLayout == "racing") RacingControls(this) { b, x, y, ry -> touchButtons = b; touchLx = x; touchLy = y; touchRy = ry; push() }
         else TouchControls(this, { b, x, y -> touchButtons = b; touchLx = x; touchLy = y; push() },
@@ -494,6 +495,20 @@ class GameActivity : Activity() {
         keyboardDown.clear()
         Kiln.setPaused(true)
         super.onPause()
+    }
+
+    /** The keys a Windows game's "pad" buttons press (pad_win_keys): pressed and released as the buttons change. */
+    private var padKeyBits = 0
+    private fun padKeysChanged(bits: Int) {
+        val keys = cfg?.padWinKeys ?: return
+        if (keys.isEmpty()) return
+        val changed = bits xor padKeyBits
+        padKeyBits = bits
+        if (changed == 0) return
+        for ((name, vk) in keys) {
+            val bit = PadControls.bitOf(name)
+            if (bit != 0 && changed and bit != 0) Kiln.setKey(vk, bits and bit != 0)
+        }
     }
 
     private fun push() {

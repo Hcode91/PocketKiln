@@ -11,6 +11,7 @@
 #include "kiln/modules.h"
 #include "kiln/inno.h"
 #include "kiln/is3.h"
+#include "kiln/disc.h"
 #include "kiln/redist.h"
 #include "kiln/pe.h"
 #include "kiln/recomp.h"
@@ -161,6 +162,22 @@ Java_com_hcode91_pocketkiln_Kiln_innoExtract(JNIEnv* env, jclass, jstring setupP
         return true;
     });
     return env->NewStringUTF(ok ? "" : err.c_str());
+}
+
+// A game's CD image (.ccd + .img, .cue + .bin, or .iso): its files into [outDir], and the audio tracks for CD music.
+// "" on success, else the error.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_discExtract(JNIEnv* env, jclass, jstring imagePath, jstring outDir, jobject listener) {
+    jmethodID onProgress = nullptr;
+    if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;JJ)V");
+    std::string err = kiln::disc_extract(jstr(env, imagePath), jstr(env, outDir), [&](uint64_t done, uint64_t total) {
+        if (onProgress) {
+            jstring p = env->NewStringUTF("CD");
+            env->CallVoidMethod(listener, onProgress, p, (jlong)done, (jlong)total);
+            env->DeleteLocalRef(p);
+        }
+    });
+    return env->NewStringUTF(err.c_str());
 }
 
 // An InstallShield 3 installer (setup .exe from around 2000): "<files>\t<bytes>" then a line per file,

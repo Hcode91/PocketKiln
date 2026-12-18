@@ -1169,7 +1169,7 @@ class MainActivity : Activity() {
             return
         }
         p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
-        if (!iphone && section != "wiiu") p.addView(menuItem(R.drawable.ic_folder, "Install from a game installer (.exe)") { d.dismiss(); pickInstaller() })
+        if (!iphone && section != "wiiu") p.addView(menuItem(R.drawable.ic_folder, "Install from an installer (.exe) or CD image") { d.dismiss(); pickInstaller() })
         p.addView(menuItem(R.drawable.ic_account, SteamAccount.accountName(this)?.let { "Steam account: $it" } ?: "Sign in to Steam") { d.dismiss(); showSteamAccount() })
         p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
         if (!Environment.isExternalStorageManager()) p.addView(menuItem(R.drawable.ic_warning, "Allow file access") {
@@ -1937,6 +1937,7 @@ class MainActivity : Activity() {
                 .setPositiveButton("OK", null).show()
             return
         }
+        if (pendingPatch == null && setup.extension.lowercase() in setOf("ccd", "cue", "iso")) { installDisc(setup); return }
         setBusy("Reading the installer…")
         io.execute {
             pendingPatch?.let { (dir, cfg) -> pendingPatch = null; installIs3(setup, dir, cfg, patch = true); return@execute }
@@ -1977,6 +1978,38 @@ class MainActivity : Activity() {
                 return@execute
             }
             android.util.Log.i("PocketKiln", "installed $title from the GOG installer in ${(System.currentTimeMillis() - t0) / 1000}s")
+            ui.post { setIdle(); addInstalledFolder(out) }
+        }
+    }
+
+    /** A game's CD image (.ccd + .img, .cue + .bin, .iso): the disc's files go into a folder of their own, with its
+     *  music tracks (cdda.bin, cdda.toc) for games that play them from the CD. */
+    private fun installDisc(image: File) {
+        val name = image.nameWithoutExtension.replace(Regex("[^A-Za-z0-9 ._-]"), " ").replace(Regex("\\s+"), " ").trim().ifEmpty { "CD" }
+        val out = File(Environment.getExternalStorageDirectory(), "PocketKiln/$name")
+        val need = image.parentFile?.listFiles()?.filter { it.nameWithoutExtension == image.nameWithoutExtension }?.sumOf { it.length() } ?: 0L
+        val free = Environment.getExternalStorageDirectory().usableSpace
+        if (need > free) {
+            AlertDialog.Builder(this).setTitle("Not enough space")
+                .setMessage("The disc needs about %.1f GB free, and the phone has %.1f GB.".format(need / 1e9, free / 1e9))
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        setBusy("Copying the disc…")
+        io.execute {
+            var lastUi = 0L
+            val err = Kiln.discExtract(image.path, out.path) { _, done, total ->
+                val now = System.currentTimeMillis()
+                if (now - lastUi > 250) {
+                    lastUi = now
+                    post("Copying the disc… ${if (total > 0) (done * 100 / total).toInt() else 0}%")
+                }
+            }
+            if (err.isNotEmpty()) {
+                ui.post { setIdle(); AlertDialog.Builder(this).setTitle("Can't read the disc").setMessage(err).setPositiveButton("OK", null).show() }
+                return@execute
+            }
+            android.util.Log.i("PocketKiln", "copied the disc ${image.name} to $out")
             ui.post { setIdle(); addInstalledFolder(out) }
         }
     }

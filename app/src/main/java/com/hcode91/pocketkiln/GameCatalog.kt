@@ -72,6 +72,9 @@ data class GameConfig(
     val padButtons: List<PadButton> = emptyList(),
     /** OHRRPGCE games: the key each controller button presses in the game ("A" to "ENTER": Android KEYCODE_ names). */
     val padKeys: Map<String, String> = emptyMap(),
+    /** Windows games read from the keyboard: the key each "pad" layout button (and d-pad direction) presses
+     *  ("A" to "g", "UP" to "w": names as for fps_buttons), alongside the controller state. */
+    val padWinKeys: Map<String, Int> = emptyMap(),
     /** "Limit to 60 fps" starts on: a game that runs one step per frame shown and would run fast on a 120 Hz screen. */
     val limit60: Boolean = false,
     /** 64-bit PC games: the renderer Auto picks, "dxvk" for heavy 3D games, "opengl" (the default) for light ones */
@@ -261,6 +264,9 @@ object GameCatalog {
             levelSelectJson = j.optJSONObject("level_select")?.toString() ?: "",
             gamepad = j.optJSONObject("gamepad")?.let { o -> o.keys().asSequence().associate { it.lowercase() to o.getString(it) } } ?: emptyMap(),
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
+            padWinKeys = j.optJSONObject("pad_win_keys")?.let { o ->
+                o.keys().asSequence().associateWith { FpsControls.keyCode(o.getString(it)) }.filterValues { it in 1..0xFF }
+            } ?: emptyMap(),
             j2meScreen = j.optJSONObject("j2me")?.optJSONArray("screen")?.let { it.getInt(0) to it.getInt(1) } ?: (176 to 208),
             j2meKeys = j.optJSONObject("j2me")?.optString("keys", "nokia") ?: "nokia",
             j2meButtons = j.optJSONObject("j2me")?.optJSONArray("buttons")?.let { a ->

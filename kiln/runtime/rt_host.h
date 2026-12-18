@@ -188,7 +188,21 @@ void register_audio_input();
 void register_fmod3();   // rt_fmod3.cpp
 void register_xaudio2();   // rt_xaudio2.cpp
 void register_glu();   // rt_glu.cpp
-void register_gui(int screen_w, int screen_h);   // rt_gui.cpp: GameConfig::gui
+void register_gui(int screen_w, int screen_h);
+// rt_gui.cpp, for DirectDraw (rt_ddraw.cpp)
+void gui_set_fullscreen(bool (*src)(uint32_t* screen, int w, int h));
+void gui_set_screen_size(int w, int h);
+void gui_set_screen_bpp(int bpp);
+void gui_frame_ready();
+void gui_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+uint32_t gui_surface_dc(uint32_t bits, int w, int h, int bpp, int stride, const uint32_t* pal, uint32_t rmask, uint32_t gmask, uint32_t bmask);
+void gui_surface_dc_release(uint32_t hdc);
+void register_ddraw();   // rt_ddraw.cpp
+// rt_cdaudio.cpp: MCI cdaudio devices, playing the CD's audio tracks (cdda.toc in the game folder)
+uint32_t cdaudio_open(uint32_t flags, uint32_t open_parms, uint32_t id);
+bool cdaudio_is(uint32_t dev);
+uint32_t cdaudio_command(uint32_t msg, uint32_t flags, uint32_t parms);
+void cdaudio_poll();   // rt_gui.cpp: GameConfig::gui
 void audio_start();      // rt_dsound.cpp: the software mixer, started once
 void audio_add_source(void (*fn)(float* lr, int frames));   // mixed into the output (stereo, 44.1 kHz)
 void register_winsock();

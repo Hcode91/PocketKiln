@@ -121,6 +121,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
     if (const J* g = root.get("gui")) {
         out.gui = true;
         if (const J* sz = g->get("screen")) if (sz->a.size() == 2) { out.gui_w = (int)num(sz->a[0]); out.gui_h = (int)num(sz->a[1]); }
+        if (const J* dd = g->get("ddraw")) out.ddraw = dd->b;
     }
     if (const J* o = root.get("steam_running")) out.steam_running = o->t == J::BOOL && o->b;
     if (const J* o = root.get("steam_app")) if (o->t == J::NUM) out.steam_app = (uint32_t)o->n;

@@ -4,6 +4,17 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **Virtua Fighter PC** (Sega, 1996): added from its CD image. The CD audio music plays, and there's an on-screen pad
+  with Guard, Punch, Kick, Start and Options.
+  - **Install from a CD image**: the installer button now also takes a CD image (.ccd with its .img, a .cue with one
+    .bin, or an .iso). The disc's files are copied out (ISO 9660), and its music tracks go into cdda.bin with a track
+    list (cdda.toc), for games that play their music from the CD.
+  - **DirectDraw** (1 and 2) for 8-bit (256-colour) games: surfaces, flipping, palettes, colour keys, blits, GDI on
+    surfaces, and fullscreen modes. A game turns it on with "gui": {"ddraw": true}.
+  - **CD audio through MCI** (cdaudio): play, stop, pause, seek, status, and the notification when a track ends.
+  - Also the old _lopen/_lread/OpenFile file calls, and the joystick and wave volume calls the game asks for.
+  - Pad buttons can press keyboard keys ("pad_win_keys") for Windows games that only read the keyboard.
+
 - **Mali and Tensor phones** (and PowerVR, MediaTek, Exynos). PocketKiln now tells GPU families apart (`Gpu.kt`), and
   the game log says which one was found:
   - DXVK on Mali and PowerVR: their Vulkan drivers have no BC (DXT) compressed textures and no clip distances

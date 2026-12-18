@@ -438,6 +438,7 @@ int kiln_start(const KilnStartInfo& si) {
     register_winsock();
     register_gmotor_net();
     if (have_config && gc.gui) register_gui(gc.gui_w, gc.gui_h);
+    if (have_config && gc.gui && gc.ddraw) register_ddraw();
     stall_watch_start();
 
     // imports: another of the game's modules' exports, or host functions
