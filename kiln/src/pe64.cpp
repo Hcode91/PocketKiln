@@ -228,6 +228,11 @@ bool Pe64Image::rebase(uint64_t new_base) {
         }
     }
     for (auto& im : imports_) im.iat_va += delta;
+    if (ps5_.is_ps5) {     // an ELF: no PE header; its own addresses move with it
+        for (uint64_t* v : {&ps5_.tls_va, &ps5_.init_va, &ps5_.fini_va, &ps5_.init_array_va, &ps5_.proc_param_va}) if (*v) *v += delta;
+        base_ = new_base;
+        return true;
+    }
     // the headers' ImageBase too, for code that reads its own
     uint32_t pe_off = 0;
     std::memcpy(&pe_off, image_.data() + 0x3C, 4);

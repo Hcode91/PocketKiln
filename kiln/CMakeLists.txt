@@ -20,6 +20,7 @@ add_library(kiln_core STATIC
     src/config.cpp
     src/ios_recomp.cpp
     src/pe64.cpp
+    src/ps5elf.cpp
     src/gm.cpp
     src/gm_native.cpp
     src/recomp64.cpp

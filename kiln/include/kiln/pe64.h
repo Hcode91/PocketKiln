@@ -23,6 +23,8 @@ struct Pe64Import {
     std::string dll, name;     // name empty if imported by ordinal
     uint16_t ordinal = 0;
     uint64_t iat_va = 0;       // absolute address of the IAT slot
+    int64_t addend = 0;        // PS5: added to the target (a data import may point inside the object)
+    bool data = false;         // PS5: the symbol is data, not a function
 };
 
 struct Pe64Export {
@@ -30,6 +32,25 @@ struct Pe64Export {
     uint16_t ordinal = 0;      // biased by the export directory's base, as callers use it
     uint32_t rva = 0;          // 0 for a forwarder
     std::string forward;       // "DLL.Name" for a forwarder
+};
+
+// PS5 (ps5elf.cpp): what an ELF module carries beyond what a PE has
+struct Ps5TlsReloc {
+    uint32_t rva = 0;
+    uint32_t type = 0;         // 16 DTPMOD64, 17 DTPOFF64, 18 TPOFF64
+    std::string lib, nid;      // the symbol when it's another module's (empty: this module's own TLS)
+    uint64_t value = 0;        // this module's symbol value + addend, or the addend for another module's
+};
+struct Ps5Info {
+    bool is_ps5 = false;
+    std::string module;                    // its own module name (libc, eboot)
+    uint64_t tls_va = 0, tls_filesz = 0, tls_memsz = 0, tls_align = 0;   // the TLS template (va absolute)
+    std::vector<Ps5TlsReloc> tls_relocs;
+    uint64_t init_va = 0, fini_va = 0;     // DT_INIT / DT_FINI (absolute, 0 if none)
+    uint64_t init_array_va = 0, init_array_n = 0;
+    std::vector<std::string> needed;       // module names it imports from
+    uint64_t proc_param_va = 0;            // the eboot's process parameters (PT_SCE_PROCPARAM), 0 if none
+    uint64_t other_relocs = 0;             // relocations of kinds it doesn't handle (logged)
 };
 
 // One RUNTIME_FUNCTION: a function (or a chunk of one) and its unwind information.
@@ -42,6 +63,10 @@ class Pe64Image {
 public:
     bool load(const std::string& path);
     bool load_from_memory(const uint8_t* data, size_t size);
+    // A PS5 module (eboot.bin or a .prx/.sprx: a fake-signed SELF or a plain ELF), laid out at [base]. Imports are
+    // named by NID, with dll the library (libkernel, libSceAgc); functions come from .eh_frame. (ps5elf.cpp)
+    bool load_ps5(const std::string& path, uint64_t base);
+    const Ps5Info& ps5() const { return ps5_; }
     const std::string& error() const { return error_; }
 
     uint64_t image_base() const { return base_; }
@@ -78,6 +103,7 @@ private:
     std::vector<Pe64Import> imports_;
     std::vector<Pe64Function> functions_;
     std::vector<Pe64Export> exports_;
+    Ps5Info ps5_;
     std::vector<std::pair<uint32_t, uint8_t>> relocs_;   // RVA and type (10 = 64-bit, 3 = 32-bit)
     uint64_t base_ = 0;
     uint32_t entry_rva_ = 0, size_of_image_ = 0, reloc_size_ = 0, tls_rva_ = 0, pdata_rva_ = 0, pdata_size_ = 0;
