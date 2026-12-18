@@ -101,6 +101,7 @@ static PFN_vkGetInstanceProcAddr load_custom_driver(LogFn log) {
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &app;
     VkInstance inst = VK_NULL_HANDLE;
+    bool gpu = false;   // a driver made for another GPU (a Turnip build on a Mali phone) loads but finds none
     if (create && create(&ci, nullptr, &inst) == VK_SUCCESS) {
         auto enumerate = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
         auto props = (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
@@ -109,17 +110,18 @@ static PFN_vkGetInstanceProcAddr load_custom_driver(LogFn log) {
         if (enumerate && props && enumerate(inst, &count, &pd) >= 0 && count && pd) {
             VkPhysicalDeviceProperties p{};
             props(pd, &p);
+            gpu = true;
             log("Vulkan driver %s: loaded: %s, Vulkan %u.%u.%u, driver version %#x", name, p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion),
                 VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion);
         } else {
-            log("Vulkan driver %s: loaded, but it shows no GPU", name);
+            log("Vulkan driver %s: loaded, but it shows no GPU (is it made for this phone's GPU?): using the phone's own driver", name);
         }
         auto destroy = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
         if (destroy) destroy(inst, nullptr);
     } else {
-        log("Vulkan driver %s: loaded, but couldn't make a Vulkan instance", name);
+        log("Vulkan driver %s: loaded, but couldn't make a Vulkan instance (is it made for this phone's GPU?): using the phone's own driver", name);
     }
-    return gipa;
+    return gpu ? gipa : nullptr;
 }
 
 // Opens the library and sets it up when the game's renderer is DXVK (KILN_RENDERER=dxvk). Null: not chosen, or it

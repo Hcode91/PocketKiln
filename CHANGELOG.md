@@ -11,8 +11,16 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
     renderer picks OpenGL ES there. PocketKiln's OpenGL ES renderers decode those textures themselves (BC1-7). The
     game page explains this, and DXVK can still be chosen by hand.
   - The "Mali / tile-based GPU help" switch is on by default on Mali and PowerVR. The player can turn it off.
-  - Custom Vulkan drivers (Turnip, Qualcomm's) are Adreno-only. On a known non-Adreno GPU their buttons are hidden
-    and a driver picked before isn't loaded.
+  - **BC textures decoded on the GPU** where the OpenGL ES driver takes none (Mali, PowerVR, Xclipse): BC1-5 /
+    DXT1-5 go up as an integer texture and one draw decodes them into the texture (`gl_bc_decode.h`), in all three PC
+    renderers, instead of the CPU decoding every texel. It gives the same bytes as the CPU decoder. On first use it
+    checks itself against the CPU decoder, and a driver that gets it wrong leaves the CPU doing it (logged).
+    KILN_BC_GPU=0 turns it off. Uploads under 64x64 stay on the CPU. Ideas from Peanuts Native's Mali fork and
+    leegao's Vulkan wrapper, which both decode on the GPU.
+  - **Custom Vulkan drivers on any GPU.** The driver section shows on every phone. On Mali it suggests MaliSX2 (the
+    ARMSX2 project's Mali driver, in the same .zip format as Turnip). A driver that loads but finds no GPU (a Turnip
+    build on a Mali phone) is now dropped for the phone's own, where before it was used anyway. With a driver picked,
+    Auto tries DXVK on Mali too, and the game falls back to OpenGL ES if the driver lacks what DXVK needs.
 - **16 KB memory pages** (Pixel 8 and later with the 16 KB option, and newer Android 16 phones):
   - PocketKiln's main library and the OUYA engine were 4 KB aligned, so the app couldn't start there. They're now
     built for 16 KB pages, and CI warns about any library in the APK that isn't.

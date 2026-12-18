@@ -30,6 +30,7 @@
 #include <vector>
 #include "perf_flags.h"
 #include "gl_state_cache.h"   // last: its macros apply to every GL state call below
+#include "gl_bc_decode.h"    // BC1-5 decoded by a shader where the driver takes none (after the cache: its calls go through it)
 
 namespace krt {
 
@@ -602,6 +603,8 @@ static void upload(Texture* t, uint32_t mip, uint32_t layer, int x, int y, int w
         return;
     }
     if (t->f.bc) {
+        GLenum tg = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer : t->target;
+        if (kgl_bc::decode(t->f.bc, tg, t->gl, (int)mip, (int)layer, x, y, w, h, src, pitch, d10_log)) return;
         std::vector<uint8_t> px = bc_decode(t->f.bc, w, h, src, pitch);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         sub(GL_RGBA, GL_UNSIGNED_BYTE, px.data());

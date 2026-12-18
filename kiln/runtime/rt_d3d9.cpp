@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <GLES3/gl3.h>
 #include <EGL/egl.h>
+#include "gl_bc_decode.h"   // DXT decoded by a shader where the driver takes no S3TC
 
 #include <algorithm>
 #include <atomic>
@@ -712,6 +713,11 @@ static void tex_upload(Tex* t, int face, int level) {
     if (t->cfmt) {   // the blocks as they are
         glCompressedTexSubImage2D(GL_TEXTURE_2D, gl_level, 0, 0, (GLsizei)w, (GLsizei)h, t->cfmt, (GLsizei)level_bytes(t->fmt, w, h), KMEM + t->mem[idx]);
         return;
+    }
+    if (is_dxt(t->fmt)) {   // the GPU decodes it where it can (a phone whose driver takes no S3TC)
+        int bc = t->fmt == F_DXT1 ? 1 : (t->fmt == F_DXT2 || t->fmt == F_DXT3) ? 2 : 3;
+        GLenum tg = t->kind == 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D;
+        if (kgl_bc::decode(bc, tg, t->gl, gl_level, 0, 0, 0, (int)w, (int)h, KMEM + t->mem[idx], pitch_of(t->fmt, w), log)) return;
     }
     to_rgba(t->fmt, KMEM + t->mem[idx], w, h, pitch_of(t->fmt, w), rgba);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);

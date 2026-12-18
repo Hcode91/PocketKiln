@@ -28,6 +28,7 @@
 #include "../../third_party/bcdec/bcdec.h"   // BC6H and BC7 decoding (MIT / Unlicense)
 #include "perf_flags.h"
 #include "gl_state_cache.h"   // last: its macros apply to every GL state call below
+#include "gl_bc_decode.h"    // BC1-5 decoded by a shader where the driver takes none (after the cache: its calls go through it)
 
 namespace k64 {
 
@@ -712,6 +713,8 @@ static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const u
         return;
     }
     if (t->f.bc) {
+        GLenum tg = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer : t->target;
+        if (t->f.bc <= 5 && kgl_bc::decode(t->f.bc, tg, t->gl, (int)mip, (int)layer, x, y, w, h, src, pitch, log)) return;
         bool bc6 = t->f.bc == 6;
         std::vector<uint8_t> px = bc_decode(bc6 && t->format == 96 ? 6 | 8 : t->f.bc, w, h, src, pitch);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
