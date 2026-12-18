@@ -22,6 +22,7 @@
 #include <thread>
 #include <time.h>
 #include <unistd.h>
+#include <deque>
 #include <map>
 #include <fcntl.h>
 #include <linux/falloc.h>
@@ -754,6 +755,373 @@ void sceAppContentTemporaryDataMount2(K64* c) {   // (option, mount point out: 1
     ret(c, 0);
 }
 
+// the mapping holding an address (flags & 1: or the next one after it), from the process's own map:
+// start (8), end (8), offset (8), protection (4), type (4), flags byte (bit 0 flexible, 1 direct, 4 committed), name
+void sceKernelVirtualQuery(K64* c) {   // (address, flags, info out, info size)
+    uint64_t a = pa(c, 0), out = pa(c, 2), room = pa(c, 3);
+    bool next = pa(c, 1) & 1;
+    FILE* f = std::fopen("/proc/self/maps", "r");
+    if (!f) { ret(c, sce_err(EINVAL)); return; }
+    char line[512];
+    bool found = false;
+    unsigned long long lo = 0, hi = 0;
+    char perms[8] = {};
+    while (std::fgets(line, sizeof line, f)) {
+        if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
+        if ((a >= lo && a < hi) || (next && lo > a)) { found = true; break; }
+    }
+    std::fclose(f);
+    if (!found) { ret(c, sce_err(EACCES)); return; }
+    std::memset((void*)(uintptr_t)out, 0, std::min<uint64_t>(room ? room : 72, 72));
+    w64(out, lo); w64(out + 8, hi);
+    int prot = (perms[0] == 'r' ? SCE_PROT_CPU_READ | SCE_PROT_GPU_READ : 0) | (perms[1] == 'w' ? SCE_PROT_CPU_WRITE | SCE_PROT_GPU_WRITE : 0);
+    w32(out + 24, (uint32_t)prot);
+    w8(out + 32, perms[3] == 's' ? 0x12 : 0x11);   // committed; direct (shared) or flexible
+    ret(c, 0);
+}
+
+// ---- Apr: the PS5's file reads by command buffer. Paths are resolved to file ids first; libSceAmpr's command buffers
+// (the game's own memory) hold reads and completion signals; a submitted buffer is run on one worker thread, in order.
+// The commands' format is PocketKiln's own (both sides are here): a header {opcode (4), bytes (4)} then the fields.
+// The command buffer object is the game's: 0x18 bytes, as its SDK lays it out (type 2, flags 2, offset 4, commands 4,
+// size 4, buffer 8).
+struct AprFile { int fd = -1; uint64_t size = 0; std::string path; };
+std::mutex g_apr_lock;
+std::vector<AprFile> g_apr_files;   // id -> file (ids from 1)
+std::map<std::string, uint32_t> g_apr_ids;
+int apr_resolve(const std::string& g, uint32_t* id, uint64_t* size) {
+    std::lock_guard<std::mutex> l(g_apr_lock);
+    auto it = g_apr_ids.find(g);
+    if (it == g_apr_ids.end()) {
+        std::string h = host_path(g);
+        int fd = ::open(h.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return ENOENT;
+        struct stat st;
+        ::fstat(fd, &st);
+        g_apr_files.push_back({fd, (uint64_t)st.st_size, g});
+        it = g_apr_ids.emplace(g, (uint32_t)g_apr_files.size()).first;
+    }
+    *id = it->second;
+    *size = g_apr_files[it->second - 1].size;
+    return 0;
+}
+// (prefix, paths, count, ids out, sizes out, error index out | results out): Each, a result per path; else stop at the
+// first that fails and say which
+void apr_resolve_all(K64* c, uint64_t prefix, uint64_t paths, uint64_t n, uint64_t ids, uint64_t sizes, uint64_t err_or_results, bool each) {
+    std::string pre = prefix ? gstr(prefix, 1024) : "";
+    int first = 0;
+    for (uint64_t k = 0; k < n; ++k) {
+        std::string g = pre + gstr(m64(paths + 8 * k), 1024);
+        uint32_t id = 0;
+        uint64_t size = 0;
+        int e = apr_resolve(g, &id, &size);
+        if (ids) w32(ids + 4 * k, id);
+        if (sizes) w64(sizes + 8 * k, size);
+        if (each) { if (err_or_results) w32(err_or_results + 4 * k, e ? sce_err(e) : 0); continue; }
+        if (e) {
+            log("Apr: %s not found", g.c_str());
+            if (err_or_results) w32(err_or_results, (uint32_t)k);
+            ret(c, sce_err(e));
+            return;
+        }
+    }
+    (void)first;
+    ret(c, 0);
+}
+void sceKernelAprResolveFilepathsToIds(K64* c) { apr_resolve_all(c, 0, pa(c, 0), pa(c, 1), pa(c, 2), 0, pa(c, 3), false); }
+void sceKernelAprResolveFilepathsToIdsAndFileSizes(K64* c) { apr_resolve_all(c, 0, pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), pa(c, 4), false); }
+void sceKernelAprResolveFilepathsWithPrefixToIds(K64* c) { apr_resolve_all(c, pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), 0, pa(c, 4), false); }
+void sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizes(K64* c) { apr_resolve_all(c, pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), pa(c, 4), pa(c, 5), false); }
+void sceKernelAprResolveFilepathsToIdsForEach(K64* c) { apr_resolve_all(c, 0, pa(c, 0), pa(c, 1), pa(c, 2), 0, pa(c, 3), true); }
+void sceKernelAprResolveFilepathsToIdsAndFileSizesForEach(K64* c) { apr_resolve_all(c, 0, pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), pa(c, 4), true); }
+void sceKernelAprResolveFilepathsWithPrefixToIdsForEach(K64* c) { apr_resolve_all(c, pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), 0, pa(c, 4), true); }
+void sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizesForEach(K64* c) { apr_resolve_all(c, pa(c, 0), pa(c, 1), pa(c, 2), pa(c, 3), pa(c, 4), pa(c, 5), true); }
+void sceKernelAprGetFileSize(K64* c) {
+    std::lock_guard<std::mutex> l(g_apr_lock);
+    uint32_t id = (uint32_t)pa(c, 0);
+    if (!id || id > g_apr_files.size()) { ret(c, sce_err(ENOENT)); return; }
+    if (pa(c, 1)) w64(pa(c, 1), g_apr_files[id - 1].size);
+    ret(c, 0);
+}
+
+enum AprOp : uint32_t { OP_NOP, OP_READ, OP_WRITE_ADDR, OP_WRITE_COUNTER, OP_WAIT_ADDR, OP_WAIT_COUNTER, OP_EQUEUE,
+                        OP_WRITE_TIME, OP_WRITE_FROM_COUNTER, OP_MARKER };
+std::atomic<uint64_t> g_ampr_counters[256];
+bool apr_compare(uint32_t cmp, uint64_t v, uint64_t ref) {
+    constexpr uint64_t sign = 1ull << 63;
+    switch (cmp) {
+    case 0: return v == ref;
+    case 1: return v > ref;
+    case 2: return v < ref;
+    case 3: return v != ref;
+    case 4: return v - ref < sign;
+    case 5: return (v ^ sign) > (ref ^ sign);
+    case 6: return (v ^ sign) < (ref ^ sign);
+    default: return true;
+    }
+}
+void ps5_trigger_user_event(uint64_t equeue, int ident, uint64_t data);   // (event queues, below)
+// runs one buffer's commands (copied when submitted)
+void apr_run(const std::vector<uint8_t>& cmds) {
+    size_t at = 0;
+    auto u32 = [&](size_t o) { uint32_t v; std::memcpy(&v, &cmds[o], 4); return v; };
+    auto u64 = [&](size_t o) { uint64_t v; std::memcpy(&v, &cmds[o], 8); return v; };
+    while (at + 8 <= cmds.size()) {
+        uint32_t op = u32(at), bytes = u32(at + 4);
+        if (bytes < 8 || at + bytes > cmds.size()) break;
+        switch (op) {
+        case OP_READ: {   // file id (4), pad (4), destination (8), length (8), offset (8)
+            uint32_t id = u32(at + 8);
+            uint64_t dst = u64(at + 16), len = u64(at + 24), off = u64(at + 32);
+            int fd = -1;
+            { std::lock_guard<std::mutex> l(g_apr_lock); if (id && id <= g_apr_files.size()) fd = g_apr_files[id - 1].fd; }
+            uint64_t got = 0;
+            while (fd >= 0 && got < len) {
+                ssize_t r = ::pread(fd, (void*)(uintptr_t)(dst + got), len - got, (off_t)(off + got));
+                if (r <= 0) break;
+                got += (uint64_t)r;
+            }
+            if (got < len) std::memset((void*)(uintptr_t)(dst + got), 0, len - got);
+            break;
+        }
+        case OP_WRITE_ADDR: w64(u64(at + 8), u64(at + 16)); break;
+        case OP_WRITE_COUNTER: g_ampr_counters[u32(at + 8) & 255] = u64(at + 16); break;
+        case OP_WAIT_ADDR: {   // address, reference, compare
+            uint64_t a = u64(at + 8), ref = u64(at + 16);
+            uint32_t cmp = u32(at + 24);
+            for (int k = 0; !apr_compare(cmp, m64(a), ref) && k < 200000; ++k) usleep(50);
+            break;
+        }
+        case OP_WAIT_COUNTER: {
+            uint32_t ctr = u32(at + 8) & 255, cmp = u32(at + 12);
+            uint64_t ref = u64(at + 16);
+            for (int k = 0; !apr_compare(cmp, g_ampr_counters[ctr].load(), ref) && k < 200000; ++k) usleep(50);
+            break;
+        }
+        case OP_EQUEUE: ps5_trigger_user_event(u64(at + 8), (int)u32(at + 16), u64(at + 24)); break;
+        case OP_WRITE_TIME: {
+            timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            w64(u64(at + 8), (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec);
+            break;
+        }
+        case OP_WRITE_FROM_COUNTER: w64(u64(at + 8), g_ampr_counters[u32(at + 16) & 255].load()); break;
+        default: break;   // nops and markers
+        }
+        at += bytes;
+    }
+}
+// the worker: buffers in submission order; an id per submission, done when its commands have run
+std::mutex g_aprq_lock;
+std::condition_variable g_aprq_cv;
+std::deque<std::pair<uint32_t, std::vector<uint8_t>>> g_aprq;
+uint32_t g_apr_next = 1, g_apr_done = 0;
+void apr_worker() {
+    std::unique_lock<std::mutex> l(g_aprq_lock);
+    while (true) {
+        g_aprq_cv.wait(l, [] { return !g_aprq.empty(); });
+        auto job = std::move(g_aprq.front());
+        g_aprq.pop_front();
+        l.unlock();
+        apr_run(job.second);
+        l.lock();
+        g_apr_done = job.first;
+        g_aprq_cv.notify_all();
+    }
+}
+uint32_t apr_submit(uint64_t obj) {
+    uint64_t base = m64(obj + 0x10);
+    uint32_t used = m32(obj + 4);
+    std::vector<uint8_t> cmds(used);
+    if (base && used) std::memcpy(cmds.data(), (const void*)(uintptr_t)base, used);
+    std::lock_guard<std::mutex> l(g_aprq_lock);
+    static bool started = false;
+    if (!started) { started = true; std::thread(apr_worker).detach(); }
+    uint32_t id = g_apr_next++;
+    g_aprq.push_back({id, std::move(cmds)});
+    g_aprq_cv.notify_all();
+    return id;
+}
+void apr_wait(uint32_t id) {
+    std::unique_lock<std::mutex> l(g_aprq_lock);
+    g_aprq_cv.wait(l, [&] { return (int32_t)(g_apr_done - id) >= 0; });
+}
+void sceKernelAprSubmitCommandBuffer(K64* c) { apr_submit(pa(c, 0)); ret(c, 0); }
+void sceKernelAprSubmitCommandBufferAndGetId(K64* c) { uint32_t id = apr_submit(pa(c, 0)); if (pa(c, 2)) w32(pa(c, 2), id); ret(c, 0); }
+void sceKernelAprSubmitCommandBufferAndGetResult(K64* c) {   // (buffer, priority, result out, id out)
+    uint32_t id = apr_submit(pa(c, 0));
+    if (pa(c, 2)) w32(pa(c, 2), 0);
+    if (pa(c, 3)) w32(pa(c, 3), id);
+    ret(c, 0);
+}
+void sceKernelAprWaitCommandBuffer(K64* c) { apr_wait((uint32_t)pa(c, 0)); ret(c, 0); }
+
+// libSceAmpr: building command buffers
+constexpr uint32_t AMPR_FULL = 0x80020000u + 12;   // (out of room: ENOMEM)
+uint64_t cmd_bytes(uint32_t op, uint32_t extra = 0) {
+    switch (op) {
+    case OP_READ: return 40;
+    case OP_WRITE_ADDR: case OP_WRITE_COUNTER: case OP_WRITE_FROM_COUNTER: return 24;
+    case OP_WAIT_ADDR: case OP_EQUEUE: return 32;
+    case OP_WAIT_COUNTER: return 24;
+    case OP_WRITE_TIME: return 16;
+    case OP_NOP: return std::max<uint32_t>(extra, 2) * 4;
+    default: return 8;   // markers
+    }
+}
+// appends a command: the header and the fields (written by fill at the command's start)
+template <typename F> int emit(uint64_t obj, uint32_t op, uint64_t bytes, F fill) {
+    uint64_t base = m64(obj + 0x10);
+    uint32_t off = m32(obj + 4), size = m32(obj + 0xC);
+    if (!base || off + bytes > size) return (int)AMPR_FULL;
+    uint64_t at = base + off;
+    std::memset((void*)(uintptr_t)at, 0, bytes);
+    w32(at, op);
+    w32(at + 4, (uint32_t)bytes);
+    fill(at);
+    w32(obj + 4, off + (uint32_t)bytes);
+    w32(obj + 8, m32(obj + 8) + 1);
+    return 0;
+}
+void ampr_ctor(K64* c) { std::memset((void*)(uintptr_t)pa(c, 0), 0, 0x18); ret(c, 0); }
+void ampr_apr_ctor(K64* c) {   // (buffer, gather state, scatter state)
+    std::memset((void*)(uintptr_t)pa(c, 0), 0, 0x18);
+    w16(pa(c, 0), 1);   // an Apr buffer
+    if (pa(c, 1)) w64(pa(c, 1), 0);
+    if (pa(c, 2)) w64(pa(c, 2), 0);
+    ret(c, 0);
+}
+void ampr_set_buffer(K64* c) {   // (buffer, memory, size)
+    uint64_t o = pa(c, 0);
+    w64(o + 0x10, pa(c, 1)); w32(o + 0xC, (uint32_t)pa(c, 2)); w32(o + 4, 0); w32(o + 8, 0);
+    ret(c, 0);
+}
+void ampr_reset(K64* c) { w32(pa(c, 0) + 4, 0); w32(pa(c, 0) + 8, 0); ret(c, 0); }
+void ampr_clear_buffer(K64* c) {   // gives the memory back: the buffer has none after
+    uint64_t o = pa(c, 0), base = m64(o + 0x10);
+    w64(o + 0x10, 0); w32(o + 0xC, 0); w32(o + 4, 0); w32(o + 8, 0);
+    ret(c, base);
+}
+void ampr_base(K64* c) { ret(c, m64(pa(c, 0) + 0x10)); }
+void ampr_offset(K64* c) { ret(c, m32(pa(c, 0) + 4)); }
+void ampr_count(K64* c) { ret(c, m32(pa(c, 0) + 8)); }
+void ampr_size(K64* c) { ret(c, m32(pa(c, 0) + 0xC)); }
+void ampr_type(K64* c) { ret(c, m16(pa(c, 0))); }
+// reads. The gather and scatter states (8 bytes each, the game's) remember the file and where the last read left off,
+// for the Gather (more of the same file into the next bytes), Scatter (the file's next bytes elsewhere) forms: here
+// a host record keyed by the state's address.
+struct GsState { uint32_t id = 0; uint64_t dst = 0, off = 0; };
+std::mutex g_gs_lock;
+std::map<uint64_t, GsState> g_gs;
+int ampr_read(uint64_t obj, uint32_t id, uint64_t dst, uint64_t len, uint64_t off) {
+    return emit(obj, OP_READ, 40, [&](uint64_t at) { w32(at + 8, id); w64(at + 16, dst); w64(at + 24, len); w64(at + 32, off); });
+}
+void ampr_read_file(K64* c) {   // (buffer, gather state, scatter state, file id, destination, size, offset)
+    uint64_t gs = pa(c, 1), dst = pa(c, 4), len = pa(c, 5), off = (uint64_t)pa(c, 6);
+    uint32_t id = (uint32_t)pa(c, 3);
+    { std::lock_guard<std::mutex> l(g_gs_lock); g_gs[gs] = {id, dst + len, off + len}; }
+    ret(c, (uint32_t)ampr_read(pa(c, 0), id, dst, len, off));
+}
+void ampr_read_gather(K64* c) {   // (buffer, map state, gather/scatter state, size, offset): same file, next destination
+    GsState st;
+    { std::lock_guard<std::mutex> l(g_gs_lock); st = g_gs[pa(c, 2)]; g_gs[pa(c, 2)] = {st.id, st.dst + pa(c, 3), pa(c, 4) + pa(c, 3)}; }
+    ret(c, (uint32_t)ampr_read(pa(c, 0), st.id, st.dst, pa(c, 3), pa(c, 4)));
+}
+void ampr_read_scatter(K64* c) {   // (buffer, map state, gather/scatter state, destination, size): same file, next bytes
+    GsState st;
+    { std::lock_guard<std::mutex> l(g_gs_lock); st = g_gs[pa(c, 2)]; g_gs[pa(c, 2)] = {st.id, pa(c, 3) + pa(c, 4), st.off + pa(c, 4)}; }
+    ret(c, (uint32_t)ampr_read(pa(c, 0), st.id, pa(c, 3), pa(c, 4), st.off));
+}
+void ampr_read_gather_scatter(K64* c) {   // (buffer, map state, gather/scatter state, destination, size, offset)
+    GsState st;
+    { std::lock_guard<std::mutex> l(g_gs_lock); st = g_gs[pa(c, 2)]; g_gs[pa(c, 2)] = {st.id, pa(c, 3) + pa(c, 4), pa(c, 5) + pa(c, 4)}; }
+    ret(c, (uint32_t)ampr_read(pa(c, 0), st.id, pa(c, 3), pa(c, 4), pa(c, 5)));
+}
+void ampr_reset_gs(K64* c) { ret(c, 0); }
+void ampr_write_addr(K64* c) { ret(c, (uint32_t)emit(pa(c, 0), OP_WRITE_ADDR, 24, [&](uint64_t at) { w64(at + 8, pa(c, 1)); w64(at + 16, pa(c, 2)); })); }
+void ampr_write_counter(K64* c) { ret(c, (uint32_t)emit(pa(c, 0), OP_WRITE_COUNTER, 24, [&](uint64_t at) { w32(at + 8, (uint8_t)pa(c, 1)); w64(at + 16, (uint32_t)pa(c, 2)); })); }
+void ampr_wait_addr(K64* c) {   // (buffer, address, reference, compare, flush)
+    ret(c, (uint32_t)emit(pa(c, 0), OP_WAIT_ADDR, 32, [&](uint64_t at) { w64(at + 8, pa(c, 1)); w64(at + 16, pa(c, 2)); w32(at + 24, (uint8_t)pa(c, 3)); }));
+}
+void ampr_wait_counter(K64* c) {   // (buffer, counter, reference, compare, flush)
+    ret(c, (uint32_t)emit(pa(c, 0), OP_WAIT_COUNTER, 24, [&](uint64_t at) { w32(at + 8, (uint8_t)pa(c, 1)); w32(at + 12, (uint8_t)pa(c, 3)); w64(at + 16, (uint32_t)pa(c, 2)); }));
+}
+void ampr_equeue(K64* c) {   // (buffer, event queue, ident, data)
+    ret(c, (uint32_t)emit(pa(c, 0), OP_EQUEUE, 32, [&](uint64_t at) { w64(at + 8, pa(c, 1)); w32(at + 16, (uint32_t)pa(c, 2)); w64(at + 24, pa(c, 3)); }));
+}
+void ampr_write_time(K64* c) { ret(c, (uint32_t)emit(pa(c, 0), OP_WRITE_TIME, 16, [&](uint64_t at) { w64(at + 8, pa(c, 1)); })); }
+void ampr_write_from_counter(K64* c) { ret(c, (uint32_t)emit(pa(c, 0), OP_WRITE_FROM_COUNTER, 24, [&](uint64_t at) { w64(at + 8, pa(c, 1)); w32(at + 16, (uint8_t)pa(c, 2)); })); }
+void ampr_nop(K64* c) { uint32_t d = (uint32_t)pa(c, 1); ret(c, (uint32_t)emit(pa(c, 0), OP_NOP, cmd_bytes(OP_NOP, d), [](uint64_t) {})); }
+void ampr_marker(K64* c) { ret(c, (uint32_t)emit(pa(c, 0), OP_MARKER, 8, [](uint64_t) {})); }
+template <uint32_t Op> void ampr_measure(K64* c) { ret(c, cmd_bytes(Op)); }
+void ampr_measure_nop(K64* c) { ret(c, cmd_bytes(OP_NOP, (uint32_t)pa(c, 0))); }
+
+// ---- libkernel: event queues. User events are what the game triggers (and Ampr's completions); a wait returns the
+// triggered ones. An event (32 bytes): ident (8), filter (2), flags (2), fflags (4), data (8), user data (8).
+struct Equeue {
+    std::mutex mu;
+    std::condition_variable cv;
+    struct Ev { uint64_t ident; int16_t filter; uint64_t data, udata; bool triggered; };
+    std::vector<Ev> evs;
+    std::string name;
+};
+constexpr int16_t EVFILT_USER = -11;
+Equeue* eq_of(uint64_t h) { return (Equeue*)(uintptr_t)h; }
+void sceKernelCreateEqueue(K64* c) {   // (out, name)
+    auto* q = new Equeue;
+    q->name = gstr(pa(c, 1), 64);
+    w64(pa(c, 0), (uint64_t)(uintptr_t)q);
+    ret(c, 0);
+}
+void sceKernelDeleteEqueue(K64* c) { delete eq_of(pa(c, 0)); ret(c, 0); }
+void add_user_event(uint64_t h, uint64_t ident, bool triggered) {
+    Equeue* q = eq_of(h);
+    if (!q) return;
+    std::lock_guard<std::mutex> l(q->mu);
+    for (auto& e : q->evs) if (e.ident == ident && e.filter == EVFILT_USER) return;
+    q->evs.push_back({ident, EVFILT_USER, 0, 0, triggered});
+}
+void sceKernelAddUserEvent(K64* c) { add_user_event(pa(c, 0), (uint32_t)pa(c, 1), false); ret(c, 0); }
+void sceKernelAddUserEventEdge(K64* c) { add_user_event(pa(c, 0), (uint32_t)pa(c, 1), false); ret(c, 0); }
+void ps5_trigger_user_event(uint64_t h, int ident, uint64_t data) {
+    Equeue* q = eq_of(h);
+    if (!q) return;
+    std::lock_guard<std::mutex> l(q->mu);
+    bool found = false;
+    for (auto& e : q->evs) if ((int)e.ident == ident) { e.triggered = true; e.data = data; found = true; }
+    if (!found) q->evs.push_back({(uint64_t)(uint32_t)ident, EVFILT_USER, data, 0, true});
+    q->cv.notify_all();
+}
+void sceKernelTriggerUserEvent(K64* c) { ps5_trigger_user_event(pa(c, 0), (int)pa(c, 1), pa(c, 2)); ret(c, 0); }
+void sceKernelDeleteUserEvent(K64* c) {
+    Equeue* q = eq_of(pa(c, 0));
+    if (q) { std::lock_guard<std::mutex> l(q->mu); for (size_t k = 0; k < q->evs.size(); ++k) if ((int)q->evs[k].ident == (int)pa(c, 1)) { q->evs.erase(q->evs.begin() + k); break; } }
+    ret(c, 0);
+}
+void sceKernelWaitEqueue(K64* c) {   // (queue, events out, room, count out, timeout in microseconds (pointer; null: no limit))
+    Equeue* q = eq_of(pa(c, 0));
+    uint64_t out = pa(c, 1), room = pa(c, 2), cnt = pa(c, 3), tmo = pa(c, 4);
+    if (!q) { ret(c, sce_err(EBADF)); return; }
+    std::unique_lock<std::mutex> l(q->mu);
+    auto ready = [&] { for (auto& e : q->evs) if (e.triggered) return true; return false; };
+    bool ok = true;
+    if (tmo) ok = q->cv.wait_for(l, std::chrono::microseconds(m32(tmo)), ready);
+    else q->cv.wait(l, ready);
+    uint32_t n = 0;
+    for (auto& e : q->evs) {
+        if (!e.triggered || n >= room) continue;
+        uint64_t o = out + 32ull * n++;
+        w64(o, e.ident); w16(o + 8, (uint16_t)e.filter); w16(o + 10, 0); w32(o + 12, 0); w64(o + 16, e.data); w64(o + 24, e.udata);
+        e.triggered = false;
+    }
+    if (cnt) w32(cnt, n);
+    ret(c, ok ? 0 : sce_err(60));   // ETIMEDOUT
+}
+void sceKernelGetEventId(K64* c) { ret(c, m64(pa(c, 0))); }
+void sceKernelGetEventFilter(K64* c) { ret(c, (uint64_t)(int64_t)(int16_t)m16(pa(c, 0) + 8)); }
+void sceKernelGetEventData(K64* c) { ret(c, m64(pa(c, 0) + 16)); }
+void sceKernelGetEventUserData(K64* c) { ret(c, m64(pa(c, 0) + 24)); }
+
 // ---- libkernel: time and the process
 int bsd_clock(int id) {   // FreeBSD clock ids
     switch (id) {
@@ -1088,6 +1456,67 @@ void register_ps5() {
     reg("libSceSysmodule", "sceSysmoduleIsLoaded", ret_zero); reg("libSceSysmodule", "sceSysmoduleLoadModuleInternal", ret_zero);
     reg("libSceAppContent", "sceAppContentInitialize", ret_zero);
     reg("libSceAppContent", "sceAppContentTemporaryDataMount2", sceAppContentTemporaryDataMount2);
+    reg(lk, "sceKernelVirtualQuery", sceKernelVirtualQuery);
+    // Apr and Ampr
+    reg(lk, "sceKernelAprResolveFilepathsToIds", sceKernelAprResolveFilepathsToIds);
+    reg(lk, "sceKernelAprResolveFilepathsToIdsAndFileSizes", sceKernelAprResolveFilepathsToIdsAndFileSizes);
+    reg(lk, "sceKernelAprResolveFilepathsWithPrefixToIds", sceKernelAprResolveFilepathsWithPrefixToIds);
+    reg(lk, "sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizes", sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizes);
+    reg(lk, "sceKernelAprResolveFilepathsToIdsForEach", sceKernelAprResolveFilepathsToIdsForEach);
+    reg(lk, "sceKernelAprResolveFilepathsToIdsAndFileSizesForEach", sceKernelAprResolveFilepathsToIdsAndFileSizesForEach);
+    reg(lk, "sceKernelAprResolveFilepathsWithPrefixToIdsForEach", sceKernelAprResolveFilepathsWithPrefixToIdsForEach);
+    reg(lk, "sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizesForEach", sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizesForEach);
+    reg(lk, "sceKernelAprGetFileSize", sceKernelAprGetFileSize);
+    reg(lk, "sceKernelAprSubmitCommandBuffer", sceKernelAprSubmitCommandBuffer);
+    reg(lk, "sceKernelAprSubmitCommandBufferAndGetId", sceKernelAprSubmitCommandBufferAndGetId);
+    reg(lk, "sceKernelAprSubmitCommandBufferAndGetResult", sceKernelAprSubmitCommandBufferAndGetResult);
+    reg(lk, "sceKernelAprWaitCommandBuffer", sceKernelAprWaitCommandBuffer);
+    const char* am = "libSceAmpr";
+    reg(am, "sceAmprCommandBufferConstructor", ampr_ctor); reg(am, "sceAmprCommandBufferDestructor", ret_zero);
+    reg(am, "sceAmprAprCommandBufferConstructor", ampr_apr_ctor); reg(am, "sceAmprAprCommandBufferDestructor", ret_zero);
+    reg(am, "sceAmprCommandBufferSetBuffer", ampr_set_buffer); reg(am, "sceAmprCommandBufferReset", ampr_reset);
+    reg(am, "sceAmprCommandBufferClearBuffer", ampr_clear_buffer);
+    reg(am, "sceAmprCommandBufferGetBufferBaseAddress", ampr_base); reg(am, "sceAmprCommandBufferGetCurrentOffset", ampr_offset);
+    reg(am, "sceAmprCommandBufferGetNumCommands", ampr_count); reg(am, "sceAmprCommandBufferGetSize", ampr_size);
+    reg(am, "sceAmprCommandBufferGetType", ampr_type);
+    reg(am, "sceAmprAprCommandBufferReadFile", ampr_read_file);
+    reg(am, "sceAmprAprCommandBufferReadFileGather", ampr_read_gather);
+    reg(am, "sceAmprAprCommandBufferReadFileScatter", ampr_read_scatter);
+    reg(am, "sceAmprAprCommandBufferReadFileGatherScatter", ampr_read_gather_scatter);
+    reg(am, "sceAmprAprCommandBufferResetGatherScatterState", ampr_reset_gs);
+    reg(am, "sceAmprCommandBufferWriteAddressOnCompletion", ampr_write_addr);
+    reg(am, "sceAmprCommandBufferWriteCounterOnCompletion", ampr_write_counter);
+    reg(am, "sceAmprCommandBufferWaitOnAddress", ampr_wait_addr); reg(am, "sceAmprCommandBufferWaitOnCounter", ampr_wait_counter);
+    reg(am, "sceAmprCommandBufferWriteKernelEventQueueOnCompletion", ampr_equeue);
+    reg(am, "sceAmprCommandBufferWriteAddressFromTimeCounterOnCompletion", ampr_write_time);
+    reg(am, "sceAmprCommandBufferWriteAddressFromCounterOnCompletion", ampr_write_from_counter);
+    reg(am, "sceAmprCommandBufferWriteAddressFromCounterPairOnCompletion", ampr_write_from_counter);
+    reg(am, "sceAmprCommandBufferNop", ampr_nop); reg(am, "sceAmprCommandBufferNopWithData", ampr_nop);
+    reg(am, "sceAmprCommandBufferConstructNop", ampr_marker); reg(am, "sceAmprCommandBufferConstructMarker", ampr_marker);
+    for (const char* n : {"sceAmprCommandBufferPushMarker", "sceAmprCommandBufferPushMarkerWithColor", "sceAmprCommandBufferPopMarker",
+                          "sceAmprCommandBufferSetMarker", "sceAmprCommandBufferSetMarkerWithColor"})
+        reg(am, n, ampr_marker);
+    reg(am, "sceAmprMeasureCommandSizeReadFile", ampr_measure<OP_READ>);
+    reg(am, "sceAmprMeasureCommandSizeReadFileGather", ampr_measure<OP_READ>);
+    reg(am, "sceAmprMeasureCommandSizeReadFileScatter", ampr_measure<OP_READ>);
+    reg(am, "sceAmprMeasureCommandSizeReadFileGatherScatter", ampr_measure<OP_READ>);
+    reg(am, "sceAmprMeasureCommandSizeResetGatherScatterState", ampr_measure<OP_MARKER>);
+    reg(am, "sceAmprMeasureCommandSizeWriteAddressOnCompletion", ampr_measure<OP_WRITE_ADDR>);
+    reg(am, "sceAmprMeasureCommandSizeWriteCounterOnCompletion", ampr_measure<OP_WRITE_COUNTER>);
+    reg(am, "sceAmprMeasureCommandSizeWaitOnAddress", ampr_measure<OP_WAIT_ADDR>);
+    reg(am, "sceAmprMeasureCommandSizeWaitOnCounter", ampr_measure<OP_WAIT_COUNTER>);
+    reg(am, "sceAmprMeasureCommandSizeWriteKernelEventQueueOnCompletion", ampr_measure<OP_EQUEUE>);
+    reg(am, "sceAmprMeasureCommandSizeNop", ampr_measure_nop); reg(am, "sceAmprMeasureCommandSizeNopWithData", ampr_measure_nop);
+    for (const char* n : {"sceAmprMeasureCommandSizePushMarker", "sceAmprMeasureCommandSizePushMarkerWithColor",
+                          "sceAmprMeasureCommandSizePopMarker", "sceAmprMeasureCommandSizeSetMarker", "sceAmprMeasureCommandSizeSetMarkerWithColor"})
+        reg(am, n, ampr_measure<OP_MARKER>);
+    // event queues
+    reg(lk, "sceKernelCreateEqueue", sceKernelCreateEqueue); reg(lk, "sceKernelDeleteEqueue", sceKernelDeleteEqueue);
+    reg(lk, "sceKernelAddUserEvent", sceKernelAddUserEvent); reg(lk, "sceKernelAddUserEventEdge", sceKernelAddUserEventEdge);
+    reg(lk, "sceKernelTriggerUserEvent", sceKernelTriggerUserEvent); reg(lk, "sceKernelDeleteUserEvent", sceKernelDeleteUserEvent);
+    reg(lk, "sceKernelWaitEqueue", sceKernelWaitEqueue);
+    reg(lk, "sceKernelGetEventId", sceKernelGetEventId); reg(lk, "sceKernelGetEventFilter", sceKernelGetEventFilter);
+    reg(lk, "sceKernelGetEventData", sceKernelGetEventData); reg(lk, "sceKernelGetEventUserData", sceKernelGetEventUserData);
     // time and the process
     for (const char* lib : {"libkernel", "libScePosix"}) {
         reg(lib, "clock_gettime", clock_gettime_<false>); reg(lib, "gettimeofday", gettimeofday_<false>);

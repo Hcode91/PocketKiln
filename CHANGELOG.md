@@ -17,6 +17,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   - Threads (create, join, detach, exit, attributes, once, thread-specific keys), with the SCE and POSIX names.
   - Files: /app0 is the game's folder (names matched in any case), the console's other folders are kept under the
     save folder; open/read/write/seek/stat/directory listings with FreeBSD's flags and structures. Clocks, sleeps.
+  - Apr and Ampr, the PS5's own way of reading files: paths resolved to file ids, command buffers of reads and
+    completion signals (written in PocketKiln's own format, since both sides are here) run in order on a worker
+    thread. Event queues with user events; reader/writer locks; asynchronous file requests; memory queries.
   - Selected builds also take the eboot's global constructors, and (--siblings) the other functions in the same
     tables of function pointers as a reached one, so fewer steps are needed.
 - **SSE4.2 string compares** (pcmpistri, pcmpestri, pcmpistrm, pcmpestrm, and their VEX forms) for 64-bit games. They
