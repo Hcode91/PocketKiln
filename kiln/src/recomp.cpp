@@ -856,6 +856,22 @@ std::string FuncEmitter::emit_insn(const Insn& i, bool& term) {
     case ZYDIS_MNEMONIC_POPFD:
         b = "{uint32_t v=kpop(c);fx=v;fk=KF(KF_EAGER,2);c->df=(v>>10)&1;}";
         break;
+    // the 16-bit forms (an operand-size prefix): Remedy's renderer checks for CPUID with "pushfw / pop eax", which on a
+    // real CPU mixes the flags with stack bytes; done byte for byte, the check comes out as it does there
+    case ZYDIS_MNEMONIC_PUSHF:
+        b = "{c->esp-=2;wr16(c->esp,(uint16_t)(keflags(fk,fa,fb,fr,fx)|(c->df<<10)|0x202u));}";
+        break;
+    case ZYDIS_MNEMONIC_POPF:
+        b = "{uint32_t v=rd16(c->esp);c->esp+=2;fx=v;fk=KF(KF_EAGER,2);c->df=(v>>10)&1;}";
+        break;
+    case ZYDIS_MNEMONIC_PUSHA:
+        b = "{uint32_t t=c->esp;uint32_t r[8]={c->eax,c->ecx,c->edx,c->ebx,t,c->ebp,c->esi,c->edi};"
+            "for(int k=0;k<8;k++){c->esp-=2;wr16(c->esp,(uint16_t)r[k]);}}";
+        break;
+    case ZYDIS_MNEMONIC_POPA:
+        b = "{uint32_t*r[8]={&c->edi,&c->esi,&c->ebp,0,&c->ebx,&c->edx,&c->ecx,&c->eax};"
+            "for(int k=0;k<8;k++){uint16_t v=rd16(c->esp);c->esp+=2;if(r[k])*r[k]=(*r[k]&0xFFFF0000u)|v;}}";
+        break;
     case ZYDIS_MNEMONIC_SAHF:
         b = "fx=(keflags(fk,fa,fb,fr,fx)&KFLAG_OF)|((c->eax>>8)&0xD5u);fk=KF(KF_EAGER,2);";
         break;

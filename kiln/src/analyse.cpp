@@ -134,6 +134,22 @@ void Analyser::run(const AnalysisOptions& opt) {
         if (opt.progress) opt.progress("rounds", round + 1, 8);
         if (!added) break;
     }
+    // last: the held jump-table cases still outside every function (their switch wasn't resolved) are taken as
+    // functions after all, and the rounds go on from there
+    if (hold_cases_) {
+        hold_cases_ = false;
+        size_t added = 0;
+        for (uint32_t v : held_cases_) {
+            if (!funcs_.count(v) && mark_at(v) == B_NONE) { queue(v, FuncOrigin::DataPtr); ++added; }
+        }
+        held_cases_.clear();
+        drain();
+        for (int round = 0; added && round < 8; ++round) {
+            added = 0;
+            if (opt.scan_data_pointers) { added += scan_data_pointers(); drain(); }
+            if (opt.scan_gaps) { added += scan_gaps(); drain(); }
+        }
+    }
     compute_stats();
 }
 
@@ -488,6 +504,20 @@ size_t Analyser::scan_data_pointers() {
             if (m == B_TABLE) continue;   // a switch's jump table: its cases are walked with its function
             uint32_t v;
             if (!pe_.read_u32(slot, v) || !in_code(v) || funcs_.count(v)) continue;
+            // a switch's jump table whose function hasn't been found yet (it's found later, in a gap): three or more
+            // relocated addresses in a row, each a little before the table. Taken now, every case would become a
+            // function with its own copy of the rest of the switch (Alan Wake's physics: 35 copies of a 10,000
+            // instruction function, 77 MB of C). Held until the rounds are done; walking the function reaches them.
+            if (step == 2 && hold_cases_ && m == B_NONE) {
+                auto case_like = [&](uint32_t s) {
+                    uint32_t t;
+                    return reloc_slots.count(s) && pe_.read_u32(s, t) && in_code(t) && t < s && s - t < 0x40000;
+                };
+                int run = 1;
+                for (uint32_t s = slot - 4; run < 3 && case_like(s); s -= 4) ++run;
+                for (uint32_t s = slot + 4; run < 3 && case_like(s); s += 4) ++run;
+                if (run >= 3 && case_like(slot)) { held_cases_.push_back(v); continue; }
+            }
             const uint8_t* p = pe_.ptr_va(v);
             if (mark_at(v) == B_INSN) {
                 // already walked as part of something else (a vtable kept in .text, msvcr110.dll): a function of its
@@ -558,6 +588,52 @@ size_t Analyser::scan_data_pointers() {
     return added;
 }
 
+// The length of a padding instruction at va (int3, nop of any length, xchg / lea of a register to itself), 0 if
+// it's something else
+uint32_t Analyser::pad_len(uint32_t va) const {
+    static thread_local ZydisDecoder dec = make_decoder();
+    ZydisDecodedInstruction in;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    const uint8_t* q = pe_.ptr_va(va);
+    if (!q) return 0;
+    if (*q == 0xCC || *q == 0x90) return 1;
+    size_t avail = std::min<size_t>(15, code_hi_ - va);
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, q, avail, &in, ops))) return 0;
+    switch (in.mnemonic) {
+    case ZYDIS_MNEMONIC_NOP: case ZYDIS_MNEMONIC_INT3: return in.length;
+    case ZYDIS_MNEMONIC_XCHG:   // (not "mov edi,edi": that's a hot-patchable function's first instruction)
+        if (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value == ops[1].reg.value)
+            return in.length;
+        return 0;
+    case ZYDIS_MNEMONIC_LEA:
+        // lea esi,[esi+0] and GCC's lea esi,[esi*1+0] / [esi+eiz*1+0]
+        if (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[1].mem.disp.value == 0 &&
+            ((ops[1].mem.base == ops[0].reg.value && ops[1].mem.index == ZYDIS_REGISTER_NONE) ||
+             (ops[1].mem.base == ZYDIS_REGISTER_NONE && ops[1].mem.index == ops[0].reg.value && ops[1].mem.scale <= 1)))
+            return in.length;
+        return 0;
+    default: return 0;
+    }
+}
+
+// An instruction's length at va (1 where it doesn't decode), whether it ends a routine, and a direct jmp's target
+uint32_t Analyser::insn_len(uint32_t va, bool* ends, uint32_t* target) const {
+    static thread_local ZydisDecoder dec = make_decoder();
+    ZydisDecodedInstruction in;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    const uint8_t* q = pe_.ptr_va(va);
+    *ends = false;
+    *target = 0;
+    if (!q) return 1;
+    size_t avail = std::min<size_t>(15, code_hi_ - va);
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, q, avail, &in, ops))) return 1;
+    if (in.mnemonic == ZYDIS_MNEMONIC_JMP && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+        *target = va + in.length + (uint32_t)ops[0].imm.value.s;
+    *ends = in.mnemonic == ZYDIS_MNEMONIC_RET || in.mnemonic == ZYDIS_MNEMONIC_JMP || in.mnemonic == ZYDIS_MNEMONIC_UD2 ||
+            in.mnemonic == ZYDIS_MNEMONIC_HLT;
+    return in.length;
+}
+
 size_t Analyser::scan_gaps() {
     size_t added = 0;
     for (uint32_t va = code_lo_; va < code_hi_; ++va) {
@@ -569,21 +645,51 @@ size_t Analyser::scan_gaps() {
         if (!prev_ok) {
             uint8_t pb = *pe_.ptr_va(va - 1);
             uint8_t pm = mark_at(va - 1);
-            prev_ok = pb == 0xCC || pb == 0x90 || pm != B_NONE;
+            prev_ok = pb == 0xCC || pb == 0x90 || pm != B_NONE || pad_start_.count(va);
         }
         const uint8_t* q = pe_.ptr_va(va);
         bool hotpatch = va + 2 < code_hi_ && q[0] == 0x8B && q[1] == 0xFF;           // MSVC "mov edi,edi" entry
         bool after_ret = va > code_lo_ && (*pe_.ptr_va(va - 1) == 0xC3 || (va > code_lo_ + 2 && *pe_.ptr_va(va - 3) == 0xC2));
-        if ((prev_ok && (va & 0xF) == 0) || hotpatch || (after_ret && q[0] == 0x55 && q[1] == 0x8B && q[2] == 0xEC)) {
+        if ((prev_ok && (va & 0xF) == 0) || hotpatch || pad_start_.count(va) || (after_ret && q[0] == 0x55 && q[1] == 0x8B && q[2] == 0xEC)) {
             queue(va, FuncOrigin::Gap);
             ++added;
         }
-        // skip to end of this run
-        while (va + 1 < code_hi_ && mark_at(va + 1) == B_NONE) {
-            uint8_t nb = *pe_.ptr_va(va + 1);
-            if (nb == 0xCC || nb == 0x90) break;
-            ++va;
+        // skip to the end of this run, an instruction at a time. Padding (int3, nops, "lea esi,[esi+0]", "mov edi,edi")
+        // that fills up to a 16-byte boundary ends it, and a function may start there; 0xCC or 0x90 bytes inside an
+        // instruction (a displacement, an immediate) don't (Alan Wake's physics interpreter came out as dozens of
+        // "functions" that way, each a copy of the rest of it)
+        uint32_t p = va;
+        bool ended = false;   // the last instruction ended a routine (ret, jmp, int3...)
+        uint32_t jmp_to = 0;  // where it jumped to (a direct jmp)
+        while (p < code_hi_ && mark_at(p) == B_NONE) {
+            uint32_t len = pad_len(p);
+            if (len) {
+                // padding between functions: int3 only (MSVC), or after the end of a routine (GCC's nops); a
+                // compiler's alignment of a loop inside a function ("lea ebx,[ebx+0]", nops) follows other code
+                uint32_t e = p;
+                bool all_int3 = true;
+                while (e < code_hi_ && mark_at(e) == B_NONE && (len = pad_len(e)) != 0) {
+                    for (uint32_t k = 0; k < len; ++k) all_int3 = all_int3 && *pe_.ptr_va(e + k) == 0xCC;
+                    e += len;
+                }
+                // what follows looks like a function's start ("mov edi,edi", "push ebp / mov ebp,esp")
+                const uint8_t* f = e + 3 <= code_hi_ ? pe_.ptr_va(e) : nullptr;
+                bool starts = f && ((f[0] == 0x8B && f[1] == 0xFF) || (f[0] == 0x55 && f[1] == 0x8B && f[2] == 0xEC));
+                // (a jump just past the padding is the same function going on: MSVC enters an aligned loop that way)
+                // (16 bytes or more is never a loop's alignment)
+                bool between = all_int3 || e - p >= 16 || (ended && !(jmp_to >= e && jmp_to < e + 0x1000));
+                if (e >= code_hi_ || mark_at(e) != B_NONE || (between && ((e & 0xF) == 0 || starts))) {
+                    if (e < code_hi_ && mark_at(e) == B_NONE) pad_start_.insert(e);
+                    p = e;
+                    break;
+                }
+                p = e;
+                ended = false;
+                continue;
+            }
+            p += insn_len(p, &ended, &jmp_to);
         }
+        va = p - 1;
     }
     return added;
 }

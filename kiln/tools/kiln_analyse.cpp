@@ -23,6 +23,9 @@ int main(int argc, char** argv) {
     opt.progress = [](const char* phase, uint64_t done, uint64_t total) {
         std::fprintf(stderr, "\r%s %llu/%llu   ", phase, (unsigned long long)done, (unsigned long long)total);
     };
+    // exported functions are entry points, as when a game's modules are recompiled (modules.cpp)
+    for (const auto& e : pe.exports())
+        if (e.rva && pe.is_code_va(pe.image_base() + e.rva)) opt.extra_entries.push_back(pe.image_base() + e.rva);
     a.run(opt);
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "\nanalysed in %.2fs\n", secs);

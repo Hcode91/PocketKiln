@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace kiln {
@@ -83,6 +84,8 @@ private:
     void drain();
     size_t scan_data_pointers();
     size_t scan_gaps();
+    uint32_t pad_len(uint32_t va) const;
+    uint32_t insn_len(uint32_t va, bool* ends, uint32_t* target) const;
     void compute_stats();
 
     const PeImage& pe_;
@@ -91,6 +94,11 @@ private:
     std::map<uint32_t, Function> funcs_;
     std::vector<uint32_t> pending_;
     std::vector<JumpTable> tables_;
+    // case addresses of jump tables in the code section whose function wasn't found yet (see scan_data_pointers)
+    std::vector<uint32_t> held_cases_;
+    bool hold_cases_ = true;
+    // 16-byte aligned addresses that padding leads up to (gap functions may start there)
+    std::unordered_set<uint32_t> pad_start_;
     AnalysisStats stats_;
     AnalysisOptions opt_;
 };
