@@ -461,7 +461,51 @@ extern "C" int kiln_is_paused() { return g_pause_addr && rd32(g_pause_addr) ? 1 
 struct CheatW { uint32_t addr, size, value; };
 static std::vector<CheatW> g_cheats;
 void cheat_add(uint32_t addr, uint32_t size, uint32_t value) { g_cheats.push_back({addr, size, value}); }
+// one-shot writes (a level select): made at the start of a frame once the condition holds ("addr:size:value", or
+// none), from any thread
+static std::mutex g_warp_mu;
+static std::vector<CheatW> g_warp_writes;
+static CheatW g_warp_when{0, 0, 0};
+static bool g_warp_pending = false;
+static bool parse_writes(const std::string& spec, std::vector<CheatW>& out) {
+    size_t a = 0;
+    while (a < spec.size()) {
+        size_t b = spec.find(',', a);
+        if (b == std::string::npos) b = spec.size();
+        std::string w = spec.substr(a, b - a);
+        unsigned long ad = 0, sz = 0, v = 0;
+        if (sscanf(w.c_str(), "%li:%lu:%li", (long*)&ad, &sz, (long*)&v) == 3 && (sz == 1 || sz == 2 || sz == 4))
+            out.push_back({(uint32_t)ad, (uint32_t)sz, (uint32_t)v});
+        a = b + 1;
+    }
+    return !out.empty();
+}
+void warp_request(const std::string& writes, const std::string& when) {
+    std::vector<CheatW> w, c;
+    if (!parse_writes(writes, w)) { log("warp: nothing to write in \"%s\"", writes.c_str()); return; }
+    parse_writes(when, c);
+    std::lock_guard<std::mutex> lk(g_warp_mu);
+    g_warp_writes = w;
+    g_warp_when = c.empty() ? CheatW{0, 0, 0} : c[0];
+    g_warp_pending = true;
+    log("warp: %zu writes queued%s", w.size(), c.empty() ? "" : " (waiting for the game to be ready)");
+}
+static uint32_t rd_size(uint32_t a, uint32_t size) { return size == 1 ? rd8(a) : size == 2 ? rd16(a) : rd32(a); }
+uint32_t peek_guest(uint32_t a, uint32_t size) { return rd_size(a, size); }
+static void warp_apply() {
+    std::lock_guard<std::mutex> lk(g_warp_mu);
+    if (!g_warp_pending) return;
+    if (g_warp_when.size && rd_size(g_warp_when.addr, g_warp_when.size) != g_warp_when.value) return;
+    for (auto& w : g_warp_writes) {
+        if (w.size == 1) wr8(w.addr, (uint8_t)w.value);
+        else if (w.size == 2) wr16(w.addr, (uint16_t)w.value);
+        else wr32(w.addr, w.value);
+    }
+    g_warp_pending = false;
+    log("warp: done");
+}
 void cheats_apply() {
+    warp_apply();
     for (auto& w : g_cheats) {
         if (w.size == 1) wr8(w.addr, (uint8_t)w.value);
         else if (w.size == 2) wr16(w.addr, (uint16_t)w.value);

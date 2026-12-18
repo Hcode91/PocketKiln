@@ -367,6 +367,7 @@ class GameActivity : Activity() {
         lastBack = 0L
         val items = mutableListOf<Pair<String, () -> Unit>>("Back to the game" to {})
         menu?.let { m -> items += "Controls (${profile.name})" to { m.show() } }
+        if (!cfg?.levelSelectJson.isNullOrEmpty()) items += "Level select" to { levelSelect() }
         items += "Keyboard (type into the game)" to { toggleKeyboard() }
         items += "Capture a frame" to { captureFrame() }
         if (cfg?.isWin64 == true) items += "Stuck? Write what the game is doing to the log" to {
@@ -377,6 +378,37 @@ class GameActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Paused")
             .setItems(items.map { it.first }.toTypedArray()) { _, k -> items[k].second() }
+            .setOnDismissListener { hideSystemUi() }
+            .show()
+    }
+
+    // A game's level select (its config's "level_select"): pick a character, then a stage; the game goes there once
+    // it's being played (not in a menu or cutscene), by writing its next level and asking it to change level.
+    private fun levelSelect() {
+        val ls = try { org.json.JSONObject(cfg?.levelSelectJson ?: return) } catch (e: Exception) { return }
+        val chars = ls.optJSONArray("characters") ?: return
+        val names = (0 until chars.length()).map { chars.getJSONObject(it).optString("name") }
+        AlertDialog.Builder(this)
+            .setTitle("Level select: who?")
+            .setItems(names.toTypedArray()) { _, ci ->
+                val ch = chars.getJSONObject(ci)
+                val stages = ch.optJSONArray("stages") ?: return@setItems
+                val stageNames = (0 until stages.length()).map { stages.getJSONObject(it).optString("name") }
+                AlertDialog.Builder(this)
+                    .setTitle("${ch.optString("name")}: where?")
+                    .setItems(stageNames.toTypedArray()) { _, si ->
+                        val st = stages.getJSONObject(si)
+                        val writes = ls.optString("set")
+                            .replace("{character}", ch.optInt("value").toString())
+                            .replace("{level}", st.optInt("level").toString())
+                            .replace("{act}", st.optInt("act").toString())
+                            .replace("{mode}", st.optInt("mode").toString())
+                        Kiln.warp(writes, ls.optString("when"))
+                        android.widget.Toast.makeText(this, "Going to ${st.optString("name")} as ${ch.optString("name")} (once you're playing, not in a menu or cutscene)", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                    .setOnDismissListener { hideSystemUi() }
+                    .show()
+            }
             .setOnDismissListener { hideSystemUi() }
             .show()
     }

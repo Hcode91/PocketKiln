@@ -13,6 +13,8 @@
 #include "../runtime/platform.h"
 #include "../runtime/perf_flags.h"
 
+namespace krt { void warp_request(const std::string& writes, const std::string& when); uint32_t peek_guest(uint32_t a, uint32_t size); }
+
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -172,6 +174,23 @@ static void poll_control() {
             g_typed.push_back(0x80000000u | (uint32_t)vk);
         } else if (l == "shot") {
             g_shot_now = true;
+        } else if (l.rfind("peek ", 0) == 0) {   // peek ADDR SIZE ...: guest memory values to the log
+            std::string out;
+            const char* q = l.c_str() + 5;
+            unsigned long a, sz;
+            int n;
+            while (sscanf(q, "%li %lu%n", (long*)&a, &sz, &n) == 2) {
+                char b[48];
+                snprintf(b, sizeof b, " %08lX=%u", a, krt::peek_guest((uint32_t)a, (uint32_t)sz));
+                out += b;
+                q += n;
+            }
+            fprintf(stderr, "[host] peek:%s\n", out.c_str());
+        } else if (l.rfind("warp ", 0) == 0) {   // warp <writes> [when]: a one-shot write (level select)
+            std::string rest = l.substr(5), when;
+            size_t sp = rest.find(' ');
+            if (sp != std::string::npos) { when = rest.substr(sp + 1); rest = rest.substr(0, sp); }
+            krt::warp_request(rest, when);
         } else if (l.rfind("env ", 0) == 0 && l.find(' ', 4) != std::string::npos) {   // env NAME VALUE
             size_t sp = l.find(' ', 4);
             setenv(l.substr(4, sp - 4).c_str(), l.substr(sp + 1).c_str(), 1);

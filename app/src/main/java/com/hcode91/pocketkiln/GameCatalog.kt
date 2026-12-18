@@ -93,6 +93,9 @@ data class GameConfig(
      *  ("gamepad" in the game's config: "a", "b", "x", "y", "lb", "rb", "lt", "rt", "start", "select", "l3", "r3" ->
      *  "mouse_l", "mouse_r" or a key as the fps buttons name them). The player's control profile can change any. */
     val gamepad: Map<String, String> = emptyMap(),
+    /** The game's level select ("level_select" in its config: characters, their stages, and the memory writes that
+     *  go there), as JSON; empty if it has none. */
+    val levelSelectJson: String = "",
 ) {
     /** [groups]: "Group1=" / "Group2=Data" lines (each archive group's folder); [patchName]: the official update's
      *  installer, picked after the game's own one (empty: none); [keep]: lower-case patterns of files the update
@@ -255,6 +258,7 @@ object GameCatalog {
             modFolders = j.optJSONObject("mod_folders")?.let { o ->
                 o.keys().asSequence().associate { it.lowercase() to o.getString(it) }
             } ?: emptyMap(),
+            levelSelectJson = j.optJSONObject("level_select")?.toString() ?: "",
             gamepad = j.optJSONObject("gamepad")?.let { o -> o.keys().asSequence().associate { it.lowercase() to o.getString(it) } } ?: emptyMap(),
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
             j2meScreen = j.optJSONObject("j2me")?.optJSONArray("screen")?.let { it.getInt(0) to it.getInt(1) } ?: (176 to 208),

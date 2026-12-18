@@ -17,6 +17,8 @@ namespace krt {
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 extern bool g_perf_overlay; // FPS / timing overlay on screen (rt_d3d9.cpp)
 void cheats_apply();
+// one-shot writes ("addr:size:value,..."), made once the condition ("addr:size:value" or "") holds: a level select
+void warp_request(const std::string& writes, const std::string& when);
 void screen_size_for_taps(float* w, float* h);   // rt_dxvk9.cpp: the screen taps are mapped from
 void touch_modes_configure(uint32_t addr, const std::vector<uint32_t>& play, uint32_t size = 2);
 extern "C" int kiln_in_menu();

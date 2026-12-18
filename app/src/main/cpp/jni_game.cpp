@@ -31,7 +31,8 @@ extern "C" void pocketkiln_thread_altstack();
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "PocketKiln", __VA_ARGS__)
 
-namespace krt { void log(const char* fmt, ...); void d3d10_capture(const char* dir); void set_achievement_names(const std::vector<std::string>& names); }
+namespace krt { void log(const char* fmt, ...); void d3d10_capture(const char* dir); void set_achievement_names(const std::vector<std::string>& names);
+                void warp_request(const std::string& writes, const std::string& when); }
 #define krt_log_c(...) krt::log(__VA_ARGS__)
 
 namespace {
@@ -148,6 +149,9 @@ Java_com_hcode91_pocketkiln_Kiln_inMenu(JNIEnv*, jclass) { return kiln_in_menu()
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setPaused(JNIEnv*, jclass, jboolean p) { kplat::android_pause(p); }
+// One-shot writes into the game's memory ("addr:size:value,..."), made once "addr:size:value" holds: a level select
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_warp(JNIEnv* env, jclass, jstring writes, jstring when) { krt::warp_request(jstr(env, writes), jstr(env, when)); }
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_setFrameLimit(JNIEnv*, jclass, jint fps) { kplat::android_frame_limit(fps); }
 extern "C" JNIEXPORT void JNICALL

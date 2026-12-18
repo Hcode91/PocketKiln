@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- Sonic Adventure DX: a **Level select** in the in-game menu (Back), for testing. Pick Sonic, Tails, Knuckles,
+  Amy, Big or E-102 Gamma, then any of their stages, bosses, sub-games (Sky Chase, Sand Hill, Twinkle Circuit) or
+  an area of Station Square, Mystic Ruins or the Egg Carrier. The game goes there as soon as you're playing (not in a
+  menu or cutscene). The stage lists are the game's own Trial lists. It works by setting the game's next level,
+  character and mode and asking it to change level, a one-shot memory write that a game's config can set up
+  ("level_select"). Every kind was tested on the desktop runner (each character's stages, bosses, the fields, Sky
+  Chase, Sand Hill and Twinkle Circuit).
+- PC: the switch-table check found no other cut-short switches in Sonic Adventure DX after the issue #4 fix (all
+  1,535 checked).
 ## 0.20.0
 
 - iPhone: **sound in Sonic Spinball** (issue #4) and other games that play OpenAL "static" buffers. Apple's
