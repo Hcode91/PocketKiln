@@ -8,8 +8,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   with its decrypted executable saved in it as EBOOT.elf, and PocketKiln recompiles the Cell PPU code to native
   Android code on your phone and runs it on its new PS3 player (PPU threads, LV2 system calls, the system modules,
   SPURS with an SPU interpreter, a software RSX, cellAudio through AAudio, the DualShock 3 on screen or a
-  controller). It boots to the loading screen; the menu's 3D scene is drawn but doesn't reach the screen yet, and
-  it's slow. The game's disc folder is never written to.
+  controller). It plays the opening movie (Bink, decoded on the SPU interpreter), shows the loading screen and
+  fades in the main menu's Empire City scene; it's very slow (the graphics are drawn in software). The game's disc folder is never written to.
 - **Alan Wake's American Nightmare** looked far too dark: the Direct3D 9 layer now applies the game's gamma ramp
   (its brightness), sRGB reads and writes, and float (HDR) render targets.
 
