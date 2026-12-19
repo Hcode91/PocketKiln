@@ -25,6 +25,7 @@ add_library(kiln_core STATIC
     src/gm.cpp
     src/gm_native.cpp
     src/recomp64.cpp
+    src/recomp16.cpp
     src/modules64.cpp
     src/inno.cpp
     src/gog_rar.cpp
@@ -81,6 +82,8 @@ if(KILN_BUILD_TOOLS AND NOT ANDROID)
     add_executable(kiln-gm-dis tools/kiln_gm_dis.cpp)
     add_executable(kiln-recomp64 tools/kiln_recomp64.cpp)
     target_link_libraries(kiln-recomp64 PRIVATE kiln_core)
+    add_executable(kiln-recomp16 tools/kiln_recomp16.cpp)
+    target_link_libraries(kiln-recomp16 PRIVATE kiln_core)
     # differential tester: runs instructions on the real CPU, so x86-64 hosts only
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         enable_language(ASM)
