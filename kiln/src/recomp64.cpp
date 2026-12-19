@@ -883,6 +883,21 @@ std::string Func::emit_insn(const Insn& i, bool& term, Recomp64Stats& st) {
     std::string b;
 
     // x87: interpreted by the runtime (MSVC x64 code barely uses it)
+    // fcomi/fucomi set EFLAGS (the generated code's flags), so they're done here; the popping ones then pop through the runtime
+    if (m == ZYDIS_MNEMONIC_FCOMI || m == ZYDIS_MNEMONIC_FUCOMI || m == ZYDIS_MNEMONIC_FCOMIP || m == ZYDIS_MNEMONIC_FUCOMIP) {
+        int r1 = nv > 1 && i.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER ? i.o[1].reg.value - ZYDIS_REGISTER_ST0 : 1;
+        std::string s = fmt("{fx=k64comi(c->st[c->top&7],c->st[(c->top+%d)&7]);fk=KF64(K64F_EAGER,3);", r1);
+        if (m == ZYDIS_MNEMONIC_FCOMIP || m == ZYDIS_MNEMONIC_FUCOMIP) s += fmt("k64_x87(c,%s,%d,0);", hx(i.va).c_str(), (int)ZYDIS_MNEMONIC_FSTP);
+        return s + "}";
+    }
+    {   // fcmovcc: ST0 = ST(i) if the condition holds
+        int cc = m == ZYDIS_MNEMONIC_FCMOVB ? 2 : m == ZYDIS_MNEMONIC_FCMOVNB ? 3 : m == ZYDIS_MNEMONIC_FCMOVE ? 4 : m == ZYDIS_MNEMONIC_FCMOVNE ? 5
+               : m == ZYDIS_MNEMONIC_FCMOVBE ? 6 : m == ZYDIS_MNEMONIC_FCMOVNBE ? 7 : m == ZYDIS_MNEMONIC_FCMOVU ? 10 : m == ZYDIS_MNEMONIC_FCMOVNU ? 11 : -1;
+        if (cc >= 0) {
+            int r1 = nv > 1 && i.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER ? i.o[1].reg.value - ZYDIS_REGISTER_ST0 : 1;
+            return fmt("if(k64cond(%d,fk,fa,fb,fr,fx))c->st[c->top&7]=c->st[(c->top+%d)&7];", cc, r1);
+        }
+    }
     if (i.d.meta.isa_ext == ZYDIS_ISA_EXT_X87 || m == ZYDIS_MNEMONIC_FISTTP) {
         st.via_runtime[std::string("x87:") + ZydisMnemonicGetString(m)]++;
         int64_t opnd = 0;

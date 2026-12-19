@@ -599,6 +599,49 @@ void k64_x87(K64* c, uint64_t va, int op, uint64_t ea) {
         if (bytes) w16(ea, v); else c->r[0] = (c->r[0] & ~0xFFFFull) | v;
         return;
     }
+    // compares: C0 (bit 8) below, C2 (bit 10) unordered, C3 (bit 14) equal
+    case ZYDIS_MNEMONIC_FCOM: case ZYDIS_MNEMONIC_FCOMP: case ZYDIS_MNEMONIC_FCOMPP: case ZYDIS_MNEMONIC_FUCOM:
+    case ZYDIS_MNEMONIC_FUCOMP: case ZYDIS_MNEMONIC_FUCOMPP: case ZYDIS_MNEMONIC_FICOM: case ZYDIS_MNEMONIC_FICOMP:
+    case ZYDIS_MNEMONIC_FTST: {
+        double a = *st(c, 0);
+        double b = m == ZYDIS_MNEMONIC_FTST ? 0.0
+                 : bytes ? ld(m == ZYDIS_MNEMONIC_FICOM || m == ZYDIS_MNEMONIC_FICOMP)
+                 : *st(c, r1 ? r1 : (r0 ? r0 : 1));
+        c->fsw &= ~0x4500;
+        if (std::isnan(a) || std::isnan(b)) c->fsw |= 0x4500;
+        else if (a < b) c->fsw |= 0x0100;
+        else if (a == b) c->fsw |= 0x4000;
+        if (m == ZYDIS_MNEMONIC_FCOMP || m == ZYDIS_MNEMONIC_FUCOMP || m == ZYDIS_MNEMONIC_FICOMP) fpop(c);
+        if (m == ZYDIS_MNEMONIC_FCOMPP || m == ZYDIS_MNEMONIC_FUCOMPP) { fpop(c); fpop(c); }
+        return;
+    }
+    case ZYDIS_MNEMONIC_FXAM: {
+        double a = *st(c, 0);
+        c->fsw &= ~0x4700;
+        if (std::signbit(a)) c->fsw |= 0x0200;                          // C1 sign
+        if (!(c->ftag & (1u << c->top))) c->fsw |= 0x4100;               // empty
+        else if (std::isnan(a)) c->fsw |= 0x0100;
+        else if (std::isinf(a)) c->fsw |= 0x0500;
+        else if (a == 0) c->fsw |= 0x4000;
+        else if (std::fpclassify(a) == FP_SUBNORMAL) c->fsw |= 0x4400;
+        else c->fsw |= 0x0400;
+        return;
+    }
+    case ZYDIS_MNEMONIC_FRNDINT: *st(c, 0) = rnd(*st(c, 0)); return;
+    case ZYDIS_MNEMONIC_FSCALE: *st(c, 0) = std::ldexp(*st(c, 0), (int)std::trunc(*st(c, 1))); return;
+    case ZYDIS_MNEMONIC_FSIN: *st(c, 0) = std::sin(*st(c, 0)); c->fsw &= ~0x0400; return;
+    case ZYDIS_MNEMONIC_FCOS: *st(c, 0) = std::cos(*st(c, 0)); c->fsw &= ~0x0400; return;
+    case ZYDIS_MNEMONIC_FSINCOS: { double a = *st(c, 0); *st(c, 0) = std::sin(a); fpush(c, std::cos(a)); c->fsw &= ~0x0400; return; }
+    case ZYDIS_MNEMONIC_FPTAN: *st(c, 0) = std::tan(*st(c, 0)); fpush(c, 1.0); c->fsw &= ~0x0400; return;
+    case ZYDIS_MNEMONIC_FPATAN: { double x = fpop(c); *st(c, 0) = std::atan2(*st(c, 0), x); return; }
+    case ZYDIS_MNEMONIC_F2XM1: *st(c, 0) = std::exp2(*st(c, 0)) - 1.0; return;
+    case ZYDIS_MNEMONIC_FYL2X: { double x = fpop(c); *st(c, 0) = *st(c, 0) * std::log2(x); return; }
+    case ZYDIS_MNEMONIC_FYL2XP1: { double x = fpop(c); *st(c, 0) = *st(c, 0) * std::log2(x + 1.0); return; }
+    case ZYDIS_MNEMONIC_FLDL2E: fpush(c, 1.44269504088896340736); return;
+    case ZYDIS_MNEMONIC_FLDL2T: fpush(c, 3.32192809488736234787); return;
+    case ZYDIS_MNEMONIC_FXTRACT: { int e = 0; double f = std::frexp(*st(c, 0), &e); *st(c, 0) = (double)(e - 1); fpush(c, f * 2.0); return; }
+    case ZYDIS_MNEMONIC_FINCSTP: c->top = (c->top + 1) & 7; return;
+    case ZYDIS_MNEMONIC_FDECSTP: c->top = (c->top - 1) & 7; return;
     case ZYDIS_MNEMONIC_FNSTCW: w16(ea, c->fcw); return;
     case ZYDIS_MNEMONIC_FLDCW: c->fcw = m16(ea); return;
     case ZYDIS_MNEMONIC_FNCLEX: c->fsw &= 0x7F00; return;

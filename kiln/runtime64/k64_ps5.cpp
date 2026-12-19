@@ -132,7 +132,9 @@ Mutex* new_mutex(int type) {
     auto* mx = new Mutex;
     pthread_mutexattr_t a;
     pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, type == 2 ? PTHREAD_MUTEX_RECURSIVE : type == 1 ? PTHREAD_MUTEX_ERRORCHECK : PTHREAD_MUTEX_NORMAL);
+    // FreeBSD's libthr (the PS5's): an adaptive mutex (4) locked again by its owner fails with EDEADLK like an
+    // error-checking one, rather than hanging like a normal one
+    pthread_mutexattr_settype(&a, type == 2 ? PTHREAD_MUTEX_RECURSIVE : (type == 1 || type == 4) ? PTHREAD_MUTEX_ERRORCHECK : PTHREAD_MUTEX_NORMAL);
     pthread_mutex_init(&mx->m, &a);
     pthread_mutexattr_destroy(&a);
     return mx;
