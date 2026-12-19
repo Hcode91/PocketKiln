@@ -623,7 +623,42 @@ void render(uint32_t* rgba) {
 }
 
 // a program's environment (at segment 0300, in DOS's own memory) and command line (its PSP at 80h)
+// a BDF font's glyphs into the table: 16 rows, ascent 14 (Shinonome's), a byte (8 wide) or two (16 wide) per row
+static bool read_bdf(const std::string& path, std::vector<uint8_t>& d, bool kanji) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char line[256];
+    int enc = -1, bw = 0, bh = 0, bx = 0, by = 0, row = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "ENCODING ", 9)) enc = atoi(line + 9);
+        else if (!strncmp(line, "BBX ", 4)) sscanf(line + 4, "%d %d %d %d", &bw, &bh, &bx, &by);
+        else if (!strncmp(line, "BITMAP", 6)) row = 0;
+        else if (!strncmp(line, "ENDCHAR", 7)) { row = -1; enc = -1; }
+        else if (row >= 0 && enc >= 0) {
+            unsigned v = (unsigned)strtoul(line, nullptr, 16);
+            int rr = 16 - 2 - (by + bh) + row++;
+            if (rr < 0 || rr >= 16) continue;
+            if (!kanji) { if (enc < 256) d[enc * 16 + rr] = (uint8_t)v; }
+            else {
+                int hi = enc >> 8, lo = enc & 0xFF;
+                if (hi < 0x21 || hi > 0x7E || lo < 0x21 || lo > 0x7E) continue;
+                size_t o = 4096 + (size_t)((hi - 0x21) * 94 + (lo - 0x21)) * 32 + (size_t)rr * 2;
+                d[o] = (uint8_t)(v >> 8); d[o + 1] = (uint8_t)v;
+            }
+        }
+    }
+    fclose(f);
+    return true;
+}
+
 bool load_font(const std::string& path) {
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {   // a folder with the Shinonome BDF files
+        std::vector<uint8_t> d(4096 + 94 * 94 * 32, 0);
+        if (!read_bdf(path + "/shnm8x16r.bdf", d, false) || !read_bdf(path + "/shnmk16.bdf", d, true)) return false;
+        font.swap(d);
+        return true;
+    }
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
     std::vector<uint8_t> d(4096 + 94 * 94 * 32);
