@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include <zlib.h>
 
@@ -530,6 +531,9 @@ bool depth_pass(uint32_t func, float z, float stored) {
     return true;
 }
 
+static int dbg_draws = -1;
+static uint64_t dbg_pixels = 0;
+static V4 dbg_last;
 struct Vtx { V4 pos; V4 out[16]; };
 
 void raster_triangle(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram& fp, const Surface& s) {
@@ -604,6 +608,8 @@ void raster_triangle(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgra
             bool kill;
             V4 col = run_fp(fp, in, kill);
             if (kill) continue;
+            ++dbg_pixels;
+            dbg_last = col;
             if (alpha_test) {
                 float a = col.w;
                 bool pass = depth_pass(alpha_func, a, alpha_ref) || alpha_func == 0x207;
@@ -645,7 +651,12 @@ void raster_triangle(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgra
 
 void draw(const std::vector<uint32_t>& indices) {
     Surface s = surface();
-    if (!s.w || !s.h || s.swizzled) return;
+    if (dbg_draws < 0) { const char* e = getenv("KILN_RSX_LOG"); dbg_draws = e ? atoi(e) : 0; }
+    if (!s.w || !s.h || s.swizzled) {
+        if (dbg_draws > 0) { --dbg_draws; std::fprintf(stderr, "[rsx] draw skipped: surface %ux%u%s\n", s.w, s.h, s.swizzled ? " swizzled" : ""); }
+        ++draws;
+        return;
+    }
     FpProgram fp = load_fp();
     std::vector<Vtx> verts(indices.size());
     for (size_t i = 0; i < indices.size(); ++i) {
@@ -665,6 +676,16 @@ void draw(const std::vector<uint32_t>& indices) {
     case 8: for (size_t i = 0; i + 3 < n; i += 4) { tri(i, i + 1, i + 2); tri(i, i + 2, i + 3); } break;
     case 9: for (size_t i = 0; i + 3 < n; i += 2) { tri(i, i + 1, i + 3); tri(i, i + 3, i + 2); } break;
     default: break;   // points and lines: not drawn yet
+    }
+    if (dbg_draws > 0) {
+        --dbg_draws;
+        std::fprintf(stderr, "[rsx] draw %llu: prim %u, %zu verts, surface %08X %ux%u+%u+%u fmt %u pitch %u%s, z %08X; tris now %llu, "
+                     "pixels %llu, last colour %.3f %.3f %.3f %.3f; pos0 %.2f %.2f %.2f %.2f; cmask %08X ctrl %08X tex0 %08X/%08X fmt %08X\n",
+                     (unsigned long long)draws, prim, verts.size(), s.color_ea, s.w, s.h, s.x, s.y, s.fmt, s.pitch, s.swizzled ? " swz" : "",
+                     s.depth_ea, (unsigned long long)tris, (unsigned long long)dbg_pixels, dbg_last.x, dbg_last.y, dbg_last.z, dbg_last.w,
+                     n ? verts[0].pos.x : 0, n ? verts[0].pos.y : 0, n ? verts[0].pos.z : 0, n ? verts[0].pos.w : 0, R(0x324), R(0x220),
+                     R(0x1A00), R(0x1A04), R(0x1A04 + 4));
+        dbg_pixels = 0;
     }
     ++draws;
 }

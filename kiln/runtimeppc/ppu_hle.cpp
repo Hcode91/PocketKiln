@@ -167,6 +167,20 @@ static void mkdirs(const std::string& p) {
     for (size_t i = 1; i < p.size(); ++i)
         if (p[i] == '/') mkdir(p.substr(0, i).c_str(), 0755);
 }
+// Game files on the host are links to the player's own copies or read-only files. A game writing there (an installer
+// copying the disc to the HDD, say) must never change them: a write through a link replaces the link with a new file of
+// its own, and a read-only file stays read-only even though the runtime may run with the rights to change it.
+static bool writes_allowed(const std::string& h, bool writing, int& fl) {
+    if (!writing) return true;
+    struct stat st;
+    if (lstat(h.c_str(), &st) != 0) return true;
+    if (S_ISLNK(st.st_mode)) {
+        if (!(fl & O_CREAT)) return false;
+        unlink(h.c_str());   // only the link goes: what it pointed at is untouched
+        return true;
+    }
+    return (st.st_mode & S_IWUSR) != 0;
+}
 HLE(cellFsOpen) {   // (path, flags, fd*, arg, size)
     std::string g = rstr(A32(0)), h = host_path(g);
     uint32_t f = A32(1);
@@ -176,6 +190,10 @@ HLE(cellFsOpen) {   // (path, flags, fd*, arg, size)
     if (f & 0x200) fl |= O_TRUNC;
     if (f & 0x400) fl |= O_APPEND;
     if (fl & O_CREAT) mkdirs(h);
+    if (!writes_allowed(h, (fl & (O_WRONLY | O_RDWR | O_TRUNC)) != 0, fl)) {
+        log("cellFsOpen %s: refused a write to a protected file (%s)", g.c_str(), h.c_str());
+        return 0x80010034;   // CELL_FS_EACCES
+    }
     int fd = open(h.c_str(), fl, 0644);
     if (fd < 0) {
         uint32_t e = fs_err();
@@ -311,7 +329,12 @@ uint64_t fs_syscall(PPU* c, uint32_t num, bool& handled) {
         if (A32(2)) w64(A32(2), 4096);
         return CELL_OK;
     }
-    case 831: return truncate(host_path(rstr(A32(0))).c_str(), (off_t)A(1)) ? CELL_ENOENT : CELL_OK;
+    case 831: {
+        std::string h = host_path(rstr(A32(0)));
+        int fl = 0;
+        if (!writes_allowed(h, true, fl)) return 0x80010034;
+        return truncate(h.c_str(), (off_t)A(1)) ? CELL_ENOENT : CELL_OK;
+    }
     case 832: { int fd = host_fd(A32(0)); return fd < 0 || ftruncate(fd, (off_t)A(1)) ? CELL_EBADF : CELL_OK; }
     case 834: return CELL_OK;   // chmod
     case 837: case 838: case 839: return CELL_OK;
