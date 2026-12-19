@@ -260,7 +260,9 @@ HLE(cellGcmUnmapIoAddress) {
     if (ea != 0xFFFF) { w16(g_gcm.io_table + io * 2, 0xFFFF); w16(g_gcm.ea_table + ea * 2, 0xFFFF); }
     return CELL_OK;
 }
-HLE(cellGcmGetOffsetTable) { w32(A32(0), g_gcm.io_table); w32(A32(0) + 4, g_gcm.ea_table); return CELL_OK; }
+// CellGcmOffsetTable {ioAddress, eaAddress}: ioAddress is indexed by effective-address MB and gives the IO MB,
+// eaAddress is indexed by IO MB and gives the effective-address MB
+HLE(cellGcmGetOffsetTable) { w32(A32(0), g_gcm.ea_table); w32(A32(0) + 4, g_gcm.io_table); return CELL_OK; }
 HLE(cellGcmSetDisplayBuffer) {   // (id, offset, pitch, width, height)
     if (A32(0) < 8) g_gcm.disp[A32(0)] = {A32(1), A32(2), A32(3), A32(4)};
     log("display buffer %u: offset %X, %ux%u pitch %u", A32(0), A32(1), A32(3), A32(4), A32(2));

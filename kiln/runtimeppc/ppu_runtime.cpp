@@ -114,6 +114,7 @@ extern "C" void ppu_call(PPU* c, uint32_t addr) {
     auto it = t.find(addr);
     if (it == t.end()) {
         log("call to %08X: no recompiled function there (LR %08llX)", addr, (unsigned long long)c->lr);
+        if (ppu_trace_flag) dump_threads("bad call");
         std::fflush(stderr);
         std::abort();
     }

@@ -39,6 +39,8 @@ struct SpuThread {
 struct Spurs {
     uint32_t ea = 0;
     int nspus = 0;
+    uint32_t spu_prio = 250, ppu_prio = 1000, index = 0;
+    bool exit_if_no_work = false;
     std::vector<SpuThread*> spus;
     std::mutex m;
     std::condition_variable cv;
@@ -235,12 +237,16 @@ HLE(cellSpursInitializeWithAttribute) {   // (spurs, attr)
     sp->ea = s;
     sp->nspus = (int)r32(a + 8);
     if (sp->nspus < 1 || sp->nspus > 6) sp->nspus = 5;
+    sp->spu_prio = r32(a + 12);
+    sp->ppu_prio = r32(a + 16);
+    sp->exit_if_no_work = PPUMEM[a + 20] != 0;
     wb(s + SP_NSPUS, (uint8_t)sp->nspus);
     for (int i = 0; i < 16; ++i) wb(s + SP_MAXCONT + i, 8);
     w32(s + SP_REVISION, r32(a));
     w32(s + SP_SDK, r32(a + 4));
     {
         std::lock_guard<std::mutex> g(g_spurs_m);
+        sp->index = (uint32_t)g_spurs.size();
         g_spurs[s] = sp;
     }
     log("SPURS at %08X: %d SPUs", s, sp->nspus);
@@ -248,7 +254,7 @@ HLE(cellSpursInitializeWithAttribute) {   // (spurs, attr)
         auto* t = new SpuThread;
         t->spurs = sp;
         t->num = i;
-        t->id = 0x02000000 + i;
+        t->id = 0x02000000 + sp->index * 8 + i;
         sp->spus.push_back(t);
         pthread_attr_t at;
         pthread_attr_init(&at);
@@ -312,10 +318,19 @@ HLE(cellSpursReadyCountStore) {   // (spurs, wid, value)
     spurs_wake(sp);
     return CELL_OK;
 }
-HLE(cellSpursGetInfo) {   // (spurs, info*)
+HLE(cellSpursGetInfo) {   // (spurs, info*): CellSpursInfo is 0x118 bytes
     Spurs* sp = spurs_at(A32(0));
-    memset(mem(A32(1)), 0, 0x280);
-    if (sp) w32(A32(1), sp->nspus);
+    uint32_t o = A32(1);
+    if (!sp) return CELL_ESRCH;
+    memset(mem(o), 0, 0x118);
+    w32(o, sp->nspus);
+    w32(o + 4, sp->spu_prio);
+    w32(o + 8, sp->ppu_prio);
+    PPUMEM[o + 12] = sp->exit_if_no_work;
+    w32(o + 0x24, 0x04000100 + sp->index);   // SPU thread group
+    for (int i = 0; i < sp->nspus && i < 8; ++i) w32(o + 0x28 + 4 * i, sp->spus[i]->id);
+    w64(o + 0x48, 0x01000100 + sp->index * 2);       // handler threads
+    w64(o + 0x50, 0x01000101 + sp->index * 2);
     return CELL_OK;
 }
 HLE(cellSpursGetWorkloadInfo) {   // (spurs, wid, info*): {u64 data, u8 priority[8], u32 pm, u32 size, nameClass, nameInstance, ...}
