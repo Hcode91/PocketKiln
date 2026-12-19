@@ -554,6 +554,15 @@ public:
         if (f.insns.empty()) { out += fmt("k16_unimpl(c,0x%05Xu,\"no code\");}\n", K16_LIN_C(f.seg, f.off)); return; }
         // the entry is the first instruction emitted; others follow in address order, with gotos
         out += fmt("goto L_%04X;\n", f.off);
+        // K_R: where a ret went that wasn't back to its call (push address + jmp [table]: a command interpreter's
+        // handlers "returning" into its loop): the call sites' next instructions, and constants naming one of its
+        // instructions (an address it pushes); anywhere else: on up to its caller
+        std::set<uint16_t> resume;
+        for (auto& [off, in] : f.insns)
+            for (unsigned k = 0; k < in.d.operand_count_visible; ++k)
+                if (in.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !in.o[k].imm.is_relative && in.o[k].size == 16 &&
+                    f.insns.count((uint16_t)in.o[k].imm.value.u) && (uint16_t)in.o[k].imm.value.u != off)
+                    resume.insert((uint16_t)in.o[k].imm.value.u);
         for (auto& [off, in] : f.insns) {
             out += fmt("L_%04X:", off);
             uint16_t next = (uint16_t)(off + in.d.length);
@@ -563,11 +572,11 @@ public:
             auto jump = [&](uint16_t t) -> std::string {
                 std::string poll = t <= off ? "if(k16_irq&&(c->fl&K16_IF))k16_irq_service(c);" : "";
                 if (f.insns.count(t)) return poll + fmt("goto L_%04X;", t);
-                return poll + fmt("k16_jmp(c,0x%04Xu,0x%04Xu);return;", f.seg, t);
+                return poll + fmt("k16_jmp(c,0x%04Xu,0x%04Xu);goto K_R;", f.seg, t);
             };
             auto fall = [&]() -> std::string {
                 if (f.insns.count(next)) return "";   // the next one follows (address order) or is reached by goto below
-                return fmt("k16_jmp(c,0x%04Xu,0x%04Xu);return;", f.seg, next);
+                return fmt("k16_jmp(c,0x%04Xu,0x%04Xu);goto K_R;", f.seg, next);
             };
             if (m == ZYDIS_MNEMONIC_JMP) {
                 if (o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) body = jump((uint16_t)(next + o[0].imm.value.s));
@@ -578,11 +587,11 @@ public:
                     body = fmt("switch(%s){", rd(o[0]).c_str());
                     std::set<uint16_t> done;
                     for (uint16_t t : f.tables[off]) if (done.insert(t).second) body += fmt("case 0x%04Xu:goto L_%04X;", t, t);
-                    body += fmt("default:k16_jmp(c,c->sr[1],%s);return;}", rd(o[0]).c_str());
+                    body += fmt("default:k16_jmp(c,c->sr[1],%s);goto K_R;}", rd(o[0]).c_str());
                 } else if (o[0].type == ZYDIS_OPERAND_TYPE_MEMORY && o[0].size == 32) {   // jmp far [mem]
-                    body = fmt("{uint32_t m_=%s;uint32_t o_=rd16(m_),s_=rd16(m_+2);k16_jmp(c,s_,o_);return;}", ea(o[0]).c_str());
+                    body = fmt("{uint32_t m_=%s;uint32_t o_=rd16(m_),s_=rd16(m_+2);k16_jmp(c,s_,o_);goto K_R;}", ea(o[0]).c_str());
                 } else {
-                    body = fmt("k16_jmp(c,c->sr[1],%s);return;", rd(o[0]).c_str());
+                    body = fmt("k16_jmp(c,c->sr[1],%s);goto K_R;", rd(o[0]).c_str());
                 }
             } else if (in.d.meta.category == ZYDIS_CATEGORY_COND_BR && m != ZYDIS_MNEMONIC_LOOP && m != ZYDIS_MNEMONIC_LOOPE && m != ZYDIS_MNEMONIC_LOOPNE) {
                 uint16_t t = (uint16_t)(next + o[0].imm.value.s);
@@ -608,15 +617,17 @@ public:
                 } else {
                     body = fmt("k16_call_near(c,%s,0x%04Xu);", rd(o[0]).c_str(), next);
                 }
+                body += fmt("if(c->ret_ip!=0x%04Xu)goto K_R;", next);   // (its ret went somewhere else)
+                resume.insert(next);
                 body += fall();
             } else if (m == ZYDIS_MNEMONIC_RET) {
                 uint32_t n = in.d.operand_count_visible ? (uint32_t)o[0].imm.value.u : 0;
                 bool far = in.d.opcode == 0xCA || in.d.opcode == 0xCB;
-                body = far ? "k16_pop16(c);c->sr[1]=(uint16_t)k16_pop16(c);" : "k16_pop16(c);";
+                body = far ? "c->ret_ip=k16_pop16(c);c->sr[1]=(uint16_t)k16_pop16(c);" : "c->ret_ip=k16_pop16(c);";
                 if (n) body += fmt("c->esp=(c->esp&0xFFFF0000u)|(uint16_t)(c->esp+%u);", n);
                 body += "return;";
             } else if (m == ZYDIS_MNEMONIC_IRET || m == ZYDIS_MNEMONIC_IRETD) {
-                body = "k16_pop16(c);c->sr[1]=(uint16_t)k16_pop16(c);c->fl=k16_pop16(c)&0x0FD5u;return;";
+                body = "c->ret_ip=k16_pop16(c);c->sr[1]=(uint16_t)k16_pop16(c);c->fl=k16_pop16(c)&0x0FD5u;return;";
             } else if (m == ZYDIS_MNEMONIC_INT && o[0].imm.value.u == 0x20) {
                 body = fmt("k16_int(c,0x20u,0x%04Xu);return;", next);
             } else {
@@ -624,7 +635,9 @@ public:
             }
             out += body + "\n";
         }
-        out += "}\n";
+        out += "K_R:switch(c->ret_ip){";
+        for (uint16_t r : resume) if (f.insns.count(r)) out += fmt("case 0x%04Xu:goto L_%04X;", r, r);
+        out += "default:return;}\n}\n";
     }
     static int condcode(ZydisMnemonic m) {
         switch (m) {

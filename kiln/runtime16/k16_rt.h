@@ -21,6 +21,8 @@ typedef struct K16 {
     uint16_t sr[6];   /* es cs ss ds fs gs */
     uint32_t fl;      /* the flags register */
     void* host;
+    uint32_t ret_ip;  /* the offset the last near/far ret popped: where the program goes on (it can differ from
+                         the call's next instruction: push address + jmp, a routine that changes its return address) */
 } K16;
 
 typedef void (*K16Func)(K16*);
@@ -58,9 +60,15 @@ static inline int k16_is_vram(uint32_t a) { return (a >= 0xA8000u && a < 0xC0000
 static inline uint32_t rd8(uint32_t a) { if (k16_vram_hook && k16_is_vram(a)) return k16_vram_rd(a, 1); return K16MEM[a]; }
 static inline uint32_t rd16(uint32_t a) { if (k16_vram_hook && k16_is_vram(a)) return k16_vram_rd(a, 2); uint16_t v; memcpy(&v, K16MEM + a, 2); return v; }
 static inline uint32_t rd32(uint32_t a) { uint32_t v; memcpy(&v, K16MEM + a, 4); return v; }
-static inline void wr8(uint32_t a, uint32_t v) { if (k16_vram_hook && k16_is_vram(a)) { k16_vram_wr(a, v, 1); return; } K16MEM[a] = (uint8_t)v; }
-static inline void wr16(uint32_t a, uint32_t v) { if (k16_vram_hook && k16_is_vram(a)) { k16_vram_wr(a, v, 2); return; } uint16_t x = (uint16_t)v; memcpy(K16MEM + a, &x, 2); }
-static inline void wr32(uint32_t a, uint32_t v) { memcpy(K16MEM + a, &v, 4); }
+#ifdef K16_WATCH   /* debugging builds: writes to K16_WATCH_LO..HI call k16_watch_hit (break there in a debugger) */
+void k16_watch_hit(uint32_t a, uint32_t v);
+#define K16_W(a, v) do { if ((a) >= K16_WATCH_LO && (a) <= K16_WATCH_HI) k16_watch_hit((a), (v)); } while (0)
+#else
+#define K16_W(a, v) do { } while (0)
+#endif
+static inline void wr8(uint32_t a, uint32_t v) { K16_W(a, v); if (k16_vram_hook && k16_is_vram(a)) { k16_vram_wr(a, v, 1); return; } K16MEM[a] = (uint8_t)v; }
+static inline void wr16(uint32_t a, uint32_t v) { K16_W(a, v); K16_W(a + 1, v >> 8); if (k16_vram_hook && k16_is_vram(a)) { k16_vram_wr(a, v, 2); return; } uint16_t x = (uint16_t)v; memcpy(K16MEM + a, &x, 2); }
+static inline void wr32(uint32_t a, uint32_t v) { K16_W(a, v); memcpy(K16MEM + a, &v, 4); }
 
 /* the stack: SS:SP, 16-bit */
 static inline void k16_push16(K16* c, uint32_t v) { uint16_t sp = (uint16_t)(c->esp - 2); c->esp = (c->esp & 0xFFFF0000u) | sp; wr16(K16_LIN(c->sr[K16_SS], sp), v); }
