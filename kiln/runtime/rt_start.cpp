@@ -55,6 +55,7 @@ const GameModuleInfo* game_module_named(const std::string& name) {
     return nullptr;
 }
 bool game_has_modules() { return !g_game_mods.empty(); }
+std::vector<GameModuleInfo> game_modules() { std::vector<GameModuleInfo> v; for (auto& m : g_game_mods) v.push_back(m.info); return v; }
 const GameModuleInfo* game_module_at(uint32_t base) {
     for (auto& m : g_game_mods) if (m.info.base == base) return &m.info;
     return nullptr;
@@ -408,6 +409,7 @@ int kiln_start(const KilnStartInfo& si) {
         gm.info.win_path = exe_dir_win + "\\" + m.file;
         gm.info.base = im.image_base();
         gm.info.size = im.size_of_image();
+        gm.info.original_base = im.original_base();
         gm.pe = m.pe;
         for (const auto& e : im.exports()) {
             std::string ord = "#" + std::to_string(e.ordinal);
@@ -477,6 +479,7 @@ int kiln_start(const KilnStartInfo& si) {
 
     KCpu* c = cpu_new(8u << 20);
     bind_main_thread(c);
+    if (!si.cheat_table.empty()) cheat_table_load(si.cheat_table);
     if (have_config) {
         {
             std::string want = "," + si.cheats + ",";

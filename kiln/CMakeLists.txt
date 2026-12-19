@@ -14,6 +14,7 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../third_party/zydis ${CMAKE_BINARY_D
 
 add_library(kiln_core STATIC
     src/pe.cpp
+    src/cheattable.cpp
     src/modules.cpp
     src/analyse.cpp
     src/recomp.cpp
@@ -105,6 +106,7 @@ set(KILN_GL_INCLUDE "" CACHE PATH "Extra include dir with EGL/GLES3 headers (des
 if(KILN_BUILD_RUNTIME)
     add_library(kiln_runtime STATIC
         runtime/rt_core.cpp
+        runtime/rt_cheats.cpp
         runtime/rt_cpu.cpp
         runtime/rt_fiber.cpp
         runtime/rt_vec.cpp

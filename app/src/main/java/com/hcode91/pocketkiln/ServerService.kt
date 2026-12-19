@@ -40,6 +40,7 @@ class ServerService : Service() {
         wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PocketKiln:server").apply { acquire() }
         val logDir = File(filesDir, "logs-server").apply { deleteRecursively(); mkdirs() }
+        Kiln.setCheatTable("")
         started = Kiln.startGame(
             intent.getStringExtra("lib")!!, intent.getStringExtra("exe")!!, intent.getStringExtra("gameDir")!!,
             intent.getStringExtra("saveDir")!!, intent.getStringExtra("config")!!, logDir.path, "", false,

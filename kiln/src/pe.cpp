@@ -64,6 +64,7 @@ bool PeImage::load_from_memory(const uint8_t* d, size_t n) {
     if (magic != 0x10B) { error_ = "not PE32"; return false; }
     rd(d, n, oh + 16, entry_rva_);
     rd(d, n, oh + 28, base_);
+    original_base_ = base_;
     rd(d, n, oh + 56, size_of_image_);
     uint32_t size_of_headers = 0, ndirs = 0;
     rd(d, n, oh + 60, size_of_headers);

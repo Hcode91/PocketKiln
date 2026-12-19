@@ -19,6 +19,11 @@ namespace krt {
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 extern bool g_perf_overlay; // FPS / timing overlay on screen (rt_d3d9.cpp)
 void cheats_apply();
+// Cheat Engine tables (rt_cheats.cpp)
+bool cheat_table_load(const std::string& path);
+std::string cheat_table_json();
+std::string cheat_table_set(int idx, const std::string& value, int hold);
+void cheat_table_apply();
 // one-shot writes ("addr:size:value,..."), made once the condition ("addr:size:value" or "") holds: a level select
 void warp_request(const std::string& writes, const std::string& when);
 void screen_size_for_taps(float* w, float* h);   // rt_dxvk9.cpp: the screen taps are mapped from
@@ -165,10 +170,12 @@ struct GameModuleInfo {
     std::string file;      // e.g. Core.dll
     std::string win_path;  // e.g. C:\Game\Content\System\Core.dll
     uint32_t base = 0, size = 0;
+    uint32_t original_base = 0;   // where the file asks to be (tables of addresses made on Windows use it)
 };
 const GameModuleInfo* game_module_named(const std::string& name);   // by file name, any case, ".dll" optional
 const GameModuleInfo* game_module_at(uint32_t base);
 bool game_has_modules();                       // the game is split over its own DLLs
+std::vector<GameModuleInfo> game_modules();    // the exe and its DLLs (empty for a game that is one exe)
 bool runtime_has_dll(const std::string& dll);
 bool import_is_failing_stub(const std::string& dll, const std::string& name);   // a stand-in that only returns an error HRESULT  // the runtime provides functions for this system DLL
 uint32_t game_module_export(const GameModuleInfo& m, const std::string& name);   // "#n" for an ordinal; 0 if none

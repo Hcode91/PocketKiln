@@ -50,6 +50,7 @@ public:
 
     // Moves the image to [new_base], applying its base relocations (only possible when it has them).
     bool rebase(uint32_t new_base);
+    uint32_t original_base() const { return original_base_; }   // the base the file asks for (before any rebase)
     // RVAs of the 32-bit absolute addresses the relocation table fixes up
     const std::vector<uint32_t>& reloc_rvas() const { return relocs_; }
     const std::vector<PeExport>& exports() const { return exports_; }
@@ -77,6 +78,7 @@ private:
     std::vector<PeExport> exports_;
     std::vector<uint32_t> relocs_;
     uint32_t base_ = 0, entry_rva_ = 0, size_of_image_ = 0, timestamp_ = 0;
+    uint32_t original_base_ = 0;
     uint16_t characteristics_ = 0;
     bool has_relocs_ = false;
 };

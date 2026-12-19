@@ -206,12 +206,12 @@ class GameActivity : Activity() {
             if (win64) Kiln.startGame64(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "", (cfg?.modules ?: emptyList()).toTypedArray(),
-            ) else Kiln.startGame(
+            ) else Kiln.setCheatTable(i.getStringExtra("cheatTable") ?: "").let { Kiln.startGame(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("config") ?: "",
                 i.getStringExtra("logDir") ?: "",
                 i.getStringExtra("cheats") ?: "", i.getBooleanExtra("perfOverlay", true),
-            )
+            ) }
         }
     }
 
@@ -369,6 +369,7 @@ class GameActivity : Activity() {
         val items = mutableListOf<Pair<String, () -> Unit>>("Back to the game" to {})
         menu?.let { m -> items += "Controls (${profile.name})" to { m.show() } }
         if (!cfg?.levelSelectJson.isNullOrEmpty()) items += "Level select" to { levelSelect() }
+        if (!intent.getStringExtra("cheatTable").isNullOrEmpty()) items += "Cheats (Cheat Engine table)" to { cheatTableMenu() }
         items += "Keyboard (type into the game)" to { toggleKeyboard() }
         items += "Capture a frame" to { captureFrame() }
         if (cfg?.isWin64 == true) items += "Stuck? Write what the game is doing to the log" to {
@@ -381,6 +382,81 @@ class GameActivity : Activity() {
             .setItems(items.map { it.first }.toTypedArray()) { _, k -> items[k].second() }
             .setOnDismissListener { hideSystemUi() }
             .show()
+    }
+
+    // The imported Cheat Engine table: each value with what it is now; tap one to set it, or to hold it (written again
+    // every frame, Cheat Engine's "freeze"). Groups are headings; script entries are listed but applied at build time.
+    private fun cheatTableMenu() {
+        val arr = try { org.json.JSONArray(Kiln.cheatTableJson()) } catch (e: Exception) { return }
+        if (arr.length() == 0) {
+            AlertDialog.Builder(this).setTitle("Cheats").setMessage("The table didn't load: the game's log says why.")
+                .setPositiveButton("OK", null).setOnDismissListener { hideSystemUi() }.show()
+            return
+        }
+        val rows = (0 until arr.length()).map { arr.getJSONObject(it) }
+        val labels = rows.map { e ->
+            val pad = "\u2003".repeat(e.optInt("depth"))
+            val name = e.optString("name").ifEmpty { "(no name)" }
+            when (e.optString("type")) {
+                "group" -> "$pad\u25B8 $name"
+                "script" -> "$pad$name  \u2014 script, not applied yet"
+                else -> {
+                    val v = e.optString("value")
+                    val dd = e.optJSONArray("dropdown")
+                    val shown = (0 until (dd?.length() ?: 0)).map { dd!!.getJSONArray(it) }.firstOrNull { it.optString(0).equals(v, true) }?.optString(1) ?: v
+                    val note = e.optString("note").takeIf { it.isNotEmpty() && v == "??" }?.let { "  ($it)" } ?: ""
+                    "$pad$name = $shown${if (e.optBoolean("held")) "  \uD83D\uDD12" else ""}$note"
+                }
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Cheats")
+            .setItems(labels.toTypedArray()) { _, k ->
+                val e = rows[k]
+                if (e.optString("type") == "group" || e.optString("type") == "script" || e.optString("value") == "??") { cheatTableMenu(); return@setItems }
+                cheatEdit(e)
+            }
+            .setNegativeButton("Close", null)
+            .setNeutralButton("Refresh") { _, _ -> cheatTableMenu() }
+            .setOnDismissListener { hideSystemUi() }
+            .show()
+    }
+
+    private fun cheatEdit(e: org.json.JSONObject) {
+        val idx = e.optInt("i")
+        val held = e.optBoolean("held")
+        val done = { msg: String -> if (msg.isNotEmpty()) android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show(); cheatTableMenu() }
+        val dd = e.optJSONArray("dropdown")
+        if (dd != null && dd.length() > 0) {
+            val opts = (0 until dd.length()).map { dd.getJSONArray(it) }
+            val names = opts.map { it.optString(1) } + listOf(if (held) "Stop holding it" else "Hold it as it is")
+            AlertDialog.Builder(this).setTitle(e.optString("name"))
+                .setItems(names.toTypedArray()) { _, w ->
+                    done(if (w < opts.size) Kiln.cheatTableSet(idx, opts[w].optString(0), -1) else Kiln.cheatTableSet(idx, "", if (held) 0 else 1))
+                }
+                .setNegativeButton("Back") { _, _ -> cheatTableMenu() }
+                .setOnDismissListener { hideSystemUi() }.show()
+            return
+        }
+        val input = android.widget.EditText(this).apply {
+            setText(e.optString("value"))
+            setSelectAllOnFocus(true)
+            isSingleLine = true
+            inputType = when (e.optString("type")) {
+                "Float", "Double" -> android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+                "Byte", "2 Bytes", "4 Bytes", "8 Bytes", "Binary" -> android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                else -> android.text.InputType.TYPE_CLASS_TEXT
+            }
+        }
+        val box = android.widget.FrameLayout(this).apply { setPadding(48, 16, 48, 0); addView(input) }
+        AlertDialog.Builder(this).setTitle("${e.optString("name")} (${e.optString("type")})")
+            .setView(box)
+            .setPositiveButton("Set") { _, _ -> done(Kiln.cheatTableSet(idx, input.text.toString(), -1)) }
+            .setNeutralButton(if (held) "Stop holding" else "Set and hold") { _, _ ->
+                done(if (held) Kiln.cheatTableSet(idx, "", 0) else Kiln.cheatTableSet(idx, input.text.toString(), 1))
+            }
+            .setNegativeButton("Back") { _, _ -> cheatTableMenu() }
+            .setOnDismissListener { hideSystemUi() }.show()
     }
 
     // A game's level select (its config's "level_select"): pick a character, then a stage; the game goes there once

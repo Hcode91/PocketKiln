@@ -142,6 +142,16 @@ object Kiln {
      *  [whenHolds] ("addr:size:value", or "") is true: a game's level select. */
     @JvmStatic
     external fun warp(writes: String, whenHolds: String)
+    /** A Cheat Engine table (.CT) for the next 32-bit PC game started; "" for none. */
+    @JvmStatic
+    external fun setCheatTable(path: String)
+    /** The running game's table: [{"i","depth","type","name","value","note","held","dropdown":[[value,label],..]}]. */
+    @JvmStatic
+    external fun cheatTableJson(): String
+    /** Sets entry [idx] to [value] ("" keeps it) and holds it every frame (1), stops holding it (0) or leaves that (-1).
+     *  Returns "" or why it couldn't. */
+    @JvmStatic
+    external fun cheatTableSet(idx: Int, value: String, hold: Int): String
     /** The game's "Performance (testing)" switches, a bitmask (kiln/runtime/perf_flags.h); set before the game starts. */
     @JvmStatic
     external fun setPerfFlags(flags: Int)

@@ -983,6 +983,20 @@ class MainActivity : Activity() {
             for ((id, label) in cfg.cheats) p.addView(toggle("Cheat: $label", prefs.getBoolean("cheat_${cfg.id}_$id", false)) {
                 prefs.edit().putBoolean("cheat_${cfg.id}_$id", it).apply()
             })
+            // a Cheat Engine table made for the Windows game: its values are shown in the in-game menu (Cheats)
+            val ct = cheatTableFile(cfg)
+            p.addView(Ui.button(this, if (ct.exists()) "Replace Cheat Engine table (.CT)" else "Import Cheat Engine table (.CT)", R.drawable.ic_download, false) {
+                cheatTarget = cfg
+                d.dismiss()
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_CHEAT_TABLE)
+            }, gap())
+            if (ct.exists()) {
+                p.addView(Ui.button(this, "Remove Cheat Engine table", R.drawable.ic_close, false) {
+                    ct.delete(); d.dismiss(); showSheet(cfg)
+                }, gap())
+                p.addView(Ui.text(this, "In the game, open the menu and pick Cheats to set or hold its values. Its scripts " +
+                    "(Auto Assembler) aren't applied yet.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
+            }
         }
         // pre-launch graphics settings for The Witcher (stored in kiln_registry.txt before the game reads HKCU)
         if (s == State.READY && cfg.id == "witcher-ee-gog") {
@@ -1482,6 +1496,20 @@ class MainActivity : Activity() {
                     .setPositiveButton("OK") { _, _ -> driverTarget?.let { showSheet(it) } }.show()
                 r.getOrNull()?.let { drv -> driverTarget?.let { t -> getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("vkdrv_${t.id}", drv.id).apply() } }
             }
+            REQ_CHEAT_TABLE -> cheatTarget?.let { t ->
+                val r = runCatching {
+                    val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                    val head = String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8)
+                    require(head.contains("<CheatTable")) { "that isn't a Cheat Engine table (.CT). A .CETRAINER or .exe trainer can't be used." }
+                    val f = cheatTableFile(t)
+                    f.parentFile?.mkdirs()
+                    f.writeBytes(bytes)
+                    Regex("<CheatEntry>").findAll(String(bytes, Charsets.UTF_8)).count()
+                }
+                AlertDialog.Builder(this).setTitle("Cheat Engine table")
+                    .setMessage(r.fold({ "Imported ($it entries). In the game, open the menu and pick Cheats." }, { "Couldn't import it: ${it.message}" }))
+                    .setPositiveButton("OK") { _, _ -> showSheet(t) }.show()
+            }
             REQ_GOG -> installFromGog(uri)
             REQ_MOD_FILE -> documentPath(uri)?.let { addMod(File(it)) } ?: modPickFailed()
             REQ_MOD_DIR -> DocumentFile.fromTreeUri(this, uri)?.let { treePath(uri, it) }?.takeIf { it.isNotEmpty() }?.let { addMod(File(it)) } ?: modPickFailed()
@@ -1493,6 +1521,8 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- PC games' renderer
 
     private var driverTarget: GameConfig? = null
+    private var cheatTarget: GameConfig? = null
+    private fun cheatTableFile(cfg: GameConfig) = File(gameDir(cfg.id), "cheats/table.CT")
 
     /** Auto's pick: DXVK for games that want it, when the phone's driver likely has what DXVK needs or a driver of
      *  the player's own is picked for the game (the runtime checks it and falls back to OpenGL ES, logged). */
@@ -2857,6 +2887,7 @@ class MainActivity : Activity() {
             .putExtra("config", cfgFile.path)
             // A game already running keeps writing to its log, so only clear the log for a fresh start
             .putExtra("logDir", (if (!fresh) File(filesDir, "logs") else LogReport.prepareRun(this, cfg.id)).path)
+            .putExtra("cheatTable", cheatTableFile(cfg).takeIf { it.exists() && !cfg.isWin64 }?.path ?: "")
             .putExtra("cheats", cfg.cheats.keys.filter { prefs.getBoolean("cheat_${cfg.id}_$it", false) }.joinToString(","))
             .putExtra("perfOverlay", prefs.getBoolean("perf_${cfg.id}", true))
             .putExtra("limit60", !cfg.isWin64 && prefs.getBoolean("fps60_${cfg.id}", cfg.limit60))
@@ -2968,6 +2999,7 @@ class MainActivity : Activity() {
         private const val REQ_JAR = 12
         private const val REQ_VITA_DLC = 13
         private const val REQ_VK_DRIVER = 14
+        private const val REQ_CHEAT_TABLE = 61
         const val PREFS = "library"
     }
 }

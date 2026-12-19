@@ -124,6 +124,7 @@ int main(int argc, char** argv) {
     if (getenv("KILN_CONFIG")) si.config_path = getenv("KILN_CONFIG");
     si.trace_imports = getenv("KILN_TRACE") ? atoi(getenv("KILN_TRACE")) : 0;
     if (getenv("KILN_CHEATS")) si.cheats = getenv("KILN_CHEATS");
+    if (getenv("KILN_CHEAT_TABLE")) si.cheat_table = getenv("KILN_CHEAT_TABLE");
     if (getenv("KILN_PERF")) si.perf_overlay = atoi(getenv("KILN_PERF"));
     kiln_set_function_table(kiln_funcs, kiln_func_count);
     if (kiln_register_modules) kiln_register_modules(kiln_add_function_table);   // a game split over DLLs

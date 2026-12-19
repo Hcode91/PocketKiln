@@ -522,6 +522,7 @@ void cheats_apply() {
         else if (w.size == 2) wr16(w.addr, (uint16_t)w.value);
         else wr32(w.addr, w.value);
     }
+    cheat_table_apply();
 }
 
 // ------------------------------------------------------------------ dispatcher

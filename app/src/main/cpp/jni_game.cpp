@@ -32,7 +32,8 @@ extern "C" void pocketkiln_thread_altstack();
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "PocketKiln", __VA_ARGS__)
 
 namespace krt { void log(const char* fmt, ...); void d3d10_capture(const char* dir); void set_achievement_names(const std::vector<std::string>& names);
-                void warp_request(const std::string& writes, const std::string& when); }
+                void warp_request(const std::string& writes, const std::string& when);
+                std::string cheat_table_json(); std::string cheat_table_set(int idx, const std::string& value, int hold); }
 #define krt_log_c(...) krt::log(__VA_ARGS__)
 
 namespace {
@@ -64,6 +65,17 @@ void* game_thread(void* p) {
 }
 } // namespace
 
+// A Cheat Engine table for the next game started ("" for none), and the running game's table: its entries and setting them
+static std::string g_cheat_table;
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_setCheatTable(JNIEnv* env, jclass, jstring path) { g_cheat_table = jstr(env, path); }
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_cheatTableJson(JNIEnv* env, jclass) { return env->NewStringUTF(krt::cheat_table_json().c_str()); }
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_hcode91_pocketkiln_Kiln_cheatTableSet(JNIEnv* env, jclass, jint idx, jstring value, jint hold) {
+    return env->NewStringUTF(krt::cheat_table_set(idx, jstr(env, value), hold).c_str());
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_hcode91_pocketkiln_Kiln_startGame(JNIEnv* env, jclass, jstring lib, jstring exe, jstring gameDir, jstring saveDir, jstring config, jstring logDir, jstring cheats, jboolean perfOverlay) {
     std::string logs = jstr(env, logDir);
@@ -78,6 +90,7 @@ Java_com_hcode91_pocketkiln_Kiln_startGame(JNIEnv* env, jclass, jstring lib, jst
     a->si.save_dir = jstr(env, saveDir);
     a->si.config_path = jstr(env, config);
     a->si.cheats = jstr(env, cheats);
+    a->si.cheat_table = g_cheat_table;
     a->si.perf_overlay = perfOverlay ? 1 : 0;
     pthread_attr_t at;
     pthread_attr_init(&at);
