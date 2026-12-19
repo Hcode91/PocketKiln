@@ -19,6 +19,7 @@ namespace ps3 {
 
 void gcm_register();   // ppu_gcm.cpp
 void audio_register(); // ppu_audio.cpp
+void spurs_register(); // ppu_spurs.cpp
 
 static std::mutex g_hle_m;
 static std::map<std::string, HleFn> g_hle_by_name;
@@ -541,6 +542,7 @@ void hle_init() {
 #undef R
     gcm_register();
     audio_register();
+    spurs_register();
 }
 
 }  // namespace ps3
