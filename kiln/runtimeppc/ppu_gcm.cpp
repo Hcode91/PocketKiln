@@ -208,7 +208,7 @@ HLE(_cellGcmInitBody) {   // (context**, cmdSize, ioSize, ioAddress)
     memset(mem(g.io_table), 0xFF, 512 * 2);
     memset(mem(g.ea_table), 0xFF, 4096 * 2);
     map_io(g.io_address, 0, g.io_size);
-    for (int i = 0; i < 256; ++i) w32(g.label_addr + i * 16, 0x1337C0D3);   // labels start "unset"
+    for (int i = 0; i < 256; ++i) w32(g.label_addr + i * 16, 0);
     if (!g.callback_opd) g.callback_opd = hle_opd_for("cellGcmSys", "gcm_internal_callback");
     uint32_t ctx = g.context_addr;
     w32(ctx, g.io_address + 0x1000);                 // begin
