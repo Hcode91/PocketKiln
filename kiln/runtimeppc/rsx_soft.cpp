@@ -7,9 +7,12 @@
 #include "ppu_host.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <set>
 #include <vector>
 #include <zlib.h>
 
@@ -378,9 +381,46 @@ FpProgram load_fp() {
 
 struct FpIn { V4 v[15]; };
 
+static uint16_t float_to_half(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000;
+    int e = (int)((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t m = x & 0x7FFFFF;
+    if (((x >> 23) & 0xFF) == 0xFF) return (uint16_t)(sign | 0x7C00 | (m ? 0x200 : 0));
+    if (e >= 31) return (uint16_t)(sign | 0x7BFF);   // the RSX saturates halves rather than going to infinity
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)sign;
+        m |= 0x800000;
+        return (uint16_t)(sign | (m >> (14 - e)));
+    }
+    return (uint16_t)(sign | e << 10 | m >> 13);
+}
+// the half registers live inside the full ones: H2n is R n's x and y words (two halves each), H2n+1 its z and w
+struct FpRegs {
+    V4 r[48];
+    V4 geth(uint32_t i) const {
+        const V4& R = r[(i >> 1) % 48];
+        uint32_t w0, w1;
+        memcpy(&w0, &R.x + (i & 1) * 2, 4);
+        memcpy(&w1, &R.x + (i & 1) * 2 + 1, 4);
+        return V4{half_to_float(w0 & 0xFFFF), half_to_float(w0 >> 16), half_to_float(w1 & 0xFFFF), half_to_float(w1 >> 16)};
+    }
+    void seth(uint32_t i, int k, float v) {
+        V4& R = r[(i >> 1) % 48];
+        float& slot = R[(i & 1) * 2 + (k >> 1)];
+        uint32_t w;
+        memcpy(&w, &slot, 4);
+        uint32_t hv = float_to_half(v);
+        w = (k & 1) ? (w & 0xFFFF) | hv << 16 : (w & 0xFFFF0000u) | hv;
+        memcpy(&slot, &w, 4);
+    }
+};
+
 V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
-    V4 r[48], h[96];
-    V4 cc[2];
+    FpRegs regs;
+    for (auto& v : regs.r) v = V4{};
+    V4* r = regs.r;
+    V4 cc[2] = {};
     kill = false;
     size_t i = 0;
     while (i + 4 <= p.w.size()) {
@@ -394,7 +434,7 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
             V4 v;
             uint32_t type = s & 3, idx = (s >> 2) & 63;
             bool half = (s >> 8) & 1;
-            if (type == 0) v = half ? h[idx] : r[idx];
+            if (type == 0) v = half ? regs.geth(idx) : r[idx];
             else if (type == 1) { uint32_t a = (d0 >> 13) & 15; v = a < 15 ? in.v[a] : V4{}; }
             else if (type == 2) v = cst;
             uint32_t sw = (s >> 9) & 0xFF;
@@ -405,6 +445,18 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
             return o;
         };
         V4 a = src(s0, (s0 >> 29) & 1), b = src(s1, (s1 >> 18) & 1), c = src(s2, (s2 >> 18) & 1);
+        // execution condition (SRC0): lt 18, eq 19, gr 20, swizzle 21-28, which condition register 31
+        bool c_lt = (s0 >> 18) & 1, c_eq = (s0 >> 19) & 1, c_gr = (s0 >> 20) & 1;
+        bool always = c_lt && c_eq && c_gr;
+        bool pass[4] = {true, true, true, true};
+        if (!always) {
+            const V4& cr = cc[(s0 >> 31) & 1];
+            for (int k = 0; k < 4; ++k) {
+                float v = cr[(s0 >> (21 + 2 * k)) & 3];
+                pass[k] = (v < 0 && c_lt) || (v == 0 && c_eq) || (v > 0 && c_gr);
+            }
+        }
+        auto cond_any = [&] { return pass[0] || pass[1] || pass[2] || pass[3]; };
         V4 res;
         bool write = true;
         switch (op) {
@@ -426,7 +478,7 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
         case 0x0F: for (int k = 0; k < 4; ++k) res[k] = a[k] == b[k]; break;
         case 0x10: for (int k = 0; k < 4; ++k) res[k] = a[k] - std::floor(a[k]); break;
         case 0x11: for (int k = 0; k < 4; ++k) res[k] = std::floor(a[k]); break;
-        case 0x12: if (a.x < 0 || a.y < 0 || a.z < 0 || a.w < 0) kill = true; write = false; break;   // KIL (unconditional form)
+        case 0x12: write = false; if (cond_any()) kill = true; break;   // KIL: discard where the condition holds
         case 0x17: case 0x18: case 0x19: case 0x2F: case 0x31: {   // TEX TXP TXD TXL TXB
             V4 uv = a;
             if (op == 0x18 && uv.w != 0) { uv.x /= uv.w; uv.y /= uv.w; }
@@ -449,21 +501,38 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
         case 0x15: case 0x16: res = V4{0, 0, 0, 0}; break;   // DDX DDY: no neighbours here
         default: write = false; break;
         }
-        if (write && !((d0 >> 30) & 1)) {   // !no_dest
+        static const bool nan_trace = getenv("KILN_RSX_NAN") != nullptr;
+        if (nan_trace && write) {   // desktop: the first instructions that turn numbers into NaN
+            static std::atomic<int> left{20};
+            bool rn = false, inn = false;
+            for (int k = 0; k < 4; ++k) { rn |= std::isnan(res[k]); inn |= std::isnan(a[k]) || std::isnan(b[k]) || std::isnan(c[k]); }
+            if (rn && !inn && left-- > 0)
+                std::fprintf(stderr, "[rsx] NaN from op %02X at word %zu (%08X %08X %08X %08X): a %g %g %g %g b %g %g %g %g c %g %g %g %g\n", op, i, d0, s0, s1, s2,
+                             a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w);
+        }
+        if (write) {
             uint32_t scale = (s1 >> 28) & 7;
             static const float sc[8] = {1, 2, 4, 8, 1, 0.5f, 0.25f, 0.125f};
             for (int k = 0; k < 4; ++k) res[k] *= sc[scale];
             if ((d0 >> 31) & 1) for (int k = 0; k < 4; ++k) res[k] = std::min(std::max(res[k], 0.f), 1.f);
+            if ((d0 >> 8) & 1)   // set_cond: the result also goes to the condition register (SRC0 bit 30 picks which)
+                for (int k = 0; k < 4; ++k)
+                    if (((d0 >> (9 + k)) & 1) && pass[k]) cc[(s0 >> 30) & 1][k] = res[k];
+        }
+        if (write && !((d0 >> 30) & 1)) {   // !no_dest
             uint32_t dst = (d0 >> 1) & 63;
             bool half = (d0 >> 7) & 1;
             for (int k = 0; k < 4; ++k)
-                if ((d0 >> (9 + k)) & 1) (half ? h[dst] : r[dst])[k] = res[k];
+                if (((d0 >> (9 + k)) & 1) && pass[k]) {
+                    if (half) regs.seth(dst, k, res[k]);
+                    else r[dst][k] = res[k];
+                }
         }
         i += has_c ? 8 : 4;
         if (d0 & 1) break;
     }
     bool r32out = (R(0x1D60) & 0x40) != 0;   // SHADER_CONTROL: 32-bit output registers
-    return r32out ? r[0] : h[0];
+    return r32out ? r[0] : regs.geth(0);
 }
 
 // ---------------------------------------------------------------- surfaces and rasteriser
@@ -531,19 +600,46 @@ bool depth_pass(uint32_t func, float z, float stored) {
     return true;
 }
 
+static std::string hex8(uint32_t v) { char b[16]; snprintf(b, sizeof b, "%08X", v); return b; }
 static int dbg_draws = -1;
 static uint64_t dbg_pixels = 0;
 static V4 dbg_last;
 struct Vtx { V4 pos; V4 out[16]; };
 
+void raster_clipped(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram& fp, const Surface& s);
+// clip against the plane w = eps first (anything behind the eye), keeping every output attribute interpolated
 void raster_triangle(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram& fp, const Surface& s) {
+    const float eps = 1e-5f;
+    const Vtx* in[3] = {&v0, &v1, &v2};
+    int behind = 0;
+    for (auto* v : in) behind += !(v->pos.w > eps);
+    if (behind == 0) { raster_clipped(v0, v1, v2, fp, s); return; }
+    if (behind == 3) return;
+    Vtx out[4];
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const Vtx& a = *in[i];
+        const Vtx& b = *in[(i + 1) % 3];
+        bool ain = a.pos.w > eps, bin = b.pos.w > eps;
+        if (ain) out[n++] = a;
+        if (ain != bin) {
+            float t = (eps - a.pos.w) / (b.pos.w - a.pos.w);
+            Vtx& m = out[n++];
+            for (int k = 0; k < 4; ++k) m.pos[k] = a.pos[k] + (b.pos[k] - a.pos[k]) * t;
+            for (int o = 0; o < 16; ++o)
+                for (int k = 0; k < 4; ++k) m.out[o][k] = a.out[o][k] + (b.out[o][k] - a.out[o][k]) * t;
+        }
+    }
+    for (int i = 1; i + 1 < n; ++i) raster_clipped(out[0], out[i], out[i + 1], fp, s);
+}
+void raster_clipped(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram& fp, const Surface& s) {
     float vs[4], vo[4];
     for (int k = 0; k < 4; ++k) { vs[k] = f32(R(0xA30 + 4 * k)); vo[k] = f32(R(0xA20 + 4 * k)); }
     struct P { float x, y, z, iw; const Vtx* v; } p[3];
     const Vtx* vv[3] = {&v0, &v1, &v2};
     for (int i = 0; i < 3; ++i) {
         const V4& c = vv[i]->pos;
-        if (c.w <= 1e-6f) return;   // (no clipping yet: drop triangles crossing the eye plane)
+        if (!(c.w > 0)) return;
         float iw = 1.f / c.w;
         p[i] = {c.x * iw * vs[0] + vo[0], c.y * iw * vs[1] + vo[1], c.z * iw * vs[2] + vo[2], iw, vv[i]};
     }
@@ -651,9 +747,19 @@ void raster_triangle(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgra
 
 void draw(const std::vector<uint32_t>& indices) {
     Surface s = surface();
-    if (dbg_draws < 0) { const char* e = getenv("KILN_RSX_LOG"); dbg_draws = e ? atoi(e) : 0; }
+    static uint64_t dbg_skip = 0;   // KILN_RSX_LOG=count[,skip]: log `count` draws after the first `skip`
+    if (dbg_draws < 0) {
+        const char* e = getenv("KILN_RSX_LOG");
+        dbg_draws = e ? atoi(e) : 0;
+        if (e && strchr(e, ',')) dbg_skip = strtoull(strchr(e, ',') + 1, nullptr, 10);
+    }
     if (!s.w || !s.h || s.swizzled) {
-        if (dbg_draws > 0) { --dbg_draws; std::fprintf(stderr, "[rsx] draw skipped: surface %ux%u%s\n", s.w, s.h, s.swizzled ? " swizzled" : ""); }
+        static const bool surf_list = getenv("KILN_RSX_SURFLIST") != nullptr;
+        static std::set<uint64_t> seen_skip;
+        if (surf_list && seen_skip.insert((uint64_t)s.color_ea << 32 | s.w << 1 | s.swizzled).second)
+            std::fprintf(stderr, "[rsx] skipped target at draw %llu: colour %08X %ux%u fmt %u%s (surface regs %08X %08X)\n", (unsigned long long)draws,
+                         s.color_ea, s.w, s.h, s.fmt, s.swizzled ? " swizzled" : "", R(0x208), R(0x200));
+        if (dbg_draws > 0 && draws >= dbg_skip) { --dbg_draws; std::fprintf(stderr, "[rsx] draw skipped: surface %ux%u%s\n", s.w, s.h, s.swizzled ? " swizzled" : ""); }
         ++draws;
         return;
     }
@@ -677,16 +783,27 @@ void draw(const std::vector<uint32_t>& indices) {
     case 9: for (size_t i = 0; i + 3 < n; i += 2) { tri(i, i + 1, i + 3); tri(i, i + 3, i + 2); } break;
     default: break;   // points and lines: not drawn yet
     }
-    if (dbg_draws > 0) {
+    static const bool surf_list = getenv("KILN_RSX_SURFLIST") != nullptr;
+    if (surf_list) {   // desktop: each render target the game draws to, once, with its colour mask and FP output setting
+        static std::set<uint64_t> seen;
+        uint64_t key = (uint64_t)s.color_ea << 32 | s.fmt << 24 | (R(0x324) ? 1u << 20 : 0) | (s.w & 0xFFFF);
+        if (seen.insert(key).second)
+            std::fprintf(stderr, "[rsx] new target at draw %llu: colour %08X %ux%u fmt %u pitch %u, z %08X zfmt %u, cmask %08X, shader ctrl %08X, mrt %08X\n",
+                         (unsigned long long)draws, s.color_ea, s.w, s.h, s.fmt, s.pitch, s.depth_ea, s.zfmt, R(0x324), R(0x1D60), R(0x220));
+    }
+    static const char* surf_filter = getenv("KILN_RSX_LOG_SURF");   // only draws to colour surfaces at or above this address
+    if (dbg_draws > 0 && draws >= dbg_skip && (!surf_filter || strstr(surf_filter, hex8(s.color_ea).c_str()))) {
         --dbg_draws;
-        std::fprintf(stderr, "[rsx] draw %llu: prim %u, %zu verts, surface %08X %ux%u+%u+%u fmt %u pitch %u%s, z %08X; tris now %llu, "
-                     "pixels %llu, last colour %.3f %.3f %.3f %.3f; pos0 %.2f %.2f %.2f %.2f; cmask %08X ctrl %08X tex0 %08X/%08X fmt %08X\n",
-                     (unsigned long long)draws, prim, verts.size(), s.color_ea, s.w, s.h, s.x, s.y, s.fmt, s.pitch, s.swizzled ? " swz" : "",
+        std::fprintf(stderr, "[rsx] draw %llu: blend %u %08X/%08X eq %08X, prim %u, %zu verts, surface %08X %ux%u+%u+%u fmt %u pitch %u%s, z %08X; tris now %llu, "
+                     "pixels %llu, last colour %.3f %.3f %.3f %.3f; pos0 %.2f %.2f %.2f %.2f; cmask %08X ctrl %08X tex0 %08X/%08X fmt %08X; vp %.1f %.1f %.1f %.1f z %.2f %.2f scissor %08X %08X cull %u/%X depth %u/%X\n",
+                     (unsigned long long)draws, R(0x310) & 1, R(0x314), R(0x318), R(0x320), prim, verts.size(), s.color_ea, s.w, s.h, s.x, s.y, s.fmt, s.pitch, s.swizzled ? " swz" : "",
                      s.depth_ea, (unsigned long long)tris, (unsigned long long)dbg_pixels, dbg_last.x, dbg_last.y, dbg_last.z, dbg_last.w,
                      n ? verts[0].pos.x : 0, n ? verts[0].pos.y : 0, n ? verts[0].pos.z : 0, n ? verts[0].pos.w : 0, R(0x324), R(0x220),
-                     R(0x1A00), R(0x1A04), R(0x1A04 + 4));
+                     R(0x1A00), R(0x1A04), R(0x1A04 + 4), f32(R(0xA30)), f32(R(0xA34)), f32(R(0xA20)), f32(R(0xA24)), f32(R(0xA38)), f32(R(0xA28)),
+                     R(0x8C0), R(0x8C4), R(0x183C), R(0x1830), R(0xA74), R(0xA6C));
         dbg_pixels = 0;
-        for (int u = 0; u < 4; ++u) {
+        static const bool brief = getenv("KILN_RSX_LOG_BRIEF") != nullptr;
+        for (int u = 0; u < 4 && !brief; ++u) {
             Tex t = tex_state(u);
             if (!t.enabled) continue;
             uint32_t nz = 0;
@@ -695,11 +812,13 @@ void draw(const std::vector<uint32_t>& indices) {
             std::fprintf(stderr, "[rsx]   tex%d ea %08X %ux%u fmt %02X%s pitch %u remap %08X: %u/1024 non-zero words, centre %.2f %.2f %.2f %.2f\n", u, t.ea,
                          t.w, t.h, t.fmt, t.linear ? " linear" : "", t.pitch, t.remap, nz, c.x, c.y, c.z, c.w);
         }
+        if (!brief) {
         std::fprintf(stderr, "[rsx]   fp %zu words:", fp.w.size());
         for (size_t k = 0; k < fp.w.size() && k < 24; ++k) std::fprintf(stderr, " %08X", fp.w[k]);
         std::fprintf(stderr, "\n[rsx]   v0 outs:");
         for (int o = 0; o < 16 && n; ++o) std::fprintf(stderr, " [%d] %.2f %.2f %.2f %.2f", o, verts[0].out[o].x, verts[0].out[o].y, verts[0].out[o].z, verts[0].out[o].w);
         std::fprintf(stderr, "\n");
+        }
     }
     ++draws;
 }
@@ -728,6 +847,11 @@ void flush_draw() {
 
 void clear_surface(uint32_t mask) {
     Surface s = surface();
+    if (dbg_draws > 0 && draws >= 1) {
+        static uint64_t skip = 0;
+        if (!skip) { const char* e = getenv("KILN_RSX_LOG"); skip = e && strchr(e, ',') ? strtoull(strchr(e, ',') + 1, nullptr, 10) : 1; }
+        if (draws >= skip) std::fprintf(stderr, "[rsx] clear %02X at draw %llu: colour %08X %ux%u value %08X, z %08X\n", mask, (unsigned long long)draws, s.color_ea, s.w, s.h, R(0x1D90), s.depth_ea);
+    }
     if (!s.w || !s.h) return;
     uint32_t chz = R(0x1D98), cvt = R(0x1D9C);
     uint32_t x0 = chz & 0xFFFF, w = chz >> 16, y0 = cvt & 0xFFFF, h = cvt >> 16;
