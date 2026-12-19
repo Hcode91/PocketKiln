@@ -31,6 +31,35 @@ static void dma(SpuCore& s, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t si
     else memcpy(s.ls + lsa, PPUMEM + ea, size);
 }
 
+// a list transfer goes element by element; an element with the stall-and-notify flag halts the list once its own transfer is
+// done, raises the SN event, and the rest waits for the SPU's MFC_WrListStallAck (it may rewrite the elements meanwhile)
+void SpuCore::run_list(uint32_t tag) {
+    StalledList& l = stalled[tag];
+    while (l.active && l.next < l.count) {
+        uint32_t e = l.la + 8 * l.next++;
+        uint32_t ts = ls32(e), ea = ls32(e + 4);
+        uint32_t sz = ts & 0x7FFF;
+        if (sz) {
+            dma(*this, l.cmd, l.lsa | (ea & 15), ea, sz);
+            l.lsa += sz < 16 ? 16 : (sz + 15) & ~15u;
+        }
+        if (ts & 0x80000000u) {
+            list_stall |= 1u << tag;
+            event_stat |= 0x2;   // SN
+            return;
+        }
+    }
+    l.active = false;
+}
+
+uint32_t SpuCore::pending_events() {
+    if ((event_mask & 0x400) && reserved && !(event_stat & 0x400)) {
+        std::lock_guard<std::mutex> g(g_resv_m);
+        if (memcmp(PPUMEM + reserve_ea, reserve_data, 128)) { event_stat |= 0x400; reserved = false; }
+    }
+    return event_stat;
+}
+
 void SpuCore::mfc_cmd(uint32_t cmd) {
     uint32_t c = cmd & 0xFF;
     if (g_trace >= 2) log("SPU %s at %05X: MFC %02X ls %05X ea %08X size %X tag %u", name.c_str(), pc, c, mfc_lsa, mfc_eal, mfc_size, mfc_tag);
@@ -39,16 +68,14 @@ void SpuCore::mfc_cmd(uint32_t cmd) {
         dma(*this, c, mfc_lsa, mfc_eal, mfc_size);
         return;
     case 0x24: case 0x25: case 0x26: case 0x44: case 0x45: case 0x46: case 0x2C: case 0x2D: case 0x2E: {   // list forms
-        uint32_t la = mfc_eal & (LS_SIZE - 8), lsa = mfc_lsa & ~15u;
-        for (uint32_t i = 0; i < mfc_size / 8; ++i) {
-            uint32_t ts = ls32(la + 8 * i), ea = ls32(la + 8 * i + 4);
-            uint32_t sz = ts & 0x7FFF;
-            if (sz) {
-                dma(*this, c & ~4u, lsa | (ea & 15), ea, sz);
-                lsa += sz < 16 ? 16 : (sz + 15) & ~15u;
-            }
-            if (ts & 0x80000000u) list_stall |= 1u << (mfc_tag & 31);   // stall-and-notify: noted, not waited on
-        }
+        StalledList& l = stalled[mfc_tag & 31];
+        l.cmd = c & ~4u;
+        l.lsa = mfc_lsa & ~15u;
+        l.la = mfc_eal & (LS_SIZE - 8);
+        l.next = 0;
+        l.count = mfc_size / 8;
+        l.active = true;
+        run_list(mfc_tag & 31);
         return;
     }
     case 0xD0: {   // GETLLAR
@@ -107,9 +134,18 @@ static void ctrl_insert(PV& rt, uint32_t addr, int size) {
 static inline uint32_t clz32(uint32_t x) { return x ? __builtin_clz(x) : 32; }
 
 bool SpuCore::run(uint64_t max) {
+    auto set_ints = [this](uint32_t w) {   // the E (bit 13) and D (bit 12) fields of the branch-indirect forms
+        if (w & 0x40000) ints = true;
+        if (w & 0x80000) ints = false;
+    };
     uint64_t n = 0;
     while (!stopped) {
         if (max && n++ >= max) return true;
+        if (ints && (pending_events() & event_mask)) {   // take the interrupt: SRR0 holds where to come back to
+            srr0 = pc;
+            pc = 0;
+            ints = false;
+        }
         uint32_t w = ls32(pc);
         if (g_trace >= 4) log("SPU %s %05X: %08X  r3 %08X r4 %08X r5 %08X", name.c_str(), pc, w, VW(r[3], 0), VW(r[4], 0), VW(r[5], 0));
         uint32_t npc = (pc + 4) & (LS_SIZE - 4);
@@ -267,6 +303,7 @@ bool SpuCore::run(uint64_t max) {
                     switch (ch) {
                     case 24: case 27: case 21: case 16: case 17: case 18: case 19: case 20: case 22: case 23: v = 1; break;
                     case 25: v = list_stall ? 1 : 0; break;
+                    case 0: v = (pending_events() & event_mask) ? 1 : 0; if (v) break; [[fallthrough]];
                     default: v = on_rchcnt ? on_rchcnt(*this, ch) : 0;
                     }
                 } else {
@@ -278,17 +315,11 @@ bool SpuCore::run(uint64_t max) {
                     case 13: v = 0; break;
                     case 15: v = srr0; break;
                     case 8: v = dec - (uint32_t)((now_us() - dec_start_us) * 80); break;
-                    case 0:   // SPU_RdEventStat: a lost reservation is what job managers wait for
-                        if ((event_mask & 0x400) && reserved) {
-                            for (;;) {
-                                {
-                                    std::lock_guard<std::mutex> g(g_resv_m);
-                                    if (memcmp(PPUMEM + reserve_ea, reserve_data, 128)) break;
-                                }
-                                std::this_thread::sleep_for(std::chrono::microseconds(20));
-                            }
-                            reserved = false;
-                            v = 0x400;
+                    case 0:   // SPU_RdEventStat: waits for an enabled event (a lost reservation is what job managers wait for)
+                        if (pending_events() & event_mask) { v = event_stat & event_mask; break; }
+                        if (event_mask & 0x400 && reserved) {
+                            while (!(pending_events() & event_mask)) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                            v = event_stat & event_mask;
                             break;
                         }
                         [[fallthrough]];
@@ -312,7 +343,10 @@ bool SpuCore::run(uint64_t max) {
                 case 21: mfc_cmd(v); break;
                 case 22: tag_mask = v; break;
                 case 23: tag_update = v; break;
-                case 26: list_stall &= ~(1u << (v & 31)); break;
+                case 26:   // MFC_WrListStallAck: the halted list goes on
+                    list_stall &= ~(1u << (v & 31));
+                    run_list(v & 31);
+                    break;
                 case 1: event_mask = v; break;
                 case 2: event_stat &= ~v; break;
                 case 7: dec = v; dec_start_us = (uint32_t)now_us(); break;
@@ -325,13 +359,13 @@ bool SpuCore::run(uint64_t max) {
                 continue;
             }
             // branches (indirect)
-            case 0x1A8: npc = VW(A, 0) & (LS_SIZE - 4); pc = npc; continue;   // bi
-            case 0x1A9: case 0x1AB: { uint32_t t = VW(A, 0) & (LS_SIZE - 4); memset(&T, 0, 16); VW(T, 0) = npc; pc = t; continue; }   // bisl / bisled
-            case 0x1AA: pc = srr0 & (LS_SIZE - 4); continue;   // iret
-            case 0x128: pc = VW(T, 0) == 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; continue;   // biz
-            case 0x129: pc = VW(T, 0) != 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; continue;   // binz
-            case 0x12A: pc = VH(T, 1) == 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; continue;   // bihz
-            case 0x12B: pc = VH(T, 1) != 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; continue;   // bihnz
+            case 0x1A8: npc = VW(A, 0) & (LS_SIZE - 4); pc = npc; set_ints(w); continue;   // bi
+            case 0x1A9: case 0x1AB: { uint32_t t = VW(A, 0) & (LS_SIZE - 4); memset(&T, 0, 16); VW(T, 0) = npc; pc = t; set_ints(w); continue; }   // bisl / bisled
+            case 0x1AA: pc = srr0 & (LS_SIZE - 4); set_ints(w); continue;   // iret
+            case 0x128: pc = VW(T, 0) == 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; set_ints(w); continue;   // biz
+            case 0x129: pc = VW(T, 0) != 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; set_ints(w); continue;   // binz
+            case 0x12A: pc = VH(T, 1) == 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; set_ints(w); continue;   // bihz
+            case 0x12B: pc = VH(T, 1) != 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; set_ints(w); continue;   // bihnz
             // loads / stores (indexed)
             case 0x1C4: ldq((VW(A, 0) + VW(B, 0)) & (LS_SIZE - 16), T); pc = npc; continue;   // lqx
             case 0x144: stq((VW(A, 0) + VW(B, 0)) & (LS_SIZE - 16), T); pc = npc; continue;   // stqx

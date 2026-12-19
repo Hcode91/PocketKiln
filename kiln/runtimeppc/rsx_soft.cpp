@@ -371,7 +371,7 @@ FpProgram load_fp() {
             p.w.insert(p.w.end(), {fpw(ea), fpw(ea + 4), fpw(ea + 8), fpw(ea + 12)});
             ea += 16;
         }
-        if (d0 >> 31) break;
+        if (d0 & 1) break;
     }
     return p;
 }
@@ -388,7 +388,7 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
         bool has_c = ((s0 & 3) == 2) || ((s1 & 3) == 2) || ((s2 & 3) == 2);
         V4 cst;
         if (has_c && i + 8 <= p.w.size()) for (int k = 0; k < 4; ++k) cst[k] = f32(p.w[i + 4 + k]);
-        uint32_t op = (d0 >> 23) & 63;
+        uint32_t op = (d0 >> 24) & 63;   // OPDEST: end 0, dest 1-6, fp16 7, set_cond 8, mask 9-12, attr 13-16, tex 17-20, opcode 24-29, no_dest 30, saturate 31
         if (s1 >> 31) op |= 0x40;   // branch opcodes
         auto src = [&](uint32_t s, bool absb) {
             V4 v;
@@ -430,7 +430,7 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
         case 0x17: case 0x18: case 0x19: case 0x2F: case 0x31: {   // TEX TXP TXD TXL TXB
             V4 uv = a;
             if (op == 0x18 && uv.w != 0) { uv.x /= uv.w; uv.y /= uv.w; }
-            res = sample((d0 >> 16) & 15, uv);
+            res = sample((d0 >> 17) & 15, uv);
             break;
         }
         case 0x1A: { float v = 1.f / a.x; res = V4{v, v, v, v}; break; }
@@ -449,18 +449,18 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
         case 0x15: case 0x16: res = V4{0, 0, 0, 0}; break;   // DDX DDY: no neighbours here
         default: write = false; break;
         }
-        if (write && !((d0 >> 29) & 1)) {   // !no_dest
+        if (write && !((d0 >> 30) & 1)) {   // !no_dest
             uint32_t scale = (s1 >> 28) & 7;
             static const float sc[8] = {1, 2, 4, 8, 1, 0.5f, 0.25f, 0.125f};
             for (int k = 0; k < 4; ++k) res[k] *= sc[scale];
-            if ((d0 >> 30) & 1) for (int k = 0; k < 4; ++k) res[k] = std::min(std::max(res[k], 0.f), 1.f);
-            uint32_t dst = d0 & 63;
-            bool half = (d0 >> 6) & 1;
+            if ((d0 >> 31) & 1) for (int k = 0; k < 4; ++k) res[k] = std::min(std::max(res[k], 0.f), 1.f);
+            uint32_t dst = (d0 >> 1) & 63;
+            bool half = (d0 >> 7) & 1;
             for (int k = 0; k < 4; ++k)
-                if ((d0 >> (8 + k)) & 1) (half ? h[dst] : r[dst])[k] = res[k];
+                if ((d0 >> (9 + k)) & 1) (half ? h[dst] : r[dst])[k] = res[k];
         }
         i += has_c ? 8 : 4;
-        if (d0 >> 31) break;
+        if (d0 & 1) break;
     }
     bool r32out = (R(0x1D60) & 0x40) != 0;   // SHADER_CONTROL: 32-bit output registers
     return r32out ? r[0] : h[0];
@@ -686,6 +686,20 @@ void draw(const std::vector<uint32_t>& indices) {
                      n ? verts[0].pos.x : 0, n ? verts[0].pos.y : 0, n ? verts[0].pos.z : 0, n ? verts[0].pos.w : 0, R(0x324), R(0x220),
                      R(0x1A00), R(0x1A04), R(0x1A04 + 4));
         dbg_pixels = 0;
+        for (int u = 0; u < 4; ++u) {
+            Tex t = tex_state(u);
+            if (!t.enabled) continue;
+            uint32_t nz = 0;
+            for (uint32_t k = 0; k < 4096; k += 4) nz += r32(t.ea + k) != 0;
+            V4 c = texel(t, t.w / 2, t.h / 2);
+            std::fprintf(stderr, "[rsx]   tex%d ea %08X %ux%u fmt %02X%s pitch %u remap %08X: %u/1024 non-zero words, centre %.2f %.2f %.2f %.2f\n", u, t.ea,
+                         t.w, t.h, t.fmt, t.linear ? " linear" : "", t.pitch, t.remap, nz, c.x, c.y, c.z, c.w);
+        }
+        std::fprintf(stderr, "[rsx]   fp %zu words:", fp.w.size());
+        for (size_t k = 0; k < fp.w.size() && k < 24; ++k) std::fprintf(stderr, " %08X", fp.w[k]);
+        std::fprintf(stderr, "\n[rsx]   v0 outs:");
+        for (int o = 0; o < 16 && n; ++o) std::fprintf(stderr, " [%d] %.2f %.2f %.2f %.2f", o, verts[0].out[o].x, verts[0].out[o].y, verts[0].out[o].z, verts[0].out[o].w);
+        std::fprintf(stderr, "\n");
     }
     ++draws;
 }

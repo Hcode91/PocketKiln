@@ -25,6 +25,11 @@ struct SpuCore {
     alignas(16) uint8_t reserve_data[128];
     uint32_t srr0 = 0, event_mask = 0, event_stat = 0, dec = 0, dec_start_us = 0;
     uint32_t list_stall = 0;
+    bool ints = false;   // interrupts enabled (bie/bid, iret): a pending enabled event branches to LS 0
+    struct StalledList { uint32_t cmd = 0, lsa = 0, la = 0, next = 0, count = 0; bool active = false; };
+    StalledList stalled[32];   // list DMAs halted on a stall-and-notify element, by tag, until MFC_WrListStallAck
+    void run_list(uint32_t tag);
+    uint32_t pending_events();   // event_stat after looking for new events (lost reservation)
     bool stopped = false;
     uint32_t stop_code = 0;
     uint64_t insns = 0;

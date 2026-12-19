@@ -5,6 +5,7 @@
 #include "ppu_host.h"
 
 #include <chrono>
+#include <set>
 #include <thread>
 
 namespace ps3 {
@@ -76,6 +77,13 @@ static void do_flip(uint32_t buffer) {
 }
 
 static void method(uint32_t m, uint32_t arg) {
+    static const bool list_methods = getenv("KILN_RSX_METHODS") != nullptr;
+    if (list_methods) {   // desktop: name each method the game uses, once
+        static std::mutex mm;
+        static std::set<uint32_t> seen;
+        std::lock_guard<std::mutex> g(mm);
+        if (seen.insert(m).second) log("RSX method %04X first used (%08X)", m, arg);
+    }
     rsx_method(m, arg);
     switch (m) {
     case 0x0050: w32(g_gcm.control_addr + 8, arg); break;                   // SET_REFERENCE

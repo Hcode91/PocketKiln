@@ -195,6 +195,9 @@ static void spu_kernel(SpuThread* tp) {
         VW(c.r[5], 0) = 1;   // poll status: ready count
         c.pc = LS_PM;
         c.stopped = false;
+        c.ints = false;
+        c.event_mask = c.event_stat = c.list_stall = 0;
+        for (auto& l : c.stalled) l.active = false;
         uint64_t before = c.insns;
         if (g_trace >= 2) log("SPU %d runs workload %u (module %08X, %X bytes, arg %llX)", t.num, w, addr, size, (unsigned long long)arg);
         c.run();

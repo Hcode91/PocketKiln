@@ -20,6 +20,7 @@ namespace ps3 {
 void gcm_register();   // ppu_gcm.cpp
 void audio_register(); // ppu_audio.cpp
 void spurs_register(); // ppu_spurs.cpp
+void savedata_register();   // ppu_savedata.cpp
 
 static std::mutex g_hle_m;
 static std::map<std::string, HleFn> g_hle_by_name;
@@ -376,7 +377,7 @@ HLE(cellSysutilCheckCallback) {
 HLE(cellSysutilGetSystemParamInt) {
     uint32_t v = 0;
     switch (A32(0)) {
-    case 0x111: v = 1; break;    // language: English (US)
+    case 0x111: v = 18; break;   // language: English (UK)
     case 0x112: v = 1; break;    // enter button: cross
     case 0x114: v = 2; break;    // date format DDMMYYYY
     case 0x115: v = 1; break;    // 24 hour clock
@@ -463,11 +464,6 @@ HLE(cellGameDataCheckCreate2) {   // (version, dirName, errDialog, funcStat(cbRe
     if (r < 0) log("game data callback answered %d", r);
     return CELL_OK;
 }
-HLE(cellSaveDataStub) {
-    log("save data call (not written yet): pretending there's no save");
-    (void)c;
-    return 0x8002B401;   // CELL_SAVEDATA_ERROR_CBRESULT
-}
 
 // ================================================================ cellPad / keyboard / mouse
 std::atomic<uint32_t> g_pad_buttons{0};      // digital1 << 8 | digital2 (PS3 layout)
@@ -553,8 +549,7 @@ void hle_init() {
     for (const char* n : {"cellVideoOutConfigure", "cellAudioOutConfigure", "cellMsgDialogClose", "cellMsgDialogAbort",
                           "cellDiscGameRegisterDiscChangeCallback", "cellDiscGameUnregisterDiscChangeCallback", "cellGameDataGetSizeKB"})
         hle_register(n, hle_ok);
-    for (const char* n : {"cellSaveDataListLoad2", "cellSaveDataListAutoLoad", "cellSaveDataListSave2", "cellSaveDataAutoSave2"})
-        hle_register(n, cellSaveDataStub);
+    savedata_register();
 
     R(cellPadGetInfo2); R(cellPadGetData); R(cellKbGetInfo); R(cellMouseGetInfo); R(cellKbRead); R(cellMouseGetDataList);
     for (const char* n : {"cellPadInit", "cellPadEnd", "cellPadSetPortSetting", "cellPadSetActDirect", "cellKbInit", "cellKbEnd",
