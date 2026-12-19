@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
     if (const char* s = getenv("KILN_SHOT_DIR")) g_shots = s;
     if (const char* s = getenv("KILN_SHOT_EVERY")) g_every = std::max(1, atoi(s));
     if (const char* s = getenv("KILN_MAX_FRAMES")) g_max = atoi(s);
+    if (const char* f = getenv("KILN_PC98_FONT")) if (!pc98::load_font(f)) fprintf(stderr, "[kiln16] can't read the font %s\n", f);
     if (const char* s = getenv("KILN_INPUT")) {
         std::string all = s;
         size_t i = 0;

@@ -60,6 +60,27 @@ std::deque<uint16_t> keys;          // BIOS keys: scan << 8 | char
 int mouse_x = 320, mouse_y = 200, mouse_b = 0, mouse_minx = 0, mouse_maxx = 639, mouse_miny = 0, mouse_maxy = 399;
 // the kanji character generator (ports A1/A3/A5/A9)
 uint8_t kanji_hi = 0, kanji_lo = 0, kanji_line = 0;
+std::vector<uint8_t> font;          // pc98font.bin
+bool text_on = true;                // the text GDC's display (port 62: 0Dh start, 0Ch stop)
+
+// a character's 16 rows: half-width (8 dots, in the high byte) or full-width (16 dots). hi = JIS first byte, lo = second
+// (hi 0 = a half-width code in lo). false: no such character
+bool glyph(uint8_t hi, uint8_t lo, uint16_t rows[16], bool& wide) {
+    for (int r = 0; r < 16; ++r) rows[r] = 0;
+    wide = false;
+    if (font.size() < 4096 + 94 * 94 * 32) return false;
+    if (hi == 0) { for (int r = 0; r < 16; ++r) rows[r] = (uint16_t)(font[lo * 16 + r] << 8); return true; }
+    if (hi == 0x29 || hi == 0x2A || hi == 0x2B) {   // NEC's half-width rows (09-0B): ASCII/kana as 8 dots
+        uint8_t ank = hi == 0x29 ? lo : hi == 0x2A ? (uint8_t)(lo | 0x80) : lo;
+        for (int r = 0; r < 16; ++r) rows[r] = (uint16_t)(font[ank * 16 + r] << 8);
+        return true;
+    }
+    if (hi < 0x21 || hi > 0x7E || lo < 0x21 || lo > 0x7E) return false;
+    const uint8_t* g8 = &font[4096 + ((hi - 0x21) * 94 + (lo - 0x21)) * 32];
+    for (int r = 0; r < 16; ++r) rows[r] = (uint16_t)(g8[2 * r] << 8 | g8[2 * r + 1]);
+    wide = true;
+    return true;
+}
 uint32_t frames = 0;
 
 uint16_t rw16(uint32_t a) { return (uint16_t)(K16MEM[a] | K16MEM[a + 1] << 8); }
@@ -307,9 +328,25 @@ bool bios18(K16* c) {
     case 0x01: { std::lock_guard<std::mutex> l(in_lock); if (keys.empty()) c->ebx &= 0xFFFF00FFu; else { c->ebx = (c->ebx & 0xFFFF00FFu) | 0x100u; set_ax(c, keys.front()); } return true; }
     case 0x02: set_al(c, 0); return true;   // shift keys
     case 0x04: set_ax(c, AX & 0xFF00); return true;
-    case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12: case 0x13: case 0x16:
+    case 0x0C: text_on = true; return true;
+    case 0x0D: text_on = false; return true;
+    case 0x14: {   // a character's pattern into BX:CX: DX = JIS code (DH 0: half-width DL)
+        uint16_t rows[16];
+        bool wide;
+        uint8_t hi = (uint8_t)(DX >> 8), lo = (uint8_t)DX;
+        glyph(hi >= 0x80 ? 0 : hi, lo, rows, wide);
+        uint32_t a = K16_LIN(BX, CX);
+        bool full = hi != 0;
+        K16MEM[a] = full ? 2 : 1; K16MEM[a + 1] = 2;   // size: bytes across, 8-line units
+        for (int r = 0; r < 16; ++r) {
+            if (full) { K16MEM[a + 2 + 2 * r] = (uint8_t)(rows[r] >> 8); K16MEM[a + 3 + 2 * r] = (uint8_t)rows[r]; }
+            else K16MEM[a + 2 + r] = (uint8_t)(rows[r] >> 8);
+        }
+        return true;
+    }
+    case 0x0A: case 0x0B: case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12: case 0x13: case 0x16:
         if (AH == 0x0B) set_al(c, 0);
-        return true;   // the text screen: modes, cursor (the text layer isn't shown yet)
+        return true;   // the text screen: modes, cursor
     case 0x40: graphics_on = true; return true;
     case 0x41: graphics_on = false; return true;
     case 0x42: return true;   // graphics mode (640x400 colour expected)
@@ -368,8 +405,12 @@ uint32_t k16_in(K16* c, uint32_t port, int bytes) {
     }
     case 0x02: return pic_mask;
     case 0x0A: return 0xFF;   // slave IMR
-    case 0xA9: {   // kanji character generator: the pattern (not available: blank)
-        return 0;
+    case 0xA9: {   // kanji character generator: a row of the pattern (A1 second byte, A3 first byte - 20h, A5 row + bit 5 right half)
+        uint16_t rows[16];
+        bool wide;
+        if (!glyph(kanji_hi ? (uint8_t)(kanji_hi + 0x20) : 0, kanji_lo, rows, wide)) return 0;
+        uint16_t v = rows[kanji_line & 15];
+        return (kanji_line & 0x20) ? (uint8_t)(v >> 8) : (uint8_t)v;   // bit 5 clear: the right half
     }
     case 0x31: return 0x00;
     case 0x33: return 0x00;
@@ -396,6 +437,9 @@ void k16_out(K16* c, uint32_t port, uint32_t v, int bytes) {
         return;
     case 0x7C: grcg_mode = (uint8_t)v; grcg_next = 0; k16_vram_hook = (grcg_mode & 0x80) ? 1 : 0; return;
     case 0x7E: grcg_tile[grcg_next] = (uint8_t)v; grcg_next = (grcg_next + 1) & 3; return;
+    case 0x62:            // the text GDC's commands: start / stop the display
+        if (v == 0x0D) text_on = true; else if (v == 0x0C) text_on = false;
+        return;
     case 0xA2: return;   // GDC commands (graphics on/off, scrolling: not done)
     case 0xA4: display_page = v & 1; return;
     case 0xA6: set_access_page((int)(v & 1)); return;
@@ -547,9 +591,49 @@ void render(uint32_t* rgba) {
                 rgba[y * 640 + xb * 8 + bit] = graphics_on ? lut[ci] : 0xFF000000u;
             }
         }
+    // the text screen over it: 80x25 cells at A000 (codes) and A200 (attributes: bit 0 shown, 2 reverse, 3 underline,
+    // 5-7 colour B R G). A full-width character is a code in each of its two cells; the first one draws both
+    if (!text_on || font.empty()) return;
+    for (int row = 0; row < 25; ++row)
+        for (int col = 0; col < 80; ++col) {
+            uint32_t o = (uint32_t)(row * 80 + col) * 2;
+            uint16_t code = rw16(0xA0000 + o);
+            uint8_t attr = K16MEM[0xA2000 + o];
+            if (!(attr & 1)) continue;
+            uint8_t lo = (uint8_t)code, hi = (uint8_t)(code >> 8);
+            uint16_t rows[16];
+            bool wide = false;
+            if (lo >= 0x01 && lo <= 0x5D && hi >= 0x21) {           // a full-width character: first byte - 20h, second
+                if (hi & 0x80) continue;                                  // its right half (second byte | 80h)
+                glyph((uint8_t)(lo + 0x20), hi, rows, wide);
+            } else glyph(0, lo, rows, wide);
+            bool rev = attr & 4, ul = attr & 8;
+            if (!rev && !ul && code == 0x20) continue;
+            int b = (attr >> 5) & 1, r = (attr >> 6) & 1, gr = (attr >> 7) & 1;
+            uint32_t colr = 0xFF000000u | (b ? 0xFF0000u : 0) | (gr ? 0xFF00u : 0) | (r ? 0xFFu : 0);
+            int w = wide ? 16 : 8;
+            for (int y = 0; y < 16; ++y) {
+                uint16_t bits = rows[y];
+                if (ul && y == 15) bits = 0xFFFF;
+                if (rev) bits = (uint16_t)~bits;
+                for (int x = 0; x < w && col * 8 + x < 640; ++x)
+                    if (bits & (0x8000 >> x)) rgba[(row * 16 + y) * 640 + col * 8 + x] = colr;
+            }
+        }
 }
 
 // a program's environment (at segment 0300, in DOS's own memory) and command line (its PSP at 80h)
+bool load_font(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> d(4096 + 94 * 94 * 32);
+    size_t n = fread(d.data(), 1, d.size(), f);
+    fclose(f);
+    if (n != d.size()) return false;
+    font.swap(d);
+    return true;
+}
+
 void set_program(uint16_t psp, const std::string& name, const std::string& args) {
     const uint32_t env = 0x0300 * 16;
     std::string e = std::string("PATH=A:\\") + '\0' + "COMSPEC=A:\\COMMAND.COM" + '\0' + '\0' + '\1' + '\0' + "A:\\" + name + '\0';

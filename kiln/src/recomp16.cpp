@@ -52,6 +52,8 @@ struct Func {
 class Recomp16 {
 public:
     std::vector<uint8_t> mem = std::vector<uint8_t>(0x110000 + 16, 0);
+    std::vector<std::pair<uint32_t, uint32_t>> images;   // where the programs' files were loaded (linear, end exclusive)
+    bool in_image(uint32_t a) const { for (auto& r : images) if (a >= r.first && a < r.second) return true; return false; }
     std::map<uint64_t, Func> funcs;   // (seg << 16 | off)
     std::deque<std::pair<uint16_t, uint16_t>> queue;
     std::set<std::pair<uint16_t, uint16_t>> code_ranges;   // not used for bounds: everything is memory
@@ -115,6 +117,53 @@ public:
         return true;
     }
 
+    // call cs:[reg(+disp)] with reg loaded from a constant shortly before (mov si,TABLE ... add si,ax): a table of
+    // near handlers (a script interpreter's opcodes, say) in the code segment; each one becomes a function
+    void call_table(Func& f, uint16_t off, const Insn& in) {
+        const auto& o = in.o[0];
+        if (o.mem.segment != ZYDIS_REGISTER_CS || o.mem.index != ZYDIS_REGISTER_NONE || o.size != 16) return;
+        ZydisRegister base = o.mem.base;
+        if (base != ZYDIS_REGISTER_SI && base != ZYDIS_REGISTER_DI && base != ZYDIS_REGISTER_BX) return;
+        auto it = f.insns.find(off);
+        int back = 0;
+        int64_t table = -1;
+        while (it != f.insns.begin() && back++ < 8) {
+            --it;
+            const Insn& p = it->second;
+            if (p.d.mnemonic == ZYDIS_MNEMONIC_MOV && p.o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && p.o[0].reg.value == base) {
+                if (p.o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) table = (uint16_t)p.o[1].imm.value.u;
+                break;
+            }
+        }
+        if (table < 0) return;
+        uint16_t at = (uint16_t)(table + (o.mem.disp.has_displacement ? o.mem.disp.value : 0));
+        uint32_t lowest = 0x10000;
+        for (int k = 0; k < 256; ++k) {
+            uint16_t p = (uint16_t)(at + 2 * k);
+            if (p >= lowest || (uint32_t)p + 2 > 0x10000) break;                 // ran into the first handler
+            uint32_t a = K16_LIN_C(f.seg, p);
+            uint16_t t = (uint16_t)(mem[a] | mem[a + 1] << 8);
+            if (t < 0x0100 || (t >= at && t < (uint16_t)(at + 2 * k + 2))) break;  // not a handler (or inside the table)
+            Insn probe;
+            uint32_t ta = K16_LIN_C(f.seg, t);
+            if (!in_image(ta) || (mem[ta] == 0 && mem[ta + 1] == 0) || !decode(f.seg, t, probe)) break;
+            if (t > at) lowest = std::min<uint32_t>(lowest, t);
+            add(f.seg, t);
+        }
+    }
+
+    bool dos_exit_before(const Func& f, uint16_t off) {
+        auto it = f.insns.find(off);
+        for (int back = 0; it != f.insns.begin() && back < 3; ++back) {
+            --it;
+            const Insn& p = it->second;
+            if (p.d.mnemonic != ZYDIS_MNEMONIC_MOV || p.o[0].type != ZYDIS_OPERAND_TYPE_REGISTER || p.o[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) continue;
+            if (p.o[0].reg.value == ZYDIS_REGISTER_AX) return ((p.o[1].imm.value.u >> 8) & 0xFF) == 0x4C;
+            if (p.o[0].reg.value == ZYDIS_REGISTER_AH) return (p.o[1].imm.value.u & 0xFF) == 0x4C;
+        }
+        return false;
+    }
+
     void walk(Func& f) {
         std::deque<uint16_t> work{f.off};
         std::set<uint16_t> seen;
@@ -155,11 +204,12 @@ public:
                 if (m == ZYDIS_MNEMONIC_CALL) {
                     if (imm && in.o[0].imm.is_relative) add(f.seg, (uint16_t)(next + in.o[0].imm.value.s));
                     else if (in.o[0].type == ZYDIS_OPERAND_TYPE_POINTER) add(in.o[0].ptr.segment, (uint16_t)in.o[0].ptr.offset);
+                    else if (in.o[0].type == ZYDIS_OPERAND_TYPE_MEMORY) call_table(f, off, in);
                 }
                 if (m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_IRET || m == ZYDIS_MNEMONIC_HLT ||
                     (m == ZYDIS_MNEMONIC_INT && in.o[0].imm.value.u == 0x20)) break;
-                // int 21h with ah=4Ch ends the program: (not followed specially; the code after may be data, it'll
-                // decode or stop)
+                // int 21h with ah=4Ch (set just before) ends the program: what follows is often data (a handler table)
+                if (m == ZYDIS_MNEMONIC_INT && in.o[0].imm.value.u == 0x21 && dos_exit_before(f, off)) break;
                 off = next;
                 f.labels.insert(off);   // (a fall-through target: cheap, and lets the emitter jump anywhere)
             }
@@ -217,7 +267,10 @@ public:
     std::string rd(const ZydisDecodedOperand& o) {
         switch (o.type) {
         case ZYDIS_OPERAND_TYPE_REGISTER: return reg_rd(o.reg.value);
-        case ZYDIS_OPERAND_TYPE_IMMEDIATE: return fmt("0x%Xu", (uint32_t)(o.imm.value.u & (o.size >= 32 ? 0xFFFFFFFFull : (1ull << o.size) - 1)));
+        case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+            // a sign-extended byte (83 /7 ib, 6A ib...) counts at the operation's width, which the helpers mask to
+            if (o.imm.is_signed && o.size < 32) return fmt("0x%Xu", (uint32_t)o.imm.value.s);
+            return fmt("0x%Xu", (uint32_t)(o.imm.value.u & (o.size >= 32 ? 0xFFFFFFFFull : (1ull << o.size) - 1)));
         case ZYDIS_OPERAND_TYPE_MEMORY: {
             int w = width(o);
             return fmt("rd%d(%s)", w == 1 ? 8 : w == 2 ? 16 : 32, ea(o).c_str());
@@ -564,6 +617,7 @@ bool recomp16(const Recomp16Input& in, const std::string& out_dir, std::string& 
         bool com = p.path.size() > 4 && (p.path.substr(p.path.size() - 4) == ".COM" || p.path.substr(p.path.size() - 4) == ".com");
         K16Load l = k16_dos_load(r.mem.data(), file.data(), (uint32_t)file.size(), p.psp, com);
         if (l.err) { err = p.path + ": " + l.err; return false; }
+        r.images.push_back({(uint32_t)p.psp * 16 + 0x100, (uint32_t)p.psp * 16 + 0x100 + (uint32_t)file.size()});
         r.add(l.cs, l.ip);
         report += fmt("%s: PSP %04X, entry %04X:%04X\n", p.path.c_str(), p.psp, l.cs, l.ip);
     }

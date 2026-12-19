@@ -52,4 +52,7 @@ void key_press(int code, bool down);
 bool claim(uint16_t psp, uint32_t paras);
 void set_program(uint16_t psp, const std::string& name, const std::string& args);
 uint32_t now_ms();
+// the font for the text screen and the kanji character generator: pc98font.bin (Shinonome, public domain;
+// 256 8x16 half-width characters, then 94x94 16x16 JIS X 0208 ones). Without one, text is blank.
+bool load_font(const std::string& path);
 }

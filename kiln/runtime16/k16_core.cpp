@@ -47,6 +47,7 @@ void log(const char* f, ...) {
     va_end(ap);
     log("FATAL: %s", b);
     std::fflush(stderr);
+    if (const char* d = getenv("KILN_DUMP")) if (FILE* o = std::fopen(d, "wb")) { std::fwrite(K16MEM, 1, 0x110000, o); std::fclose(o); }
     if (g.fatal_hook) g.fatal_hook(b);
     std::_Exit(3);
 }
@@ -86,7 +87,12 @@ extern "C" {
 void k16_call_near(K16* c, uint32_t off, uint32_t ret_ip) {
     k16_push16(c, ret_ip);
     K16Func f = find(c->sr[K16_CS], (uint16_t)off);
-    if (!f) not_built(c->sr[K16_CS], (uint16_t)off, "a call to");
+    if (!f) {
+        char how[96];
+        std::snprintf(how, sizeof how, "a call (returning to %04X:%04X, bx %04X si %04X) to", c->sr[K16_CS], (unsigned)ret_ip & 0xFFFF,
+                      (unsigned)(c->ebx & 0xFFFF), (unsigned)(c->esi & 0xFFFF));
+        not_built(c->sr[K16_CS], (uint16_t)off, how);
+    }
     f(c);
 }
 void k16_call_far(K16* c, uint32_t seg, uint32_t off, uint32_t ret_ip) {
