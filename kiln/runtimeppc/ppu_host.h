@@ -76,7 +76,10 @@ struct Thread {
     std::mutex m;
     std::condition_variable cv;
     void* jmp = nullptr;   // the thread's exit point
-    std::atomic<bool> blocked_once{false};   // has it waited on anything yet (see thread_start)
+    std::atomic<bool> blocked_once{false};
+    struct TraceEntry { uint32_t addr, r3; };
+    TraceEntry ftrace[256]{};   // the last function entries (KILN_PS3_FTRACE)
+    std::atomic<uint32_t> ftrace_n{0};   // has it waited on anything yet (see thread_start)
 };
 Thread* cur();   // the calling thread
 uint32_t thread_create(uint32_t entry_opd, uint64_t arg, uint32_t prio, uint32_t stack_size, bool joinable,
@@ -84,6 +87,7 @@ uint32_t thread_create(uint32_t entry_opd, uint64_t arg, uint32_t prio, uint32_t
 void thread_start(uint32_t id);
 // the calling thread is about to block: a creator of lower priority waiting for it to settle may go on
 void thread_blocking();
+void dump_threads(const char* why);   // each thread: name and its last function entries
 [[noreturn]] void thread_exit(uint64_t value);
 uint32_t thread_join(uint32_t id, uint64_t* value);
 Thread* adopt_host_thread(const char* name);

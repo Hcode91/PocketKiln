@@ -72,10 +72,12 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "ps3: %zu imports bound (%d without a known name), entry %08X\n", elf.imports.size(), missing, elf.entry);
 
+    if (getenv("KILN_PS3_FTRACE")) ppu_trace_flag = 1;
     if (const char* s = getenv("KILN_PS3_SECONDS")) {
         int secs = atoi(s);
         std::thread([secs] {
             std::this_thread::sleep_for(std::chrono::seconds(secs));
+            if (ppu_trace_flag) dump_threads("time's up");
             std::fprintf(stderr, "ps3: stopping after %d s\n", secs);
             std::fflush(stderr);
             _exit(0);

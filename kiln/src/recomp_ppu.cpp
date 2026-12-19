@@ -737,6 +737,7 @@ struct Ctx {
 
     void emit_func(Func& f, std::string& out, std::set<std::string>& decls) {
         out += "void " + name(f.start) + "(PPU*c){\n";
+        out += fmt("PPU_ENTER(0x%08Xu);\n", f.start);
         out += fmt("goto L_%08X;\n", f.start);
         for (auto& [a, w] : f.insns) {
             out += fmt("L_%08X:", a);

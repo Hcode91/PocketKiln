@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 uint8_t* PPUMEM = nullptr;
+int ppu_trace_flag = 0;
 
 namespace ps3 {
 
@@ -122,6 +123,16 @@ extern "C" void ppu_call(PPU* c, uint32_t addr) {
 }
 extern "C" void ppu_jump(PPU* c, uint32_t addr) { ppu_call(c, addr); }
 
+extern "C" void ppu_trace_enter(PPU* c, uint32_t addr) {
+    Thread* t = cur();
+    if (!t) return;
+    uint32_t n = t->ftrace_n.load(std::memory_order_relaxed);
+    uint32_t prev = t->ftrace[(n - 1) & 255].addr;
+    if (prev == addr) return;   // (loops calling one function)
+    t->ftrace[n & 255] = {addr, (uint32_t)c->r[3]};
+    t->ftrace_n.store(n + 1, std::memory_order_release);
+}
+
 extern "C" void ppu_syscall(PPU* c) { c->r[3] = lv2_syscall(c, (uint32_t)c->r[11]); }
 
 extern "C" void ppu_trap(PPU* c, uint32_t at) {
@@ -200,6 +211,25 @@ static std::map<uint32_t, std::shared_ptr<Thread>> g_threads;
 static std::atomic<uint32_t> g_next_tid{0x01000000};
 
 Thread* cur() { return t_cur; }
+
+void dump_threads(const char* why) {
+    std::lock_guard<std::mutex> g(g_threads_m);
+    std::fprintf(stderr, "==== threads (%s)\n", why);
+    for (auto& [id, t] : g_threads) {
+        uint32_t n = t->ftrace_n.load();
+        std::fprintf(stderr, "-- %X '%s'%s: last calls (oldest first):\n", id, t->name.c_str(), t->finished ? " (finished)" : "");
+        uint32_t k = n > 48 ? n - 48 : 0;
+        std::string line;
+        for (; k < n; ++k) {
+            char b[32];
+            snprintf(b, sizeof b, " %X(%X)", t->ftrace[k & 255].addr, t->ftrace[k & 255].r3);
+            line += b;
+            if (line.size() > 150) { std::fprintf(stderr, "  %s\n", line.c_str()); line.clear(); }
+        }
+        if (!line.empty()) std::fprintf(stderr, "  %s\n", line.c_str());
+    }
+    std::fflush(stderr);
+}
 
 uint32_t tls_alloc() {
     if (!g_proc.tls_memsz) return 0;

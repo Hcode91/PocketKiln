@@ -417,6 +417,29 @@ HLE(cellDiscGameGetBootDiscInfo) {   // (info*{u32 systemVersion, char titleId[1
     wstr(A32(0) + 4, g_proc.title_id, 10);
     return CELL_OK;
 }
+HLE(cellGameDataCheckCreate2) {   // (version, dirName, errDialog, funcStat(cbResult, get, set), container)
+    std::string dir = rstr(A32(1), 32);
+    std::string content = "/dev_hdd0/game/" + dir, data = content + "/USRDIR";
+    struct stat st;
+    bool exists = stat(host_path(data).c_str(), &st) == 0;
+    if (!exists) mkdirs(host_path(data) + "/");
+    uint32_t blk = mem_alloc_hle(0x1400, 16);
+    uint32_t res = blk, get = blk + 0x40, set = blk + 0x1000;
+    memset(mem(blk), 0, 0x1400);
+    w32(get, 20 * 1024 * 1024);              // hddFreeSizeKB
+    w32(get + 4, exists ? 0 : 1);            // isNewData
+    wstr(get + 8, content, 128);             // contentInfoPath
+    wstr(get + 136, data, 128);              // gameDataPath
+    // getParam (CellGameDataSystemFileParam) at +0x120: title, ..., titleId
+    wstr(get + 0x120, "inFAMOUS", 128);
+    wstr(get + 0x120 + 128 + 20 * 128, g_proc.title_id, 10);
+    w32(get + 0x120 + 0xE40, 1024);          // sizeKB (after getParam)
+    log("game data '%s' -> %s (%s)", dir.c_str(), host_path(data).c_str(), exists ? "exists" : "new");
+    if (A32(3)) call_guest(A32(3), {res, get, set});
+    int32_t r = (int32_t)r32(res);
+    if (r < 0) log("game data callback answered %d", r);
+    return CELL_OK;
+}
 HLE(cellSaveDataStub) {
     log("save data call (not written yet): pretending there's no save");
     (void)c;
@@ -503,7 +526,7 @@ void hle_init() {
     R(cellSysutilGetSystemParamInt); R(cellSysutilGetSystemParamString); R(cellVideoOutGetState); R(cellVideoOutGetResolution);
     R(cellVideoOutGetResolutionAvailability); R(cellVideoOutGetNumberOfDevice); R(cellVideoOutGetDeviceInfo);
     R(cellAudioOutGetState); R(cellAudioOutGetSoundAvailability); R(cellAudioOutGetNumberOfDevice); R(cellAudioOutGetDeviceInfo);
-    R(cellMsgDialogOpen2); R(cellDiscGameGetBootDiscInfo);
+    R(cellMsgDialogOpen2); R(cellDiscGameGetBootDiscInfo); R(cellGameDataCheckCreate2);
     for (const char* n : {"cellVideoOutConfigure", "cellAudioOutConfigure", "cellMsgDialogClose", "cellMsgDialogAbort",
                           "cellDiscGameRegisterDiscChangeCallback", "cellDiscGameUnregisterDiscChangeCallback", "cellGameDataGetSizeKB"})
         hle_register(n, hle_ok);

@@ -44,13 +44,39 @@ static void map_io(uint32_t ea, uint32_t io, uint32_t size) {
 static uint32_t ctrl_put() { return r32(g_gcm.control_addr); }
 static uint32_t ctrl_get() { return r32(g_gcm.control_addr + 4); }
 
+void rsx_method(uint32_t m, uint32_t arg);   // rsx_soft.cpp
+bool rsx_write_png(const std::string& path, uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch);
+uint64_t rsx_draw_count();
+uint64_t rsx_tri_count();
+
+uint32_t gcm_offset_to_ea(uint32_t off, uint32_t location) {
+    return location == 0 ? MEM_RSX + (off & 0x0FFFFFFF) : io_to_ea(off);
+}
+
 static void do_flip(uint32_t buffer) {
-    g_gcm.flips++;
+    uint64_t n = ++g_gcm.flips;
     if (g_trace) log("flip buffer %u", buffer);
+    // desktop: KILN_PS3_SHOTS=dir[,every] writes the displayed buffer as PNGs
+    static const char* shots = getenv("KILN_PS3_SHOTS");
+    if (shots && buffer < 8) {
+        std::string dir = shots;
+        uint64_t every = 30;
+        size_t comma = dir.find(',');
+        if (comma != std::string::npos) { every = strtoull(dir.c_str() + comma + 1, nullptr, 10); dir.resize(comma); }
+        if (every && (n == 1 || n % every == 0)) {
+            auto& d = g_gcm.disp[buffer];
+            char name[64];
+            snprintf(name, sizeof name, "/flip%05llu.png", (unsigned long long)n);
+            rsx_write_png(dir + name, MEM_RSX + d.offset, d.width, d.height, d.pitch);
+            log("flip %llu: buffer %u -> %s%s (%llu draws, %llu triangles so far)", (unsigned long long)n, buffer, dir.c_str(), name,
+                (unsigned long long)rsx_draw_count(), (unsigned long long)rsx_tri_count());
+        }
+    }
     if (g_gcm.flip_handler) call_guest(g_gcm.flip_handler, {1});
 }
 
 static void method(uint32_t m, uint32_t arg) {
+    rsx_method(m, arg);
     switch (m) {
     case 0x0050: w32(g_gcm.control_addr + 8, arg); break;                   // SET_REFERENCE
     case 0x0064: g_gcm.sem_offset_406e = arg; break;                       // SEMAPHORE_OFFSET
@@ -75,7 +101,6 @@ static void method(uint32_t m, uint32_t arg) {
     case 0xFEAC: do_flip(arg); break;                                       // GCM_FLIP_COMMAND
     case 0xEB00: if (g_gcm.user_handler) call_guest(g_gcm.user_handler, {arg}); break;   // GCM_SET_USER_COMMAND
     case 0xE944: if (g_gcm.queue_handler) call_guest(g_gcm.queue_handler, {1}); break;   // GCM_DRIVER_QUEUE
-    case 0x1808: ++g_gcm.draws; break;                                      // SET_BEGIN_END
     default: break;
     }
 }
@@ -106,8 +131,19 @@ static void rsx_thread() {
             continue;
         }
         if (cmd == 0) { w32(g_gcm.control_addr + 4, get + 4); continue; }   // NOP
-        if (cmd == 0xFFFFFFFF) {   // a placeholder another processor (an SPU job) hasn't written yet: wait for it
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        if (cmd == 0xFFFFFFFF) {
+            // a jump the game patches in later (to a segment an SPU job builds). Wait for it a while; if it never
+            // comes, step over it (what follows is NOPs up to the next segment) so frames keep going
+            static uint32_t stuck_at = 0;
+            static std::chrono::steady_clock::time_point since;
+            if (stuck_at != get) { stuck_at = get; since = std::chrono::steady_clock::now(); }
+            if (std::chrono::steady_clock::now() - since < std::chrono::milliseconds(100)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                continue;
+            }
+            static int warned = 0;
+            if (warned++ < 5) log("RSX: unpatched jump at %08X; stepping over it", get);
+            w32(g_gcm.control_addr + 4, get + 4);
             continue;
         }
         uint32_t count = (cmd >> 18) & 0x7FF, m = cmd & 0xFFFC;

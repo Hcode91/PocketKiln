@@ -32,6 +32,7 @@ struct SpuThread {
     uint32_t id = 0;
     SpuCore core;
     uint32_t cur_wid = 0x20;
+    uint32_t rr = 0;   // rotation among equal workloads
     uint32_t out_mbox = 0;
     std::vector<uint32_t> in_mbox;
 };
@@ -69,7 +70,7 @@ static uint32_t select_workload(SpuThread& t, uint32_t current) {
     // first workloads with real demand (ready count above contention), then those that only asked for idle SPUs
     for (int pass = 0; pass < 2; ++pass) {
         uint32_t best = 0x20;
-        int best_prio = 99;
+        int best_prio = 1 << 30;
         for (uint32_t w = 0; w < 16; ++w) {
             if (!(enabled & (0x80000000u >> w))) continue;
             if (rb(s + SP_STATE1 + w) != WKL_RUNNABLE) continue;
@@ -79,10 +80,12 @@ static uint32_t select_workload(SpuThread& t, uint32_t current) {
             if (ready <= cont || cont >= maxc) continue;
             int prio = rb(s + SP_WKLINFO + 0x20 * w + 0x18 + t.num);
             if (prio == 0) continue;   // not allowed on this SPU
-            if (w == current) --prio;  // stay put on a tie
-            if (prio < best_prio) { best_prio = prio; best = w; }
+            // spread SPUs over equal-priority workloads: fewer SPUs on it already wins, then a per-SPU rotation
+            int score = prio * 256 + (int)cont * 16 + (int)((w + 16 - (uint32_t)t.rr) & 15);
+            if (w == current) score -= 8;   // stay put on a tie
+            if (score < best_prio) { best_prio = score; best = w; }
         }
-        if (best < 16) return best;
+        if (best < 16) { ++t.rr; return best; }
     }
     return 0x20;
 }

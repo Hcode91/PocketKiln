@@ -129,6 +129,10 @@ static inline uint64_t mask64(uint32_t mb, uint32_t me) {
     return mb <= me ? (a & b) : (a | b);
 }
 
+/* function-entry tracing (KILN_PS3_FTRACE): off unless the runtime turns it on */
+extern int ppu_trace_flag;
+void ppu_trace_enter(PPU* c, uint32_t addr);
+#define PPU_ENTER(a) do { if (__builtin_expect(ppu_trace_flag, 0)) ppu_trace_enter(c, (a)); } while (0)
 /* runtime services called by generated code */
 void ppu_call(PPU* c, uint32_t addr);        /* bctrl / an indirect call: the function at addr (or an import) */
 void ppu_jump(PPU* c, uint32_t addr);        /* bctr out of the function: the same, as a tail call */

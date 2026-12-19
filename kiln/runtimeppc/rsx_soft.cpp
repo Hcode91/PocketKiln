@@ -1,0 +1,810 @@
+// PocketKiln PS3 runtime - a software RSX: keeps the NV4097 method state the FIFO writes and draws with it into
+// guest memory (local memory at 0xC0000000 or IO-mapped main memory): vertex programs and fragment programs are
+// interpreted, triangles rasterised with perspective-correct attributes, textures sampled (linear / swizzled /
+// DXT), blending and depth tested. It is the reference renderer: slow, simple, and what the GPU path is checked
+// against.
+// SPDX-License-Identifier: MIT
+#include "ppu_host.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+#include <zlib.h>
+
+namespace ps3 {
+
+uint32_t gcm_offset_to_ea(uint32_t off, uint32_t location);   // ppu_gcm.cpp: location 0 local, 1 main (io)
+
+namespace {
+
+struct V4 { float x = 0, y = 0, z = 0, w = 0; float& operator[](int i) { return (&x)[i]; } float operator[](int i) const { return (&x)[i]; } };
+static inline float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+
+uint32_t reg[0x10000 / 4];          // method registers by (method >> 2)
+uint32_t vp_ucode[512 * 4];         // transform program slots
+uint32_t vp_load = 0;               // next word to write
+float vp_const[468 * 4];
+uint32_t vc_load = 0;
+V4 attr_const[16];                  // SET_VERTEX_DATA*_M (immediate attributes)
+uint32_t prim = 0;                  // between BEGIN and END
+std::vector<uint32_t> draw_first, draw_count;   // DRAW_ARRAYS ranges
+std::vector<uint32_t> idx_first, idx_count;     // DRAW_INDEX_ARRAY ranges
+std::vector<uint32_t> inline_data;              // INLINE_ARRAY words
+uint64_t draws = 0, tris = 0;
+
+inline uint32_t R(uint32_t m) { return reg[m >> 2]; }
+
+// ---------------------------------------------------------------- memory
+uint32_t ea_of(uint32_t off, uint32_t loc) { return gcm_offset_to_ea(off, loc); }
+
+// ---------------------------------------------------------------- vertex program
+struct VpState {
+    V4 tmp[48], out[16];
+    int addr[4] = {0, 0, 0, 0};
+    V4 cc[2];
+};
+
+V4 swz(const V4& v, uint32_t s) {   // s: 8 bits, x at bits 6-7 .. w at 0-1
+    V4 r;
+    r.x = v[(s >> 6) & 3]; r.y = v[(s >> 4) & 3]; r.z = v[(s >> 2) & 3]; r.w = v[s & 3];
+    return r;
+}
+
+V4 vp_src(VpState& st, const V4* in, uint32_t src, uint32_t d1, uint32_t d3, bool abs) {
+    uint32_t type = src & 3;
+    V4 v;
+    switch (type) {
+    case 1: v = st.tmp[(src >> 2) & 63]; break;
+    case 2: v = in[(d1 >> 8) & 15]; break;
+    case 3: {
+        uint32_t ci = (d1 >> 12) & 1023;
+        if (d3 & 2) ci += st.addr[0];
+        if (ci < 468) memcpy(&v, &vp_const[ci * 4], 16);
+        break;
+    }
+    default: break;
+    }
+    uint32_t s = ((src >> 8) & 3) | (((src >> 10) & 3) << 2) | (((src >> 12) & 3) << 4) | (((src >> 14) & 3) << 6);
+    v = swz(v, s);
+    if (abs) for (int i = 0; i < 4; ++i) v[i] = std::fabs(v[i]);
+    if (src & (1 << 16)) for (int i = 0; i < 4; ++i) v[i] = -v[i];
+    return v;
+}
+
+void run_vp(const V4* in, VpState& st) {
+    uint32_t pc = R(0x1EA0);   // TRANSFORM_PROGRAM_START
+    for (int i = 0; i < 16; ++i) st.out[i] = V4{0, 0, 0, 1};
+    for (int steps = 0; steps < 512 && pc < 512; ++steps) {
+        const uint32_t* d = &vp_ucode[pc * 4];
+        uint32_t d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
+        uint32_t src0 = ((d1 & 0xFF) << 9) | (d2 >> 23);
+        uint32_t src1 = (d2 >> 6) & 0x1FFFF;
+        uint32_t src2 = ((d2 & 0x3F) << 11) | (d3 >> 21);
+        uint32_t vop = (d1 >> 22) & 31, sop = (d1 >> 27) & 31;
+        V4 a = vp_src(st, in, src0, d1, d3, d0 & (1 << 21));
+        V4 b = vp_src(st, in, src1, d1, d3, d0 & (1 << 22));
+        V4 c = vp_src(st, in, src2, d1, d3, d0 & (1 << 23));
+        bool sat = d0 & (1 << 26);
+        auto write = [&](V4 r, bool vec, uint32_t mask) {
+            if (sat) for (int i = 0; i < 4; ++i) r[i] = std::min(std::max(r[i], 0.0f), 1.0f);
+            uint32_t tmpi = vec ? (d0 >> 15) & 63 : (d3 >> 7) & 63;   // dst_tmp / sca_dst_tmp
+            uint32_t outi = (d3 >> 2) & 31;
+            bool to_out = vec ? (d0 & (1u << 30)) != 0 : !(d0 & (1u << 30));
+            for (int i = 0; i < 4; ++i) {
+                if (!(mask & (8 >> i))) continue;
+                if (tmpi != 63) st.tmp[tmpi][i] = r[i];
+                if (to_out && outi != 31 && outi < 16) st.out[outi][i] = r[i];
+            }
+        };
+        if (vop) {
+            V4 r;
+            switch (vop) {
+            case 1: r = a; break;
+            case 2: for (int i = 0; i < 4; ++i) r[i] = a[i] * b[i]; break;
+            case 3: for (int i = 0; i < 4; ++i) r[i] = a[i] + c[i]; break;
+            case 4: for (int i = 0; i < 4; ++i) r[i] = a[i] * b[i] + c[i]; break;
+            case 5: r.x = r.y = r.z = r.w = a.x * b.x + a.y * b.y + a.z * b.z; break;
+            case 6: r.x = r.y = r.z = r.w = a.x * b.x + a.y * b.y + a.z * b.z + b.w; break;
+            case 7: r.x = r.y = r.z = r.w = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; break;
+            case 8: r = V4{1, a.y * b.y, a.z, b.w}; break;
+            case 9: for (int i = 0; i < 4; ++i) r[i] = std::min(a[i], b[i]); break;
+            case 10: for (int i = 0; i < 4; ++i) r[i] = std::max(a[i], b[i]); break;
+            case 11: for (int i = 0; i < 4; ++i) r[i] = a[i] < b[i] ? 1.f : 0.f; break;
+            case 12: for (int i = 0; i < 4; ++i) r[i] = a[i] >= b[i] ? 1.f : 0.f; break;
+            case 13: st.addr[0] = (int)std::floor(a.x); pc++; continue;   // ARL
+            case 14: for (int i = 0; i < 4; ++i) r[i] = a[i] - std::floor(a[i]); break;
+            case 15: for (int i = 0; i < 4; ++i) r[i] = std::floor(a[i]); break;
+            case 16: for (int i = 0; i < 4; ++i) r[i] = a[i] == b[i] ? 1.f : 0.f; break;
+            case 17: r = V4{0, 0, 0, 0}; break;
+            case 18: for (int i = 0; i < 4; ++i) r[i] = a[i] > b[i] ? 1.f : 0.f; break;
+            case 19: for (int i = 0; i < 4; ++i) r[i] = a[i] <= b[i] ? 1.f : 0.f; break;
+            case 20: for (int i = 0; i < 4; ++i) r[i] = a[i] != b[i] ? 1.f : 0.f; break;
+            case 21: r = V4{1, 1, 1, 1}; break;
+            case 22: for (int i = 0; i < 4; ++i) r[i] = a[i] > 0 ? 1.f : a[i] < 0 ? -1.f : 0.f; break;
+            default: r = a; break;
+            }
+            write(r, true, (d3 >> 13) & 15);
+        }
+        if (sop) {
+            float x = c.x, v = 0;
+            bool flow = false;
+            switch (sop) {
+            case 1: v = x; break;
+            case 2: v = 1.f / x; break;
+            case 3: v = std::min(std::max(1.f / x, 5.42101e-20f), 1.884467e19f); break;
+            case 4: v = 1.f / std::sqrt(std::fabs(x)); break;
+            case 5: case 14: v = std::exp2(x); break;
+            case 6: case 13: v = std::log2(std::fabs(x)); break;
+            case 7: {
+                V4 l{1, std::max(c.x, 0.f), 0, 1};
+                l.z = c.x > 0 ? std::pow(std::max(c.y, 0.f), std::min(std::max(c.w, -127.9961f), 127.9961f)) : 0;
+                write(l, false, (d3 >> 17) & 15);
+                flow = true;
+                break;
+            }
+            case 15: v = std::sin(x); break;
+            case 16: v = std::cos(x); break;
+            default: flow = true; break;   // branches: straight-line code only
+            }
+            if (!flow) write(V4{v, v, v, v}, false, (d3 >> 17) & 15);
+        }
+        if (d3 & 1) break;   // end
+        ++pc;
+    }
+}
+
+// ---------------------------------------------------------------- fetch vertices
+int attr_type_size(uint32_t type) {
+    switch (type) { case 1: case 5: return 2; case 2: return 4; case 3: return 2; case 4: case 7: return 1; case 6: return 4; }
+    return 4;
+}
+static float half_to_float(uint16_t h) {
+    uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023, f;
+    if (e == 0) { if (!m) f = s << 31; else { float v = std::ldexp((float)m, -24); return s ? -v : v; } }
+    else if (e == 31) f = (s << 31) | 0x7F800000 | (m << 13);
+    else f = (s << 31) | ((e + 112) << 23) | (m << 13);
+    return f32(f);
+}
+
+void fetch_vertex(uint32_t index, V4* in) {
+    uint32_t base_off = R(0x1738), base_idx = R(0x173C);
+    for (int a = 0; a < 16; ++a) {
+        uint32_t fmt = R(0x1740 + 4 * a), off = R(0x1680 + 4 * a);
+        uint32_t type = fmt & 15, size = (fmt >> 4) & 15, stride = (fmt >> 8) & 0xFF, freq = fmt >> 16;
+        if (!size) { in[a] = attr_const[a]; continue; }
+        uint32_t i = index;
+        if (stride == 0) i = 0;
+        else if (freq > 1) {
+            uint32_t op = (R(0x1FC0) >> a) & 1;   // FREQUENCY_DIVIDER_OPERATION: 1 modulo, 0 divide
+            i = op ? i % freq : i / freq;
+        }
+        uint32_t ea = ea_of((off & 0x7FFFFFFF) + base_off + (i + (stride ? base_idx : 0)) * stride, off >> 31);
+        V4 v{0, 0, 0, 1};
+        if (type == 6) {   // CMP: 11:11:10 signed normalised
+            uint32_t w = r32(ea);
+            auto sx = [](uint32_t x, int bits) { int32_t s = (int32_t)(x << (32 - bits)) >> (32 - bits); return (float)s / (float)((1 << (bits - 1)) - 1); };
+            v.x = sx(w & 0x7FF, 11); v.y = sx((w >> 11) & 0x7FF, 11); v.z = sx(w >> 22, 10);
+        } else {
+            for (uint32_t k = 0; k < size && k < 4; ++k) {
+                float f = 0;
+                switch (type) {
+                case 1: f = (float)(int16_t)r16(ea + 2 * k) / 32767.f; break;
+                case 2: f = f32(r32(ea + 4 * k)); break;
+                case 3: f = half_to_float(r16(ea + 2 * k)); break;
+                case 4: f = PPUMEM[ea + k] / 255.f; break;
+                case 5: f = (float)(int16_t)r16(ea + 2 * k); break;
+                case 7: f = PPUMEM[ea + k]; break;
+                }
+                v[k] = f;
+            }
+            if (type == 4 && size == 4 && (fmt & 0)) {}
+        }
+        in[a] = v;
+    }
+}
+
+// ---------------------------------------------------------------- textures
+struct Tex {
+    uint32_t ea = 0, w = 1, h = 1, fmt = 0, pitch = 0, remap = 0;
+    bool linear = false, enabled = false, unnorm = false;
+    uint32_t wrap_s = 1, wrap_t = 1;
+};
+
+uint32_t morton(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    // the RSX swizzle: interleave x and y bits while both have bits left, then the rest of the longer one
+    uint32_t off = 0, bit = 0;
+    uint32_t lw = 0, lh = 0;
+    while ((1u << lw) < w) ++lw;
+    while ((1u << lh) < h) ++lh;
+    uint32_t i = 0;
+    while (lw || lh) {
+        if (lw) { off |= ((x >> i) & 1) << bit++; --lw; }
+        if (lh) { off |= ((y >> i) & 1) << bit++; --lh; }
+        ++i;
+    }
+    return off;
+}
+
+uint32_t dxt_color(uint32_t ea, uint32_t x, uint32_t y, int kind) {
+    uint32_t bx = x & 3, by = y & 3;
+    uint32_t cblock = kind == 1 ? ea : ea + 8;
+    uint16_t c0 = (uint16_t)(PPUMEM[cblock + 1] << 8 | PPUMEM[cblock]), c1 = (uint16_t)(PPUMEM[cblock + 3] << 8 | PPUMEM[cblock + 2]);
+    uint32_t bits = PPUMEM[cblock + 4] | PPUMEM[cblock + 5] << 8 | PPUMEM[cblock + 6] << 16 | (uint32_t)PPUMEM[cblock + 7] << 24;
+    auto ex = [](uint16_t c, int& r, int& g, int& b) { r = (c >> 11) * 255 / 31; g = ((c >> 5) & 63) * 255 / 63; b = (c & 31) * 255 / 31; };
+    int r0, g0, b0, r1, g1, b1;
+    ex(c0, r0, g0, b0); ex(c1, r1, g1, b1);
+    uint32_t sel = (bits >> (2 * (by * 4 + bx))) & 3;
+    int r, g, b, a = 255;
+    if (c0 > c1 || kind != 1) {
+        switch (sel) {
+        case 0: r = r0; g = g0; b = b0; break;
+        case 1: r = r1; g = g1; b = b1; break;
+        case 2: r = (2 * r0 + r1) / 3; g = (2 * g0 + g1) / 3; b = (2 * b0 + b1) / 3; break;
+        default: r = (r0 + 2 * r1) / 3; g = (g0 + 2 * g1) / 3; b = (b0 + 2 * b1) / 3; break;
+        }
+    } else {
+        switch (sel) {
+        case 0: r = r0; g = g0; b = b0; break;
+        case 1: r = r1; g = g1; b = b1; break;
+        case 2: r = (r0 + r1) / 2; g = (g0 + g1) / 2; b = (b0 + b1) / 2; break;
+        default: r = g = b = 0; a = 0; break;
+        }
+    }
+    if (kind == 3) {   // DXT2/3: explicit 4-bit alpha
+        uint32_t ai = by * 4 + bx;
+        uint8_t byte = PPUMEM[ea + ai / 2];
+        a = ((ai & 1) ? byte >> 4 : byte & 15) * 17;
+    } else if (kind == 5) {
+        int a0 = PPUMEM[ea], a1 = PPUMEM[ea + 1];
+        uint64_t ab = 0;
+        for (int k = 0; k < 6; ++k) ab |= (uint64_t)PPUMEM[ea + 2 + k] << (8 * k);
+        uint32_t s = (ab >> (3 * (by * 4 + bx))) & 7;
+        if (s == 0) a = a0;
+        else if (s == 1) a = a1;
+        else if (a0 > a1) a = ((8 - s) * a0 + (s - 1) * a1) / 7;
+        else if (s == 6) a = 0;
+        else if (s == 7) a = 255;
+        else a = ((6 - s) * a0 + (s - 1) * a1) / 5;
+    }
+    return (uint32_t)a << 24 | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+}
+
+V4 texel(const Tex& t, int x, int y) {
+    auto wrapc = [](int v, uint32_t n, uint32_t mode) {
+        if (mode == 1) { v %= (int)n; if (v < 0) v += n; return v; }   // wrap
+        return std::min(std::max(v, 0), (int)n - 1);                     // clamp
+    };
+    x = wrapc(x, t.w, t.wrap_s);
+    y = wrapc(y, t.h, t.wrap_t);
+    uint32_t argb = 0;
+    uint32_t f = t.fmt & ~0x60u;
+    auto addr = [&](uint32_t bpp) {
+        return t.linear ? t.ea + y * t.pitch + x * bpp : t.ea + morton(x, y, t.w, t.h) * bpp;
+    };
+    switch (f) {
+    case 0x85: case 0x9E: argb = r32(addr(4)); if (f == 0x9E) argb |= 0xFF000000; break;
+    case 0x81: { uint8_t v = PPUMEM[addr(1)]; argb = 0xFF000000 | v * 0x010101u; break; }
+    case 0x84: { uint16_t v = r16(addr(2)); argb = 0xFF000000 | ((v >> 11) * 255 / 31) << 16 | (((v >> 5) & 63) * 255 / 63) << 8 | (v & 31) * 255 / 31; break; }
+    case 0x82: case 0x9D: { uint16_t v = r16(addr(2)); argb = ((v & 0x8000) || f == 0x9D ? 0xFF000000 : 0) | (((v >> 10) & 31) * 255 / 31) << 16 | (((v >> 5) & 31) * 255 / 31) << 8 | (v & 31) * 255 / 31; break; }
+    case 0x83: { uint16_t v = r16(addr(2)); argb = ((v >> 12) * 17) << 24 | (((v >> 8) & 15) * 17) << 16 | (((v >> 4) & 15) * 17) << 8 | (v & 15) * 17; break; }
+    case 0x8B: { uint16_t v = r16(addr(2)); argb = 0xFF000000 | (v >> 8) << 8 | (v & 0xFF); break; }
+    case 0x86: case 0x87: case 0x88: {
+        uint32_t bw = (t.w + 3) / 4, bsz = f == 0x86 ? 8 : 16;
+        uint32_t ea = t.ea + ((y / 4) * bw + (x / 4)) * bsz;
+        argb = dxt_color(ea, x, y, f == 0x86 ? 1 : f == 0x87 ? 3 : 5);
+        break;
+    }
+    case 0x9A: {   // W16Z16Y16X16 float
+        uint32_t a = addr(8);
+        return V4{half_to_float(r16(a)), half_to_float(r16(a + 2)), half_to_float(r16(a + 4)), half_to_float(r16(a + 6))};
+    }
+    case 0x9B: { uint32_t a = addr(16); return V4{f32(r32(a)), f32(r32(a + 4)), f32(r32(a + 8)), f32(r32(a + 12))}; }
+    case 0x9C: { float v = f32(r32(addr(4))); return V4{v, v, v, v}; }
+    default: argb = 0xFFFF00FF; break;
+    }
+    V4 c{((argb >> 16) & 0xFF) / 255.f, ((argb >> 8) & 0xFF) / 255.f, (argb & 0xFF) / 255.f, (argb >> 24) / 255.f};
+    // remap (CONTROL1): which channel feeds each output (A R G B order, 2 bits each) and 0/1 overrides
+    uint32_t rm = t.remap;
+    if (rm != 0xAAE4 && rm) {
+        float src[4] = {c.w, c.x, c.y, c.z};   // A R G B
+        float o[4];
+        for (int k = 0; k < 4; ++k) {
+            uint32_t sel = (rm >> (2 * k)) & 3, op = (rm >> (8 + 2 * k)) & 3;
+            o[k] = op == 0 ? 0.f : op == 1 ? 1.f : src[sel];
+        }
+        c = V4{o[1], o[2], o[3], o[0]};
+    }
+    return c;
+}
+
+Tex tex_state(int i) {
+    Tex t;
+    uint32_t b = 0x1A00 + 0x20 * i;
+    uint32_t fmt = R(b + 4), ctl0 = R(b + 0xC), rect = R(b + 0x18), addr = R(b + 8);
+    t.enabled = (ctl0 >> 31) & 1;
+    t.fmt = (fmt >> 8) & 0xFF;
+    t.linear = (t.fmt & 0x20) != 0;
+    t.unnorm = (t.fmt & 0x40) != 0;
+    t.w = std::max(1u, rect >> 16);
+    t.h = std::max(1u, rect & 0xFFFF);
+    t.ea = ea_of(R(b), (fmt & 3) == 2 ? 1 : 0);
+    t.pitch = R(0x1840 + 4 * i) & 0xFFFFF;   // TEXTURE_CONTROL3: pitch
+    if (!t.pitch) t.pitch = t.w * 4;
+    t.remap = R(b + 0x10);
+    t.wrap_s = addr & 15;
+    t.wrap_t = (addr >> 8) & 15;
+    return t;
+}
+
+V4 sample(int unit, V4 uv) {
+    Tex t = tex_state(unit);
+    if (!t.ea) return V4{0, 0, 0, 1};
+    float u = t.unnorm ? uv.x : uv.x * t.w, v = t.unnorm ? uv.y : uv.y * t.h;
+    // bilinear
+    float fu = u - 0.5f, fv = v - 0.5f;
+    int x0 = (int)std::floor(fu), y0 = (int)std::floor(fv);
+    float ax = fu - x0, ay = fv - y0;
+    V4 c00 = texel(t, x0, y0), c10 = texel(t, x0 + 1, y0), c01 = texel(t, x0, y0 + 1), c11 = texel(t, x0 + 1, y0 + 1);
+    V4 r;
+    for (int k = 0; k < 4; ++k) r[k] = (c00[k] * (1 - ax) + c10[k] * ax) * (1 - ay) + (c01[k] * (1 - ax) + c11[k] * ax) * ay;
+    return r;
+}
+
+// ---------------------------------------------------------------- fragment program
+struct FpProgram { std::vector<uint32_t> w; };
+
+inline uint32_t fpw(uint32_t ea) { uint32_t v = r32(ea); return (v << 16) | (v >> 16); }
+
+FpProgram load_fp() {
+    FpProgram p;
+    uint32_t sp = R(0x8E4);
+    uint32_t ea = ea_of(sp & ~3u, (sp & 3) == 2 ? 1 : 0);
+    for (int i = 0; i < 4096; ++i) {
+        uint32_t d0 = fpw(ea), d1 = fpw(ea + 4), d2 = fpw(ea + 8), d3 = fpw(ea + 12);
+        p.w.insert(p.w.end(), {d0, d1, d2, d3});
+        ea += 16;
+        // an inline constant follows any instruction that reads one
+        bool c = ((d1 & 3) == 2) || ((d2 & 3) == 2) || ((d3 & 3) == 2);
+        if (c) {
+            p.w.insert(p.w.end(), {fpw(ea), fpw(ea + 4), fpw(ea + 8), fpw(ea + 12)});
+            ea += 16;
+        }
+        if (d0 >> 31) break;
+    }
+    return p;
+}
+
+struct FpIn { V4 v[15]; };
+
+V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
+    V4 r[48], h[96];
+    V4 cc[2];
+    kill = false;
+    size_t i = 0;
+    while (i + 4 <= p.w.size()) {
+        uint32_t d0 = p.w[i], s0 = p.w[i + 1], s1 = p.w[i + 2], s2 = p.w[i + 3];
+        bool has_c = ((s0 & 3) == 2) || ((s1 & 3) == 2) || ((s2 & 3) == 2);
+        V4 cst;
+        if (has_c && i + 8 <= p.w.size()) for (int k = 0; k < 4; ++k) cst[k] = f32(p.w[i + 4 + k]);
+        uint32_t op = (d0 >> 23) & 63;
+        if (s1 >> 31) op |= 0x40;   // branch opcodes
+        auto src = [&](uint32_t s, bool absb) {
+            V4 v;
+            uint32_t type = s & 3, idx = (s >> 2) & 63;
+            bool half = (s >> 8) & 1;
+            if (type == 0) v = half ? h[idx] : r[idx];
+            else if (type == 1) { uint32_t a = (d0 >> 13) & 15; v = a < 15 ? in.v[a] : V4{}; }
+            else if (type == 2) v = cst;
+            uint32_t sw = (s >> 9) & 0xFF;
+            V4 o;
+            o.x = v[sw & 3]; o.y = v[(sw >> 2) & 3]; o.z = v[(sw >> 4) & 3]; o.w = v[(sw >> 6) & 3];
+            if (absb) for (int k = 0; k < 4; ++k) o[k] = std::fabs(o[k]);
+            if ((s >> 17) & 1) for (int k = 0; k < 4; ++k) o[k] = -o[k];
+            return o;
+        };
+        V4 a = src(s0, (s0 >> 29) & 1), b = src(s1, (s1 >> 18) & 1), c = src(s2, (s2 >> 18) & 1);
+        V4 res;
+        bool write = true;
+        switch (op) {
+        case 0x00: write = false; break;
+        case 0x01: res = a; break;
+        case 0x02: for (int k = 0; k < 4; ++k) res[k] = a[k] * b[k]; break;
+        case 0x03: for (int k = 0; k < 4; ++k) res[k] = a[k] + b[k]; break;
+        case 0x04: for (int k = 0; k < 4; ++k) res[k] = a[k] * b[k] + c[k]; break;
+        case 0x05: { float d = a.x * b.x + a.y * b.y + a.z * b.z; res = V4{d, d, d, d}; break; }
+        case 0x06: { float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; res = V4{d, d, d, d}; break; }
+        case 0x07: res = V4{1, a.y * b.y, a.z, b.w}; break;
+        case 0x08: for (int k = 0; k < 4; ++k) res[k] = std::min(a[k], b[k]); break;
+        case 0x09: for (int k = 0; k < 4; ++k) res[k] = std::max(a[k], b[k]); break;
+        case 0x0A: for (int k = 0; k < 4; ++k) res[k] = a[k] < b[k]; break;
+        case 0x0B: for (int k = 0; k < 4; ++k) res[k] = a[k] >= b[k]; break;
+        case 0x0C: for (int k = 0; k < 4; ++k) res[k] = a[k] <= b[k]; break;
+        case 0x0D: for (int k = 0; k < 4; ++k) res[k] = a[k] > b[k]; break;
+        case 0x0E: for (int k = 0; k < 4; ++k) res[k] = a[k] != b[k]; break;
+        case 0x0F: for (int k = 0; k < 4; ++k) res[k] = a[k] == b[k]; break;
+        case 0x10: for (int k = 0; k < 4; ++k) res[k] = a[k] - std::floor(a[k]); break;
+        case 0x11: for (int k = 0; k < 4; ++k) res[k] = std::floor(a[k]); break;
+        case 0x12: if (a.x < 0 || a.y < 0 || a.z < 0 || a.w < 0) kill = true; write = false; break;   // KIL (unconditional form)
+        case 0x17: case 0x18: case 0x19: case 0x2F: case 0x31: {   // TEX TXP TXD TXL TXB
+            V4 uv = a;
+            if (op == 0x18 && uv.w != 0) { uv.x /= uv.w; uv.y /= uv.w; }
+            res = sample((d0 >> 16) & 15, uv);
+            break;
+        }
+        case 0x1A: { float v = 1.f / a.x; res = V4{v, v, v, v}; break; }
+        case 0x1B: { float v = 1.f / std::sqrt(std::fabs(a.x)); res = V4{v, v, v, v}; break; }
+        case 0x1C: { float v = std::exp2(a.x); res = V4{v, v, v, v}; break; }
+        case 0x1D: { float v = std::log2(a.x); res = V4{v, v, v, v}; break; }
+        case 0x1F: for (int k = 0; k < 4; ++k) res[k] = a[k] * b[k] + (1 - a[k]) * c[k]; break;   // LRP
+        case 0x22: { float v = std::cos(a.x); res = V4{v, v, v, v}; break; }
+        case 0x23: { float v = std::sin(a.x); res = V4{v, v, v, v}; break; }
+        case 0x26: { float v = std::pow(a.x, b.x); res = V4{v, v, v, v}; break; }
+        case 0x2E: { float d = a.x * b.x + a.y * b.y + c.z; res = V4{d, d, d, d}; break; }   // DP2A
+        case 0x38: { float d = a.x * b.x + a.y * b.y; res = V4{d, d, d, d}; break; }
+        case 0x39: { float l = 1.f / std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); res = V4{a.x * l, a.y * l, a.z * l, a.w}; break; }
+        case 0x3A: for (int k = 0; k < 4; ++k) res[k] = a[k] / b.x; break;
+        case 0x3B: { float s = 1.f / std::sqrt(b.x); for (int k = 0; k < 4; ++k) res[k] = a[k] * s; break; }
+        case 0x15: case 0x16: res = V4{0, 0, 0, 0}; break;   // DDX DDY: no neighbours here
+        default: write = false; break;
+        }
+        if (write && !((d0 >> 29) & 1)) {   // !no_dest
+            uint32_t scale = (s1 >> 28) & 7;
+            static const float sc[8] = {1, 2, 4, 8, 1, 0.5f, 0.25f, 0.125f};
+            for (int k = 0; k < 4; ++k) res[k] *= sc[scale];
+            if ((d0 >> 30) & 1) for (int k = 0; k < 4; ++k) res[k] = std::min(std::max(res[k], 0.f), 1.f);
+            uint32_t dst = d0 & 63;
+            bool half = (d0 >> 6) & 1;
+            for (int k = 0; k < 4; ++k)
+                if ((d0 >> (8 + k)) & 1) (half ? h[dst] : r[dst])[k] = res[k];
+        }
+        i += has_c ? 8 : 4;
+        if (d0 >> 31) break;
+    }
+    bool r32out = (R(0x1D60) & 0x40) != 0;   // SHADER_CONTROL: 32-bit output registers
+    return r32out ? r[0] : h[0];
+}
+
+// ---------------------------------------------------------------- surfaces and rasteriser
+struct Surface { uint32_t color_ea = 0, depth_ea = 0, pitch = 0, zpitch = 0, w = 0, h = 0, fmt = 0, zfmt = 0, x = 0, y = 0; bool swizzled = false; };
+Surface surface() {
+    Surface s;
+    uint32_t f = R(0x208);
+    s.fmt = f & 31;
+    s.zfmt = (f >> 5) & 7;
+    s.swizzled = ((f >> 8) & 15) == 2;
+    uint32_t ch = R(0x200), cv = R(0x204);
+    s.x = ch & 0xFFFF; s.w = ch >> 16;
+    s.y = cv & 0xFFFF; s.h = cv >> 16;
+    s.pitch = R(0x20C);
+    s.zpitch = R(0x22C);
+    uint32_t dma = R(0x194), zdma = R(0x198);
+    s.color_ea = ea_of(R(0x210), (dma & 0xF) == 1 ? 1 : 0);
+    s.depth_ea = ea_of(R(0x214), (zdma & 0xF) == 1 ? 1 : 0);
+    return s;
+}
+
+inline uint32_t pack_color(const V4& c, uint32_t fmt) {
+    auto b = [](float v) { return (uint32_t)(std::min(std::max(v, 0.f), 1.f) * 255.f + 0.5f); };
+    if (fmt == 14 || fmt == 15 || fmt == 16) return b(c.w) << 24 | b(c.z) << 16 | b(c.y) << 8 | b(c.x);   // A8B8G8R8
+    return b(c.w) << 24 | b(c.x) << 16 | b(c.y) << 8 | b(c.z);
+}
+inline V4 unpack_color(uint32_t p, uint32_t fmt) {
+    if (fmt == 14 || fmt == 15 || fmt == 16)
+        return V4{(p & 0xFF) / 255.f, ((p >> 8) & 0xFF) / 255.f, ((p >> 16) & 0xFF) / 255.f, (p >> 24) / 255.f};
+    return V4{((p >> 16) & 0xFF) / 255.f, ((p >> 8) & 0xFF) / 255.f, (p & 0xFF) / 255.f, (p >> 24) / 255.f};
+}
+
+float blend_factor(uint32_t f, const V4& s, const V4& d, const V4& k, int ch, bool alpha) {
+    (void)alpha;
+    switch (f) {
+    case 0: return 0;
+    case 1: return 1;
+    case 0x300: return s[ch];
+    case 0x301: return 1 - s[ch];
+    case 0x302: return s.w;
+    case 0x303: return 1 - s.w;
+    case 0x304: return d.w;
+    case 0x305: return 1 - d.w;
+    case 0x306: return d[ch];
+    case 0x307: return 1 - d[ch];
+    case 0x308: return ch == 3 ? 1 : std::min(s.w, 1 - d.w);
+    case 0x8001: return k[ch];
+    case 0x8002: return 1 - k[ch];
+    case 0x8003: return k.w;
+    case 0x8004: return 1 - k.w;
+    }
+    return 1;
+}
+
+bool depth_pass(uint32_t func, float z, float stored) {
+    switch (func) {
+    case 0x200: return false;
+    case 0x201: return z < stored;
+    case 0x202: return z == stored;
+    case 0x203: return z <= stored;
+    case 0x204: return z > stored;
+    case 0x205: return z != stored;
+    case 0x206: return z >= stored;
+    }
+    return true;
+}
+
+struct Vtx { V4 pos; V4 out[16]; };
+
+void raster_triangle(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram& fp, const Surface& s) {
+    float vs[4], vo[4];
+    for (int k = 0; k < 4; ++k) { vs[k] = f32(R(0xA30 + 4 * k)); vo[k] = f32(R(0xA20 + 4 * k)); }
+    struct P { float x, y, z, iw; const Vtx* v; } p[3];
+    const Vtx* vv[3] = {&v0, &v1, &v2};
+    for (int i = 0; i < 3; ++i) {
+        const V4& c = vv[i]->pos;
+        if (c.w <= 1e-6f) return;   // (no clipping yet: drop triangles crossing the eye plane)
+        float iw = 1.f / c.w;
+        p[i] = {c.x * iw * vs[0] + vo[0], c.y * iw * vs[1] + vo[1], c.z * iw * vs[2] + vo[2], iw, vv[i]};
+    }
+    float area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y);
+    if (std::fabs(area) < 1e-8f) return;
+    if (R(0x183C)) {   // cull
+        uint32_t face = R(0x1830), front = R(0x1834);   // GL_FRONT 0x404, BACK 0x405; CW 0x900 CCW 0x901
+        bool ccw = area > 0;
+        bool is_front = (front == 0x901) ? ccw : !ccw;
+        if ((face == 0x405 && !is_front) || (face == 0x404 && is_front) || face == 0x408) return;
+    }
+    int minx = (int)std::floor(std::min({p[0].x, p[1].x, p[2].x})), maxx = (int)std::ceil(std::max({p[0].x, p[1].x, p[2].x}));
+    int miny = (int)std::floor(std::min({p[0].y, p[1].y, p[2].y})), maxy = (int)std::ceil(std::max({p[0].y, p[1].y, p[2].y}));
+    uint32_t sch = R(0x8C0), scv = R(0x8C4);
+    int cx0 = std::max<int>(s.x, sch & 0xFFFF), cx1 = std::min<int>(s.x + s.w, (sch & 0xFFFF) + (sch >> 16));
+    int cy0 = std::max<int>(s.y, scv & 0xFFFF), cy1 = std::min<int>(s.y + s.h, (scv & 0xFFFF) + (scv >> 16));
+    if (!(sch >> 16)) { cx0 = s.x; cx1 = s.x + s.w; }
+    if (!(scv >> 16)) { cy0 = s.y; cy1 = s.y + s.h; }
+    minx = std::max(minx, cx0); maxx = std::min(maxx, cx1 - 1);
+    miny = std::max(miny, cy0); maxy = std::min(maxy, cy1 - 1);
+    if (minx > maxx || miny > maxy) return;
+    ++tris;
+    bool depth_test = R(0xA74), depth_write = R(0xA70);
+    uint32_t depth_func = R(0xA6C);
+    bool blend = R(0x310) & 1;
+    uint32_t sf = R(0x314), df = R(0x318), eq = R(0x320);
+    V4 kc = unpack_color(R(0x31C), 0);
+    uint32_t cmask = R(0x324);   // A R G B bytes
+    bool alpha_test = R(0x304);
+    uint32_t alpha_func = R(0x308);
+    float alpha_ref = (R(0x30C) & 0xFF) / 255.f;
+    uint32_t outmask = R(0x1FF4);
+    bool color_on = (R(0x220) & 0xF) != 0;
+    for (int y = miny; y <= maxy; ++y) {
+        for (int x = minx; x <= maxx; ++x) {
+            float px = x + 0.5f, py = y + 0.5f;
+            float w0 = ((p[1].x - px) * (p[2].y - py) - (p[2].x - px) * (p[1].y - py)) / area;
+            float w1 = ((p[2].x - px) * (p[0].y - py) - (p[0].x - px) * (p[2].y - py)) / area;
+            float w2 = 1 - w0 - w1;
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            float z = w0 * p[0].z + w1 * p[1].z + w2 * p[2].z;
+            // depth (24-bit fixed in a 32-bit word, top 24 bits)
+            uint32_t za = s.depth_ea + y * s.zpitch + x * 4;
+            if (depth_test && s.zpitch) {
+                float stored = (r32(za) >> 8) / 16777215.f;
+                if (!depth_pass(depth_func, z, stored)) continue;
+            }
+            float iw = w0 * p[0].iw + w1 * p[1].iw + w2 * p[2].iw;
+            float b0 = w0 * p[0].iw / iw, b1 = w1 * p[1].iw / iw, b2 = w2 * p[2].iw / iw;
+            FpIn in;
+            in.v[0] = V4{px, py, z, iw};
+            auto interp = [&](int o) {
+                V4 r;
+                for (int k = 0; k < 4; ++k) r[k] = b0 * p[0].v->out[o][k] + b1 * p[1].v->out[o][k] + b2 * p[2].v->out[o][k];
+                return r;
+            };
+            in.v[1] = interp(1);
+            in.v[2] = interp(2);
+            in.v[3] = interp(5);
+            for (int t = 0; t < 8; ++t) in.v[4 + t] = interp(7 + t);
+            (void)outmask;
+            bool kill;
+            V4 col = run_fp(fp, in, kill);
+            if (kill) continue;
+            if (alpha_test) {
+                float a = col.w;
+                bool pass = depth_pass(alpha_func, a, alpha_ref) || alpha_func == 0x207;
+                if (!pass) continue;
+            }
+            if (color_on && s.pitch) {
+                uint32_t ca = s.color_ea + y * s.pitch + x * 4;
+                V4 out = col;
+                if (blend) {
+                    V4 d = unpack_color(r32(ca), s.fmt);
+                    for (int k = 0; k < 4; ++k) {
+                        bool al = k == 3;
+                        uint32_t sfk = al ? sf >> 16 : sf & 0xFFFF, dfk = al ? df >> 16 : df & 0xFFFF, e = al ? eq >> 16 : eq & 0xFFFF;
+                        float S = col[k] * blend_factor(sfk, col, d, kc, k, al), D = d[k] * blend_factor(dfk, col, d, kc, k, al);
+                        switch (e) {
+                        case 0x800A: out[k] = S - D; break;
+                        case 0x800B: out[k] = D - S; break;
+                        case 0x8007: out[k] = std::min(col[k], d[k]); break;
+                        case 0x8008: out[k] = std::max(col[k], d[k]); break;
+                        default: out[k] = S + D; break;
+                        }
+                    }
+                }
+                uint32_t nv = pack_color(out, s.fmt), ov = r32(ca), m = 0;
+                if (cmask & 0x01000000) m |= 0xFF000000;   // A
+                if (cmask & 0x00010000) m |= 0x00FF0000;   // R
+                if (cmask & 0x00000100) m |= 0x0000FF00;   // G
+                if (cmask & 0x00000001) m |= 0x000000FF;   // B
+                if (s.fmt == 14 || s.fmt == 15 || s.fmt == 16) m = (m & 0xFF00FF00) | ((m >> 16) & 0xFF) | ((m & 0xFF) << 16);
+                w32(ca, (nv & m) | (ov & ~m));
+            }
+            if (depth_write && s.zpitch) {
+                uint32_t zi = (uint32_t)(std::min(std::max(z, 0.f), 1.f) * 16777215.f);
+                w32(za, (zi << 8) | (r32(za) & 0xFF));
+            }
+        }
+    }
+}
+
+void draw(const std::vector<uint32_t>& indices) {
+    Surface s = surface();
+    if (!s.w || !s.h || s.swizzled) return;
+    FpProgram fp = load_fp();
+    std::vector<Vtx> verts(indices.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+        V4 in[16];
+        fetch_vertex(indices[i], in);
+        VpState st;
+        run_vp(in, st);
+        verts[i].pos = st.out[0];
+        memcpy(verts[i].out, st.out, sizeof st.out);
+    }
+    auto tri = [&](size_t a, size_t b, size_t c) { raster_triangle(verts[a], verts[b], verts[c], fp, s); };
+    size_t n = verts.size();
+    switch (prim) {
+    case 5: for (size_t i = 0; i + 2 < n; i += 3) tri(i, i + 1, i + 2); break;
+    case 6: for (size_t i = 0; i + 2 < n; ++i) (i & 1) ? tri(i + 1, i, i + 2) : tri(i, i + 1, i + 2); break;
+    case 7: case 10: for (size_t i = 1; i + 1 < n; ++i) tri(0, i, i + 1); break;
+    case 8: for (size_t i = 0; i + 3 < n; i += 4) { tri(i, i + 1, i + 2); tri(i, i + 2, i + 3); } break;
+    case 9: for (size_t i = 0; i + 3 < n; i += 2) { tri(i, i + 1, i + 3); tri(i, i + 3, i + 2); } break;
+    default: break;   // points and lines: not drawn yet
+    }
+    ++draws;
+}
+
+void flush_draw() {
+    std::vector<uint32_t> idx;
+    for (size_t k = 0; k < draw_first.size(); ++k)
+        for (uint32_t i = 0; i < draw_count[k]; ++i) idx.push_back(draw_first[k] + i);
+    if (!idx_first.empty()) {
+        uint32_t ia = R(0x181C), id = R(0x1820);
+        uint32_t ea = ea_of(ia, id & 1 ? 1 : 0);
+        bool u16 = ((id >> 4) & 15) == 1;
+        bool restart = R(0x1DAC) & 1;
+        uint32_t rindex = R(0x1DB0);
+        for (size_t k = 0; k < idx_first.size(); ++k)
+            for (uint32_t i = 0; i < idx_count[k]; ++i) {
+                uint32_t j = idx_first[k] + i;
+                uint32_t v = u16 ? r16(ea + 2 * j) : r32(ea + 4 * j);
+                if (restart && v == rindex) continue;
+                idx.push_back(v);
+            }
+    }
+    if (!idx.empty()) draw(idx);
+    draw_first.clear(); draw_count.clear(); idx_first.clear(); idx_count.clear(); inline_data.clear();
+}
+
+void clear_surface(uint32_t mask) {
+    Surface s = surface();
+    if (!s.w || !s.h) return;
+    uint32_t chz = R(0x1D98), cvt = R(0x1D9C);
+    uint32_t x0 = chz & 0xFFFF, w = chz >> 16, y0 = cvt & 0xFFFF, h = cvt >> 16;
+    if (!w) { x0 = s.x; w = s.w; }
+    if (!h) { y0 = s.y; h = s.h; }
+    if (mask & 0xF0 && s.pitch && !s.swizzled) {
+        uint32_t c = R(0x1D90);   // A8R8G8B8
+        if (s.fmt == 14 || s.fmt == 15 || s.fmt == 16) c = (c & 0xFF00FF00) | ((c >> 16) & 0xFF) | ((c & 0xFF) << 16);
+        uint32_t m = (mask & 0x80 ? 0xFF000000 : 0) | (mask & 0x10 ? 0x00FF0000 : 0) | (mask & 0x20 ? 0x0000FF00 : 0) | (mask & 0x40 ? 0x000000FF : 0);
+        for (uint32_t y = y0; y < y0 + h; ++y)
+            for (uint32_t x = x0; x < x0 + w; ++x) {
+                uint32_t a = s.color_ea + y * s.pitch + x * 4;
+                w32(a, (c & m) | (r32(a) & ~m));
+            }
+    }
+    if (mask & 3 && s.zpitch) {
+        uint32_t zv = R(0x1D8C);
+        for (uint32_t y = y0; y < y0 + h; ++y)
+            for (uint32_t x = x0; x < x0 + w; ++x) {
+                uint32_t a = s.depth_ea + y * s.zpitch + x * 4;
+                uint32_t o = r32(a);
+                w32(a, ((mask & 1) ? zv & 0xFFFFFF00 : o & 0xFFFFFF00) | ((mask & 2) ? zv & 0xFF : o & 0xFF));
+            }
+    }
+}
+
+}  // namespace
+
+void rsx_method(uint32_t m, uint32_t arg) {
+    if (m >= 0x10000) return;
+    reg[m >> 2] = arg;
+    if (m >= 0xB80 && m < 0xC00) {   // TRANSFORM_PROGRAM
+        if (vp_load < 512 * 4) vp_ucode[vp_load++] = arg;
+        return;
+    }
+    if (m >= 0x1F00 && m < 0x1F80) {   // TRANSFORM_CONSTANT
+        if (vc_load < 468 * 4) memcpy(&vp_const[vc_load++], &arg, 4);
+        return;
+    }
+    if (m >= 0x1C00 && m < 0x1D00) {   // VERTEX_DATA4F_M
+        uint32_t i = (m - 0x1C00) / 16, k = ((m - 0x1C00) / 4) & 3;
+        attr_const[i][k] = f32(arg);
+        return;
+    }
+    if (m >= 0x1880 && m < 0x1900) {   // VERTEX_DATA2F_M
+        uint32_t i = (m - 0x1880) / 8, k = ((m - 0x1880) / 4) & 1;
+        attr_const[i][k] = f32(arg);
+        if (k == 1) { attr_const[i].z = 0; attr_const[i].w = 1; }
+        return;
+    }
+    if (m >= 0x1940 && m < 0x1980) {   // VERTEX_DATA4UB_M
+        uint32_t i = (m - 0x1940) / 4;
+        attr_const[i] = V4{(arg & 0xFF) / 255.f, ((arg >> 8) & 0xFF) / 255.f, ((arg >> 16) & 0xFF) / 255.f, (arg >> 24) / 255.f};
+        return;
+    }
+    switch (m) {
+    case 0x1E9C: vp_load = arg * 4; break;           // TRANSFORM_PROGRAM_LOAD
+    case 0x1EFC: vc_load = arg * 4; break;           // TRANSFORM_CONSTANT_LOAD
+    case 0x1808:                                      // SET_BEGIN_END
+        if (arg) { prim = arg; draw_first.clear(); draw_count.clear(); idx_first.clear(); idx_count.clear(); }
+        else { flush_draw(); prim = 0; }
+        break;
+    case 0x1814: draw_first.push_back(arg & 0xFFFFFF); draw_count.push_back((arg >> 24) + 1); break;
+    case 0x1824: idx_first.push_back(arg & 0xFFFFFF); idx_count.push_back((arg >> 24) + 1); break;
+    case 0x1D94: clear_surface(arg); break;
+    }
+}
+
+uint64_t rsx_draw_count() { return draws; }
+uint64_t rsx_tri_count() { return tris; }
+
+// write the display buffer to a PNG (desktop checks of what the game shows)
+bool rsx_write_png(const std::string& path, uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch) {
+    std::vector<uint8_t> raw;
+    raw.reserve((size_t)(w * 3 + 1) * h);
+    for (uint32_t y = 0; y < h; ++y) {
+        raw.push_back(0);
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t p = r32(ea + y * pitch + x * 4);   // X8R8G8B8
+            raw.push_back((p >> 16) & 0xFF);
+            raw.push_back((p >> 8) & 0xFF);
+            raw.push_back(p & 0xFF);
+        }
+    }
+    uLongf zlen = compressBound(raw.size());
+    std::vector<uint8_t> z(zlen);
+    compress2(z.data(), &zlen, raw.data(), raw.size(), 6);
+    z.resize(zlen);
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto be = [](uint32_t v, uint8_t* o) { o[0] = v >> 24; o[1] = v >> 16; o[2] = v >> 8; o[3] = v; };
+    auto chunk = [&](const char* type, const std::vector<uint8_t>& data) {
+        uint8_t len[4];
+        be((uint32_t)data.size(), len);
+        fwrite(len, 1, 4, f);
+        std::vector<uint8_t> td(type, type + 4);
+        td.insert(td.end(), data.begin(), data.end());
+        fwrite(td.data(), 1, td.size(), f);
+        uint8_t crc[4];
+        be((uint32_t)crc32(0, td.data(), (uInt)td.size()), crc);
+        fwrite(crc, 1, 4, f);
+    };
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    fwrite(sig, 1, 8, f);
+    std::vector<uint8_t> ihdr(13);
+    be(w, &ihdr[0]); be(h, &ihdr[4]);
+    ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = ihdr[11] = ihdr[12] = 0;
+    chunk("IHDR", ihdr);
+    chunk("IDAT", z);
+    chunk("IEND", {});
+    fclose(f);
+    return true;
+}
+
+}  // namespace ps3
