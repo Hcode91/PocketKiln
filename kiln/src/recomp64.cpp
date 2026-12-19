@@ -1541,7 +1541,15 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
             // functions without a .pdata entry are leaves (no stack frame); they sit between listed ones
             auto it = pdata_ranges.upper_bound(v);
             bool in_listed = it != pdata_ranges.begin() && v < std::prev(it)->second;
-            if (!in_listed) add(v);
+            if (in_listed) continue;
+            // a PS5 module's relocated data holds many "base + small number" values that aren't code pointers; its
+            // functions are all in .eh_frame except a few (DT_INIT, _start), so an unlisted one must follow int3 padding
+            // (otherwise the code they point into, such as the eboot's DT_INIT, is cut into pieces and its flags lost)
+            if (pe.ps5().is_ps5) {
+                const uint8_t* prev = pe.ptr_va(v - 1);
+                if (!prev || *prev != 0xCC) continue;
+            }
+            add(v);
         }
     }
 
