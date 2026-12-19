@@ -171,8 +171,16 @@ static void mkdirs(const std::string& p) {
 // Game files on the host are links to the player's own copies or read-only files. A game writing there (an installer
 // copying the disc to the HDD, say) must never change them: a write through a link replaces the link with a new file of
 // its own, and a read-only file stays read-only even though the runtime may run with the rights to change it.
+// the game's disc (the player's own folder: /dev_bdvd, /app_home) is read-only, as a Blu-ray is: nothing the game
+// does may change, add to or remove from it
+static bool on_disc(const std::string& h) {
+    const std::string& r = g_proc.root;
+    return !r.empty() && h.compare(0, r.size(), r) == 0 && (h.size() == r.size() || h[r.size()] == '/') &&
+           h.compare(0, g_proc.save_root.size(), g_proc.save_root) != 0;
+}
 static bool writes_allowed(const std::string& h, bool writing, int& fl) {
     if (!writing) return true;
+    if (on_disc(h)) return false;
     struct stat st;
     if (lstat(h.c_str(), &st) != 0) return true;
     if (S_ISLNK(st.st_mode)) {
@@ -295,10 +303,15 @@ HLE(cellFsReaddir) {   // (fd, CellFsDirent*{u8 type, u8 namlen, char name[256]}
     w64(A32(2), 258);
     return CELL_OK;
 }
-HLE(cellFsMkdir) { std::string h = host_path(rstr(A32(0))); mkdirs(h + "/"); return CELL_OK; }
-HLE(cellFsRmdir) { return rmdir(host_path(rstr(A32(0))).c_str()) ? fs_err() : CELL_OK; }
-HLE(cellFsUnlink) { return unlink(host_path(rstr(A32(0))).c_str()) ? fs_err() : CELL_OK; }
-HLE(cellFsRename) { return rename(host_path(rstr(A32(0))).c_str(), host_path(rstr(A32(1))).c_str()) ? fs_err() : CELL_OK; }
+constexpr uint32_t CELL_FS_EROFS = 0x80010035;   // the disc is read-only
+HLE(cellFsMkdir) { std::string h = host_path(rstr(A32(0))); if (on_disc(h)) return CELL_FS_EROFS; mkdirs(h + "/"); return CELL_OK; }
+HLE(cellFsRmdir) { std::string h = host_path(rstr(A32(0))); if (on_disc(h)) return CELL_FS_EROFS; return rmdir(h.c_str()) ? fs_err() : CELL_OK; }
+HLE(cellFsUnlink) { std::string h = host_path(rstr(A32(0))); if (on_disc(h)) return CELL_FS_EROFS; return unlink(h.c_str()) ? fs_err() : CELL_OK; }
+HLE(cellFsRename) {
+    std::string a = host_path(rstr(A32(0))), b = host_path(rstr(A32(1)));
+    if (on_disc(a) || on_disc(b)) return CELL_FS_EROFS;
+    return rename(a.c_str(), b.c_str()) ? fs_err() : CELL_OK;
+}
 HLE(cellFsFsync) { int fd = host_fd(A32(0)); if (fd >= 0) fsync(fd); return CELL_OK; }
 
 // the LV2 file system calls FIOS and the C library make directly: the same as cellFs, arguments mostly in the same order

@@ -87,6 +87,10 @@ static void do_flip(uint32_t buffer) {
                 (unsigned long long)rsx_draw_count(), (unsigned long long)rsx_tri_count());
         }
     }
+    if (g_present && buffer < 8) {
+        auto& d = g_gcm.disp[buffer];
+        if (d.width && d.height) g_present(PPUMEM + MEM_RSX + d.offset, d.width, d.height, d.pitch);
+    }
     if (g_gcm.flip_handler) call_guest(g_gcm.flip_handler, {1});
 }
 

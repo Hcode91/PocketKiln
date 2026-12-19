@@ -89,6 +89,14 @@
             android:process=":j2me"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+        <!-- PS3 games, on the PS3 player (libkilnps3.so), in a process of their own -->
+        <activity
+            android:name=".Ps3GameActivity"
+            android:exported="false"
+            android:process=":ps3"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
         <!-- PS Vita games, on the PS Vita player (libkilnvita.so), in a process of their own -->
         <activity
             android:name=".VitaGameActivity"

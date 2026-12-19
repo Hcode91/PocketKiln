@@ -139,6 +139,10 @@ data class GameConfig(
     val isIphone get() = platform.startsWith("iphone")
     /** A PS Vita game: its decrypted eboot.elf recompiled, run from its own folder on the Vita player (libkilnvita.so). */
     val isVita get() = platform == "vita"
+    /** A PS3 game: its decrypted EBOOT recompiled, run from its own folder (with PS3_GAME) on the PS3 player (libkilnps3.so). */
+    val isPs3 get() = platform == "ps3"
+    /** A console game recompiled from its executable in its own folder (PS Vita, PS3): nothing analysed, no PC options. */
+    val isConsole get() = isVita || isPs3
     /** A 64-bit Windows game, run on the 64-bit runtime. */
     val isWin64 get() = platform == "win64-x64"
     val isWin32 get() = platform == "win32-x86"
@@ -152,8 +156,8 @@ data class GameConfig(
     val isWiiuWeb get() = platform == "wiiu-nwf"
     /** Runs as it is on a player in the app: nothing to build, no PC options or mods. */
     val isPlayerGame get() = isGodot || isOhr || isRgss || isWiiuWeb
-    /** The library section it's listed in: "pc", "pc64", "iphone", "wiiu" or "vita". */
-    val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; else -> "pc" }
+    /** The library section it's listed in: "pc", "pc64", "iphone", "wiiu", "vita" or "ps3". */
+    val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; isPs3 -> "ps3"; else -> "pc" }
 }
 
 /** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position. */

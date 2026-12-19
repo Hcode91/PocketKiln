@@ -82,6 +82,21 @@ file(READ ${VITA_RT}/vita_abi.h VITA_ABI_H)
 configure_file(${CMAKE_CURRENT_LIST_DIR}/vita_header.cpp.in ${CMAKE_BINARY_DIR}/vita_header.cpp @ONLY)
 target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/vita_header.cpp jni_vita.cpp)
 
+# ---------------------------------------------------------------- PS3 games
+# libkilnps3.so: the player recompiled PS3 games run on (kiln/runtimeppc: PPU threads, LV2 system calls, HLE system
+# modules, SPURS with the SPU interpreter, the software RSX) with ps3_player.cpp's JNI. A game's library links against
+# it, so every runtime symbol is exported (whole-archive).
+add_library(kilnps3 SHARED ps3_player.cpp)
+target_link_libraries(kilnps3 PRIVATE -Wl,--whole-archive kiln_runtime_ps3 -Wl,--no-whole-archive kiln_core aaudio android log dl z)
+target_link_options(kilnps3 PRIVATE -Wl,-z,max-page-size=16384)
+# ppu_rt.h and ppu_vmx.h as strings: the headers a PS3 game's C is compiled against on the phone
+set(PS3_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtimeppc)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PS3_RT}/ppu_rt.h ${PS3_RT}/ppu_vmx.h)
+file(READ ${PS3_RT}/ppu_rt.h PS3_RT_H)
+file(READ ${PS3_RT}/ppu_vmx.h PS3_VMX_H)
+configure_file(${CMAKE_CURRENT_LIST_DIR}/ps3_header.cpp.in ${CMAKE_BINARY_DIR}/ps3_header.cpp @ONLY)
+target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/ps3_header.cpp jni_ps3.cpp)
+
 # ---------------------------------------------------------------- 64-bit Windows games
 # The 64-bit runtime (kiln/runtime64) is in libpocketkiln.so too; k64_rt.h as a string for building games on the phone.
 set(K64_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtime64/k64_rt.h)

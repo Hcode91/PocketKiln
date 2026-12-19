@@ -2,6 +2,7 @@
 // SPRs, traps), PPU threads and LV2 synchronisation objects.
 // SPDX-License-Identifier: MIT
 #include "ppu_host.h"
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -98,11 +99,15 @@ uint32_t mem_alloc_stack(uint32_t size) {
 }
 
 // ---------------------------------------------------------------- calls
+// the game's functions by guest address: the desktop runner links the game in, the phone's player finds the table
+// in the game's library (ps3_boot)
+const PpuTableEntry* g_ppu_table = nullptr;
+unsigned g_ppu_table_n = 0;
 static std::unordered_map<uint32_t, PPUFunc>& table() {
     static std::unordered_map<uint32_t, PPUFunc> t = [] {
         std::unordered_map<uint32_t, PPUFunc> m;
-        m.reserve(ppu_table_n * 2);
-        for (unsigned i = 0; i < ppu_table_n; ++i) m[ppu_table[i].addr] = ppu_table[i].fn;
+        m.reserve(g_ppu_table_n * 2);
+        for (unsigned i = 0; i < g_ppu_table_n; ++i) m[g_ppu_table[i].addr] = g_ppu_table[i].fn;
         return m;
     }();
     return t;
@@ -546,7 +551,16 @@ std::string host_path(const std::string& path) {
     if (starts("/dev_bdvd/")) return g_proc.root + "/" + guest.substr(10);
     if (starts("/app_home/")) return g_proc.root + "/PS3_GAME/USRDIR/" + guest.substr(10);
     if (starts("/host_root/")) return g_proc.root + "/PS3_GAME/USRDIR/" + guest.substr(11);
-    if (starts("/dev_hdd0/") || starts("/dev_hdd1/")) return g_proc.save_root + "/" + guest.substr(1);
+    if (starts("/dev_hdd0/") || starts("/dev_hdd1/")) {
+        std::string h = g_proc.save_root + "/" + guest.substr(1);
+        // a game's installed data that came with its folder (game/BLES00000/... beside PS3_GAME), when it isn't
+        // in the save folder: read from there (it stays read-only, as the disc does)
+        if (starts("/dev_hdd0/game/") && access(h.c_str(), F_OK) != 0) {
+            std::string f = g_proc.root + "/game/" + guest.substr(15);
+            if (access(f.c_str(), F_OK) == 0) return f;
+        }
+        return h;
+    }
     if (guest == "/dev_bdvd" ) return g_proc.root;
     if (guest == "/app_home") return g_proc.root + "/PS3_GAME/USRDIR";
     return g_proc.save_root + "/other" + guest;

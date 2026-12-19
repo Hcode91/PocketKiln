@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS3 games (very early): inFAMOUS.** A new PS3 section: add the game's disc folder (PS3_GAME and PS3_DISC.SFB)
+  with its decrypted executable saved in it as EBOOT.elf, and PocketKiln recompiles the Cell PPU code to native
+  Android code on your phone and runs it on its new PS3 player (PPU threads, LV2 system calls, the system modules,
+  SPURS with an SPU interpreter, a software RSX, cellAudio through AAudio, the DualShock 3 on screen or a
+  controller). It boots to the loading screen; the menu's 3D scene is drawn but doesn't reach the screen yet, and
+  it's slow. The game's disc folder is never written to.
+- **Alan Wake's American Nightmare** looked far too dark: the Direct3D 9 layer now applies the game's gamma ramp
+  (its brightness), sRGB reads and writes, and float (HDR) render targets.
+
 - **J2ME: add any game as your own.** A .jar that isn't on PocketKiln's list can now be added anyway: pick the screen
   size its build was made for (its manifest's guess comes first). Its settings are kept on your phone only, with the
   games being tried; it never goes on the list. Its on-screen keys are a phone's: the d-pad, 5, 1, 3, 7 and 9, both

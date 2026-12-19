@@ -91,7 +91,7 @@ class MainActivity : Activity() {
         val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
         return variants(cfg).firstOrNull { it.id == id } ?: cfg
     }
-    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "vita" -> "PS Vita"; "android" -> "OUYA / Android"; "j2me" -> "J2ME (Java phones)"; else -> "Windows PC" }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "vita" -> "PS Vita"; "ps3" -> "PS3"; "android" -> "OUYA / Android"; "j2me" -> "J2ME (Java phones)"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -250,7 +250,7 @@ class MainActivity : Activity() {
     }
 
     private fun name(cfg: GameConfig) = cfg.title.substringBefore(" (").trim()
-    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else if (cfg.isJ2me) "J2ME" else "PC" }
+    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else if (cfg.isPs3) "PS3" else if (cfg.isJ2me) "J2ME" else "PC" }
     private fun platformName(cfg: GameConfig) = sectionName(cfg.section)
 
     private fun stateText(s: State) = when (s) {
@@ -264,7 +264,7 @@ class MainActivity : Activity() {
 
     private fun refreshLibrary() {
         grid.removeAllViews()
-        platformIcon.setImageResource(when (section) { "iphone", "j2me" -> R.drawable.ic_phone; "wiiu", "vita", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
+        platformIcon.setImageResource(when (section) { "iphone", "j2me" -> R.drawable.ic_phone; "wiiu", "vita", "ps3", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
         platformLabel.text = sectionName(section)
         if (androidGames) { refreshAndroidLibrary(); return }
         val list = shown
@@ -615,7 +615,7 @@ class MainActivity : Activity() {
             State.READY -> {
                 p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
                 p.addView(Ui.button(this, "Add to Home Screen", R.drawable.ic_add, false) { pinShortcut(cfg) }, gap())
-                if (!cfg.isIphone && !cfg.isVita && !cfg.isPlayerGame) {
+                if (!cfg.isIphone && !cfg.isConsole && !cfg.isPlayerGame) {
                     val (profiles, active) = ControlProfiles.load(this, cfg.id)
                     p.addView(Ui.button(this, if (profiles.size > 1) "Controls: $active" else "Control Profiles", R.drawable.ic_build, false) {
                         ControlsMenu(this, cfg.id, cfg.title, controlsHost).show()
@@ -696,7 +696,7 @@ class MainActivity : Activity() {
 
         // mods: each switched on and off here; off puts the game's original files back
         val folder = gameFolder(cfg)
-        if (!cfg.fromFile && !cfg.isVita && !cfg.isPlayerGame && s != State.NOT_ADDED && folder != null) {
+        if (!cfg.fromFile && !cfg.isConsole && !cfg.isPlayerGame && s != State.NOT_ADDED && folder != null) {
             p.addView(Ui.text(this, "MODS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             val mods = Mods.list(filesDir, cfg, folder)
             if (mods.isEmpty()) p.addView(Ui.text(this, "No mods yet. Add one from its .zip, .7z or folder.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(4f), dp(4f), dp(4f)) })
@@ -964,7 +964,7 @@ class MainActivity : Activity() {
                 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), 0, dp(4f), dp(6f)) })
             }
         }
-        if (s == State.READY && !cfg.fromFile && !cfg.isVita && !cfg.isWin64 && !cfg.isPlayerGame) {
+        if (s == State.READY && !cfg.fromFile && !cfg.isConsole && !cfg.isWin64 && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "OPTIONS", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(toggle("Show FPS and frame timing", prefs.getBoolean("perf_${cfg.id}", true)) {
@@ -1043,7 +1043,7 @@ class MainActivity : Activity() {
             })
         }
         // switches to try one at a time if a game runs slowly or won't draw properly; all off unless turned on
-        if (s == State.READY && !cfg.fromFile && !cfg.isVita && !cfg.isPlayerGame) {
+        if (s == State.READY && !cfg.fromFile && !cfg.isConsole && !cfg.isPlayerGame) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             p.addView(Ui.text(this, "PERFORMANCE (TESTING)", 12f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(22f), 0, dp(4f)) })
             p.addView(Ui.text(this, "Try these one at a time and restart the game after each. Turn one off again if it makes no difference or something looks wrong. The Mali ones are only worth trying if the game doesn't run properly as it is.", 12f, Ui.TEXT_DIM).apply {
@@ -1255,6 +1255,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
+        p.addView(row(R.drawable.ic_console, "PS3", "${count("ps3")} · from your game's disc folder (with a decrypted EBOOT.elf)", "ps3"))
         p.addView(row(R.drawable.ic_console, "PS Vita", "${count("vita")} · from your game's folder (decrypted eboot.elf)", "vita"))
         p.addView(row(R.drawable.ic_phone, "J2ME (Java phones)", "${count("j2me")} · from your game's .jar", "j2me"))
         // OUYA and other old 32-bit Android games (from PocketRelic): converted, not recompiled
@@ -1280,6 +1281,7 @@ class MainActivity : Activity() {
             // a J2ME game: its .jar's classes converted to Android code
             cfg.isJ2me -> { progress -> J2meBuilder.build(cfg, dir, progress) }
             // a PS Vita game: its decrypted eboot.elf, read from its folder
+            cfg.isPs3 -> { val eboot = gameFolderExe(cfg); { progress -> GameBuilder.buildPs3(app, cfg, dir, eboot, progress) } }
             cfg.isVita -> { val eboot = gameFolderExe(cfg); { progress -> GameBuilder.buildVita(app, cfg, dir, eboot, progress) } }
             // a game split over an exe and DLLs (Unity) is read from its folder, where the DLLs are
             cfg.isWin64 -> { val exe = if (cfg.hasModules) gameFolderExe(cfg) else File(dir, cfg.exe); val data = gameMakerData(cfg); { progress -> GameBuilder.build64(app, cfg, dir, exe, data, progress) } }
@@ -1810,7 +1812,7 @@ class MainActivity : Activity() {
                 offerTry(dirs, "No supported game found in that folder.")
             } else if (m == null) {
                 ui.post { setIdle(); showWrongVersion(wrong) }
-            } else if (m.isWin64 || m.hasModules || m.isPlayerGame || m.isVita) {
+            } else if (m.isWin64 || m.hasModules || m.isPlayerGame || m.isConsole) {
                 // these recompilers read the game when it's built; nothing to analyse first
                 ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
             } else {
@@ -1860,7 +1862,7 @@ class MainActivity : Activity() {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("tree_${cfg.id}", uri)
                 .putString("path_${cfg.id}", dir.path).apply()
-            if (cfg.isWin64 || cfg.hasModules || cfg.isPlayerGame || cfg.isVita) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
+            if (cfg.isWin64 || cfg.hasModules || cfg.isPlayerGame || cfg.isConsole) ui.post { setIdle(); section = cfg.section; refreshLibrary(); showSheet(cfg) }
             else { ui.post { section = cfg.section }; runAnalysis(cfg) }
         }
     }
@@ -2139,7 +2141,7 @@ class MainActivity : Activity() {
                     showSheet(m)
                 }
             }
-            if (m != null && !m.isWin64 && !m.hasModules && !m.isVita) runAnalysis(m)
+            if (m != null && !m.isWin64 && !m.hasModules && !m.isConsole) runAnalysis(m)
         }
     }
 
@@ -2565,6 +2567,7 @@ class MainActivity : Activity() {
     private fun gameLibrary(cfg: GameConfig): File? {
         if (cfg.isIphone) return GameBuilder.builtIosLibrary(gameDir(cfg.id))
         if (cfg.isVita) return GameBuilder.builtVitaLibrary(gameDir(cfg.id))
+        if (cfg.isPs3) return GameBuilder.builtPs3Library(gameDir(cfg.id))
         if (cfg.isJ2me) return J2meBuilder.built(gameDir(cfg.id))
         val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
         if (bundled.exists()) return bundled
@@ -2629,6 +2632,16 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this).setTitle("Game folder not found")
                 .setMessage("Couldn't open the game folder at \"$path\". Make sure the storage (or SD card / USB drive) is connected and file access is allowed, or add the game folder again.")
                 .setPositiveButton("OK", null).show()
+            return
+        }
+        if (cfg.isPs3) {
+            // the PS3 player has a process of its own (Ps3GameActivity)
+            startActivity(Intent(this, Ps3GameActivity::class.java)
+                .putExtra("library", lib.path)
+                .putExtra("eboot", File(path, cfg.exe).path)
+                .putExtra("game", path)
+                .putExtra("save", saveDir(cfg).apply { mkdirs() }.path)
+                .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
             return
         }
         if (cfg.isVita) {

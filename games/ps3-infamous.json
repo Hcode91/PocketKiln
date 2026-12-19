@@ -1,0 +1,9 @@
+{
+  "id": "ps3-infamous",
+  "title": "inFAMOUS (PS3)",
+  "platform": "ps3",
+  "exe": "EBOOT.elf",
+  "sha1": "e4ada438cffd5fbc816a5476bbdbbbc95f676a1d",
+  "version": "BCES00220 (Europe), from your own copy: the game's disc folder (with PS3_GAME and PS3_DISC.SFB) with its decrypted executable saved in it as EBOOT.elf, beside PS3_GAME",
+  "notes": "Recompiled from the PS3's Cell PPU code to native Android code on your phone, and run on PocketKiln's PS3 player. This is very early: the SPUs run in an interpreter and the RSX is drawn in software, so it's slow (a few frames a second at most), and the menu doesn't reach the screen yet. The game's EBOOT.BIN is encrypted: decrypt it (RPCS3 or a decrypted dump) and put it in the game's folder as EBOOT.elf before adding the folder. Building it takes a while: the game is about 42,000 functions."
+}

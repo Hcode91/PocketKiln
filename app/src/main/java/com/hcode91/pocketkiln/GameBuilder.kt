@@ -53,6 +53,7 @@ object GameBuilder {
     fun builtFor(gameDir: File, cfg: GameConfig): File? =
         if (cfg.isJ2me) J2meBuilder.built(gameDir)
         else if (cfg.isIphone) builtIosLibrary(gameDir) else if (cfg.isVita) builtVitaLibrary(gameDir)
+        else if (cfg.isPs3) builtPs3Library(gameDir)
         else builtLibrary(gameDir, cfg.isWin64, mayKeepBeforeMemoryOrder(cfg))
 
     /** The game runs, but was built by an older recompiler: building it again would bring in the improvements. */
@@ -71,7 +72,10 @@ object GameBuilder {
     }
 
     /** The version of the recompiler that builds this game: the ARM one (iPhone and Vita games) or the PC one. */
-    fun recompVersion(cfg: GameConfig) = if (cfg.isJ2me) J2meBuilder.VERSION else if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
+    fun recompVersion(cfg: GameConfig) = if (cfg.isJ2me) J2meBuilder.VERSION else if (cfg.isPs3) PS3_RECOMP_VERSION
+        else if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
+    /** The PS3 recompiler's version (kiln/src/recomp_ppu.cpp): raised when what it writes changes. */
+    const val PS3_RECOMP_VERSION = 1
 
     /** A library built here exists but for an older runtime: the game needs building again. */
     fun needsRebuild(gameDir: File, cfg: GameConfig) = File(gameDir, LIB_NAME).exists() && builtFor(gameDir, cfg) == null
@@ -278,6 +282,33 @@ object GameBuilder {
             hidden = { false },
             linkWith = listOf("libkilnvita.so"), system = false,
             runtime = Kiln.vitaRuntimeId())
+    }
+
+    /** Builds a PS3 game: the same steps, with the Cell PPU recompiler and the PS3 player (libkilnps3.so). [eboot]
+     *  is the game's decrypted executable (EBOOT.elf) in its folder, beside PS3_GAME. */
+    fun buildPs3(ctx: Context, cfg: GameConfig, gameDir: File, eboot: File, progress: (String, Int) -> Unit): String {
+        if (!eboot.exists()) throw Failed("The game's ${eboot.name} is missing. Put the decrypted EBOOT (as ${eboot.name}) in the game's folder, beside PS3_GAME.")
+        return buildWith(ctx, cfg, gameDir, progress,
+            recompile = { gen ->
+                Kiln.ps3Recompile(eboot.path, gen.path) { phase, done, total ->
+                    progress(if (phase == "writing") "Writing it as C" else "Reading the game's code",
+                        if (phase == "writing" && total > 0) 4 + (done * 6 / total).toInt() else 2)
+                }
+            },
+            flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING"),
+            hidden = { false },
+            // the player, and the system's libm for exp2/log2
+            linkWith = listOf("libkilnps3.so"), system = true,
+            runtime = Kiln.ps3RuntimeId())
+    }
+
+    /** The game's library, if it was built on this phone for the PS3 player in this version of the app. */
+    fun builtPs3Library(gameDir: File): File? {
+        val lib = File(gameDir, LIB_NAME)
+        val info = File(gameDir, "build.json")
+        if (!lib.exists() || !info.exists()) return null
+        val runtime = runCatching { JSONObject(info.readText()).getString("runtime") }.getOrNull()
+        return if (runtime == Kiln.ps3RuntimeId()) lib else null
     }
 
     /** The game's library, if it was built on this phone for the PS Vita player in this version of the app. */

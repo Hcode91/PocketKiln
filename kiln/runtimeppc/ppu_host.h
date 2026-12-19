@@ -92,6 +92,14 @@ void dump_threads(const char* why);   // each thread: name and its last function
 uint32_t thread_join(uint32_t id, uint64_t* value);
 Thread* adopt_host_thread(const char* name);
 void run_primary(uint32_t argv, uint32_t envp, int argc);
+extern const PpuTableEntry* g_ppu_table;   // the game's recompiled functions (set before ps3_boot)
+extern unsigned g_ppu_table_n;
+// loads the game's EBOOT (decrypted ELF) into guest memory, binds its imports and runs its primary thread (returns
+// when the game exits); root holds PS3_GAME, save_root is where /dev_hdd0 lives. "" on success, else what went wrong
+std::string ps3_boot(const std::string& eboot, const std::string& root, const std::string& save_root);
+// the host shows each flipped frame: X8R8G8B8 rows, big-endian in memory, pitch bytes apart
+extern void (*g_present)(const uint8_t* pixels, uint32_t w, uint32_t h, uint32_t pitch);
+extern std::atomic<uint32_t> g_pad_buttons, g_pad_sticks;
 uint32_t tls_alloc();   // a TLS block for the calling/new thread; returns the value for r13
 void run_guest(PPU* c, uint32_t opd);   // call a guest function through its descriptor (r3.. already set)
 uint64_t call_guest(uint32_t opd, std::initializer_list<uint64_t> args);   // from a host callback, on this thread

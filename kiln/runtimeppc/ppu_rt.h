@@ -30,6 +30,14 @@ typedef __SIZE_TYPE__ size_t;
 #define ceil __builtin_ceil
 #define trunc __builtin_trunc
 #define nearbyint __builtin_nearbyint
+#define floorf __builtin_floorf
+#define ceilf __builtin_ceilf
+#define truncf __builtin_truncf
+#define nearbyintf __builtin_nearbyintf
+#define fmaf __builtin_fmaf
+#define fma __builtin_fma
+double exp2(double);   /* from the player library's libm */
+double log2(double);
 #define isnan(x) __builtin_isnan(x)
 #define INT32_MIN (-2147483647 - 1)
 #define INT64_MIN (-9223372036854775807LL - 1)
