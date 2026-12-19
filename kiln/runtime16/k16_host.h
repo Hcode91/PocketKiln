@@ -51,6 +51,8 @@ void mouse_set(int x, int y, int buttons);
 void key_press(int code, bool down);
 bool claim(uint16_t psp, uint32_t paras);
 void set_program(uint16_t psp, const std::string& name, const std::string& args);
+// the program just loaded at psp spans bytes after its PSP: kept, to find what it changes in itself (KILN_SMC)
+void note_image(uint16_t psp, uint32_t bytes);
 uint32_t now_ms();
 // the font for the text screen and the kanji character generator: a folder with Shinonome's shnm8x16r.bdf and
 // shnmk16.bdf (public domain; assets/pc98), or a table made by tools/pc98font. Without one, text is blank.

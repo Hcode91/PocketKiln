@@ -1,5 +1,6 @@
 // PocketKiln - kiln-recomp16 <out_dir> <program@PSP>... [entries.txt]: recompiles DOS / PC-98 programs (real mode)
-// loaded at those PSP segments (hex). entries.txt: more functions, "SSSS:OOOO" per line.
+// loaded at those PSP segments (hex). entries.txt: more functions, "SSSS:OOOO" per line; a file of "LLLLL XX" lines
+// (the runtime's KILN_SMC) holds bytes the programs patch in themselves, to build the patched code.
 // SPDX-License-Identifier: MIT
 #include "kiln/recomp16.h"
 
@@ -22,7 +23,9 @@ int main(int argc, char** argv) {
         std::string line;
         while (std::getline(f, line)) {
             unsigned s, o;
-            if (std::sscanf(line.c_str(), "%x:%x", &s, &o) == 2) in.entries.push_back({(uint16_t)s, (uint16_t)o});
+            if (line.find(':') != std::string::npos) {
+                if (std::sscanf(line.c_str(), "%x:%x", &s, &o) == 2) in.entries.push_back({(uint16_t)s, (uint16_t)o});
+            } else if (std::sscanf(line.c_str(), "%x %x", &s, &o) == 2) in.patches.push_back({s, (uint8_t)o});   // (a KILN_SMC file)
         }
     }
     std::string report, err;

@@ -24,6 +24,7 @@ extern const unsigned k16_table_n;
 
 uint8_t* K16MEM = nullptr;
 volatile int k16_irq = 0;
+extern "C" { uint32_t k16_last_int = 0, k16_last_ax = 0; void k16_watch_check(K16* c, const char* where); }   // (debugging: the last software interrupt)
 volatile uint8_t k16_vram_hook = 0;
 
 namespace k16 {
@@ -105,7 +106,12 @@ void k16_call_far(K16* c, uint32_t seg, uint32_t off, uint32_t ret_ip) {
 }
 void k16_jmp(K16* c, uint32_t seg, uint32_t off) {
     K16Func f = find((uint16_t)seg, (uint16_t)off);
-    if (!f) not_built((uint16_t)seg, (uint16_t)off, "a jump to");
+    if (!f) {
+        char how[112];
+        std::snprintf(how, sizeof how, "a jump (from %04X, ds %04X di %04X ax %04X bx %04X) to", c->sr[K16_CS], c->sr[K16_DS],
+                      (unsigned)(c->edi & 0xFFFF), (unsigned)(c->eax & 0xFFFF), (unsigned)(c->ebx & 0xFFFF));
+        not_built((uint16_t)seg, (uint16_t)off, how);
+    }
     c->sr[K16_CS] = (uint16_t)seg;
     f(c);
 }
@@ -119,6 +125,8 @@ void k16_halt(K16* c) { k16_irq_wait(c); }
 // runtime's own stubs), else the runtime's DOS / BIOS
 void k16_int(K16* c, uint32_t n, uint32_t ret_ip) {
     n &= 0xFF;
+    k16_watch_check(c, "an int call");
+    if (n != 0x18 && n != 0x33) { k16_last_int = n; k16_last_ax = c->eax & 0xFFFF; }
     static const bool trace = getenv("KILN_TRACE") != nullptr;
     if (trace) log("int %02Xh ax %04X bx %04X cx %04X dx %04X ds %04X es %04X from %04X:%04X", n, c->eax & 0xFFFF, c->ebx & 0xFFFF,
                    c->ecx & 0xFFFF, c->edx & 0xFFFF, c->sr[K16_DS], c->sr[K16_ES], c->sr[K16_CS], ret_ip);

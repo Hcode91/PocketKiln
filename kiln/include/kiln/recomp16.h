@@ -17,6 +17,9 @@ struct Recomp16Program {
 struct Recomp16Input {
     std::vector<Recomp16Program> programs;
     std::vector<std::pair<uint16_t, uint16_t>> entries;   // more functions (segment, offset), e.g. learned from runs
+    // bytes the programs change in themselves when they install (linear address, value; the runtime's KILN_SMC):
+    // applied where they fall in instructions, so a TSR's patched code (ports, masks...) is what gets built
+    std::vector<std::pair<uint32_t, uint8_t>> patches;
 };
 
 // Writes k16_funcs_NNN.c and k16_table.c into out_dir. report says what was found.

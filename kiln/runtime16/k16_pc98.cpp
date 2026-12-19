@@ -18,6 +18,8 @@
 #include <fcntl.h>
 #include <map>
 #include <mutex>
+#include <set>
+#include "k16_sound.h"
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -25,6 +27,7 @@
 #include <vector>
 
 using namespace k16;
+extern "C" uint32_t k16_last_int, k16_last_ax;
 
 namespace {
 
@@ -46,9 +49,11 @@ uint8_t grcg_mode = 0, grcg_tile[4] = {0, 0, 0, 0};
 int grcg_next = 0;
 // interrupts
 uint8_t pic_mask = 0xFF;            // master IMR (port 02)
+uint8_t slave_mask = 0xFF;          // slave IMR (port 0A)
 bool vsync_armed = false;           // port 64 arms the next vsync interrupt
 bool in_irq = false;
 double next_vsync_us = 0, next_timer_us = 0;
+uint32_t timer_ints = 0;
 uint32_t pit_count = 0;             // timer channel 0's count (0 = 65536)
 int pit_byte = 0;
 const double PIT_HZ = 2457600.0;
@@ -60,6 +65,26 @@ std::deque<uint16_t> keys;          // BIOS keys: scan << 8 | char
 int mouse_x = 320, mouse_y = 200, mouse_b = 0, mouse_minx = 0, mouse_maxx = 639, mouse_miny = 0, mouse_maxy = 399;
 // the kanji character generator (ports A1/A3/A5/A9)
 uint8_t kanji_hi = 0, kanji_lo = 0, kanji_line = 0;
+// each program's image just after loading (linear start, bytes): when it ends or stays resident, the bytes it
+// changed in itself are written to KILN_SMC ("linear byte" lines), so the recompiler can build its patched code
+std::map<uint16_t, std::pair<uint32_t, std::vector<uint8_t>>> images;
+void note_changes(uint16_t psp) {
+    auto it = images.find(psp);
+    const char* out = getenv("KILN_SMC");
+    if (it == images.end()) return;
+    if (out) {
+        FILE* f = fopen(out, "a");
+        if (f) {
+            uint32_t at = it->second.first, n = 0;
+            const auto& b = it->second.second;
+            for (uint32_t k = 0; k < b.size(); ++k)
+                if (K16MEM[at + k] != b[k]) { fprintf(f, "%05X %02X\n", at + k, K16MEM[at + k]); ++n; }
+            fclose(f);
+            log("%u bytes of the program at %04X changed since it was loaded (written to %s)", n, psp, out);
+        }
+    }
+    images.erase(it);
+}
 std::vector<uint8_t> font;          // pc98font.bin
 bool text_on = true;                // the text GDC's display (port 62: 0Dh start, 0Ch stop)
 
@@ -234,6 +259,7 @@ bool dos(K16* c) {
             merge_free();
         }
         log("program at %04X stays resident (%u paragraphs)", g.psp, DX);
+        note_changes(g.psp);
         return true;
     case 0x33: set_dx(c, 0); return true;
     case 0x35: set_bx(c, rw16(AL * 4)); c->sr[K16_ES] = rw16(AL * 4 + 2); return true;
@@ -404,7 +430,7 @@ uint32_t k16_in(K16* c, uint32_t port, int bytes) {
         return s;
     }
     case 0x02: return pic_mask;
-    case 0x0A: return 0xFF;   // slave IMR
+    case 0x0A: return slave_mask;   // slave IMR
     case 0xA9: {   // kanji character generator: a row of the pattern (A1 second byte, A3 first byte - 20h, A5 row + bit 5 right half)
         uint16_t rows[16];
         bool wide;
@@ -418,7 +444,14 @@ uint32_t k16_in(K16* c, uint32_t port, int bytes) {
     case 0x41: return 0x00;   // keyboard data
     case 0x43: return 0x00;
     case 0x7FD9: case 0x7FDB: case 0x7FDD: return 0;   // the bus mouse
-    default:
+    default: {
+        uint32_t sv;
+        if (k16snd::io_in(port & 0xFFFF, us(), sv)) return sv;   // the 86 sound board
+    }
+        if (getenv("KILN_TRACE_PORTS")) {
+            static std::set<uint32_t> seen;
+            if (seen.insert(port & 0xFFFF).second) log("in from port %04X (not done) at %04X", port & 0xFFFF, c->sr[K16_CS]);
+        }
         return 0xFF;
     }
 }
@@ -427,8 +460,9 @@ void k16_out(K16* c, uint32_t port, uint32_t v, int bytes) {
     (void)c; (void)bytes;
     switch (port & 0xFFFF) {
     case 0x00: return;   // PIC EOI
-    case 0x02: pic_mask = (uint8_t)v; return;
-    case 0x08: case 0x0A: return;
+    case 0x02: if (getenv("KILN_TRACE_SND")) log("PIC mask %02X -> %02X from %04X", pic_mask, v & 0xFF, c ? c->sr[K16_CS] : 0); pic_mask = (uint8_t)v; return;
+    case 0x08: return;
+    case 0x0A: slave_mask = (uint8_t)v; return;
     case 0x5F: return;   // the wait port
     case 0x64: vsync_armed = true; return;
     case 0x68: return;   // mode flip-flop 1
@@ -458,6 +492,11 @@ void k16_out(K16* c, uint32_t port, uint32_t v, int bytes) {
     }
     case 0x77: pit_byte = 0; return;
     default:
+        if (k16snd::io_out(port & 0xFFFF, v, us())) return;   // the 86 sound board
+        if (getenv("KILN_TRACE_PORTS")) {
+            static std::set<uint32_t> seen;
+            if (seen.insert(port & 0xFFFF).second) log("out %02X to port %04X (not done)", v & 0xFF, port & 0xFFFF);
+        }
         return;
     }
 }
@@ -491,6 +530,20 @@ uint32_t k16_vram_rd(uint32_t a, int bytes) {
 }
 
 // ---- hardware interrupts: the vsync (INT 0Ah, IRQ 2) and the timer (INT 08h, IRQ 0)
+// debugging: KILN_WATCH="start-end" (linear): the first change in that memory is logged, with where it was noticed
+extern "C" void k16_watch_check(K16* c, const char* where) {
+    static const char* w = getenv("KILN_WATCH");
+    if (!w) return;
+    static uint32_t a0 = 0, a1 = 0; static std::vector<uint8_t> was; static bool done = false;
+    if (!a0) { sscanf(w, "%x-%x", &a0, &a1); was.assign(K16MEM + a0, K16MEM + a1); }
+    if (done || !memcmp(was.data(), K16MEM + a0, a1 - a0)) return;
+    done = true;
+    uint32_t k = 0; while (was[k] == K16MEM[a0 + k]) ++k;
+    log("watch: %05X changed (%02X -> %02X), noticed at %s: cs %04X ds %04X es %04X si %04X di %04X cx %04X, last int %02X ax %04X", a0 + k, was[k],
+        K16MEM[a0 + k], where, c->sr[K16_CS], c->sr[K16_DS], c->sr[K16_ES], (unsigned)(c->esi & 0xFFFF), (unsigned)(c->edi & 0xFFFF),
+        (unsigned)(c->ecx & 0xFFFF), k16_last_int, k16_last_ax);
+}
+
 static void hw_int(K16* c, uint32_t vec) {
     uint16_t off = rw16(vec * 4), seg = rw16(vec * 4 + 2);
     if (seg == K16_STUB_SEG || (!seg && !off)) return;
@@ -507,6 +560,7 @@ static void hw_int(K16* c, uint32_t vec) {
 }
 void k16_irq_service(K16* c) {
     k16_irq = 0;
+    k16_watch_check(c, "irq service");
     if (in_irq || !(c->fl & K16_IF)) return;
     uint16_t cs = c->sr[K16_CS];
     double t = us();
@@ -520,6 +574,21 @@ void k16_irq_service(K16* c) {
         double period = (pit_count ? pit_count : 65536) * 1e6 / PIT_HZ;
         next_timer_us = std::max(next_timer_us + period, t - 4 * period);
         hw_int(c, 0x08);
+        ++timer_ints;
+    }
+    // the sound board (INT 0: IRQ 3, vector 0Bh): FM timers, the PCM FIFO's level
+    if (k16snd::update(t)) {
+        if (getenv("KILN_TRACE_SND")) {
+            static double next = 0;
+            if (t >= next) {
+                next = t + 1e6;
+                std::string v;
+                for (int k = 0x08; k <= 0x15; ++k) { char b8[24]; snprintf(b8, sizeof b8, " %02X=%04X:%04X", k, rw16(k * 4 + 2), rw16(k * 4)); v += b8; }
+                log("sound irq: master mask %02X, slave mask %02X, pit count %u, timer ints %u;%s", pic_mask, slave_mask, pit_count, timer_ints, v.c_str());
+                timer_ints = 0;
+            }
+        }
+        if (!(pic_mask & 0x08)) hw_int(c, 0x0B);
     }
     c->sr[K16_CS] = cs;
 }
@@ -536,6 +605,7 @@ namespace pc98 {
 uint32_t now_ms() { return ms(); }
 
 void reset() {
+    k16snd::reset();
     memset(page_store, 0, sizeof page_store);
     // the BIOS's data: 16-colour graphics (0x54D bit 6), a 10 MHz-line machine (0x501), 640 KB
     K16MEM[0x501] = 0x00;
@@ -667,6 +737,11 @@ bool load_font(const std::string& path) {
     if (n != d.size()) return false;
     font.swap(d);
     return true;
+}
+
+void note_image(uint16_t psp, uint32_t bytes) {
+    uint32_t at = (uint32_t)psp * 16 + 0x100;
+    images[psp] = {at, std::vector<uint8_t>(K16MEM + at, K16MEM + at + bytes)};
 }
 
 void set_program(uint16_t psp, const std::string& name, const std::string& args) {

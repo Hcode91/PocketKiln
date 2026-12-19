@@ -52,7 +52,14 @@ struct Func {
 class Recomp16 {
 public:
     std::vector<uint8_t> mem = std::vector<uint8_t>(0x110000 + 16, 0);
-    std::vector<std::pair<uint32_t, uint32_t>> images;   // where the programs' files were loaded (linear, end exclusive)
+    std::vector<std::pair<uint32_t, uint32_t>> images;
+    std::set<uint32_t> smc;                              // self-modified bytes (linear)
+    // the instruction being emitted: where its immediates and displacement are, if the program patches them
+    const ZydisDecodedOperand* cur_ops = nullptr;
+    uint32_t dyn_imm[2] = {0, 0}, dyn_disp = 0;
+    unsigned dyn_imm_size[2] = {0, 0}, dyn_disp_size = 0;
+    size_t smc_operands = 0;
+    bool touches_smc(uint32_t a, unsigned bytes) const { for (unsigned k = 0; k < bytes; ++k) if (smc.count(a + k)) return true; return false; }   // where the programs' files were loaded (linear, end exclusive)
     bool in_image(uint32_t a) const { for (auto& r : images) if (a >= r.first && a < r.second) return true; return false; }
     std::map<uint64_t, Func> funcs;   // (seg << 16 | off)
     std::deque<std::pair<uint16_t, uint16_t>> queue;
@@ -257,7 +264,9 @@ public:
         auto addp = [&](const std::string& s) { if (!e.empty()) e += "+"; e += s; };
         if (o.mem.base != ZYDIS_REGISTER_NONE) addp(reg_rd(o.mem.base));
         if (o.mem.index != ZYDIS_REGISTER_NONE) addp(o.mem.scale > 1 ? fmt("%s*%u", reg_rd(o.mem.index).c_str(), o.mem.scale) : reg_rd(o.mem.index));
-        if (o.mem.disp.has_displacement || e.empty()) addp(fmt("0x%Xu", (uint32_t)o.mem.disp.value));
+        if (dyn_disp && o.mem.disp.has_displacement)   // patched by the program itself
+            addp(dyn_disp_size == 8 ? fmt("(uint32_t)(int32_t)(int8_t)rd8(0x%05Xu)", dyn_disp) : fmt("(uint32_t)rd16(0x%05Xu)", dyn_disp));
+        else if (o.mem.disp.has_displacement || e.empty()) addp(fmt("0x%Xu", (uint32_t)o.mem.disp.value));
         int s = sreg(o.mem.segment);
         if (s < 0) s = 3;
         bool a32 = o.mem.base >= ZYDIS_REGISTER_EAX && o.mem.base <= ZYDIS_REGISTER_EDI;
@@ -267,7 +276,16 @@ public:
     std::string rd(const ZydisDecodedOperand& o) {
         switch (o.type) {
         case ZYDIS_OPERAND_TYPE_REGISTER: return reg_rd(o.reg.value);
-        case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+        case ZYDIS_OPERAND_TYPE_IMMEDIATE: {
+            int which = 0;   // the instruction's first or second immediate
+            if (cur_ops) for (const ZydisDecodedOperand* q = cur_ops; q < &o; ++q) if (q->type == ZYDIS_OPERAND_TYPE_IMMEDIATE) which = 1;
+            if (dyn_imm[which]) {   // patched by the program itself: read it from memory
+                uint32_t a = dyn_imm[which];
+                if (dyn_imm_size[which] == 8) return o.imm.is_signed && o.size > 8 ? fmt("((uint32_t)(int32_t)(int8_t)rd8(0x%05Xu))", a) : fmt("((uint32_t)rd8(0x%05Xu))", a);
+                if (dyn_imm_size[which] == 16) return o.imm.is_signed && o.size > 16 ? fmt("((uint32_t)(int32_t)(int16_t)rd16(0x%05Xu))", a) : fmt("((uint32_t)rd16(0x%05Xu))", a);
+                return fmt("((uint32_t)rd32(0x%05Xu))", a);
+            }
+        }
             // a sign-extended byte (83 /7 ib, 6A ib...) counts at the operation's width, which the helpers mask to
             if (o.imm.is_signed && o.size < 32) return fmt("0x%Xu", (uint32_t)o.imm.value.s);
             return fmt("0x%Xu", (uint32_t)(o.imm.value.u & (o.size >= 32 ? 0xFFFFFFFFull : (1ull << o.size) - 1)));
@@ -306,6 +324,18 @@ public:
     std::string target_name(uint16_t seg, uint16_t off) { return fmt("f_%04X_%04X", seg, off); }
 
     std::string emit_insn(Func& f, const Insn& i, std::set<std::string>& decls) {
+        cur_ops = i.o;
+        dyn_imm[0] = dyn_imm[1] = dyn_disp = 0;
+        if (!smc.empty()) {
+            uint32_t at = K16_LIN_C(f.seg, i.off);
+            for (int k = 0; k < 2; ++k)
+                if (i.d.raw.imm[k].size && !i.d.raw.imm[k].is_relative && touches_smc(at + i.d.raw.imm[k].offset, i.d.raw.imm[k].size / 8)) {
+                    dyn_imm[k] = at + i.d.raw.imm[k].offset; dyn_imm_size[k] = i.d.raw.imm[k].size; ++smc_operands;
+                }
+            if (i.d.raw.disp.size && touches_smc(at + i.d.raw.disp.offset, i.d.raw.disp.size / 8)) {
+                dyn_disp = at + i.d.raw.disp.offset; dyn_disp_size = i.d.raw.disp.size; ++smc_operands;
+            }
+        }
         const auto& d = i.d;
         const ZydisDecodedOperand* o = i.o;
         uint16_t next = (uint16_t)(i.off + d.length);
@@ -608,8 +638,7 @@ public:
 
 }  // namespace
 
-bool recomp16(const Recomp16Input& in, const std::string& out_dir, std::string& report, std::string& err) {
-    Recomp16 r;
+static bool load_programs(Recomp16& r, const Recomp16Input& in, std::string& report, std::string& err) {
     for (const auto& p : in.programs) {
         std::ifstream fi(p.path, std::ios::binary);
         if (!fi) { err = "can't read " + p.path; return false; }
@@ -622,6 +651,15 @@ bool recomp16(const Recomp16Input& in, const std::string& out_dir, std::string& 
         report += fmt("%s: PSP %04X, entry %04X:%04X\n", p.path.c_str(), p.psp, l.cs, l.ip);
     }
     for (auto& e : in.entries) r.add(e.first, e.second);
+    return true;
+}
+
+bool recomp16(const Recomp16Input& in, const std::string& out_dir, std::string& report, std::string& err) {
+    Recomp16 r;
+    if (!load_programs(r, in, report, err)) return false;
+    // bytes the programs patch in themselves: an instruction's operand there is read from memory when it runs (the
+    // original value while installing, the patched one after), not built in as a constant
+    for (auto& p : in.patches) if (r.mem[p.first] != p.second) r.smc.insert(p.first);
     r.discover();
     // emit: functions in files of ~200
     std::vector<Func*> fs;
@@ -650,6 +688,7 @@ bool recomp16(const Recomp16Input& in, const std::string& out_dir, std::string& 
     for (auto& b : byl) t += fmt("{0x%05Xu,0x%04Xu,0x%04Xu,%s},\n", b.first, b.second->seg, b.second->off, b.second->name().c_str());
     t += "};\nconst unsigned k16_table_n = sizeof k16_table / sizeof k16_table[0];\n";
     std::ofstream(out_dir + "/k16_table.c", std::ios::binary) << t;
+    if (r.smc_operands) report += fmt("%zu operands are read from memory (the programs patch them in themselves)\n", r.smc_operands);
     report += fmt("%zu functions, %zu instructions\n", fs.size(), insns) + r.log;
     return true;
 }

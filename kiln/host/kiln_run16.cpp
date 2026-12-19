@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: MIT
 #include "../runtime16/k16_host.h"
 #include "../runtime16/k16_dosload.h"
+#include "../runtime16/k16_sound.h"
 #include "kiln/exepack.h"
 
 #include <csetjmp>
@@ -29,8 +30,28 @@ struct In { int frame; std::string what; int a, b; };
 static std::vector<In> g_input;
 
 namespace pc98_host {
+FILE* g_wav = nullptr;     // KILN_WAV: the sound, as a WAV file
+uint32_t g_wav_frames = 0;
+void wav_take() {
+    if (!g_wav) return;
+    int16_t buf[2048 * 2];
+    int n;
+    while ((n = k16snd::take(buf, 2048)) > 0) { fwrite(buf, 4, (size_t)n, g_wav); g_wav_frames += (uint32_t)n; }
+}
+void wav_header(uint32_t frames) {
+    uint32_t rate = (uint32_t)k16snd::rate(), bytes = frames * 4;
+    uint8_t h[44];
+    auto w32 = [&](int o, uint32_t v) { memcpy(h + o, &v, 4); };
+    auto w16 = [&](int o, uint16_t v) { memcpy(h + o, &v, 2); };
+    memcpy(h, "RIFF", 4); w32(4, 36 + bytes); memcpy(h + 8, "WAVEfmt ", 8); w32(16, 16); w16(20, 1); w16(22, 2);
+    w32(24, rate); w32(28, rate * 4); w16(32, 4); w16(34, 16); memcpy(h + 36, "data", 4); w32(40, bytes);
+    fseek(g_wav, 0, SEEK_SET); fwrite(h, 1, 44, g_wav); fseek(g_wav, 0, SEEK_END);
+}
+void wav_close() { if (g_wav) { wav_take(); wav_header(g_wav_frames); fclose(g_wav); g_wav = nullptr; } }
+
 void on_frame() {
     ++g_frame;
+    wav_take();
     for (auto& e : g_input)
         if (e.frame == g_frame) {
             if (e.what == "click") { pc98::mouse_set(e.a, e.b, 1); }
@@ -45,7 +66,7 @@ void on_frame() {
         snprintf(name, sizeof name, "%s/frame_%05d.png", g_shots.c_str(), g_frame);
         stbi_write_png(name, 640, 400, 4, px.data(), 640 * 4);
     }
-    if (g_max && g_frame >= g_max) { k16::log("done: %d frames", g_frame); std::fflush(stderr); std::_Exit(0); }
+    if (g_max && g_frame >= g_max) { wav_close(); k16::log("done: %d frames", g_frame); std::fflush(stderr); std::_Exit(0); }
 }
 }
 
@@ -77,6 +98,7 @@ int main(int argc, char** argv) {
     K16MEM = k16::g.mem.data();
     pc98::reset();
     k16::g.frame_hook = pc98_host::on_frame;
+    if (const char* w = getenv("KILN_WAV")) if ((pc98_host::g_wav = fopen(w, "wb"))) pc98_host::wav_header(0);
     K16 cpu{};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -99,6 +121,7 @@ int main(int argc, char** argv) {
         if (l.err) k16::fatal("%s: %s", name.c_str(), l.err);
         if (!pc98::claim(psp, l.paras)) k16::log("%s: its memory at %04X isn't free", name.c_str(), psp);
         pc98::set_program(psp, name, args);
+        pc98::note_image(psp, (uint32_t)file.size());
         k16::log("running %s %s (PSP %04X, entry %04X:%04X)", name.c_str(), args.c_str(), psp, l.cs, l.ip);
         memset(&cpu, 0, sizeof cpu);
         cpu.sr[K16_DS] = cpu.sr[K16_ES] = psp;

@@ -211,6 +211,9 @@ private:
     Program& p_;
     uint64_t start_;
     std::map<uint64_t, uint8_t> found_;     // while discovering: address -> length
+public:
+    std::vector<uint64_t> data_refs;        // rip-relative data it reads or takes the address of (selective builds look there)
+private:
     std::vector<uint64_t> vas_;             // afterwards: the addresses, sorted
     std::set<uint64_t> labels_;
     bool has(uint64_t va) const {
@@ -468,7 +471,10 @@ void Func::discover(std::vector<uint64_t>& calls, uint64_t& bad) {
             // a code address taken with lea is a function pointer (callbacks, initializer tables)
             if (m == ZYDIS_MNEMONIC_LEA) {
                 uint64_t a;
-                if (rip_abs(in, in.o[1], a) && p_.code(a)) calls.push_back(a);
+                if (rip_abs(in, in.o[1], a)) { if (p_.code(a)) calls.push_back(a); else data_refs.push_back(a); }
+            } else if (m == ZYDIS_MNEMONIC_MOV && in.d.operand_count_visible == 2 && in.o[1].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+                uint64_t a;
+                if (rip_abs(in, in.o[1], a) && !p_.code(a)) data_refs.push_back(a);
             }
             if (m == ZYDIS_MNEMONIC_CALL) {
                 if (in.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) calls.push_back(target_of(in, 0));
@@ -1579,7 +1585,20 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
         std::vector<uint64_t> calls;
         f->discover(calls, st.bad_decodes);
         for (uint64_t t : calls) add(t);
-        if (opt.selective) calls_of[va] = calls;
+        if (opt.selective) {
+            // pointers to functions in the data it refers to (a lambda's invoker in a std::function-like table, a
+            // vtable): built with it, as it may call them (a few qwords from each place, relocated)
+            if (pe.ps5().is_ps5)
+                for (uint64_t d : f->data_refs)
+                    for (int k = 0; k < 8; ++k) {
+                        const uint8_t* q = pe.ptr_va(d + 8 * k);
+                        if (!q) break;
+                        uint64_t v;
+                        memcpy(&v, q, 8);
+                        if (p.fstarts.count(v)) calls.push_back(v);
+                    }
+            calls_of[va] = calls;
+        }
         funcs[va] = std::move(f);
         if (opt.progress && ++n % 2000 == 0) opt.progress("discovering", n, 0);
     }
