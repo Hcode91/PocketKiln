@@ -43,7 +43,8 @@ enum : uint32_t {
     F_A8 = 28, F_X4R4G4B4 = 30, F_A8B8G8R8 = 32, F_X8B8G8R8 = 33, F_P8 = 41, F_L8 = 50, F_A8L8 = 51, F_A4L4 = 52,
     F_D16 = 80, F_D24S8 = 75, F_D24X8 = 77, F_D32 = 71, F_D16_LOCKABLE = 70, F_INDEX16 = 101, F_INDEX32 = 102,
     F_DXT1 = 0x31545844, F_DXT2 = 0x32545844, F_DXT3 = 0x33545844, F_DXT4 = 0x34545844, F_DXT5 = 0x35545844,
-    F_A16B16G16R16F = 113, F_R32F = 114, F_A32B32G32R32F = 116, F_INTZ = 0x5A544E49,
+    F_A2B10G10R10 = 31, F_A2R10G10B10 = 35, F_G16R16 = 34, F_R16F = 111, F_G16R16F = 112,
+    F_A16B16G16R16F = 113, F_R32F = 114, F_G32R32F = 115, F_A32B32G32R32F = 116, F_INTZ = 0x5A544E49,
 };
 
 static bool is_dxt(uint32_t f) { return f == F_DXT1 || f == F_DXT2 || f == F_DXT3 || f == F_DXT4 || f == F_DXT5; }
@@ -53,8 +54,9 @@ static uint32_t bpp(uint32_t f) {
     case F_R8G8B8: return 3;
     case F_R5G6B5: case F_X1R5G5B5: case F_A1R5G5B5: case F_A4R4G4B4: case F_X4R4G4B4: case F_A8L8: case F_D16: case F_D16_LOCKABLE: return 2;
     case F_A8: case F_P8: case F_L8: case F_A4L4: return 1;
-    case F_A16B16G16R16F: return 8;
+    case F_A16B16G16R16F: case F_G32R32F: return 8;
     case F_A32B32G32R32F: return 16;
+    case F_R16F: return 2;
     default: return 4;
     }
 }
@@ -262,6 +264,7 @@ struct Surf {
     GLuint gl_rb = 0;        // depth/stencil renderbuffer
     uint32_t lockmem = 0;    // guest memory used for LockRect
     bool is_backbuffer = false;
+    GLenum rt_internal = GL_RGBA8;
 };
 
 struct Tex {
@@ -273,6 +276,7 @@ struct Tex {
     std::vector<uint32_t> mem;     // guest staging memory per (face * levels + level)
     std::vector<uint32_t> surfs;   // guest surface objects per (face * levels + level)
     bool is_rt = false;
+    GLenum rt_internal = GL_RGBA8;   // what a render target texture was made as (float targets stay float)
     bool allocated = false;
     uint32_t skip = 0;      // "Half-size big textures": the GPU copy leaves out this many of the largest levels
     GLenum cfmt = 0;        // "DXT textures to the GPU compressed": the GL format they're kept in (0: decoded to RGBA)
@@ -374,6 +378,7 @@ struct Device {
     bool gamma_identity = true, gamma_dirty = false;
     GLuint gamma_tex = 0;
     GLuint fb_copy_tex = 0;
+    GLenum fb_copy_internal = GL_RGBA8;
     uint32_t fb_copy_w = 0, fb_copy_h = 0;
     GLuint samplers[16] = {};
     std::unordered_map<uint32_t, VDecl*> fvf_decls;
@@ -661,6 +666,43 @@ static bool has_s3tc() {
     return v != 0;
 }
 
+// render targets in the game's own precision: float (HDR) and 10-bit targets stay float / 10-bit instead of 8-bit, which
+// would clamp lighting above 1 and band the darks before the game's tone mapping (Alan Wake's American Nightmare)
+static bool has_float_rt() {
+    static int v = -1;
+    if (v < 0) {
+        v = 0;
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; ++i)
+            if (const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i))
+                if (!strcmp(e, "GL_EXT_color_buffer_float")) v = 1;
+        log("float render targets: %s", v ? "on" : "this GPU can't (no GL_EXT_color_buffer_float), 8-bit as before");
+    }
+    return v != 0;
+}
+struct RtFormat { GLenum internal = GL_RGBA8, format = GL_RGBA, type = GL_UNSIGNED_BYTE; bool one_g = false, one_b = false; };
+static RtFormat rt_format(uint32_t fmt) {
+    RtFormat f;
+    bool fl = has_float_rt();
+    switch (fmt) {
+    case F_A16B16G16R16F: if (fl) { f.internal = GL_RGBA16F; f.type = GL_HALF_FLOAT; } break;
+    case F_A32B32G32R32F: if (fl) { f.internal = GL_RGBA32F; f.type = GL_FLOAT; } break;
+    case F_R16F: if (fl) { f.internal = GL_R16F; f.format = GL_RED; f.type = GL_HALF_FLOAT; f.one_g = f.one_b = true; } break;
+    case F_R32F: if (fl) { f.internal = GL_R32F; f.format = GL_RED; f.type = GL_FLOAT; f.one_g = f.one_b = true; } break;
+    case F_G16R16F: if (fl) { f.internal = GL_RG16F; f.format = GL_RG; f.type = GL_HALF_FLOAT; f.one_b = true; } break;
+    case F_G32R32F: if (fl) { f.internal = GL_RG32F; f.format = GL_RG; f.type = GL_FLOAT; f.one_b = true; } break;
+    case F_A2B10G10R10: case F_A2R10G10B10: f.internal = GL_RGB10_A2; f.type = GL_UNSIGNED_INT_2_10_10_10_REV; break;
+    default: break;
+    }
+    return f;
+}
+// Direct3D gives 1 for the channels a one- or two-channel float format lacks; GL gives 0
+static void rt_format_swizzle(GLenum target, const RtFormat& f) {
+    if (f.one_g) glTexParameteri(target, GL_TEXTURE_SWIZZLE_G, GL_ONE);
+    if (f.one_b) glTexParameteri(target, GL_TEXTURE_SWIZZLE_B, GL_ONE);
+}
+
 static void tex_alloc(Tex* t) {
     if (t->allocated) return;
     gl_touched();
@@ -679,6 +721,22 @@ static void tex_alloc(Tex* t) {
             t->allocated = true;
             return;
         }
+    }
+    RtFormat rf;
+    if (t->is_rt && !is_depth(t->fmt) && t->kind != 2) rf = rt_format(t->fmt);
+    if (rf.internal != GL_RGBA8) {   // a float or 10-bit render target texture
+        for (uint32_t l = 0; l < t->levels; ++l) {
+            if (t->kind == 1)
+                for (int f = 0; f < 6; ++f)
+                    glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, l, rf.internal, t->lw(l), t->lw(l), 0, rf.format, rf.type, nullptr);
+            else
+                glTexImage2D(GL_TEXTURE_2D, l, rf.internal, t->lw(l), t->lh(l), 0, rf.format, rf.type, nullptr);
+        }
+        rt_format_swizzle(t->target, rf);
+        glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)t->levels - 1);
+        t->rt_internal = rf.internal;
+        t->allocated = true;
+        return;
     }
     for (uint32_t l = 0; l + t->skip < t->levels; ++l) {
         if (t->kind == 1) {
@@ -776,7 +834,10 @@ static Surf* make_rt_surface(uint32_t w, uint32_t h, uint32_t fmt, bool depth) {
     } else {
         glGenTextures(1, &s->gl_tex);
         glBindTexture(GL_TEXTURE_2D, s->gl_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        RtFormat rf = rt_format(fmt);
+        glTexImage2D(GL_TEXTURE_2D, 0, rf.internal, w, h, 0, rf.format, rf.type, nullptr);
+        rt_format_swizzle(GL_TEXTURE_2D, rf);
+        s->rt_internal = rf.internal;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     }
@@ -973,12 +1034,16 @@ static void bind_textures(Device* d, const std::vector<ShaderSampler>* samplers,
         if (fb_loop) {
             if (!rt_copied) {
                 glActiveTexture(GL_TEXTURE0 + u);
-                if (!d->fb_copy_tex || d->fb_copy_w != rt0->w || d->fb_copy_h != rt0->h) {
+                // the copy keeps the target's own precision (a float target copied to 8 bits would clamp)
+                GLenum rt_int = rt0->tex ? rt0->tex->rt_internal : rt0->rt_internal;
+                if (!d->fb_copy_tex || d->fb_copy_w != rt0->w || d->fb_copy_h != rt0->h || d->fb_copy_internal != rt_int) {
                     if (!d->fb_copy_tex) glGenTextures(1, &d->fb_copy_tex);
                     glBindTexture(GL_TEXTURE_2D, d->fb_copy_tex);
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)rt0->w, (GLsizei)rt0->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                    RtFormat rf = rt_int == GL_RGBA8 ? RtFormat{} : rt_format(rt0->tex ? rt0->tex->fmt : rt0->fmt);
+                    glTexImage2D(GL_TEXTURE_2D, 0, rf.internal, (GLsizei)rt0->w, (GLsizei)rt0->h, 0, rf.format, rf.type, nullptr);
+                    rt_format_swizzle(GL_TEXTURE_2D, rf);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-                    d->fb_copy_w = rt0->w; d->fb_copy_h = rt0->h;
+                    d->fb_copy_w = rt0->w; d->fb_copy_h = rt0->h; d->fb_copy_internal = rt_int;
                 } else {
                     glBindTexture(GL_TEXTURE_2D, d->fb_copy_tex);
                 }
@@ -1452,6 +1517,10 @@ static void shader_uniforms(Device* d, Program* pr, VDecl* decl, float vpw, floa
     if (pr->loc_atref >= 0 && pr->last_atr != atr) { glUniform1f(pr->loc_atref, atr); pr->last_atr = atr; }
     if (pr->loc_srgbw >= 0 || pr->loc_srgbt >= 0) {   // D3DRS_SRGBWRITEENABLE (194), D3DSAMP_SRGBTEXTURE (11)
         int sw = d->rs[194] ? 1 : 0, st = 0;
+        if (Surf* r0 = d->rt[0]) {   // Direct3D 9 doesn't convert writes to float targets
+            GLenum ri = r0->tex ? r0->tex->rt_internal : r0->rt_internal;
+            if (ri != GL_RGBA8) sw = 0;
+        }
         for (int k = 0; k < 16; ++k) if (d->ss[k][11]) st |= 1 << k;
         if (pr->loc_srgbw >= 0 && pr->last_srgbw != sw) { glUniform1i(pr->loc_srgbw, sw); pr->last_srgbw = sw; }
         if (pr->loc_srgbt >= 0 && pr->last_srgbt != st) { glUniform1i(pr->loc_srgbt, st); pr->last_srgbt = st; }
