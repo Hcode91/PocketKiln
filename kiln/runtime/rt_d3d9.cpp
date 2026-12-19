@@ -304,7 +304,8 @@ struct StateBlockH { uint32_t obj = 0; uint32_t type = 1; StateSnap* snap = null
 struct Program {
     GLuint prog = 0;
     GLint loc_c = -1, loc_ci = -1, loc_cb = -1, loc_pc = -1, loc_pci = -1, loc_pcb = -1;
-    GLint loc_posfix = -1, loc_bgra = -1, loc_atfunc = -1, loc_atref = -1;
+    GLint loc_posfix = -1, loc_bgra = -1, loc_atfunc = -1, loc_atref = -1, loc_srgbw = -1, loc_srgbt = -1;
+    int last_srgbw = -1, last_srgbt = -1;
     GLint loc_samp[16];
     GLint ff_loc[32];
     bool ok = false;
@@ -369,6 +370,9 @@ struct Device {
     std::map<std::vector<uint64_t>, GLuint> mrt_fbos;   // with more than one colour target (SetRenderTarget 1-3)
     GLuint vao = 0, up_vbo = 0, up_ibo = 0;
     GLuint blit_prog = 0, blit_vbo = 0;
+    uint16_t gamma[3][256];       // D3DGAMMARAMP, applied when the frame goes to the screen
+    bool gamma_identity = true, gamma_dirty = false;
+    GLuint gamma_tex = 0;
     GLuint fb_copy_tex = 0;
     uint32_t fb_copy_w = 0, fb_copy_h = 0;
     GLuint samplers[16] = {};
@@ -1243,6 +1247,8 @@ static void program_locations(Program& pr) {
     pr.loc_bgra = glGetUniformLocation(pr.prog, "k_bgra");
     pr.loc_atfunc = glGetUniformLocation(pr.prog, "k_atfunc");
     pr.loc_atref = glGetUniformLocation(pr.prog, "k_atref");
+    pr.loc_srgbw = glGetUniformLocation(pr.prog, "k_srgbw");
+    pr.loc_srgbt = glGetUniformLocation(pr.prog, "k_srgbt");
     pr.loc_pc = glGetUniformLocation(pr.prog, "pc");
     pr.loc_pci = glGetUniformLocation(pr.prog, "pci");
     pr.loc_pcb = glGetUniformLocation(pr.prog, "pcb");
@@ -1444,6 +1450,15 @@ static void shader_uniforms(Device* d, Program* pr, VDecl* decl, float vpw, floa
     float atr = (float)(d->rs[24] & 255);
     if (pr->loc_atfunc >= 0 && pr->last_atf != atf) { glUniform1i(pr->loc_atfunc, atf); pr->last_atf = atf; }
     if (pr->loc_atref >= 0 && pr->last_atr != atr) { glUniform1f(pr->loc_atref, atr); pr->last_atr = atr; }
+    if (pr->loc_srgbw >= 0 || pr->loc_srgbt >= 0) {   // D3DRS_SRGBWRITEENABLE (194), D3DSAMP_SRGBTEXTURE (11)
+        int sw = d->rs[194] ? 1 : 0, st = 0;
+        for (int k = 0; k < 16; ++k) if (d->ss[k][11]) st |= 1 << k;
+        if (pr->loc_srgbw >= 0 && pr->last_srgbw != sw) { glUniform1i(pr->loc_srgbw, sw); pr->last_srgbw = sw; }
+        if (pr->loc_srgbt >= 0 && pr->last_srgbt != st) { glUniform1i(pr->loc_srgbt, st); pr->last_srgbt = st; }
+        static bool told_w = false, told_t = false;
+        if (sw && !told_w) { told_w = true; log("d3d9: the game writes sRGB (SRGBWRITEENABLE)"); }
+        if (st && !told_t) { told_t = true; log("d3d9: the game reads sRGB textures (SRGBTEXTURE, samplers %X)", st); }
+    }
     if (d->vs && pr->bgra_decl != decl) {
         int bgra = 0;
         for (auto& e : decl->elems)
@@ -1798,6 +1813,7 @@ static void D3D9_CreateDevice(KCpu* c) {
     memcpy(&d->viewport[5], &one, 4);
     d->scissor[2] = (int32_t)w; d->scissor[3] = (int32_t)h;
     init_default_states(d);
+    for (int ch = 0; ch < 3; ++ch) for (int k = 0; k < 256; ++k) d->gamma[ch][k] = (uint16_t)(k * 257);
     d->obj = com_new(c_dev, d);
     g_dev = d;
     wr32(out, d->obj);
@@ -1807,8 +1823,11 @@ static void D3D9_CreateDevice(KCpu* c) {
                        "#version 300 es\nlayout(location=0) in vec2 p;\nout vec2 uv;\nuniform vec4 r;\n"
                        "void main(){ uv = vec2(p.x, 1.0-p.y); gl_Position = vec4(r.xy + p*r.zw, 0.0, 1.0); }\n", err);
     GLuint f = compile(GL_FRAGMENT_SHADER,
-                       "#version 300 es\nprecision mediump float;\nin vec2 uv;\nuniform sampler2D t;\nout vec4 o;\n"
-                       "void main(){ o = vec4(texture(t, uv).rgb, 1.0); }\n", err);
+                       "#version 300 es\nprecision mediump float;\nin vec2 uv;\nuniform sampler2D t;\nuniform sampler2D g;\nuniform int ramp;\nout vec4 o;\n"
+                       "void main(){ vec3 c = texture(t, uv).rgb;\n"
+                       "  if (ramp != 0) { vec3 x = clamp(c, 0.0, 1.0) * (255.0 / 256.0) + 0.5 / 256.0;\n"
+                       "    c = vec3(texture(g, vec2(x.r, 0.5)).r, texture(g, vec2(x.g, 0.5)).g, texture(g, vec2(x.b, 0.5)).b); }\n"
+                       "  o = vec4(c, 1.0); }\n", err);
     d->blit_prog = link(v, f, err);
     float quad[] = {0, 0, 1, 0, 0, 1, 1, 1};
     glGenBuffers(1, &d->blit_vbo);
@@ -2039,6 +2058,32 @@ static void present(Device* d) {
     glBindTexture(GL_TEXTURE_2D, d->backbuffer->gl_tex);
     glBindSampler(0, 0);
     glUniform1i(glGetUniformLocation(d->blit_prog, "t"), 0);
+    // the game's gamma ramp (its brightness setting on PC): a 256-entry lookup per channel
+    if (d->gamma_dirty) {
+        d->gamma_dirty = false;
+        uint8_t px[256 * 4];
+        for (int k = 0; k < 256; ++k) {
+            for (int ch = 0; ch < 3; ++ch) px[k * 4 + ch] = (uint8_t)(d->gamma[ch][k] >> 8);
+            px[k * 4 + 3] = 255;
+        }
+        if (!d->gamma_tex) glGenTextures(1, &d->gamma_tex);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, d->gamma_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    bool ramp = !d->gamma_identity && d->gamma_tex;
+    glUniform1i(glGetUniformLocation(d->blit_prog, "ramp"), ramp ? 1 : 0);
+    if (ramp) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, d->gamma_tex);
+        glBindSampler(1, 0);
+        glUniform1i(glGetUniformLocation(d->blit_prog, "g"), 1);
+        glActiveTexture(GL_TEXTURE0);
+    }
     glBindVertexArray(d->vao);
     for (int k = 0; k < 16; ++k) glDisableVertexAttribArray(k);
     glBindBuffer(GL_ARRAY_BUFFER, d->blit_vbo);
@@ -2079,6 +2124,30 @@ static void Dev_GetBackBuffer(KCpu* c) {
     com_addref_obj(d->backbuffer->obj);
     wr32(A(4), d->backbuffer->obj);
     ret(c, 5, 0);
+}
+// (this, swapchain, flags, D3DGAMMARAMP*): WORD red[256], green[256], blue[256]
+static void Dev_SetGammaRamp(KCpu* c) {
+    DEV;
+    uint32_t p = A(3);
+    if (p) {
+        bool ident = true;
+        for (int ch = 0; ch < 3; ++ch)
+            for (int k = 0; k < 256; ++k) {
+                uint16_t v;
+                memcpy(&v, KMEM + p + (ch * 256 + k) * 2, 2);
+                d->gamma[ch][k] = v;
+                if (std::abs((int)v - k * 257) > 257) ident = false;
+            }
+        d->gamma_identity = ident;
+        d->gamma_dirty = true;
+        log("d3d9: gamma ramp set%s (mid-grey 128 -> %u, 64 -> %u)", ident ? " (identity)" : "", d->gamma[0][128] >> 8, d->gamma[0][64] >> 8);
+    }
+    ret(c, 4, 0);
+}
+static void Dev_GetGammaRamp(KCpu* c) {
+    DEV;
+    if (A(2)) memcpy(KMEM + A(2), d->gamma, sizeof d->gamma);
+    ret(c, 3, 0);
 }
 static void Dev_GetRasterStatus(KCpu* c) { wr32(A(2), 0); wr32(A(2) + 4, 0); ret(c, 3, 0); }
 
@@ -3258,7 +3327,7 @@ void register_d3d9() {
         {"CreateAdditionalSwapChain", 3, nullptr, D3DERR_NOTAVAILABLE}, {"GetSwapChain", 3, Dev_GetSwapChain},
         {"GetNumberOfSwapChains", 1, nullptr, 1}, {"Reset", 2, Dev_Reset}, {"Present", 5, Dev_Present},
         {"GetBackBuffer", 5, Dev_GetBackBuffer}, {"GetRasterStatus", 3, Dev_GetRasterStatus}, {"SetDialogBoxMode", 2, nullptr},
-        {"SetGammaRamp", 4, nullptr}, {"GetGammaRamp", 3, nullptr}, {"CreateTexture", 9, Dev_CreateTexture},
+        {"SetGammaRamp", 4, Dev_SetGammaRamp}, {"GetGammaRamp", 3, Dev_GetGammaRamp}, {"CreateTexture", 9, Dev_CreateTexture},
         {"CreateVolumeTexture", 10, Dev_CreateVolumeTexture}, {"CreateCubeTexture", 8, Dev_CreateCubeTexture},
         {"CreateVertexBuffer", 7, Dev_CreateVertexBuffer}, {"CreateIndexBuffer", 7, Dev_CreateIndexBuffer},
         {"CreateRenderTarget", 9, Dev_CreateRenderTarget}, {"CreateDepthStencilSurface", 9, Dev_CreateDepthStencilSurface},

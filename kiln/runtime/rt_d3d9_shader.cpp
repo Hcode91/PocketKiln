@@ -523,7 +523,10 @@ struct Translator {
         if (ps) g << "uniform vec4 pc[224];\nuniform ivec4 pci[16];\nuniform bool pcb[16];\n";
         else g << "uniform vec4 c[256];\nuniform ivec4 ci[16];\nuniform bool cb[16];\n";
         if (!ps) g << "uniform vec4 k_posfix;\nuniform int k_bgra;\n";
-        else g << "uniform int k_atfunc;\nuniform float k_atref;\n";
+        else g << "uniform int k_atfunc;\nuniform float k_atref;\nuniform int k_srgbw;\nuniform int k_srgbt;\n"
+                  "vec3 k_s2l(vec3 c){ return mix(c/12.92, pow((c+0.055)/1.055, vec3(2.4)), step(vec3(0.04045), c)); }\n"
+                  "vec3 k_l2s(vec3 c){ c = clamp(c, 0.0, 1.0); return mix(c*12.92, 1.055*pow(c, vec3(1.0/2.4))-0.055, step(vec3(0.0031308), c)); }\n"
+                  "vec4 k_dec(int n, vec4 c){ return ((k_srgbt >> n) & 1) != 0 ? vec4(k_s2l(c.rgb), c.a) : c; }\n";
         for (auto& [s, ty] : sampler_type)
             g << "uniform " << (ty == 3 ? "samplerCube" : ty == 4 ? "highp sampler3D" : "sampler2D") << " s" << s << ";\n";
         if (!ps) {
@@ -597,6 +600,7 @@ struct Translator {
             g << "  P.xy += k_posfix.xy * P.w;\n  P.y *= k_posfix.z;\n  P.z = P.z * 2.0 - P.w;\n  gl_Position = P;\n";
         } else {
             if (writes_depth) g << "  gl_FragDepth = o_depth.x;\n";
+            g << "  if (k_srgbw != 0) oC0.rgb = k_l2s(oC0.rgb);\n";   // D3DRS_SRGBWRITEENABLE
             g << "  if (k_atfunc != 8) {\n    float a = floor(clamp(oC0.a,0.0,1.0)*255.0+0.5); float r = k_atref;\n"
                  "    bool pass = k_atfunc==2 ? a<r : k_atfunc==3 ? a==r : k_atfunc==4 ? a<=r : k_atfunc==5 ? a>r :"
                  " k_atfunc==6 ? a!=r : k_atfunc==7 ? a>=r : false;\n    if (!pass) discard;\n  }\n";
@@ -607,6 +611,40 @@ struct Translator {
 };
 
 } // namespace
+
+// D3DSAMP_SRGBTEXTURE: every sample from sampler sN goes through k_dec(N, ...), which turns sRGB texels linear when the
+// game asks for it for that sampler (a uniform bit mask, so one program serves both)
+static std::string wrap_srgb_reads(const std::string& g) {
+    std::string out;
+    size_t i = 0;
+    static const char* fns[] = {"textureProj(", "textureLod(", "textureGrad(", "texture("};
+    while (i < g.size()) {
+        size_t best = std::string::npos, blen = 0;
+        for (const char* f : fns) {
+            size_t p = g.find(f, i);
+            if (p != std::string::npos && (p < best || (p == best && strlen(f) > blen))) { best = p; blen = strlen(f); }
+        }
+        if (best == std::string::npos) { out += g.substr(i); break; }
+        size_t q = best + blen;
+        bool word_start = best == 0 || !(isalnum((unsigned char)g[best - 1]) || g[best - 1] == '_');
+        if (!word_start || q >= g.size() || g[q] != 's' || !isdigit((unsigned char)g[q + 1])) {
+            out += g.substr(i, q - i);
+            i = q;
+            continue;
+        }
+        size_t n = q + 1;
+        while (n < g.size() && isdigit((unsigned char)g[n])) ++n;
+        std::string idx = g.substr(q + 1, n - q - 1);
+        int depth = 1;
+        size_t e = q;
+        while (e < g.size() && depth) { if (g[e] == '(') ++depth; else if (g[e] == ')') --depth; ++e; }
+        out += g.substr(i, best - i);
+        // e is one past the closing parenthesis: wrap the call, looking for more samples only inside its arguments
+        out += "k_dec(" + idx + "," + g.substr(best, blen) + wrap_srgb_reads(g.substr(q, e - 1 - q)) + "))";
+        i = e;
+    }
+    return out;
+}
 
 std::string varying_name(int usage, int index) { return std::string("k_") + usage_name(usage) + std::to_string(index); }
 
@@ -625,6 +663,7 @@ TranslatedShader translate_d3d9_shader(const uint32_t* tokens, size_t max_tokens
         return o;
     }
     o.glsl = tr.build();
+    if (tr.ps) o.glsl = wrap_srgb_reads(o.glsl);
     o.ok = true;
     return o;
 }
