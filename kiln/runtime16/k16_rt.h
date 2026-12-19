@@ -39,7 +39,7 @@ extern volatile uint8_t k16_vram_hook;  /* video memory writes go through the ru
 #define K16_OF 0x800u
 #define K16_ARITH (K16_CF | K16_PF | K16_AF | K16_ZF | K16_SF | K16_OF)
 
-#define K16_LIN(seg, off) ((((uint32_t)(uint16_t)(seg) << 4) + (uint32_t)(uint16_t)(off)) & 0x10FFFFu)
+#define K16_LIN(seg, off) ((((uint32_t)(uint16_t)(seg) << 4) + (uint32_t)(uint16_t)(off)) & 0x1FFFFFu)   /* up to FFFF:FFFF = 10FFEF */
 
 /* runtime entry points */
 void k16_vram_wr(uint32_t a, uint32_t v, int bytes);

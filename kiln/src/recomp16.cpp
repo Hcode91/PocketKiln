@@ -75,7 +75,7 @@ public:
         size_t avail = std::min<size_t>(15, 0x110000 - a);
         return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, &mem[a], avail, &in.d, in.o));
     }
-    static uint32_t K16_LIN_C(uint32_t seg, uint32_t off) { return (((seg & 0xFFFF) << 4) + (off & 0xFFFF)) & 0x10FFFF; }
+    static uint32_t K16_LIN_C(uint32_t seg, uint32_t off) { return (((seg & 0xFFFF) << 4) + (off & 0xFFFF)) & 0x1FFFFF; }   // up to FFFF:FFFF = 10FFEF
 
     // a switch table for the indirect jmp at i: jmp [reg + table] (cs: or ds: with ds == cs not known, so cs: only, or a
     // .COM / tiny program) after "cmp reg, N / ja" (word entries; with "shl reg,1" between, N + 1 entries)
