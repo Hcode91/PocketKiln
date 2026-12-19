@@ -215,7 +215,7 @@ endif()
 
 # PS3 runtime for recompiled PS3 games (PPU threads, LV2 system calls, HLE system modules, RSX FIFO, cellAudio)
 add_library(kiln_runtime_ps3 STATIC runtimeppc/ppu_runtime.cpp runtimeppc/ppu_lv2.cpp runtimeppc/ppu_hle.cpp
-    runtimeppc/ppu_gcm.cpp runtimeppc/ppu_audio.cpp runtimeppc/ppu_spurs.cpp runtimeppc/spu_interp.cpp)
+    runtimeppc/ppu_gcm.cpp runtimeppc/ppu_audio.cpp runtimeppc/ppu_spurs.cpp runtimeppc/ppu_spurs_tasks.cpp runtimeppc/spu_interp.cpp)
 target_include_directories(kiln_runtime_ps3 PUBLIC runtimeppc)
 target_link_libraries(kiln_runtime_ps3 PUBLIC kiln_core)
 # Desktop runner: links the game library made from kiln-recomp-ppu's output (-DKILN_PS3_GAME_LIB=/path/libgame.a)

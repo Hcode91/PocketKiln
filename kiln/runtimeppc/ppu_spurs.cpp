@@ -12,7 +12,7 @@ namespace ps3 {
 
 // CellSpurs offsets
 enum : uint32_t {
-    SP_READY = 0x00, SP_CONTENTION = 0x20, SP_PENDING = 0x30, SP_MINCONT = 0x40, SP_MAXCONT = 0x50,
+    SP_READY = 0x00, SP_IDLE = 0x10, SP_CONTENTION = 0x20, SP_PENDING = 0x30, SP_MINCONT = 0x40, SP_MAXCONT = 0x50,
     SP_SIGNAL1 = 0x70, SP_NSPUS = 0x76, SP_STATE1 = 0x80, SP_STATUS1 = 0x90, SP_EVENT1 = 0xA0, SP_ENABLED = 0xB0,
     SP_WKLINFO = 0xB00, SP_FLAGS = 0xD80, SP_REVISION = 0xDA0, SP_SDK = 0xDA4, SP_NAMES = 0xE00,
 };
@@ -53,27 +53,38 @@ static Spurs* spurs_at(uint32_t ea) {
 }
 static void spurs_wake(Spurs* s) { s->cv.notify_all(); }
 
-static uint8_t rb(uint32_t a) { return PPUMEM[a]; }
-static void wb(uint32_t a, uint8_t v) { PPUMEM[a] = v; }
+extern std::mutex g_resv_m;   // spu_interp.cpp: SPUs update the CellSpurs lines with GETLLAR/PUTLLC
+static uint8_t rb(uint32_t a) { return __atomic_load_n(PPUMEM + a, __ATOMIC_SEQ_CST); }
+static void wb(uint32_t a, uint8_t v) { std::lock_guard<std::mutex> g(g_resv_m); __atomic_store_n(PPUMEM + a, v, __ATOMIC_SEQ_CST); }
+static void add_contention(uint32_t a, int d) {
+    std::lock_guard<std::mutex> g(g_resv_m);
+    int v = PPUMEM[a] + d;
+    PPUMEM[a] = (uint8_t)(v < 0 ? 0 : v);
+}
 
 // the workload this SPU should run: runnable, with work (ready count above its contention), best priority
 static uint32_t select_workload(SpuThread& t, uint32_t current) {
     uint32_t s = t.spurs->ea;
     uint32_t enabled = r32(s + SP_ENABLED);
-    uint32_t best = 0x20;
-    int best_prio = 99;
-    for (uint32_t w = 0; w < 16; ++w) {
-        if (!(enabled & (0x80000000u >> w))) continue;
-        if (rb(s + SP_STATE1 + w) != WKL_RUNNABLE) continue;
-        uint32_t ready = rb(s + SP_READY + w), cont = rb(s + SP_CONTENTION + w), maxc = rb(s + SP_MAXCONT + w);
-        if (w == current) cont = cont ? cont - 1 : 0;   // (this SPU's own share)
-        if (ready <= cont || cont >= maxc) continue;
-        int prio = rb(s + SP_WKLINFO + 0x20 * w + 0x18 + t.num);
-        if (prio == 0) continue;   // not allowed on this SPU
-        if (w == current) --prio;  // stay put on a tie
-        if (prio < best_prio) { best_prio = prio; best = w; }
+    // first workloads with real demand (ready count above contention), then those that only asked for idle SPUs
+    for (int pass = 0; pass < 2; ++pass) {
+        uint32_t best = 0x20;
+        int best_prio = 99;
+        for (uint32_t w = 0; w < 16; ++w) {
+            if (!(enabled & (0x80000000u >> w))) continue;
+            if (rb(s + SP_STATE1 + w) != WKL_RUNNABLE) continue;
+            uint32_t ready = pass == 0 ? rb(s + SP_READY + w) : (rb(s + SP_IDLE + w) & 0x0F);
+            uint32_t cont = rb(s + SP_CONTENTION + w), maxc = rb(s + SP_MAXCONT + w);
+            if (w == current) cont = cont ? cont - 1 : 0;   // (this SPU's own share)
+            if (ready <= cont || cont >= maxc) continue;
+            int prio = rb(s + SP_WKLINFO + 0x20 * w + 0x18 + t.num);
+            if (prio == 0) continue;   // not allowed on this SPU
+            if (w == current) --prio;  // stay put on a tie
+            if (prio < best_prio) { best_prio = prio; best = w; }
+        }
+        if (best < 16) return best;
     }
-    return best;
+    return 0x20;
 }
 
 static void send_event(SpuThread& t, uint32_t v) {
@@ -159,7 +170,7 @@ static void spu_kernel(SpuThread* tp) {
                 sp.cv.wait_for(lk, std::chrono::milliseconds(2));
                 continue;
             }
-            wb(sp.ea + SP_CONTENTION + w, rb(sp.ea + SP_CONTENTION + w) + 1);
+            add_contention(sp.ea + SP_CONTENTION + w, 1);
         }
         uint32_t info = sp.ea + SP_WKLINFO + 0x20 * w;
         uint32_t addr = (uint32_t)r64(info), size = r32(info + 0x10);
@@ -179,16 +190,21 @@ static void spu_kernel(SpuThread* tp) {
         VW(c.r[5], 0) = 1;   // poll status: ready count
         c.pc = LS_PM;
         c.stopped = false;
-        if (g_trace) log("SPU %d runs workload %u (module %08X, %X bytes, arg %llX)", t.num, w, addr, size, (unsigned long long)arg);
+        uint64_t before = c.insns;
+        if (g_trace >= 2) log("SPU %d runs workload %u (module %08X, %X bytes, arg %llX)", t.num, w, addr, size, (unsigned long long)arg);
         c.run();
-        if (g_trace) log("SPU %d leaves workload %u at %05X (%llu instructions so far)", t.num, w, c.pc, (unsigned long long)c.insns);
+        if (g_trace >= 2) log("SPU %d leaves workload %u at %05X (%llu instructions so far)", t.num, w, c.pc, (unsigned long long)c.insns);
         {
             std::lock_guard<std::mutex> g(sp.m);
-            uint8_t n = rb(sp.ea + SP_CONTENTION + w);
-            wb(sp.ea + SP_CONTENTION + w, n ? n - 1 : 0);
+            add_contention(sp.ea + SP_CONTENTION + w, -1);
         }
         t.cur_wid = 0x20;
         c.ls32w(KC_WKLID, 0x20);
+        // a policy module that found nothing to do (an idle-SPU poll): don't spin the host core flat out
+        if (c.insns - before < 5000) {
+            std::unique_lock<std::mutex> lk(sp.m);
+            sp.cv.wait_for(lk, std::chrono::microseconds(300));
+        }
         if (c.pc != LS_EXIT + 4 && c.stop_code != STOP_EXIT) std::this_thread::sleep_for(std::chrono::milliseconds(50));   // a fault: don't spin
     }
 }
@@ -310,6 +326,10 @@ HLE(cellSpursGetWorkloadInfo) {   // (spurs, wid, info*): {u64 data, u8 priority
     w32(o + 20, r32(info + 16));
     w32(o + 24, r32(s + SP_NAMES + 16 * w));
     w32(o + 28, r32(s + SP_NAMES + 16 * w + 4));
+    wb(o + 0x20, rb(s + SP_CONTENTION + w));
+    wb(o + 0x21, rb(s + SP_MINCONT + w));
+    wb(o + 0x22, rb(s + SP_MAXCONT + w));
+    wb(o + 0x23, rb(s + SP_READY + w));
     return CELL_OK;
 }
 HLE(cellSpursAttachLv2EventQueue) {   // (spurs, queue, *port, isDynamic)
@@ -349,18 +369,30 @@ HLE(cellSpursRemoveWorkload) {
     w32(sp->ea + SP_ENABLED, r32(sp->ea + SP_ENABLED) & ~(0x80000000u >> A32(1)));
     return CELL_OK;
 }
+HLE(cellSpursRequestIdleSpu) {   // (spurs, wid, count)
+    Spurs* sp = spurs_at(A32(0));
+    if (!sp || A32(1) >= 16) return CELL_ESRCH;
+    {
+        std::lock_guard<std::mutex> g(sp->m);
+        wb(sp->ea + SP_IDLE + A32(1), (uint8_t)(A32(2) > 15 ? 15 : A32(2)));
+    }
+    spurs_wake(sp);
+    return CELL_OK;
+}
 HLE(spurs_ok) { (void)c; return CELL_OK; }
 
+void spurs_tasks_register();
 void spurs_register() {
 #define R(n) hle_register(#n, n)
     R(_cellSpursAttributeInitialize); R(cellSpursInitializeWithAttribute); R(_cellSpursWorkloadAttributeInitialize);
     R(cellSpursWorkloadAttributeSetName); R(cellSpursAddWorkloadWithAttribute); R(cellSpursReadyCountStore);
     R(cellSpursGetInfo); R(cellSpursGetWorkloadInfo); R(cellSpursAttachLv2EventQueue); R(cellSpursDetachLv2EventQueue);
-    R(cellSpursShutdownWorkload); R(cellSpursRemoveWorkload);
-    for (const char* n : {"cellSpursRequestIdleSpu", "cellSpursSetExceptionEventHandler", "cellSpursSetPriorities",
+    R(cellSpursShutdownWorkload); R(cellSpursRemoveWorkload); R(cellSpursRequestIdleSpu);
+    for (const char* n : {"cellSpursSetExceptionEventHandler", "cellSpursSetPriorities",
                           "cellSpursWaitForWorkloadShutdown", "cellSpursFinalize"})
         hle_register(n, spurs_ok);
 #undef R
+    spurs_tasks_register();
 }
 
 }  // namespace ps3

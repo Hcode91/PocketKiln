@@ -123,8 +123,10 @@ HLE(sys_lwcond_wait) {
 HLE(sys_lwcond_signal) { auto cv = kobj_get<KCond>(r32(A32(0) + 4)); if (!cv) return CELL_ESRCH; cv->signal(false); return CELL_OK; }
 HLE(sys_lwcond_signal_all) { auto cv = kobj_get<KCond>(r32(A32(0) + 4)); if (!cv) return CELL_ESRCH; cv->signal(true); return CELL_OK; }
 HLE(sys_ppu_thread_create) {   // (u64 *id, entry opd, arg, prio, stack, flags, name)
-    uint32_t id = thread_create(A32(1), A(2), A32(3), A32(4), (A(5) & 1) != 0, rstr(A32(6), 27));
+    // the id must be in place before the thread runs: threads look themselves up by it
+    uint32_t id = thread_create(A32(1), A(2), A32(3), A32(4), (A(5) & 1) != 0, rstr(A32(6), 27), false);
     w64(A32(0), id);
+    thread_start(id);
     return CELL_OK;
 }
 HLE(sys_ppu_thread_get_id) { w64(A32(0), c->id); return CELL_OK; }

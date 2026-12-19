@@ -18,7 +18,7 @@ static inline float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static inline uint32_t u32f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline float ftz(float f) { return (u32f(f) & 0x7F800000u) == 0 ? (f < 0 ? -0.0f : 0.0f) : f; }
 
-static std::mutex g_resv_m;   // 128-byte atomic line updates (PUTLLC / PUTLLUC)
+std::mutex g_resv_m;   // 128-byte atomic line updates (PUTLLC / PUTLLUC); hosts updating such lines take it too
 
 SpuCore::SpuCore() { memset(r, 0, sizeof r); memset(ls, 0, sizeof ls); }
 
@@ -33,6 +33,7 @@ static void dma(SpuCore& s, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t si
 
 void SpuCore::mfc_cmd(uint32_t cmd) {
     uint32_t c = cmd & 0xFF;
+    if (g_trace >= 2) log("SPU %s at %05X: MFC %02X ls %05X ea %08X size %X tag %u", name.c_str(), pc, c, mfc_lsa, mfc_eal, mfc_size, mfc_tag);
     switch (c) {
     case 0x20: case 0x21: case 0x22: case 0x40: case 0x41: case 0x42: case 0x28: case 0x29: case 0x2A:   // PUT/GET (+B/F)
         dma(*this, c, mfc_lsa, mfc_eal, mfc_size);
@@ -110,6 +111,7 @@ bool SpuCore::run(uint64_t max) {
     while (!stopped) {
         if (max && n++ >= max) return true;
         uint32_t w = ls32(pc);
+        if (g_trace >= 4) log("SPU %s %05X: %08X  r3 %08X r4 %08X r5 %08X", name.c_str(), pc, w, VW(r[3], 0), VW(r[4], 0), VW(r[5], 0));
         uint32_t npc = (pc + 4) & (LS_SIZE - 4);
         ++insns;
         int rt = w & 0x7F, ra = (w >> 7) & 0x7F, rb = (w >> 14) & 0x7F;

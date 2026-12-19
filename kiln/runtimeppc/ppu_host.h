@@ -76,11 +76,14 @@ struct Thread {
     std::mutex m;
     std::condition_variable cv;
     void* jmp = nullptr;   // the thread's exit point
+    std::atomic<bool> blocked_once{false};   // has it waited on anything yet (see thread_start)
 };
 Thread* cur();   // the calling thread
 uint32_t thread_create(uint32_t entry_opd, uint64_t arg, uint32_t prio, uint32_t stack_size, bool joinable,
                        const std::string& name, bool start = true);
 void thread_start(uint32_t id);
+// the calling thread is about to block: a creator of lower priority waiting for it to settle may go on
+void thread_blocking();
 [[noreturn]] void thread_exit(uint64_t value);
 uint32_t thread_join(uint32_t id, uint64_t* value);
 Thread* adopt_host_thread(const char* name);
@@ -111,7 +114,7 @@ struct KMutex : KObj {
 struct KCond : KObj {
     std::shared_ptr<KMutex> mx;
     std::condition_variable cv;
-    uint64_t waiters = 0, wakeups = 0;
+    std::vector<bool*> waiting;   // waiters in arrival order (each wakes only when its own flag is set)
     uint32_t wait(uint32_t tid, uint64_t timeout_us);
     void signal(bool all);
 };

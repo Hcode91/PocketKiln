@@ -193,6 +193,8 @@ extern "C" void ppu_dcbz(uint32_t a) { memset(PPUMEM + (a & ~127u), 0, 128); }
 
 // ---------------------------------------------------------------- threads
 static thread_local Thread* t_cur = nullptr;
+static std::mutex g_settle_m;
+static std::condition_variable g_settle_cv;
 static std::mutex g_threads_m;
 static std::map<uint32_t, std::shared_ptr<Thread>> g_threads;
 static std::atomic<uint32_t> g_next_tid{0x01000000};
@@ -244,6 +246,8 @@ static void thread_main(std::shared_ptr<Thread> t) {
         t->finished = true;
     }
     t->cv.notify_all();
+    t->blocked_once = true;
+    { std::lock_guard<std::mutex> g(g_settle_m); g_settle_cv.notify_all(); }
     if (g_trace) log("thread exits (%llX)", (unsigned long long)t->exit_value);
     if (!t->joinable) {
         std::lock_guard<std::mutex> g(g_threads_m);
@@ -271,6 +275,13 @@ uint32_t thread_create(uint32_t entry_opd, uint64_t arg, uint32_t prio, uint32_t
     return t->id;
 }
 
+void thread_blocking() {
+    Thread* t = cur();
+    if (!t || t->blocked_once.exchange(true)) return;
+    std::lock_guard<std::mutex> g(g_settle_m);
+    g_settle_cv.notify_all();
+}
+
 void thread_start(uint32_t id) {
     std::shared_ptr<Thread> t;
     {
@@ -294,6 +305,13 @@ void thread_start(uint32_t id) {
         return nullptr;
     }, hold);
     pthread_attr_destroy(&at);
+    // On the PS3 a new thread of higher priority (a lower number) runs at once and the creator only goes on
+    // when it blocks. Games rely on that (a thread is waiting before anyone signals it): do the same.
+    Thread* me = cur();
+    if (me && t->prio < me->prio) {
+        std::unique_lock<std::mutex> lk(g_settle_m);
+        g_settle_cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return t->blocked_once.load() || t->finished; });
+    }
 }
 
 void thread_exit(uint64_t value) {
@@ -312,6 +330,7 @@ uint32_t thread_join(uint32_t id, uint64_t* value) {
     }
     if (t.get() == cur()) return CELL_EDEADLK;
     std::unique_lock<std::mutex> lk(t->m);
+    if (!t->finished) thread_blocking();
     t->cv.wait(lk, [&] { return t->finished; });
     if (value) *value = t->exit_value;
     lk.unlock();
@@ -398,6 +417,7 @@ bool kobj_remove(uint32_t id) {
 }
 
 template <class L, class P> static bool wait_for(std::condition_variable& cv, L& lk, uint64_t timeout_us, P pred) {
+    if (!pred()) thread_blocking();
     if (!timeout_us) { cv.wait(lk, pred); return true; }
     return cv.wait_for(lk, std::chrono::microseconds(timeout_us), pred);
 }
@@ -442,11 +462,15 @@ uint32_t KCond::wait(uint32_t tid, uint64_t timeout_us) {
     mx->owner = 0;
     mx->count = 0;
     mx->cv.notify_one();
-    ++waiters;
+    bool woken = false;
+    waiting.push_back(&woken);
+    thread_blocking();
     uint32_t res = CELL_OK;
-    if (!wait_for(cv, lk, timeout_us, [&] { return wakeups > 0; })) res = CELL_ETIMEDOUT;
-    else --wakeups;
-    --waiters;
+    if (!wait_for(cv, lk, timeout_us, [&] { return woken; })) {
+        res = CELL_ETIMEDOUT;
+        for (size_t i = 0; i < waiting.size(); ++i)
+            if (waiting[i] == &woken) { waiting.erase(waiting.begin() + i); break; }
+    }
     mx->cv.wait(lk, [&] { return mx->owner == 0; });
     mx->owner = tid;
     mx->count = saved;
@@ -454,12 +478,15 @@ uint32_t KCond::wait(uint32_t tid, uint64_t timeout_us) {
 }
 void KCond::signal(bool all) {
     std::lock_guard<std::mutex> lk(mx->m);
-    if (waiters > wakeups) {
-        if (all) wakeups = waiters;
-        else ++wakeups;
-        if (all) cv.notify_all();
-        else cv.notify_one();
+    if (waiting.empty()) return;
+    if (all) {
+        for (bool* w : waiting) *w = true;
+        waiting.clear();
+    } else {
+        *waiting.front() = true;
+        waiting.erase(waiting.begin());
     }
+    cv.notify_all();
 }
 bool KEventQueue::push(const Event& e) {
     {

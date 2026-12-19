@@ -45,7 +45,7 @@ uint64_t lv2_syscall(PPU* c, uint32_t num) {
 
     // ---- PPU threads ----
     case 41: thread_exit(a(0));
-    case 43: std::this_thread::yield(); return CELL_OK;
+    case 43: thread_blocking(); std::this_thread::yield(); return CELL_OK;
     case 44: { uint64_t v = 0; uint32_t e = thread_join((uint32_t)a(0), &v); if (!e && a(1)) w64((uint32_t)a(1), v); return e; }
     case 45: return CELL_OK;   // detach
     case 46: w32((uint32_t)a(0), cur()->joinable ? 1 : 0); return CELL_OK;
@@ -65,8 +65,8 @@ uint64_t lv2_syscall(PPU* c, uint32_t num) {
     case 58: return CELL_OK;
 
     // ---- timers and time ----
-    case 141: std::this_thread::sleep_for(std::chrono::microseconds(a(0))); return CELL_OK;
-    case 142: std::this_thread::sleep_for(std::chrono::seconds(a(0))); return CELL_OK;
+    case 141: thread_blocking(); std::this_thread::sleep_for(std::chrono::microseconds(a(0))); return CELL_OK;
+    case 142: thread_blocking(); std::this_thread::sleep_for(std::chrono::seconds(a(0))); return CELL_OK;
     case 145: {   // sys_time_get_current_time(sec*, nsec*)
         auto t = std::chrono::system_clock::now().time_since_epoch();
         uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t).count();
@@ -130,6 +130,7 @@ uint64_t lv2_syscall(PPU* c, uint32_t num) {
         auto s = kobj_get<KSema>((uint32_t)a(0));
         if (!s) return CELL_ESRCH;
         std::unique_lock<std::mutex> lk(s->m);
+        if (num == 92 && s->val <= 0) thread_blocking();
         if (num == 93) {
             if (s->val <= 0) return CELL_EBUSY;
         } else if (a(1)) {
@@ -174,6 +175,7 @@ uint64_t lv2_syscall(PPU* c, uint32_t num) {
         uint32_t mode = (uint32_t)a(2);
         auto ok = [&] { return (mode & EF_OR) ? (f->bits & want) != 0 : (f->bits & want) == want; };
         std::unique_lock<std::mutex> lk(f->m);
+        if (num == 85 && !ok()) thread_blocking();
         if (num == 86) {
             if (!ok()) return CELL_EBUSY;
         } else if (a(4)) {
@@ -231,6 +233,7 @@ uint64_t lv2_syscall(PPU* c, uint32_t num) {
         if (!q) return CELL_ESRCH;
         std::unique_lock<std::mutex> lk(q->m);
         auto ready = [&] { return !q->q.empty() || q->destroyed; };
+        if (!ready()) thread_blocking();
         if (a(2)) {
             if (!q->cv.wait_for(lk, std::chrono::microseconds(a(2)), ready)) return CELL_ETIMEDOUT;
         } else {
