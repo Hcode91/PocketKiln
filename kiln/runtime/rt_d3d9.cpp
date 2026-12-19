@@ -668,18 +668,21 @@ static bool has_s3tc() {
 
 // render targets in the game's own precision: float (HDR) and 10-bit targets stay float / 10-bit instead of 8-bit, which
 // would clamp lighting above 1 and band the darks before the game's tone mapping (Alan Wake's American Nightmare)
+static int g_float_rt = -1, g_float_blend = 0;
 static bool has_float_rt() {
-    static int v = -1;
-    if (v < 0) {
-        v = 0;
+    if (g_float_rt < 0) {
+        g_float_rt = 0;
         GLint n = 0;
         glGetIntegerv(GL_NUM_EXTENSIONS, &n);
         for (GLint i = 0; i < n; ++i)
-            if (const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i))
-                if (!strcmp(e, "GL_EXT_color_buffer_float")) v = 1;
-        log("float render targets: %s", v ? "on" : "this GPU can't (no GL_EXT_color_buffer_float), 8-bit as before");
+            if (const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i)) {
+                if (!strcmp(e, "GL_EXT_color_buffer_float")) g_float_rt = 1;
+                if (!strcmp(e, "GL_EXT_float_blend")) g_float_blend = 1;
+            }
+        log("float render targets: %s%s", g_float_rt ? "on" : "this GPU can't (no GL_EXT_color_buffer_float), 8-bit as before",
+            g_float_rt ? (g_float_blend ? ", 32-bit ones too" : "; 32-bit ones made 16-bit (no GL_EXT_float_blend: 32-bit float targets couldn't blend)") : "");
     }
-    return v != 0;
+    return g_float_rt != 0;
 }
 struct RtFormat { GLenum internal = GL_RGBA8, format = GL_RGBA, type = GL_UNSIGNED_BYTE; bool one_g = false, one_b = false; };
 static RtFormat rt_format(uint32_t fmt) {
@@ -687,14 +690,18 @@ static RtFormat rt_format(uint32_t fmt) {
     bool fl = has_float_rt();
     switch (fmt) {
     case F_A16B16G16R16F: if (fl) { f.internal = GL_RGBA16F; f.type = GL_HALF_FLOAT; } break;
-    case F_A32B32G32R32F: if (fl) { f.internal = GL_RGBA32F; f.type = GL_FLOAT; } break;
+    // a 32-bit float target can only be blended into with GL_EXT_float_blend; without it, a draw blending into one
+    // fails outright, so they're 16-bit there
+    case F_A32B32G32R32F: if (fl) { f.internal = g_float_blend ? GL_RGBA32F : GL_RGBA16F; f.type = g_float_blend ? GL_FLOAT : GL_HALF_FLOAT; } break;
     case F_R16F: if (fl) { f.internal = GL_R16F; f.format = GL_RED; f.type = GL_HALF_FLOAT; f.one_g = f.one_b = true; } break;
-    case F_R32F: if (fl) { f.internal = GL_R32F; f.format = GL_RED; f.type = GL_FLOAT; f.one_g = f.one_b = true; } break;
+    case F_R32F: if (fl) { f.internal = g_float_blend ? GL_R32F : GL_R16F; f.format = GL_RED; f.type = g_float_blend ? GL_FLOAT : GL_HALF_FLOAT; f.one_g = f.one_b = true; } break;
     case F_G16R16F: if (fl) { f.internal = GL_RG16F; f.format = GL_RG; f.type = GL_HALF_FLOAT; f.one_b = true; } break;
-    case F_G32R32F: if (fl) { f.internal = GL_RG32F; f.format = GL_RG; f.type = GL_FLOAT; f.one_b = true; } break;
+    case F_G32R32F: if (fl) { f.internal = g_float_blend ? GL_RG32F : GL_RG16F; f.format = GL_RG; f.type = g_float_blend ? GL_FLOAT : GL_HALF_FLOAT; f.one_b = true; } break;
     case F_A2B10G10R10: case F_A2R10G10B10: f.internal = GL_RGB10_A2; f.type = GL_UNSIGNED_INT_2_10_10_10_REV; break;
     default: break;
     }
+    static std::set<uint32_t> told;   // the render target formats the game uses, once each
+    if (told.insert(fmt).second) log("d3d9: render target format %u -> GL %04X", fmt, f.internal);
     return f;
 }
 // Direct3D gives 1 for the channels a one- or two-channel float format lacks; GL gives 0
@@ -2101,6 +2108,11 @@ std::atomic<uint32_t> g_presents{0};     // frames shown so far
 
 static void present(Device* d) {
     double present_t0 = now_seconds();
+    {   // a GL error during the frame (a draw the driver refused): the first few, so a log shows them
+        static int told = 0;
+        GLenum e = glGetError();
+        if (e != GL_NO_ERROR && told < 8) { ++told; log("d3d9: GL error %04X during frame %d", e, d->frame); }
+    }
     gl_touched();
     ring_next(g_vring);
     ring_next(g_iring);
