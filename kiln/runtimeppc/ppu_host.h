@@ -159,6 +159,8 @@ std::shared_ptr<KEventQueue> event_queue_by_key(uint64_t key);
 
 // ---- syscalls and HLE ----
 uint64_t lv2_syscall(PPU* c, uint32_t num);
+uint64_t spu_syscall(PPU* c, uint32_t num, bool& handled);   // ppu_spu_thread.cpp: SPU thread groups, SPU images
+bool spu_image_from_elf(uint32_t img, uint32_t elf);         // sys_spu_image from an SPU ELF in guest memory
 using HleFn = uint64_t (*)(PPU* c);
 void hle_register(const char* name, HleFn fn);
 void hle_init();

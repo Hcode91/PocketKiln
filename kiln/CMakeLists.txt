@@ -214,7 +214,7 @@ if(KILN_BUILD_RUNTIME)
 endif()
 
 # PS3 runtime for recompiled PS3 games (PPU threads, LV2 system calls, HLE system modules, RSX FIFO, cellAudio)
-add_library(kiln_runtime_ps3 STATIC runtimeppc/ppu_runtime.cpp runtimeppc/ppu_lv2.cpp runtimeppc/ppu_hle.cpp runtimeppc/ppu_savedata.cpp runtimeppc/ppu_boot.cpp
+add_library(kiln_runtime_ps3 STATIC runtimeppc/ppu_runtime.cpp runtimeppc/ppu_lv2.cpp runtimeppc/ppu_hle.cpp runtimeppc/ppu_savedata.cpp runtimeppc/ppu_boot.cpp runtimeppc/ppu_spu_thread.cpp
     runtimeppc/ppu_gcm.cpp runtimeppc/ppu_audio.cpp runtimeppc/ppu_spurs.cpp runtimeppc/ppu_spurs_tasks.cpp runtimeppc/spu_interp.cpp
     runtimeppc/rsx_soft.cpp)
 target_include_directories(kiln_runtime_ps3 PUBLIC runtimeppc)

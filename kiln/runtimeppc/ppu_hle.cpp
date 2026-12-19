@@ -137,13 +137,11 @@ HLE(sys_process_is_stack) { return A32(0) >= MEM_STACK && A32(0) < MEM_STACK_END
 HLE(sys_process_exit) { log("sys_process_exit(%d)", (int)A(0)); std::fflush(stderr); _exit((int)A(0)); }
 HLE(hle_ok) { (void)c; return CELL_OK; }
 
-struct SpuImage { uint32_t src, type; };
-HLE(sys_spu_image_import) {   // (sys_spu_image*, src, type): keep the ELF address; the SPU side reads it later
-    uint32_t img = A32(0);
-    w32(img, 0);                 // type
-    w32(img + 4, A32(1));        // entry point (filled by the SPU loader later)
-    w32(img + 8, A32(1));        // segments: point at the ELF itself
-    w32(img + 12, 0);
+HLE(sys_spu_image_import) {   // (sys_spu_image*, src, type): the SPU ELF at src as its loadable segments
+    if (!spu_image_from_elf(A32(0), A32(1))) {
+        log("sys_spu_image_import(%08X): not an SPU ELF", A32(1));
+        return CELL_ENOEXEC;
+    }
     return CELL_OK;
 }
 

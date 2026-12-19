@@ -37,6 +37,14 @@ std::vector<uint32_t> draw_first, draw_count;   // DRAW_ARRAYS ranges
 std::vector<uint32_t> idx_first, idx_count;     // DRAW_INDEX_ARRAY ranges
 std::vector<uint32_t> inline_data;              // INLINE_ARRAY words
 uint64_t draws = 0, tris = 0;
+// immediate mode: inside BEGIN_END with no arrays, writing attribute 0 (the position) sends a vertex with the
+// current values of all of them (Bink's movies are drawn this way)
+struct ImmVtx { V4 a[16]; };
+std::vector<ImmVtx> imm_verts;
+void imm_attr_written(uint32_t i, bool last) {
+    if (i == 0 && last && prim != 0) { ImmVtx v; memcpy(v.a, attr_const, sizeof v.a); imm_verts.push_back(v); }
+}
+
 
 inline uint32_t R(uint32_t m) { return reg[m >> 2]; }
 
@@ -792,7 +800,7 @@ void raster_clipped(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram
     }
 }
 
-void draw(const std::vector<uint32_t>& indices) {
+void draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>* imm = nullptr) {
     dbg_zfail = dbg_kill = dbg_afail = dbg_written = 0;
     Surface s = surface();
     static uint64_t dbg_skip = 0;   // KILN_RSX_LOG=count[,skip]: log `count` draws after the first `skip`
@@ -815,7 +823,8 @@ void draw(const std::vector<uint32_t>& indices) {
     std::vector<Vtx> verts(indices.size());
     for (size_t i = 0; i < indices.size(); ++i) {
         V4 in[16];
-        fetch_vertex(indices[i], in);
+        if (imm) memcpy(in, (*imm)[i].a, sizeof in);
+        else fetch_vertex(indices[i], in);
         VpState st;
         run_vp(in, st);
         verts[i].pos = st.out[0];
@@ -911,6 +920,12 @@ void flush_draw() {
             }
     }
     if (!idx.empty()) draw(idx);
+    else if (!imm_verts.empty()) {   // immediate mode
+        std::vector<uint32_t> seq(imm_verts.size());
+        for (size_t i = 0; i < seq.size(); ++i) seq[i] = (uint32_t)i;
+        draw(seq, &imm_verts);
+    }
+    imm_verts.clear();
     draw_first.clear(); draw_count.clear(); idx_first.clear(); idx_count.clear(); inline_data.clear();
 }
 
@@ -967,24 +982,39 @@ void rsx_method(uint32_t m, uint32_t arg) {
     if (m >= 0x1C00 && m < 0x1D00) {   // VERTEX_DATA4F_M
         uint32_t i = (m - 0x1C00) / 16, k = ((m - 0x1C00) / 4) & 3;
         attr_const[i][k] = f32(arg);
+        imm_attr_written(i, k == 3);
         return;
     }
     if (m >= 0x1880 && m < 0x1900) {   // VERTEX_DATA2F_M
         uint32_t i = (m - 0x1880) / 8, k = ((m - 0x1880) / 4) & 1;
         attr_const[i][k] = f32(arg);
         if (k == 1) { attr_const[i].z = 0; attr_const[i].w = 1; }
+        imm_attr_written(i, k == 1);
+        return;
+    }
+    if (m >= 0x1500 && m < 0x1600) {   // VERTEX_DATA3F_M (16 bytes apart, 3 used)
+        uint32_t i = (m - 0x1500) / 16, k = ((m - 0x1500) / 4) & 3;
+        if (k < 3) attr_const[i][k] = f32(arg);
+        if (k == 2) { attr_const[i].w = 1; imm_attr_written(i, true); }
+        return;
+    }
+    if (m >= 0x1E40 && m < 0x1E80) {   // VERTEX_DATA1F_M
+        uint32_t i = (m - 0x1E40) / 4;
+        attr_const[i] = V4{f32(arg), 0, 0, 1};
+        imm_attr_written(i, true);
         return;
     }
     if (m >= 0x1940 && m < 0x1980) {   // VERTEX_DATA4UB_M
         uint32_t i = (m - 0x1940) / 4;
         attr_const[i] = V4{(arg & 0xFF) / 255.f, ((arg >> 8) & 0xFF) / 255.f, ((arg >> 16) & 0xFF) / 255.f, (arg >> 24) / 255.f};
+        imm_attr_written(i, true);
         return;
     }
     switch (m) {
     case 0x1E9C: vp_load = arg * 4; break;           // TRANSFORM_PROGRAM_LOAD
     case 0x1EFC: vc_load = arg * 4; break;           // TRANSFORM_CONSTANT_LOAD
     case 0x1808:                                      // SET_BEGIN_END
-        if (arg) { prim = arg; draw_first.clear(); draw_count.clear(); idx_first.clear(); idx_count.clear(); }
+        if (arg) { prim = arg; draw_first.clear(); draw_count.clear(); idx_first.clear(); idx_count.clear(); imm_verts.clear(); }
         else { flush_draw(); prim = 0; }
         break;
     case 0x1814: draw_first.push_back(arg & 0xFFFFFF); draw_count.push_back((arg >> 24) + 1); break;

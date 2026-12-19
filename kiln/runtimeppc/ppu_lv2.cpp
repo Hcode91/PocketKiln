@@ -29,7 +29,7 @@ struct KTimer : KObj {
 static std::mutex g_mmap_m;
 static uint32_t g_mmap_next = MEM_MMAP;
 
-uint64_t lv2_syscall(PPU* c, uint32_t num) {
+static uint64_t lv2_syscall_impl(PPU* c, uint32_t num) {
     uint64_t* r = c->r;
     auto a = [&](int i) { return r[3 + i]; };
     if (g_trace) log("syscall %u (%llX, %llX, %llX, %llX)", num, (unsigned long long)a(0), (unsigned long long)a(1),
@@ -394,8 +394,32 @@ uint64_t lv2_syscall(PPU* c, uint32_t num) {
         uint64_t v = fs_syscall(c, num, handled);
         if (handled) return v;
     }
+    if (num >= 150 && num < 260) {
+        bool handled = false;
+        uint64_t v = spu_syscall(c, num, handled);
+        if (handled) return v;
+    }
     log("unhandled syscall %u (%llX, %llX, %llX)", num, (unsigned long long)a(0), (unsigned long long)a(1), (unsigned long long)a(2));
     return CELL_ENOSYS;
 }
 
+}  // namespace ps3
+
+namespace ps3 {
+// KILN_PS3_SYSLOG=n,n,...: those system calls logged with their arguments and results (desktop checks)
+uint64_t lv2_syscall(PPU* c, uint32_t num) {
+    static const char* list = getenv("KILN_PS3_SYSLOG");
+    if (!list) return lv2_syscall_impl(c, num);
+    bool on = false;
+    for (const char* q = list; *q;) {
+        if ((uint32_t)strtoul(q, (char**)&q, 10) == num) on = true;
+        if (*q == ',') ++q; else break;
+    }
+    if (!on) return lv2_syscall_impl(c, num);
+    uint64_t a0 = c->r[3], a1 = c->r[4], a2 = c->r[5], a3 = c->r[6];
+    uint64_t r = lv2_syscall_impl(c, num);
+    log("syscall %u (%llX, %llX, %llX, %llX) -> %llX", num, (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
+        (unsigned long long)a3, (unsigned long long)r);
+    return r;
+}
 }  // namespace ps3
