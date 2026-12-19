@@ -583,6 +583,24 @@ std::string host_path(const std::string& g) {
     std::string p = g;
     if (p.empty()) return "";
     if (p[0] != '/') p = "/app0/" + p;
+    // "." and ".." worked out first, never above the root: "/app0/.." is the console's root, not the folder the
+    // game is in on this device (a game listing it saw the files next to its own folder)
+    {
+        std::vector<std::string> parts;
+        size_t i = 0;
+        while (i <= p.size()) {
+            size_t j = p.find('/', i);
+            if (j == std::string::npos) j = p.size();
+            std::string part = p.substr(i, j - i);
+            i = j + 1;
+            if (part.empty() || part == ".") continue;
+            if (part == "..") { if (!parts.empty()) parts.pop_back(); continue; }
+            parts.push_back(part);
+        }
+        p.clear();
+        for (auto& part : parts) p += "/" + part;
+        if (p.empty()) p = "/";
+    }
     auto under = [&](const char* pre) { size_t n = std::strlen(pre); return p.compare(0, n, pre) == 0 && (p.size() == n || p[n] == '/'); };
     if (under("/app0")) return find_nocase(g_proc.game_dir, p.substr(5));
     if (under("/hostapp")) return find_nocase(g_proc.game_dir, p.substr(8));
@@ -701,6 +719,7 @@ template <bool Sce> void getdents_(K64* c) {   // (fd, buffer, size)
         w8(o + 7, (uint8_t)nl);
         std::memcpy((void*)(uintptr_t)(o + 8), e->d_name, nl);
         used += rl;
+        if (getenv("KILN_TRACE_DIRS")) log("PS5 getdents %d: %s (type %d)", fd, e->d_name, e->d_type);
     }
     ret(c, used);
 }
