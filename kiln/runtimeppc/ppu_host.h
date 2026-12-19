@@ -1,0 +1,168 @@
+// PocketKiln PS3 runtime - the host side shared by the LV2 kernel, the HLE modules and the runner: guest memory,
+// PPU threads, kernel objects and the import table.
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "ppu_rt.h"
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace ps3 {
+
+// ---- error codes (CELL_* / LV2) ----
+enum : uint32_t {
+    CELL_OK = 0,
+    CELL_EAGAIN = 0x80010001, CELL_EINVAL = 0x80010002, CELL_ENOSYS = 0x80010003, CELL_ENOMEM = 0x80010004,
+    CELL_ESRCH = 0x80010005, CELL_ENOENT = 0x80010006, CELL_ENOEXEC = 0x80010007, CELL_EDEADLK = 0x80010008,
+    CELL_EPERM = 0x80010009, CELL_EBUSY = 0x8001000A, CELL_ETIMEDOUT = 0x8001000B, CELL_EABORT = 0x8001000C,
+    CELL_EFAULT = 0x8001000D, CELL_ESTAT = 0x8001000F, CELL_EALIGN = 0x80010010, CELL_EKRESOURCE = 0x80010011,
+    CELL_EISDIR = 0x80010012, CELL_ECANCELED = 0x80010013, CELL_EEXIST = 0x80010014, CELL_EISCONN = 0x80010015,
+    CELL_ENOTCONN = 0x80010016, CELL_EBADF = 0x8001002A, CELL_ENOTDIR = 0x8001002B,
+};
+
+// ---- guest memory map ----
+constexpr uint32_t MEM_USER = 0x30000000, MEM_USER_SIZE = 0x10000000;    // sys_memory_allocate
+constexpr uint32_t MEM_MMAP = 0x40000000, MEM_MMAP_END = 0xC0000000;     // sys_mmapper addresses
+constexpr uint32_t MEM_RSX = 0xC0000000, MEM_RSX_SIZE = 0x10000000;      // RSX local memory
+constexpr uint32_t MEM_STACK = 0xD0000000, MEM_STACK_END = 0xE0000000;   // thread stacks
+constexpr uint32_t MEM_HLE = 0xE8000000, MEM_HLE_SIZE = 0x08000000;      // runtime-owned guest memory
+constexpr uint32_t HLE_CODE = 0xFFF00000;                                // fake code addresses of HLE functions
+constexpr uint32_t HLE_OPD = 0xFFF80000;                                 // their descriptors
+
+inline uint8_t* mem(uint32_t a) { return PPUMEM + a; }
+inline uint32_t r32(uint32_t a) { uint32_t v; memcpy(&v, PPUMEM + a, 4); return __builtin_bswap32(v); }
+inline uint64_t r64(uint32_t a) { uint64_t v; memcpy(&v, PPUMEM + a, 8); return __builtin_bswap64(v); }
+inline uint16_t r16(uint32_t a) { uint16_t v; memcpy(&v, PPUMEM + a, 2); return __builtin_bswap16(v); }
+inline void w32(uint32_t a, uint32_t v) { st32(a, v); }
+inline void w64(uint32_t a, uint64_t v) { st64(a, v); }
+inline void w16(uint32_t a, uint16_t v) { st16(a, v); }
+inline std::string rstr(uint32_t a, size_t max = 4096) {
+    std::string s;
+    if (!a) return s;
+    for (size_t i = 0; i < max && PPUMEM[a + i]; ++i) s += (char)PPUMEM[a + i];
+    return s;
+}
+inline void wstr(uint32_t a, const std::string& s, size_t cap) {
+    size_t n = s.size() < cap - 1 ? s.size() : cap - 1;
+    memcpy(PPUMEM + a, s.data(), n);
+    PPUMEM[a + n] = 0;
+}
+
+void mem_init();
+uint32_t mem_alloc_user(uint32_t size, uint32_t align);   // the user-memory area (0 when full)
+void mem_free_user(uint32_t addr);
+uint32_t mem_alloc_hle(uint32_t size, uint32_t align = 16);   // runtime-owned, never freed
+uint32_t mem_alloc_stack(uint32_t size);
+uint64_t mem_user_used();
+
+// ---- logging ----
+void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+extern int g_trace;   // KILN_PS3_TRACE: 1 HLE calls and syscalls, 2 also every indirect call
+
+// ---- threads ----
+struct Thread {
+    PPU c{};
+    uint32_t id = 0;
+    std::string name;
+    uint32_t entry_opd = 0, stack_addr = 0, stack_size = 0, prio = 0;
+    uint64_t arg = 0, exit_value = 0;
+    bool joinable = false, finished = false;
+    std::mutex m;
+    std::condition_variable cv;
+    void* jmp = nullptr;   // the thread's exit point
+};
+Thread* cur();   // the calling thread
+uint32_t thread_create(uint32_t entry_opd, uint64_t arg, uint32_t prio, uint32_t stack_size, bool joinable,
+                       const std::string& name, bool start = true);
+void thread_start(uint32_t id);
+[[noreturn]] void thread_exit(uint64_t value);
+uint32_t thread_join(uint32_t id, uint64_t* value);
+Thread* adopt_host_thread(const char* name);
+void run_primary(uint32_t argv, uint32_t envp, int argc);
+uint32_t tls_alloc();   // a TLS block for the calling/new thread; returns the value for r13
+void run_guest(PPU* c, uint32_t opd);   // call a guest function through its descriptor (r3.. already set)
+uint64_t call_guest(uint32_t opd, std::initializer_list<uint64_t> args);   // from a host callback, on this thread
+
+// ---- kernel objects ----
+struct KObj { virtual ~KObj() {} uint32_t type = 0; };
+uint32_t kobj_add(std::shared_ptr<KObj> o, uint32_t type);
+template <class T> std::shared_ptr<T> kobj_get(uint32_t id) {
+    extern std::shared_ptr<KObj> kobj_find(uint32_t id);
+    return std::dynamic_pointer_cast<T>(kobj_find(id));
+}
+bool kobj_remove(uint32_t id);
+
+struct KMutex : KObj {
+    std::mutex m;
+    std::condition_variable cv;
+    uint32_t owner = 0;
+    int count = 0;
+    bool recursive = false;
+    uint32_t lock(uint32_t tid, uint64_t timeout_us);   // CELL_OK / ETIMEDOUT / EDEADLK
+    uint32_t trylock(uint32_t tid);
+    uint32_t unlock(uint32_t tid);
+};
+struct KCond : KObj {
+    std::shared_ptr<KMutex> mx;
+    std::condition_variable cv;
+    uint64_t waiters = 0, wakeups = 0;
+    uint32_t wait(uint32_t tid, uint64_t timeout_us);
+    void signal(bool all);
+};
+struct KSema : KObj {
+    std::mutex m;
+    std::condition_variable cv;
+    int32_t val = 0, max = 0;
+};
+struct KEventFlag : KObj {
+    std::mutex m;
+    std::condition_variable cv;
+    uint64_t bits = 0;
+    uint32_t attr = 0;
+};
+struct Event { uint64_t source, d1, d2, d3; };
+struct KEventQueue : KObj {
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<Event> q;
+    uint32_t size = 127;
+    uint64_t key = 0;
+    bool destroyed = false;
+    bool push(const Event& e);
+};
+struct KEventPort : KObj {
+    std::shared_ptr<KEventQueue> queue;
+    uint64_t name = 0;
+};
+std::shared_ptr<KEventQueue> event_queue_by_key(uint64_t key);
+
+// ---- syscalls and HLE ----
+uint64_t lv2_syscall(PPU* c, uint32_t num);
+using HleFn = uint64_t (*)(PPU* c);
+void hle_register(const char* name, HleFn fn);
+void hle_init();
+void hle_bind(const std::string& name, uint32_t index);   // import slot index -> handler
+uint32_t hle_opd_for(const std::string& module, const std::string& name);   // a descriptor for an import
+void hle_dispatch(PPU* c, uint32_t code);
+
+// ---- the loaded game ----
+struct Process {
+    uint32_t toc = 0, entry_opd = 0, sdk_version = 0, primary_prio = 0, primary_stack = 0, malloc_pagesize = 0;
+    uint32_t tls_va = 0, tls_filesz = 0, tls_memsz = 0;
+    uint32_t text_start = 0, text_end = 0, bss_end = 0;
+    std::string root;        // host folder holding the game's files (PS3_GAME/...)
+    std::string save_root;   // host folder for /dev_hdd0
+    std::string title_id = "NPXX00000";   // from PARAM.SFO
+};
+extern Process g_proc;
+std::string host_path(const std::string& guest);   // "/dev_bdvd/PS3_GAME/USRDIR/x" -> host path
+
+uint64_t now_us();
+}  // namespace ps3
+

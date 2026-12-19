@@ -1,0 +1,495 @@
+// PocketKiln PS3 runtime - SPU interpreter and MFC. Instruction semantics follow the Cell BE SPU ISA 1.2;
+// registers are kept host-order (see VB/VW in ppu_rt.h: element 0 is the big-endian first one, the preferred slot).
+// DMA completes immediately, so tag status always reads "done".
+// SPDX-License-Identifier: MIT
+#include "spu_core.h"
+#include "ppu_host.h"
+
+#include <cmath>
+#include <mutex>
+#include <thread>
+
+namespace ps3 {
+
+typedef unsigned __int128 u128;
+static inline u128 q(const PV& v) { return ((u128)v.u64[1] << 64) | v.u64[0]; }
+static inline void setq(PV& v, u128 x) { v.u64[0] = (uint64_t)x; v.u64[1] = (uint64_t)(x >> 64); }
+static inline float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static inline uint32_t u32f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static inline float ftz(float f) { return (u32f(f) & 0x7F800000u) == 0 ? (f < 0 ? -0.0f : 0.0f) : f; }
+
+static std::mutex g_resv_m;   // 128-byte atomic line updates (PUTLLC / PUTLLUC)
+
+SpuCore::SpuCore() { memset(r, 0, sizeof r); memset(ls, 0, sizeof ls); }
+
+static void dma(SpuCore& s, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t size) {
+    bool put = (cmd & 0xF0) == 0x20;   // PUT 0x2x, GET 0x4x
+    if (!size) return;
+    lsa &= LS_SIZE - 1;
+    if (lsa + size > LS_SIZE) size = LS_SIZE - lsa;
+    if (put) memcpy(PPUMEM + ea, s.ls + lsa, size);
+    else memcpy(s.ls + lsa, PPUMEM + ea, size);
+}
+
+void SpuCore::mfc_cmd(uint32_t cmd) {
+    uint32_t c = cmd & 0xFF;
+    switch (c) {
+    case 0x20: case 0x21: case 0x22: case 0x40: case 0x41: case 0x42: case 0x28: case 0x29: case 0x2A:   // PUT/GET (+B/F)
+        dma(*this, c, mfc_lsa, mfc_eal, mfc_size);
+        return;
+    case 0x24: case 0x25: case 0x26: case 0x44: case 0x45: case 0x46: case 0x2C: case 0x2D: case 0x2E: {   // list forms
+        uint32_t la = mfc_eal & (LS_SIZE - 8), lsa = mfc_lsa & ~15u;
+        for (uint32_t i = 0; i < mfc_size / 8; ++i) {
+            uint32_t ts = ls32(la + 8 * i), ea = ls32(la + 8 * i + 4);
+            uint32_t sz = ts & 0x7FFF;
+            if (sz) {
+                dma(*this, c & ~4u, lsa | (ea & 15), ea, sz);
+                lsa += sz < 16 ? 16 : (sz + 15) & ~15u;
+            }
+            if (ts & 0x80000000u) list_stall |= 1u << (mfc_tag & 31);   // stall-and-notify: noted, not waited on
+        }
+        return;
+    }
+    case 0xD0: {   // GETLLAR
+        uint32_t ea = mfc_eal & ~127u;
+        {
+            std::lock_guard<std::mutex> g(g_resv_m);
+            memcpy(reserve_data, PPUMEM + ea, 128);
+        }
+        memcpy(ls + (mfc_lsa & (LS_SIZE - 128)), reserve_data, 128);
+        reserved = true;
+        reserve_ea = ea;
+        atomic_stat = 4;
+        return;
+    }
+    case 0xB4: {   // PUTLLC
+        uint32_t ea = mfc_eal & ~127u;
+        std::lock_guard<std::mutex> g(g_resv_m);
+        if (reserved && reserve_ea == ea && !memcmp(PPUMEM + ea, reserve_data, 128)) {
+            memcpy(PPUMEM + ea, ls + (mfc_lsa & (LS_SIZE - 128)), 128);
+            atomic_stat = 0;
+        } else {
+            atomic_stat = 1;
+        }
+        reserved = false;
+        return;
+    }
+    case 0xB0: case 0xB8: {   // PUTLLUC / PUTQLLUC
+        uint32_t ea = mfc_eal & ~127u;
+        std::lock_guard<std::mutex> g(g_resv_m);
+        memcpy(PPUMEM + ea, ls + (mfc_lsa & (LS_SIZE - 128)), 128);
+        if (reserved && reserve_ea == ea) reserved = false;
+        atomic_stat = 2;
+        return;
+    }
+    case 0xC0: case 0xC8: case 0xCC: return;   // barrier, eieio, sync
+    case 0xA0: case 0xA1: case 0xA2: {          // SNDSIG
+        if (on_wrch) on_wrch(*this, 0x1000 | c, mfc_eal);
+        return;
+    }
+    }
+    log("SPU %s: MFC command %02X not handled", name.c_str(), c);
+}
+
+static inline int32_t sx(uint32_t v, int bits) { return (int32_t)(v << (32 - bits)) >> (32 - bits); }
+
+static void ctrl_insert(PV& rt, uint32_t addr, int size) {
+    // insertion control mask: identity of rb (0x10..0x1F) with 0x00.. at the slot
+    for (int i = 0; i < 16; ++i) VB(rt, i) = (uint8_t)(0x10 + i);
+    uint32_t t = addr & (16 - size);
+    static const uint8_t pat8[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    if (size == 1) VB(rt, t) = 0x03;
+    else if (size == 2) { VB(rt, t) = 0x02; VB(rt, t + 1) = 0x03; }
+    else for (int i = 0; i < size; ++i) VB(rt, t + i) = pat8[i];
+}
+
+static inline uint32_t clz32(uint32_t x) { return x ? __builtin_clz(x) : 32; }
+
+bool SpuCore::run(uint64_t max) {
+    uint64_t n = 0;
+    while (!stopped) {
+        if (max && n++ >= max) return true;
+        uint32_t w = ls32(pc);
+        uint32_t npc = (pc + 4) & (LS_SIZE - 4);
+        ++insns;
+        int rt = w & 0x7F, ra = (w >> 7) & 0x7F, rb = (w >> 14) & 0x7F;
+        PV& T = r[rt];
+        const PV A = r[ra], B = r[rb];
+        uint32_t op4 = w >> 28, op7 = w >> 25, op8 = w >> 24, op9 = w >> 23, op10 = w >> 22, op11 = w >> 21;
+
+        // ---- RRR (4-bit opcodes)
+        if (op4 >= 8) {
+            int rT = (w >> 21) & 0x7F, rC = w & 0x7F;
+            const PV C = r[rC];
+            PV& D = r[rT];
+            PV res;
+            switch (op4) {
+            case 0x8: for (int i = 0; i < 2; ++i) res.u64[i] = (A.u64[i] & ~C.u64[i]) | (B.u64[i] & C.u64[i]); break;   // selb
+            case 0xB:   // shufb
+                for (int i = 0; i < 16; ++i) {
+                    uint8_t c = VB(C, i);
+                    uint8_t v;
+                    if (c & 0x80) v = (c & 0xE0) == 0xC0 ? 0xFF : (c & 0xE0) == 0xE0 ? 0x80 : 0x00;
+                    else { c &= 0x1F; v = c < 16 ? VB(A, c) : VB(B, c - 16); }
+                    VB(res, i) = v;
+                }
+                break;
+            case 0xC: for (int i = 0; i < 4; ++i) res.s32[i] = (int32_t)(int16_t)A.u32[i] * (int16_t)B.u32[i] + C.s32[i]; break;   // mpya
+            case 0xD: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(C.f32[i] - A.f32[i] * B.f32[i]); break;   // fnms
+            case 0xE: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] * B.f32[i] + C.f32[i]); break;   // fma
+            case 0xF: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] * B.f32[i] - C.f32[i]); break;   // fms
+            default: goto bad;
+            }
+            D = res;
+            pc = npc;
+            continue;
+        }
+        // ---- RI18 (7-bit)
+        if (op7 == 0x21) { uint32_t v = (w >> 7) & 0x3FFFF; for (int i = 0; i < 4; ++i) T.u32[i] = v; pc = npc; continue; }   // ila
+        if (op7 == 0x08 || op7 == 0x09) { pc = npc; continue; }   // hbra / hbrr
+        // ---- RI10 (8-bit)
+        {
+            int32_t i10 = sx((w >> 14) & 0x3FF, 10);
+            bool done = true;
+            PV res;
+            switch (op8) {
+            case 0x34: { uint32_t a = (VW(A, 0) + (i10 << 4)) & (LS_SIZE - 16); ldq(a, T); pc = npc; continue; }   // lqd
+            case 0x24: { uint32_t a = (VW(A, 0) + (i10 << 4)) & (LS_SIZE - 16); stq(a, T); pc = npc; continue; }   // stqd
+            case 0x1C: for (int i = 0; i < 4; ++i) res.u32[i] = A.u32[i] + i10; break;   // ai
+            case 0x1D: for (int i = 0; i < 8; ++i) res.u16[i] = (uint16_t)(A.u16[i] + i10); break;   // ahi
+            case 0x0C: for (int i = 0; i < 4; ++i) res.u32[i] = (uint32_t)i10 - A.u32[i]; break;   // sfi
+            case 0x0D: for (int i = 0; i < 8; ++i) res.u16[i] = (uint16_t)(i10 - A.u16[i]); break;   // sfhi
+            case 0x14: for (int i = 0; i < 4; ++i) res.u32[i] = A.u32[i] & (uint32_t)i10; break;   // andi
+            case 0x15: for (int i = 0; i < 8; ++i) res.u16[i] = A.u16[i] & (uint16_t)i10; break;
+            case 0x16: for (int i = 0; i < 16; ++i) res.u8[i] = A.u8[i] & (uint8_t)i10; break;
+            case 0x04: for (int i = 0; i < 4; ++i) res.u32[i] = A.u32[i] | (uint32_t)i10; break;   // ori
+            case 0x05: for (int i = 0; i < 8; ++i) res.u16[i] = A.u16[i] | (uint16_t)i10; break;
+            case 0x06: for (int i = 0; i < 16; ++i) res.u8[i] = A.u8[i] | (uint8_t)i10; break;
+            case 0x44: for (int i = 0; i < 4; ++i) res.u32[i] = A.u32[i] ^ (uint32_t)i10; break;   // xori
+            case 0x45: for (int i = 0; i < 8; ++i) res.u16[i] = A.u16[i] ^ (uint16_t)i10; break;
+            case 0x46: for (int i = 0; i < 16; ++i) res.u8[i] = A.u8[i] ^ (uint8_t)i10; break;
+            case 0x74: for (int i = 0; i < 4; ++i) res.s32[i] = (int32_t)(int16_t)A.u32[i] * i10; break;   // mpyi
+            case 0x75: for (int i = 0; i < 4; ++i) res.u32[i] = (uint32_t)(uint16_t)A.u32[i] * (uint16_t)i10; break;   // mpyui
+            case 0x7C: for (int i = 0; i < 4; ++i) res.u32[i] = A.s32[i] == i10 ? ~0u : 0; break;   // ceqi
+            case 0x7D: for (int i = 0; i < 8; ++i) res.u16[i] = A.s16[i] == (int16_t)i10 ? 0xFFFF : 0; break;
+            case 0x7E: for (int i = 0; i < 16; ++i) res.u8[i] = A.u8[i] == (uint8_t)i10 ? 0xFF : 0; break;
+            case 0x4C: for (int i = 0; i < 4; ++i) res.u32[i] = A.s32[i] > i10 ? ~0u : 0; break;   // cgti
+            case 0x4D: for (int i = 0; i < 8; ++i) res.u16[i] = A.s16[i] > (int16_t)i10 ? 0xFFFF : 0; break;
+            case 0x4E: for (int i = 0; i < 16; ++i) res.u8[i] = A.s8[i] > (int8_t)i10 ? 0xFF : 0; break;
+            case 0x5C: for (int i = 0; i < 4; ++i) res.u32[i] = A.u32[i] > (uint32_t)i10 ? ~0u : 0; break;   // clgti
+            case 0x5D: for (int i = 0; i < 8; ++i) res.u16[i] = A.u16[i] > (uint16_t)i10 ? 0xFFFF : 0; break;
+            case 0x5E: for (int i = 0; i < 16; ++i) res.u8[i] = A.u8[i] > (uint8_t)i10 ? 0xFF : 0; break;
+            case 0x7F: case 0x4F: case 0x5F: {   // heqi / hgti / hlgti
+                bool h = op8 == 0x7F ? VSW(A, 0) == i10 : op8 == 0x4F ? VSW(A, 0) > i10 : VW(A, 0) > (uint32_t)i10;
+                if (h) { log("SPU %s: halt at %05X", name.c_str(), pc); stopped = true; return false; }
+                pc = npc;
+                continue;
+            }
+            default: done = false;
+            }
+            if (done) { T = res; pc = npc; continue; }
+        }
+        // ---- RI16 (9-bit)
+        {
+            uint32_t i16 = (w >> 7) & 0xFFFF;
+            int32_t rel = sx(i16, 16) << 2;
+            bool done = true;
+            switch (op9) {
+            case 0x064: npc = (pc + rel) & (LS_SIZE - 4); break;   // br
+            case 0x060: npc = rel & (LS_SIZE - 4); break;          // bra
+            case 0x066: memset(&T, 0, 16); VW(T, 0) = npc; npc = (pc + rel) & (LS_SIZE - 4); break;   // brsl
+            case 0x062: memset(&T, 0, 16); VW(T, 0) = npc; npc = rel & (LS_SIZE - 4); break;          // brasl
+            case 0x042: if (VW(T, 0) != 0) npc = (pc + rel) & (LS_SIZE - 4); break;   // brnz
+            case 0x040: if (VW(T, 0) == 0) npc = (pc + rel) & (LS_SIZE - 4); break;   // brz
+            case 0x046: if (VH(T, 1) != 0) npc = (pc + rel) & (LS_SIZE - 4); break;   // brhnz
+            case 0x044: if (VH(T, 1) == 0) npc = (pc + rel) & (LS_SIZE - 4); break;   // brhz
+            case 0x081: for (int i = 0; i < 4; ++i) T.s32[i] = sx(i16, 16); break;     // il
+            case 0x083: for (int i = 0; i < 8; ++i) T.u16[i] = (uint16_t)i16; break;   // ilh
+            case 0x082: for (int i = 0; i < 4; ++i) T.u32[i] = i16 << 16; break;       // ilhu
+            case 0x0C1: for (int i = 0; i < 4; ++i) T.u32[i] |= i16; break;            // iohl
+            case 0x065: for (int i = 0; i < 16; ++i) VB(T, i) = (i16 >> (15 - i)) & 1 ? 0xFF : 0; break;   // fsmbi
+            case 0x061: ldq(rel & (LS_SIZE - 16), T); break;                           // lqa
+            case 0x067: ldq((pc + rel) & (LS_SIZE - 16), T); break;                    // lqr
+            case 0x041: stq(rel & (LS_SIZE - 16), T); break;                           // stqa
+            case 0x047: stq((pc + rel) & (LS_SIZE - 16), T); break;                    // stqr
+            default: done = false;
+            }
+            if (done) { pc = npc; continue; }
+        }
+        // ---- RI8 (10-bit): float <-> int conversions
+        {
+            uint32_t i8 = (w >> 14) & 0xFF;
+            bool done = true;
+            PV res;
+            switch (op10) {
+            case 0x1D8: {   // cflts
+                double sc = std::ldexp(1.0, 173 - (int)i8);
+                for (int i = 0; i < 4; ++i) {
+                    double v = (double)A.f32[i] * sc;
+                    res.s32[i] = std::isnan(v) ? 0 : v >= 2147483647.0 ? 0x7FFFFFFF : v <= -2147483648.0 ? (int32_t)0x80000000u : (int32_t)v;
+                }
+                break;
+            }
+            case 0x1D9: {   // cfltu
+                double sc = std::ldexp(1.0, 173 - (int)i8);
+                for (int i = 0; i < 4; ++i) {
+                    double v = (double)A.f32[i] * sc;
+                    res.u32[i] = std::isnan(v) || v <= 0 ? 0 : v >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)v;
+                }
+                break;
+            }
+            case 0x1DA: { double sc = std::ldexp(1.0, (int)i8 - 155); for (int i = 0; i < 4; ++i) res.f32[i] = (float)((double)A.s32[i] * sc); break; }   // csflt
+            case 0x1DB: { double sc = std::ldexp(1.0, (int)i8 - 155); for (int i = 0; i < 4; ++i) res.f32[i] = (float)((double)A.u32[i] * sc); break; }   // cuflt
+            default: done = false;
+            }
+            if (done) { T = res; pc = npc; continue; }
+        }
+        // ---- RR / RI7 (11-bit)
+        {
+            PV res;
+            int32_t i7 = sx((w >> 14) & 0x7F, 7);
+            uint32_t sh;
+            switch (op11) {
+            case 0x000: case 0x140: {   // stop / stopd
+                pc = npc;
+                stop_code = w & 0x3FFF;
+                if (!on_stop || !on_stop(*this, stop_code)) { stopped = true; return false; }
+                continue;
+            }
+            case 0x001: case 0x201: case 0x002: case 0x003: case 0x1AC: pc = npc; continue;   // lnop nop sync dsync hbr
+            case 0x00C: memset(&T, 0, 16); pc = npc; continue;   // mfspr
+            case 0x10C: pc = npc; continue;                      // mtspr
+            case 0x00D: case 0x00F: {   // rdch / rchcnt
+                uint32_t ch = ra, v = 0;
+                if (op11 == 0x00F) {
+                    switch (ch) {
+                    case 24: case 27: case 21: case 16: case 17: case 18: case 19: case 20: case 22: case 23: v = 1; break;
+                    case 25: v = list_stall ? 1 : 0; break;
+                    default: v = on_rchcnt ? on_rchcnt(*this, ch) : 0;
+                    }
+                } else {
+                    switch (ch) {
+                    case 24: v = tag_mask; break;            // MFC_RdTagStat: everything done
+                    case 25: v = list_stall; list_stall = 0; break;
+                    case 27: v = atomic_stat; break;
+                    case 11: v = event_mask; break;
+                    case 13: v = 0; break;
+                    case 15: v = srr0; break;
+                    case 8: v = dec - (uint32_t)((now_us() - dec_start_us) * 80); break;
+                    case 0:   // SPU_RdEventStat: a lost reservation is what job managers wait for
+                        if ((event_mask & 0x400) && reserved) {
+                            for (;;) {
+                                {
+                                    std::lock_guard<std::mutex> g(g_resv_m);
+                                    if (memcmp(PPUMEM + reserve_ea, reserve_data, 128)) break;
+                                }
+                                std::this_thread::sleep_for(std::chrono::microseconds(20));
+                            }
+                            reserved = false;
+                            v = 0x400;
+                            break;
+                        }
+                        [[fallthrough]];
+                    default:
+                        if (!on_rdch || !on_rdch(*this, ch, v)) { stopped = true; return false; }
+                    }
+                }
+                memset(&T, 0, 16);
+                VW(T, 0) = v;
+                pc = npc;
+                continue;
+            }
+            case 0x10D: {   // wrch
+                uint32_t ch = ra, v = VW(T, 0);
+                switch (ch) {
+                case 16: mfc_lsa = v; break;
+                case 17: mfc_eah = v; break;
+                case 18: mfc_eal = v; break;
+                case 19: mfc_size = v & 0xFFFF; break;
+                case 20: mfc_tag = v & 31; break;
+                case 21: mfc_cmd(v); break;
+                case 22: tag_mask = v; break;
+                case 23: tag_update = v; break;
+                case 26: list_stall &= ~(1u << (v & 31)); break;
+                case 1: event_mask = v; break;
+                case 2: event_stat &= ~v; break;
+                case 7: dec = v; dec_start_us = (uint32_t)now_us(); break;
+                case 14: srr0 = v; break;
+                case 9: case 12: break;   // MFC_WrMSSyncReq, ...
+                default:
+                    if (!on_wrch || !on_wrch(*this, ch, v)) { stopped = true; return false; }
+                }
+                pc = npc;
+                continue;
+            }
+            // branches (indirect)
+            case 0x1A8: npc = VW(A, 0) & (LS_SIZE - 4); pc = npc; continue;   // bi
+            case 0x1A9: case 0x1AB: { uint32_t t = VW(A, 0) & (LS_SIZE - 4); memset(&T, 0, 16); VW(T, 0) = npc; pc = t; continue; }   // bisl / bisled
+            case 0x1AA: pc = srr0 & (LS_SIZE - 4); continue;   // iret
+            case 0x128: pc = VW(T, 0) == 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; continue;   // biz
+            case 0x129: pc = VW(T, 0) != 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; continue;   // binz
+            case 0x12A: pc = VH(T, 1) == 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; continue;   // bihz
+            case 0x12B: pc = VH(T, 1) != 0 ? VW(A, 0) & (LS_SIZE - 4) : npc; continue;   // bihnz
+            // loads / stores (indexed)
+            case 0x1C4: ldq((VW(A, 0) + VW(B, 0)) & (LS_SIZE - 16), T); pc = npc; continue;   // lqx
+            case 0x144: stq((VW(A, 0) + VW(B, 0)) & (LS_SIZE - 16), T); pc = npc; continue;   // stqx
+            // insertion controls
+            case 0x1F4: ctrl_insert(res, VW(A, 0) + i7, 1); break;   // cbd
+            case 0x1F5: ctrl_insert(res, VW(A, 0) + i7, 2); break;
+            case 0x1F6: ctrl_insert(res, VW(A, 0) + i7, 4); break;
+            case 0x1F7: ctrl_insert(res, VW(A, 0) + i7, 8); break;
+            case 0x1D4: ctrl_insert(res, VW(A, 0) + VW(B, 0), 1); break;   // cbx
+            case 0x1D5: ctrl_insert(res, VW(A, 0) + VW(B, 0), 2); break;
+            case 0x1D6: ctrl_insert(res, VW(A, 0) + VW(B, 0), 4); break;
+            case 0x1D7: ctrl_insert(res, VW(A, 0) + VW(B, 0), 8); break;
+            // integer
+            case 0x0C0: for (int i = 0; i < 4; ++i) res.u32[i] = A.u32[i] + B.u32[i]; break;   // a
+            case 0x0C8: for (int i = 0; i < 8; ++i) res.u16[i] = (uint16_t)(A.u16[i] + B.u16[i]); break;   // ah
+            case 0x040: for (int i = 0; i < 4; ++i) res.u32[i] = B.u32[i] - A.u32[i]; break;   // sf
+            case 0x048: for (int i = 0; i < 8; ++i) res.u16[i] = (uint16_t)(B.u16[i] - A.u16[i]); break;   // sfh
+            case 0x0C2: for (int i = 0; i < 4; ++i) res.u32[i] = (uint32_t)(((uint64_t)A.u32[i] + B.u32[i]) >> 32); break;   // cg
+            case 0x042: for (int i = 0; i < 4; ++i) res.u32[i] = B.u32[i] >= A.u32[i] ? 1 : 0; break;   // bg
+            case 0x340: for (int i = 0; i < 4; ++i) res.u32[i] = A.u32[i] + B.u32[i] + (T.u32[i] & 1); break;   // addx
+            case 0x341: for (int i = 0; i < 4; ++i) res.u32[i] = B.u32[i] - A.u32[i] - (1 - (T.u32[i] & 1)); break;   // sfx
+            case 0x342: for (int i = 0; i < 4; ++i) res.u32[i] = (uint32_t)(((uint64_t)A.u32[i] + B.u32[i] + (T.u32[i] & 1)) >> 32); break;   // cgx
+            case 0x343: for (int i = 0; i < 4; ++i) res.u32[i] = ((int64_t)B.u32[i] - A.u32[i] - (1 - (T.u32[i] & 1))) >= 0 ? 1 : 0; break;   // bgx
+            case 0x3C4: for (int i = 0; i < 4; ++i) res.s32[i] = (int32_t)(int16_t)A.u32[i] * (int16_t)B.u32[i]; break;   // mpy
+            case 0x3CC: for (int i = 0; i < 4; ++i) res.u32[i] = (uint32_t)(uint16_t)A.u32[i] * (uint16_t)B.u32[i]; break;   // mpyu
+            case 0x3C5: for (int i = 0; i < 4; ++i) res.u32[i] = ((A.u32[i] >> 16) * (B.u32[i] & 0xFFFF)) << 16; break;   // mpyh
+            case 0x3C6: for (int i = 0; i < 4; ++i) res.s32[i] = (int32_t)(int16_t)(A.u32[i] >> 16) * (int16_t)(B.u32[i] >> 16); break;   // mpyhh
+            case 0x3CE: for (int i = 0; i < 4; ++i) res.u32[i] = (A.u32[i] >> 16) * (B.u32[i] >> 16); break;   // mpyhhu
+            case 0x3C7: for (int i = 0; i < 4; ++i) res.s32[i] = ((int32_t)(int16_t)A.u32[i] * (int16_t)B.u32[i]) >> 16; break;   // mpys
+            case 0x346: for (int i = 0; i < 4; ++i) res.s32[i] = T.s32[i] + (int32_t)(int16_t)(A.u32[i] >> 16) * (int16_t)(B.u32[i] >> 16); break;   // mpyhha
+            case 0x34E: for (int i = 0; i < 4; ++i) res.u32[i] = T.u32[i] + (A.u32[i] >> 16) * (B.u32[i] >> 16); break;   // mpyhhau
+            case 0x0C1: for (int i = 0; i < 2; ++i) res.u64[i] = A.u64[i] & B.u64[i]; break;    // and
+            case 0x2C1: for (int i = 0; i < 2; ++i) res.u64[i] = A.u64[i] & ~B.u64[i]; break;   // andc
+            case 0x041: for (int i = 0; i < 2; ++i) res.u64[i] = A.u64[i] | B.u64[i]; break;    // or
+            case 0x2C9: for (int i = 0; i < 2; ++i) res.u64[i] = A.u64[i] | ~B.u64[i]; break;   // orc
+            case 0x241: for (int i = 0; i < 2; ++i) res.u64[i] = A.u64[i] ^ B.u64[i]; break;    // xor
+            case 0x0C9: for (int i = 0; i < 2; ++i) res.u64[i] = ~(A.u64[i] & B.u64[i]); break; // nand
+            case 0x049: for (int i = 0; i < 2; ++i) res.u64[i] = ~(A.u64[i] | B.u64[i]); break; // nor
+            case 0x249: for (int i = 0; i < 2; ++i) res.u64[i] = ~(A.u64[i] ^ B.u64[i]); break; // eqv
+            case 0x1F0: memset(&res, 0, 16); VW(res, 0) = A.u32[0] | A.u32[1] | A.u32[2] | A.u32[3]; break;   // orx
+            case 0x2A5: for (int i = 0; i < 4; ++i) res.u32[i] = clz32(A.u32[i]); break;   // clz
+            case 0x2B4: for (int i = 0; i < 16; ++i) res.u8[i] = (uint8_t)__builtin_popcount(A.u8[i]); break;   // cntb
+            case 0x0D3: for (int i = 0; i < 16; ++i) res.u8[i] = (uint8_t)((A.u8[i] + B.u8[i] + 1) >> 1); break;   // avgb
+            case 0x053: for (int i = 0; i < 16; ++i) res.u8[i] = A.u8[i] > B.u8[i] ? A.u8[i] - B.u8[i] : B.u8[i] - A.u8[i]; break;   // absdb
+            case 0x253:   // sumb
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t sa = 0, sb = 0;
+                    for (int k = 0; k < 4; ++k) { sa += VB(A, 4 * i + k); sb += VB(B, 4 * i + k); }
+                    VH(res, 2 * i) = (uint16_t)sb;
+                    VH(res, 2 * i + 1) = (uint16_t)sa;
+                }
+                break;
+            case 0x2B6: for (int i = 0; i < 8; ++i) res.s16[i] = (int8_t)A.u16[i]; break;   // xsbh
+            case 0x2AE: for (int i = 0; i < 4; ++i) res.s32[i] = (int16_t)A.u32[i]; break;  // xshw
+            case 0x2A6: for (int i = 0; i < 2; ++i) res.u64[i] = (uint64_t)(int64_t)(int32_t)A.u64[i]; break;   // xswd
+            case 0x1B0: memset(&res, 0, 16); for (int i = 0; i < 4; ++i) VW(res, 0) |= (VW(A, i) & 1) << (3 - i); break;    // gb
+            case 0x1B1: memset(&res, 0, 16); for (int i = 0; i < 8; ++i) VW(res, 0) |= (VH(A, i) & 1) << (7 - i); break;    // gbh
+            case 0x1B2: memset(&res, 0, 16); for (int i = 0; i < 16; ++i) VW(res, 0) |= (VB(A, i) & 1) << (15 - i); break;  // gbb
+            case 0x1B4: for (int i = 0; i < 4; ++i) VW(res, i) = (VW(A, 0) >> (3 - i)) & 1 ? ~0u : 0; break;        // fsm
+            case 0x1B5: for (int i = 0; i < 8; ++i) VH(res, i) = (VW(A, 0) >> (7 - i)) & 1 ? 0xFFFF : 0; break;     // fsmh
+            case 0x1B6: for (int i = 0; i < 16; ++i) VB(res, i) = (VW(A, 0) >> (15 - i)) & 1 ? 0xFF : 0; break;     // fsmb
+            // compares
+            case 0x3C0: for (int i = 0; i < 4; ++i) res.u32[i] = A.u32[i] == B.u32[i] ? ~0u : 0; break;   // ceq
+            case 0x3C8: for (int i = 0; i < 8; ++i) res.u16[i] = A.u16[i] == B.u16[i] ? 0xFFFF : 0; break;
+            case 0x3D0: for (int i = 0; i < 16; ++i) res.u8[i] = A.u8[i] == B.u8[i] ? 0xFF : 0; break;
+            case 0x240: for (int i = 0; i < 4; ++i) res.u32[i] = A.s32[i] > B.s32[i] ? ~0u : 0; break;   // cgt
+            case 0x248: for (int i = 0; i < 8; ++i) res.u16[i] = A.s16[i] > B.s16[i] ? 0xFFFF : 0; break;
+            case 0x250: for (int i = 0; i < 16; ++i) res.u8[i] = A.s8[i] > B.s8[i] ? 0xFF : 0; break;
+            case 0x2C0: for (int i = 0; i < 4; ++i) res.u32[i] = A.u32[i] > B.u32[i] ? ~0u : 0; break;   // clgt
+            case 0x2C8: for (int i = 0; i < 8; ++i) res.u16[i] = A.u16[i] > B.u16[i] ? 0xFFFF : 0; break;
+            case 0x2D0: for (int i = 0; i < 16; ++i) res.u8[i] = A.u8[i] > B.u8[i] ? 0xFF : 0; break;
+            case 0x3D8: case 0x258: case 0x2D8: {   // heq / hgt / hlgt
+                bool h = op11 == 0x3D8 ? VW(A, 0) == VW(B, 0) : op11 == 0x258 ? VSW(A, 0) > VSW(B, 0) : VW(A, 0) > VW(B, 0);
+                if (h) { log("SPU %s: halt at %05X", name.c_str(), pc); stopped = true; return false; }
+                pc = npc;
+                continue;
+            }
+            // word / halfword shifts and rotates
+            case 0x05B: for (int i = 0; i < 4; ++i) { sh = B.u32[i] & 0x3F; res.u32[i] = sh > 31 ? 0 : A.u32[i] << sh; } break;   // shl
+            case 0x07B: sh = i7 & 0x3F; for (int i = 0; i < 4; ++i) res.u32[i] = sh > 31 ? 0 : A.u32[i] << sh; break;            // shli
+            case 0x05F: for (int i = 0; i < 8; ++i) { sh = B.u16[i] & 0x1F; res.u16[i] = sh > 15 ? 0 : (uint16_t)(A.u16[i] << sh); } break;   // shlh
+            case 0x07F: sh = i7 & 0x1F; for (int i = 0; i < 8; ++i) res.u16[i] = sh > 15 ? 0 : (uint16_t)(A.u16[i] << sh); break;
+            case 0x058: for (int i = 0; i < 4; ++i) { sh = B.u32[i] & 31; res.u32[i] = sh ? (A.u32[i] << sh) | (A.u32[i] >> (32 - sh)) : A.u32[i]; } break;   // rot
+            case 0x078: sh = i7 & 31; for (int i = 0; i < 4; ++i) res.u32[i] = sh ? (A.u32[i] << sh) | (A.u32[i] >> (32 - sh)) : A.u32[i]; break;
+            case 0x05C: for (int i = 0; i < 8; ++i) { sh = B.u16[i] & 15; res.u16[i] = sh ? (uint16_t)((A.u16[i] << sh) | (A.u16[i] >> (16 - sh))) : A.u16[i]; } break;   // roth
+            case 0x07C: sh = i7 & 15; for (int i = 0; i < 8; ++i) res.u16[i] = sh ? (uint16_t)((A.u16[i] << sh) | (A.u16[i] >> (16 - sh))) : A.u16[i]; break;
+            case 0x059: for (int i = 0; i < 4; ++i) { sh = (0u - B.u32[i]) & 0x3F; res.u32[i] = sh > 31 ? 0 : A.u32[i] >> sh; } break;   // rotm
+            case 0x079: sh = (0u - (uint32_t)i7) & 0x3F; for (int i = 0; i < 4; ++i) res.u32[i] = sh > 31 ? 0 : A.u32[i] >> sh; break;
+            case 0x05D: for (int i = 0; i < 8; ++i) { sh = (0u - B.u16[i]) & 0x1F; res.u16[i] = sh > 15 ? 0 : A.u16[i] >> sh; } break;   // rothm
+            case 0x07D: sh = (0u - (uint32_t)i7) & 0x1F; for (int i = 0; i < 8; ++i) res.u16[i] = sh > 15 ? 0 : A.u16[i] >> sh; break;
+            case 0x05A: for (int i = 0; i < 4; ++i) { sh = (0u - B.u32[i]) & 0x3F; res.s32[i] = A.s32[i] >> (sh > 31 ? 31 : sh); } break;   // rotma
+            case 0x07A: sh = (0u - (uint32_t)i7) & 0x3F; for (int i = 0; i < 4; ++i) res.s32[i] = A.s32[i] >> (sh > 31 ? 31 : sh); break;
+            case 0x05E: for (int i = 0; i < 8; ++i) { sh = (0u - B.u16[i]) & 0x1F; res.s16[i] = (int16_t)(A.s16[i] >> (sh > 15 ? 15 : sh)); } break;   // rotmah
+            case 0x07E: sh = (0u - (uint32_t)i7) & 0x1F; for (int i = 0; i < 8; ++i) res.s16[i] = (int16_t)(A.s16[i] >> (sh > 15 ? 15 : sh)); break;
+            // quadword shifts and rotates
+            case 0x1DB: sh = VW(B, 0) & 7; setq(res, q(A) << sh); break;                   // shlqbi
+            case 0x1FB: sh = i7 & 7; setq(res, q(A) << sh); break;                         // shlqbii
+            case 0x1DF: sh = VW(B, 0) & 0x1F; setq(res, sh > 15 ? 0 : q(A) << (8 * sh)); break;   // shlqby
+            case 0x1FF: sh = i7 & 0x1F; setq(res, sh > 15 ? 0 : q(A) << (8 * sh)); break;         // shlqbyi
+            case 0x1CF: sh = (VW(B, 0) >> 3) & 0x1F; setq(res, sh > 15 ? 0 : q(A) << (8 * sh)); break;   // shlqbybi
+            case 0x1D8: sh = VW(B, 0) & 7; setq(res, sh ? (q(A) << sh) | (q(A) >> (128 - sh)) : q(A)); break;   // rotqbi
+            case 0x1F8: sh = i7 & 7; setq(res, sh ? (q(A) << sh) | (q(A) >> (128 - sh)) : q(A)); break;         // rotqbii
+            case 0x1DC: sh = (VW(B, 0) & 15) * 8; setq(res, sh ? (q(A) << sh) | (q(A) >> (128 - sh)) : q(A)); break;   // rotqby
+            case 0x1FC: sh = (i7 & 15) * 8; setq(res, sh ? (q(A) << sh) | (q(A) >> (128 - sh)) : q(A)); break;         // rotqbyi
+            case 0x1CC: sh = ((VW(B, 0) >> 3) & 15) * 8; setq(res, sh ? (q(A) << sh) | (q(A) >> (128 - sh)) : q(A)); break;   // rotqbybi
+            case 0x1D9: sh = (0u - VW(B, 0)) & 7; setq(res, q(A) >> sh); break;            // rotqmbi
+            case 0x1F9: sh = (0u - (uint32_t)i7) & 7; setq(res, q(A) >> sh); break;        // rotqmbii
+            case 0x1DD: sh = (0u - VW(B, 0)) & 0x1F; setq(res, sh > 15 ? 0 : q(A) >> (8 * sh)); break;   // rotqmby
+            case 0x1FD: sh = (0u - (uint32_t)i7) & 0x1F; setq(res, sh > 15 ? 0 : q(A) >> (8 * sh)); break;   // rotqmbyi
+            case 0x1CD: sh = (0u - (VW(B, 0) >> 3)) & 0x1F; setq(res, sh > 15 ? 0 : q(A) >> (8 * sh)); break;   // rotqmbybi
+            // single precision
+            case 0x2C4: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] + B.f32[i]); break;   // fa
+            case 0x2C5: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] - B.f32[i]); break;   // fs
+            case 0x2C6: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] * B.f32[i]); break;   // fm
+            case 0x3C2: for (int i = 0; i < 4; ++i) res.u32[i] = A.f32[i] == B.f32[i] ? ~0u : 0; break;   // fceq
+            case 0x2C2: for (int i = 0; i < 4; ++i) res.u32[i] = A.f32[i] > B.f32[i] ? ~0u : 0; break;    // fcgt
+            case 0x3CA: for (int i = 0; i < 4; ++i) res.u32[i] = std::fabs(A.f32[i]) == std::fabs(B.f32[i]) ? ~0u : 0; break;   // fcmeq
+            case 0x2CA: for (int i = 0; i < 4; ++i) res.u32[i] = std::fabs(A.f32[i]) > std::fabs(B.f32[i]) ? ~0u : 0; break;    // fcmgt
+            case 0x1B8: for (int i = 0; i < 4; ++i) res.f32[i] = 1.0f / A.f32[i]; break;                 // frest (full precision)
+            case 0x1B9: for (int i = 0; i < 4; ++i) res.f32[i] = 1.0f / std::sqrt(std::fabs(A.f32[i])); break;   // frsqest
+            case 0x3D4: res = B; break;                                                                   // fi: the estimate is exact already
+            case 0x398: memset(&res, 0, 16); break;   // fscrrd
+            case 0x3BA: pc = npc; continue;           // fscrwr
+            // double precision
+            case 0x2CC: case 0x2CD: case 0x2CE: case 0x35C: case 0x35D: case 0x35E: case 0x35F: {
+                for (int i = 0; i < 2; ++i) {
+                    double a, b, t, v = 0;
+                    memcpy(&a, &A.u64[i], 8); memcpy(&b, &B.u64[i], 8); memcpy(&t, &T.u64[i], 8);
+                    switch (op11) {
+                    case 0x2CC: v = a + b; break;
+                    case 0x2CD: v = a - b; break;
+                    case 0x2CE: v = a * b; break;
+                    case 0x35C: v = a * b + t; break;
+                    case 0x35D: v = a * b - t; break;
+                    case 0x35E: v = t - a * b; break;
+                    case 0x35F: v = -(a * b + t); break;
+                    }
+                    memcpy(&res.u64[i], &v, 8);
+                }
+                break;
+            }
+            case 0x3B8:   // fesd: words 0 and 2 -> doubles
+                for (int i = 0; i < 2; ++i) { double d = VF(A, 2 * i); memcpy(&res.u64[1 - i], &d, 8); }
+                break;
+            case 0x3B9:   // frds
+                memset(&res, 0, 16);
+                for (int i = 0; i < 2; ++i) { double d; memcpy(&d, &A.u64[1 - i], 8); VF(res, 2 * i) = (float)d; }
+                break;
+            default: goto bad;
+            }
+            T = res;
+            pc = npc;
+            continue;
+        }
+    bad:
+        log("SPU %s: unknown instruction %08X at %05X", name.c_str(), w, pc);
+        stopped = true;
+        return false;
+    }
+    return false;
+}
+
+}  // namespace ps3

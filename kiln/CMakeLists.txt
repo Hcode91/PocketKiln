@@ -27,6 +27,8 @@ add_library(kiln_core STATIC
     src/gm_native.cpp
     src/recomp64.cpp
     src/recomp16.cpp
+    src/ps3elf.cpp
+    src/recomp_ppu.cpp
     src/modules64.cpp
     src/inno.cpp
     src/gog_rar.cpp
@@ -84,6 +86,8 @@ if(KILN_BUILD_TOOLS AND NOT ANDROID)
     add_executable(kiln-recomp64 tools/kiln_recomp64.cpp)
     target_link_libraries(kiln-recomp64 PRIVATE kiln_core)
     add_executable(kiln-recomp16 tools/kiln_recomp16.cpp)
+    add_executable(kiln-recomp-ppu tools/kiln_recomp_ppu.cpp)
+    target_link_libraries(kiln-recomp-ppu PRIVATE kiln_core)
     target_link_libraries(kiln-recomp16 PRIVATE kiln_core)
     # differential tester: runs instructions on the real CPU, so x86-64 hosts only
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
@@ -207,4 +211,15 @@ if(KILN_BUILD_RUNTIME)
         target_link_libraries(kiln-run PRIVATE -Wl,--start-group kiln_runtime kiln_runtime64 kiln_core Zydis Zycore
                               -Wl,--whole-archive ${KILN_GAME_LIB} -Wl,--no-whole-archive -Wl,--end-group ${EGL_LIB} ${GLES_LIB} pthread m)
     endif()
+endif()
+
+# PS3 runtime for recompiled PS3 games (PPU threads, LV2 system calls, HLE system modules, RSX FIFO, cellAudio)
+add_library(kiln_runtime_ps3 STATIC runtimeppc/ppu_runtime.cpp runtimeppc/ppu_lv2.cpp runtimeppc/ppu_hle.cpp
+    runtimeppc/ppu_gcm.cpp runtimeppc/ppu_audio.cpp runtimeppc/spu_interp.cpp)
+target_include_directories(kiln_runtime_ps3 PUBLIC runtimeppc)
+target_link_libraries(kiln_runtime_ps3 PUBLIC kiln_core)
+# Desktop runner: links the game library made from kiln-recomp-ppu's output (-DKILN_PS3_GAME_LIB=/path/libgame.a)
+if(NOT ANDROID AND KILN_PS3_GAME_LIB)
+    add_executable(kiln-run-ps3 tools/kiln_run_ps3.cpp)
+    target_link_libraries(kiln-run-ps3 PRIVATE kiln_runtime_ps3 ${KILN_PS3_GAME_LIB} kiln_core pthread)
 endif()
