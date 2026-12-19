@@ -1,3 +1,5 @@
+#include <set>
+#include <sys/uio.h>
 // PocketKiln 64-bit runtime - PS5 system functions (libkernel, libc internals, libScePad, ...), written for PocketKiln.
 // Games call them by NID: the first 8 bytes of SHA-1(name + a fixed suffix), little-endian, in a base64 alphabet.
 // Each function is registered by its name here and its NID worked out at start-up. Arguments come in the SysV order:
@@ -614,7 +616,8 @@ int64_t do_open(uint64_t path, int flags, int mode) {
     return fd;
 }
 template <bool Sce> void open_(K64* c) { fret(c, Sce, do_open(pa(c, 0), (int)pa(c, 1), (int)pa(c, 2))); }
-template <bool Sce> void close_(K64* c) { int fd = (int)pa(c, 0); fret(c, Sce, fd > 2 ? ::close(fd) : 0); }
+void forget_listing(int fd);   // (below: a directory's listing ends with its descriptor)
+template <bool Sce> void close_(K64* c) { int fd = (int)pa(c, 0); forget_listing(fd); fret(c, Sce, fd > 2 ? ::close(fd) : 0); }
 template <bool Sce> void read_(K64* c) { fret(c, Sce, ::read((int)pa(c, 0), (void*)(uintptr_t)pa(c, 1), pa(c, 2))); }
 template <bool Sce> void pread_(K64* c) { fret(c, Sce, ::pread((int)pa(c, 0), (void*)(uintptr_t)pa(c, 1), pa(c, 2), (off_t)pa(c, 3))); }
 template <bool Sce> void pwrite_(K64* c) { fret(c, Sce, ::pwrite((int)pa(c, 0), (const void*)(uintptr_t)pa(c, 1), pa(c, 2), (off_t)pa(c, 3))); }
@@ -648,6 +651,7 @@ template <bool Sce> void stat_(K64* c) {
     struct stat st;
     int r = ::stat(host_path(g).c_str(), &st);
     if (r == 0) write_stat(pa(c, 1), st);
+    log("PS5 stat %s -> %d", g.c_str(), r);
     fret(c, Sce, r);
 }
 template <bool Sce> void fstat_(K64* c) {
@@ -667,6 +671,15 @@ template <bool Sce> void ftruncate_(K64* c) { fret(c, Sce, ::ftruncate((int)pa(c
 // directory entries, FreeBSD's layout: fileno (4), record length (2), type (1), name length (1), name, 0, to 4 bytes
 std::mutex g_dir_lock;
 std::map<int, DIR*> g_dirs;   // fd -> its listing
+// closing a directory ends its listing: the descriptor's number is used again (Unreal lists /app0/prx, then
+// /app0/echo on the same number, and got the old, finished listing: no entries, so it never found its paks)
+void forget_listing(int fd) {
+    std::lock_guard<std::mutex> l(g_dir_lock);
+    auto it = g_dirs.find(fd);
+    if (it == g_dirs.end()) return;
+    if (it->second) closedir(it->second);
+    g_dirs.erase(it);
+}
 template <bool Sce> void getdents_(K64* c) {   // (fd, buffer, size)
     int fd = (int)pa(c, 0);
     uint64_t buf = pa(c, 1), size = pa(c, 2), used = 0;
@@ -1326,10 +1339,51 @@ void ldexp_(K64* c) { double v = std::ldexp(c->x[0].fd[0], (int)pa(c, 0)); std::
 
 }  // namespace
 
+// Message dialogs (sceMsgDialog): a game shows errors with them. The text is logged (found by following the
+// parameters' pointers, safely) and the dialog reported as closed with OK.
+static bool safe_read(uint64_t a, void* out, size_t n) {
+    struct iovec l{out, n}, r{(void*)a, n};
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+static void log_strings(uint64_t p, int depth, std::set<uint64_t>& seen) {
+    if (depth > 2 || !p || !seen.insert(p).second) return;
+    uint64_t words[24];
+    if (!safe_read(p, words, sizeof words)) return;
+    for (uint64_t w : words) {
+        char buf[512];
+        if (w < 0x10000 || !safe_read(w, buf, 64)) continue;
+        size_t n = 0;
+        while (n < 64 && buf[n] && ((uint8_t)buf[n] >= 0x20 || buf[n] == '\n')) ++n;
+        if (n >= 4 && (n == 64 || !buf[n])) {
+            if (safe_read(w, buf, sizeof buf - 1)) { buf[sizeof buf - 1] = 0; log("PS5 message dialog text: %s", buf); }
+        } else log_strings(w, depth + 1, seen);
+    }
+}
+static void sceMsgDialogOpen(K64* c) {
+    std::set<uint64_t> seen;
+    log("PS5 message dialog opened");
+    log_strings(c->r[7], 0, seen);
+    c->r[0] = 0;
+}
+static void sceMsgDialogUpdateStatus(K64* c) { c->r[0] = 3; }   // finished
+static void sceMsgDialogGetResult(K64* c) {
+    uint64_t r = c->r[7];
+    if (r) { uint32_t z[2] = {0, 1}; memcpy((void*)r, z, 8); }   // result OK, the first button
+    c->r[0] = 0;
+}
+static void sce_ok(K64* c) { c->r[0] = 0; }
+
 void register_ps5() {
     // NIDs worked out here must match the games': a known one checks the hash
     if (sha1_nid("printf") != "hcuQgD53UxM") fatal("PS5 NID computation is wrong (%s)", sha1_nid("printf").c_str());
     reg("libkernel", "sceKernelGetProcParam", sceKernelGetProcParam);
+    reg("libSceMsgDialog", "sceMsgDialogInitialize", sce_ok);
+    reg("libSceMsgDialog", "sceMsgDialogOpen", sceMsgDialogOpen);
+    reg("libSceMsgDialog", "sceMsgDialogUpdateStatus", sceMsgDialogUpdateStatus);
+    reg("libSceMsgDialog", "sceMsgDialogGetResult", sceMsgDialogGetResult);
+    reg("libSceMsgDialog", "sceMsgDialogTerminate", sce_ok);
+    reg("libSceMsgDialog", "sceMsgDialogClose", sce_ok);
+    reg("libSceCommonDialog", "sceCommonDialogInitialize", sce_ok);
     reg("libkernel", "sceKernelUsleep", sceKernelUsleep);
     reg("libkernel", "sceKernelGetProcessTime", sceKernelGetProcessTime);
     reg("libkernel", "sceKernelReadTsc", sceKernelReadTsc);
