@@ -366,6 +366,7 @@ struct Device {
     // a vertex shader with the fixed-function pixel stages, or the fixed-function vertex stage with a pixel shader
     std::map<std::tuple<Program*, Shader*, Shader*>, Program> mixed_programs;
     std::map<std::pair<GLuint, GLuint>, GLuint> fbos;
+    std::map<std::vector<uint64_t>, GLuint> mrt_fbos;   // with more than one colour target (SetRenderTarget 1-3)
     GLuint vao = 0, up_vbo = 0, up_ibo = 0;
     GLuint blit_prog = 0, blit_vbo = 0;
     GLuint fb_copy_tex = 0;
@@ -795,11 +796,42 @@ static GLuint surf_color_tex(Surf* s, int* level, GLenum* target) {
 }
 
 static void bind_fbo(Device* d) {
-    static Surf* last_c = nullptr;
+    static Surf* last_c[4] = {nullptr, nullptr, nullptr, nullptr};
     static Surf* last_ds = nullptr;
     static uint32_t last_epoch = 0;
-    if (last_epoch == g_gl_epoch && last_c == d->rt[0] && last_ds == d->ds) return;
-    last_epoch = g_gl_epoch; last_c = d->rt[0]; last_ds = d->ds;
+    if (last_epoch == g_gl_epoch && last_c[0] == d->rt[0] && last_c[1] == d->rt[1] && last_c[2] == d->rt[2] && last_c[3] == d->rt[3] &&
+        last_ds == d->ds) return;
+    last_epoch = g_gl_epoch;
+    for (int k = 0; k < 4; ++k) last_c[k] = d->rt[k];
+    last_ds = d->ds;
+    if (d->rt[1] || d->rt[2] || d->rt[3]) {   // multiple render targets: shaders write oC0-oC3
+        std::vector<uint64_t> key;
+        GLuint ct[4] = {0, 0, 0, 0};
+        int lv[4] = {0, 0, 0, 0};
+        GLenum tg[4] = {GL_TEXTURE_2D, GL_TEXTURE_2D, GL_TEXTURE_2D, GL_TEXTURE_2D};
+        for (int k = 0; k < 4; ++k) {
+            ct[k] = surf_color_tex(d->rt[k], &lv[k], &tg[k]);
+            key.push_back((uint64_t)ct[k] << 32 | (uint64_t)lv[k] << 8 | (uint64_t)(tg[k] - GL_TEXTURE_2D));
+        }
+        GLuint dr = d->ds ? d->ds->gl_rb : 0;
+        key.push_back(dr);
+        auto it = d->mrt_fbos.find(key);
+        if (it != d->mrt_fbos.end()) { glBindFramebuffer(GL_FRAMEBUFFER, it->second); return; }
+        GLuint fbo;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        GLenum bufs[4];
+        for (int k = 0; k < 4; ++k) {
+            if (ct[k]) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, tg[k], ct[k], lv[k]);
+            bufs[k] = ct[k] ? GL_COLOR_ATTACHMENT0 + k : GL_NONE;
+        }
+        glDrawBuffers(4, bufs);
+        if (dr) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, dr);
+        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (st != GL_FRAMEBUFFER_COMPLETE) log("FBO incomplete: %x (%u colour targets, depth %u)", st, (ct[0] != 0) + (ct[1] != 0) + (ct[2] != 0) + (ct[3] != 0), dr);
+        d->mrt_fbos[key] = fbo;
+        return;
+    }
     Surf* c = d->rt[0];
     int lvl;
     GLenum tgt;

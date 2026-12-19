@@ -61,6 +61,7 @@ struct Translator {
     std::string err;
     bool writes_depth = false;
     bool uses_vpos = false, uses_vface = false;
+    unsigned color_outs = 0;   // the oC registers written (bit per render target)
     int max_const = 0;
     int minor = 0;
     std::vector<int> pad_regs;   // ps_1_x texm3x2pad / texm3x3pad: the t# registers of the matrix rows so far
@@ -129,7 +130,7 @@ struct Translator {
         case R_ATTROUT: return "o_d" + std::to_string(num);
         case R_OUTPUT: return (major >= 3 ? "o" : "o_t") + std::to_string(num);
         case R_CONSTINT: return std::string(ps ? "vec4(pci[" : "vec4(ci[") + std::to_string(num) + "])";
-        case R_COLOROUT: return "oC" + std::to_string(num);
+        case R_COLOROUT: if (num < 4) color_outs |= 1 << num; return "oC" + std::to_string(num);
         case R_DEPTHOUT: writes_depth = true; return "o_depth";
         case R_SAMPLER: return "s" + std::to_string(num);
         case R_CONSTBOOL: return std::string(ps ? "pcb[" : "cb[") + std::to_string(num) + "]";
@@ -548,6 +549,8 @@ struct Translator {
                 g << "vec4 " << nm << ";\n";
             }
             g << "layout(location=0) out vec4 oC0;\n";
+            for (int k = 1; k < 4; ++k)   // more render targets (MRT)
+                if (color_outs & (1 << k)) g << "layout(location=" << k << ") out vec4 oC" << k << ";\n";
             g << "vec4 o_depth;\n";
             if (uses_vpos) g << "vec4 k_vpos;\n";
             if (uses_vface) g << "vec4 k_vface;\n";

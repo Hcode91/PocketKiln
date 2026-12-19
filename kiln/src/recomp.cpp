@@ -610,6 +610,33 @@ std::string FuncEmitter::emit_vec(const Insn& i) {
     for (int k = 0; k < nv; ++k)
         if (i.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) imm = (uint32_t)i.o[k].imm.value.u;
 
+    // MMX <-> SSE conversions (the source can be memory, so these may have no mm operand)
+    {
+        auto i32 = [](const std::string& x, bool trunc) {   // out of range or NaN: 80000000h, as the CPU gives
+            return fmt("((%s)!=(%s)||(%s)>=2147483648.0||(%s)<-2147483648.0?(uint32_t)0x80000000u:(uint32_t)(int32_t)%s(%s))",
+                       x.c_str(), x.c_str(), x.c_str(), x.c_str(), trunc ? "" : "nearbyint", x.c_str());
+        };
+        if ((m == ZYDIS_MNEMONIC_CVTPI2PS || m == ZYDIS_MNEMONIC_CVTPI2PD) && dst >= 0 && dst < 8) {
+            std::string v = mk == 1 ? "rd64(ea)" : fmt("c->mm[%d]", src);
+            if (m == ZYDIS_MNEMONIC_CVTPI2PS)
+                return fmt("{uint64_t v_=%s;c->xmm[%d].f[0]=(float)(int32_t)v_;c->xmm[%d].f[1]=(float)(int32_t)(v_>>32);}", v.c_str(), dst, dst);
+            return fmt("{uint64_t v_=%s;c->xmm[%d].fd[0]=(double)(int32_t)v_;c->xmm[%d].fd[1]=(double)(int32_t)(v_>>32);}", v.c_str(), dst, dst);
+        }
+        if ((m == ZYDIS_MNEMONIC_CVTPS2PI || m == ZYDIS_MNEMONIC_CVTTPS2PI || m == ZYDIS_MNEMONIC_CVTPD2PI ||
+             m == ZYDIS_MNEMONIC_CVTTPD2PI) && dst >= 0 && dst < 8) {
+            bool trunc = m == ZYDIS_MNEMONIC_CVTTPS2PI || m == ZYDIS_MNEMONIC_CVTTPD2PI;
+            bool pd = m == ZYDIS_MNEMONIC_CVTPD2PI || m == ZYDIS_MNEMONIC_CVTTPD2PI;
+            std::string a, b, pre;
+            if (pd) {
+                pre = mk == 1 ? "double a_,b_;{uint64_t q_=rd64(ea);memcpy(&a_,&q_,8);q_=rd64(ea+8);memcpy(&b_,&q_,8);}"
+                              : fmt("double a_=c->xmm[%d].fd[0],b_=c->xmm[%d].fd[1];", src, src);
+            } else {
+                pre = mk == 1 ? "double a_,b_;{uint32_t d_=rd32(ea);float f_;memcpy(&f_,&d_,4);a_=f_;d_=rd32(ea+4);memcpy(&f_,&d_,4);b_=f_;}"
+                              : fmt("double a_=c->xmm[%d].f[0],b_=c->xmm[%d].f[1];", src, src);
+            }
+            return "{" + pre + fmt("c->mm[%d]=(uint64_t)%s|((uint64_t)%s<<32);}", dst, i32("a_", trunc).c_str(), i32("b_", trunc).c_str());
+        }
+    }
     // Fast inline paths for the most common moves
     if (!mmx) {
         if ((m == ZYDIS_MNEMONIC_MOVAPS || m == ZYDIS_MNEMONIC_MOVUPS || m == ZYDIS_MNEMONIC_MOVDQA ||
@@ -667,10 +694,6 @@ std::string FuncEmitter::emit_vec(const Insn& i) {
             return reg_wr(i.o[0].reg.value, fmt("(uint32_t)c->mm[%d]", src));
         }
         if (m == ZYDIS_MNEMONIC_MOVNTQ && mk == 0) return fmt("wr64(ea,c->mm[%d]);", src);
-        if (m == ZYDIS_MNEMONIC_CVTPI2PS && dst >= 0 && dst < 8) {   // xmm low half <- two int32 from mm/m64
-            std::string v = mk == 1 ? "rd64(ea)" : fmt("c->mm[%d]", src);
-            return fmt("{uint64_t v_=%s;c->xmm[%d].f[0]=(float)(int32_t)v_;c->xmm[%d].f[1]=(float)(int32_t)(v_>>32);}", v.c_str(), dst, dst);
-        }
         if (m == ZYDIS_MNEMONIC_EMMS) return ";";
     }
     if (m == ZYDIS_MNEMONIC_EMMS || m == ZYDIS_MNEMONIC_FEMMS) return ";";
