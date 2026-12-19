@@ -20,6 +20,7 @@ namespace ps3 {
 
 uint32_t gcm_offset_to_ea(uint32_t off, uint32_t location);   // ppu_gcm.cpp: location 0 local, 1 main (io)
 
+bool rsx_write_png(const std::string& path, uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch);
 namespace {
 
 struct V4 { float x = 0, y = 0, z = 0, w = 0; float& operator[](int i) { return (&x)[i]; } float operator[](int i) const { return (&x)[i]; } };
@@ -416,7 +417,7 @@ struct FpRegs {
     }
 };
 
-V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
+V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill, V4* mrt = nullptr) {
     FpRegs regs;
     for (auto& v : regs.r) v = V4{};
     V4* r = regs.r;
@@ -506,6 +507,12 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
             static std::atomic<int> left{20};
             bool rn = false, inn = false;
             for (int k = 0; k < 4; ++k) { rn |= std::isnan(res[k]); inn |= std::isnan(a[k]) || std::isnan(b[k]) || std::isnan(c[k]); }
+            static std::atomic<bool> dumped{false};
+            if (rn && !inn && !dumped.exchange(true)) {
+                std::fprintf(stderr, "[rsx] NaN program (%zu words):", p.w.size());
+                for (uint32_t w : p.w) std::fprintf(stderr, " %08X", w);
+                std::fprintf(stderr, "\n");
+            }
             if (rn && !inn && left-- > 0)
                 std::fprintf(stderr, "[rsx] NaN from op %02X at word %zu (%08X %08X %08X %08X): a %g %g %g %g b %g %g %g %g c %g %g %g %g\n", op, i, d0, s0, s1, s2,
                              a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w);
@@ -532,11 +539,24 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill) {
         if (d0 & 1) break;
     }
     bool r32out = (R(0x1D60) & 0x40) != 0;   // SHADER_CONTROL: 32-bit output registers
+    if (mrt) {   // more render targets: R0 R2 R3 R4, or H0 H4 H6 H8
+        mrt[0] = r32out ? r[0] : regs.geth(0);
+        mrt[1] = r32out ? r[2] : regs.geth(4);
+        mrt[2] = r32out ? r[3] : regs.geth(6);
+        mrt[3] = r32out ? r[4] : regs.geth(8);
+    }
     return r32out ? r[0] : regs.geth(0);
 }
 
 // ---------------------------------------------------------------- surfaces and rasteriser
-struct Surface { uint32_t color_ea = 0, depth_ea = 0, pitch = 0, zpitch = 0, w = 0, h = 0, fmt = 0, zfmt = 0, x = 0, y = 0; bool swizzled = false; };
+struct Surface {
+    uint32_t color_ea = 0, depth_ea = 0, pitch = 0, zpitch = 0, w = 0, h = 0, fmt = 0, zfmt = 0, x = 0, y = 0;
+    bool swizzled = false;
+    // SET_SURFACE_COLOR_TARGET: which of the four colour surfaces (A B C D) are written; color_ea/pitch is the first of them
+    int ntargets = 0;
+    uint32_t target_ea[4] = {}, target_pitch[4] = {};
+    int target_out[4] = {};   // which fragment output feeds each written surface
+};
 Surface surface() {
     Surface s;
     uint32_t f = R(0x208);
@@ -546,11 +566,30 @@ Surface surface() {
     uint32_t ch = R(0x200), cv = R(0x204);
     s.x = ch & 0xFFFF; s.w = ch >> 16;
     s.y = cv & 0xFFFF; s.h = cv >> 16;
-    s.pitch = R(0x20C);
     s.zpitch = R(0x22C);
-    uint32_t dma = R(0x194), zdma = R(0x198);
-    s.color_ea = ea_of(R(0x210), (dma & 0xF) == 1 ? 1 : 0);
+    uint32_t zdma = R(0x198);
     s.depth_ea = ea_of(R(0x214), (zdma & 0xF) == 1 ? 1 : 0);
+    // surface A: offset 0x210 pitch 0x20C dma 0x194; B: 0x218 0x21C 0x18C; C: 0x280 0x284 0x1B4; D: 0x288 0x28C 0x1B8
+    static const uint32_t off_r[4] = {0x210, 0x218, 0x280, 0x288}, pitch_r[4] = {0x20C, 0x21C, 0x284, 0x28C}, dma_r[4] = {0x194, 0x18C, 0x1B4, 0x1B8};
+    uint32_t t = R(0x220);
+    int list[4], n = 0;
+    switch (t) {
+    case 0x01: list[n++] = 0; break;
+    case 0x02: list[n++] = 1; break;
+    case 0x13: list[n++] = 0; list[n++] = 1; break;
+    case 0x17: list[n++] = 0; list[n++] = 1; list[n++] = 2; break;
+    case 0x1F: list[n++] = 0; list[n++] = 1; list[n++] = 2; list[n++] = 3; break;
+    default: break;   // 0: no colour output
+    }
+    for (int k = 0; k < n; ++k) {
+        int sfc = list[k];
+        s.target_ea[k] = ea_of(R(off_r[sfc]), (R(dma_r[sfc]) & 0xF) == 1 ? 1 : 0);
+        s.target_pitch[k] = R(pitch_r[sfc]);
+        s.target_out[k] = t == 0x02 ? 0 : k;   // a lone B gets output 0; with MRT, A B C D take outputs 0 1 2 3
+    }
+    s.ntargets = n;
+    s.color_ea = n ? s.target_ea[0] : ea_of(R(0x210), (R(0x194) & 0xF) == 1 ? 1 : 0);
+    s.pitch = n ? s.target_pitch[0] : R(0x20C);
     return s;
 }
 
@@ -602,7 +641,7 @@ bool depth_pass(uint32_t func, float z, float stored) {
 
 static std::string hex8(uint32_t v) { char b[16]; snprintf(b, sizeof b, "%08X", v); return b; }
 static int dbg_draws = -1;
-static uint64_t dbg_pixels = 0;
+static uint64_t dbg_pixels = 0, dbg_zfail = 0, dbg_kill = 0, dbg_afail = 0, dbg_written = 0;
 static V4 dbg_last;
 struct Vtx { V4 pos; V4 out[16]; };
 
@@ -645,10 +684,12 @@ void raster_clipped(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram
     }
     float area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y);
     if (std::fabs(area) < 1e-8f) return;
-    if (R(0x183C)) {   // cull
-        uint32_t face = R(0x1830), front = R(0x1834);   // GL_FRONT 0x404, BACK 0x405; CW 0x900 CCW 0x901
-        bool ccw = area > 0;
-        bool is_front = (front == 0x901) ? ccw : !ccw;
+    // facing: counter-clockwise as seen with y going up the screen (here y grows down the surface, so that's area < 0);
+    // checked on inFAMOUS, whose city only lights fully this way round
+    bool ccw = area < 0;
+    bool is_front = (R(0x1834) == 0x900) ? !ccw : ccw;   // FRONT_FACE: CW 0x900, CCW 0x901
+    if (R(0x183C)) {   // cull: GL_FRONT 0x404, GL_BACK 0x405, both 0x408
+        uint32_t face = R(0x1830);
         if ((face == 0x405 && !is_front) || (face == 0x404 && is_front) || face == 0x408) return;
     }
     int minx = (int)std::floor(std::min({p[0].x, p[1].x, p[2].x})), maxx = (int)std::ceil(std::max({p[0].x, p[1].x, p[2].x}));
@@ -681,16 +722,18 @@ void raster_clipped(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram
             float w2 = 1 - w0 - w1;
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
             float z = w0 * p[0].z + w1 * p[1].z + w2 * p[2].z;
+            z = std::min(std::max(z, 0.f), 1.f);   // depth is clamped to the depth range (ZMIN_MAX_CONTROL; skies sit just past far)
             // depth (24-bit fixed in a 32-bit word, top 24 bits)
             uint32_t za = s.depth_ea + y * s.zpitch + x * 4;
             if (depth_test && s.zpitch) {
                 float stored = (r32(za) >> 8) / 16777215.f;
-                if (!depth_pass(depth_func, z, stored)) continue;
+                if (!depth_pass(depth_func, z, stored)) { ++dbg_zfail; continue; }
             }
             float iw = w0 * p[0].iw + w1 * p[1].iw + w2 * p[2].iw;
             float b0 = w0 * p[0].iw / iw, b1 = w1 * p[1].iw / iw, b2 = w2 * p[2].iw / iw;
             FpIn in;
             in.v[0] = V4{px, py, z, iw};
+            in.v[14] = is_front ? V4{1, 1, 1, 1} : V4{-1, -1, -1, -1};   // ssa: which side faces the viewer
             auto interp = [&](int o) {
                 V4 r;
                 for (int k = 0; k < 4; ++k) r[k] = b0 * p[0].v->out[o][k] + b1 * p[1].v->out[o][k] + b2 * p[2].v->out[o][k];
@@ -702,29 +745,32 @@ void raster_clipped(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram
             for (int t = 0; t < 8; ++t) in.v[4 + t] = interp(7 + t);
             (void)outmask;
             bool kill;
-            V4 col = run_fp(fp, in, kill);
-            if (kill) continue;
+            V4 outs[4];
+            V4 col = run_fp(fp, in, kill, outs);
+            if (kill) { ++dbg_kill; continue; }
             ++dbg_pixels;
             dbg_last = col;
             if (alpha_test) {
                 float a = col.w;
                 bool pass = depth_pass(alpha_func, a, alpha_ref) || alpha_func == 0x207;
-                if (!pass) continue;
+                if (!pass) { ++dbg_afail; continue; }
             }
-            if (color_on && s.pitch) {
-                uint32_t ca = s.color_ea + y * s.pitch + x * 4;
-                V4 out = col;
+            for (int tgt = 0; color_on && tgt < s.ntargets; ++tgt) {
+                if (!s.target_pitch[tgt]) continue;
+                const V4& src = outs[s.target_out[tgt]];
+                uint32_t ca = s.target_ea[tgt] + y * s.target_pitch[tgt] + x * 4;
+                V4 out = src;
                 if (blend) {
                     V4 d = unpack_color(r32(ca), s.fmt);
                     for (int k = 0; k < 4; ++k) {
                         bool al = k == 3;
                         uint32_t sfk = al ? sf >> 16 : sf & 0xFFFF, dfk = al ? df >> 16 : df & 0xFFFF, e = al ? eq >> 16 : eq & 0xFFFF;
-                        float S = col[k] * blend_factor(sfk, col, d, kc, k, al), D = d[k] * blend_factor(dfk, col, d, kc, k, al);
+                        float S = src[k] * blend_factor(sfk, src, d, kc, k, al), D = d[k] * blend_factor(dfk, src, d, kc, k, al);
                         switch (e) {
                         case 0x800A: out[k] = S - D; break;
                         case 0x800B: out[k] = D - S; break;
-                        case 0x8007: out[k] = std::min(col[k], d[k]); break;
-                        case 0x8008: out[k] = std::max(col[k], d[k]); break;
+                        case 0x8007: out[k] = std::min(src[k], d[k]); break;
+                        case 0x8008: out[k] = std::max(src[k], d[k]); break;
                         default: out[k] = S + D; break;
                         }
                     }
@@ -736,6 +782,7 @@ void raster_clipped(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram
                 if (cmask & 0x00000001) m |= 0x000000FF;   // B
                 if (s.fmt == 14 || s.fmt == 15 || s.fmt == 16) m = (m & 0xFF00FF00) | ((m >> 16) & 0xFF) | ((m & 0xFF) << 16);
                 w32(ca, (nv & m) | (ov & ~m));
+                ++dbg_written;
             }
             if (depth_write && s.zpitch) {
                 uint32_t zi = (uint32_t)(std::min(std::max(z, 0.f), 1.f) * 16777215.f);
@@ -746,6 +793,7 @@ void raster_clipped(const Vtx& v0, const Vtx& v1, const Vtx& v2, const FpProgram
 }
 
 void draw(const std::vector<uint32_t>& indices) {
+    dbg_zfail = dbg_kill = dbg_afail = dbg_written = 0;
     Surface s = surface();
     static uint64_t dbg_skip = 0;   // KILN_RSX_LOG=count[,skip]: log `count` draws after the first `skip`
     if (dbg_draws < 0) {
@@ -792,7 +840,13 @@ void draw(const std::vector<uint32_t>& indices) {
                          (unsigned long long)draws, s.color_ea, s.w, s.h, s.fmt, s.pitch, s.depth_ea, s.zfmt, R(0x324), R(0x1D60), R(0x220));
     }
     static const char* surf_filter = getenv("KILN_RSX_LOG_SURF");   // only draws to colour surfaces at or above this address
-    if (dbg_draws > 0 && draws >= dbg_skip && (!surf_filter || strstr(surf_filter, hex8(s.color_ea).c_str()))) {
+    static const uint64_t big = getenv("KILN_RSX_LOG_BIG") ? strtoull(getenv("KILN_RSX_LOG_BIG"), nullptr, 10) : 0;   // only draws covering this many pixels
+    bool big_ok = !big || dbg_zfail + dbg_kill + dbg_afail + dbg_written >= big;
+    static const char* tex_filter = getenv("KILN_RSX_LOG_TEX");   // only draws sampling a texture at one of these addresses
+    bool tex_ok = !tex_filter;
+    if (tex_filter && dbg_draws > 0 && draws >= dbg_skip)
+        for (int u = 0; u < 16 && !tex_ok; ++u) { Tex t = tex_state(u); tex_ok = t.enabled && t.ea != s.color_ea && strstr(tex_filter, hex8(t.ea).c_str()); }
+    if (dbg_draws > 0 && draws >= dbg_skip && tex_ok && big_ok && (!surf_filter || strstr(surf_filter, hex8(s.color_ea).c_str()))) {
         --dbg_draws;
         std::fprintf(stderr, "[rsx] draw %llu: blend %u %08X/%08X eq %08X, prim %u, %zu verts, surface %08X %ux%u+%u+%u fmt %u pitch %u%s, z %08X; tris now %llu, "
                      "pixels %llu, last colour %.3f %.3f %.3f %.3f; pos0 %.2f %.2f %.2f %.2f; cmask %08X ctrl %08X tex0 %08X/%08X fmt %08X; vp %.1f %.1f %.1f %.1f z %.2f %.2f scissor %08X %08X cull %u/%X depth %u/%X\n",
@@ -801,6 +855,9 @@ void draw(const std::vector<uint32_t>& indices) {
                      n ? verts[0].pos.x : 0, n ? verts[0].pos.y : 0, n ? verts[0].pos.z : 0, n ? verts[0].pos.w : 0, R(0x324), R(0x220),
                      R(0x1A00), R(0x1A04), R(0x1A04 + 4), f32(R(0xA30)), f32(R(0xA34)), f32(R(0xA20)), f32(R(0xA24)), f32(R(0xA38)), f32(R(0xA28)),
                      R(0x8C0), R(0x8C4), R(0x183C), R(0x1830), R(0xA74), R(0xA6C));
+        std::fprintf(stderr, "[rsx]   fp at %08X (shader ctrl %08X), %zu words\n", R(0x8E4), R(0x1D60), fp.w.size());
+        std::fprintf(stderr, "[rsx]   z-failed %llu, killed %llu, alpha-failed %llu, written %llu\n", (unsigned long long)dbg_zfail,
+                     (unsigned long long)dbg_kill, (unsigned long long)dbg_afail, (unsigned long long)dbg_written);
         dbg_pixels = 0;
         static const bool brief = getenv("KILN_RSX_LOG_BRIEF") != nullptr;
         for (int u = 0; u < 4 && !brief; ++u) {
@@ -814,13 +871,25 @@ void draw(const std::vector<uint32_t>& indices) {
         }
         if (!brief) {
         std::fprintf(stderr, "[rsx]   fp %zu words:", fp.w.size());
-        for (size_t k = 0; k < fp.w.size() && k < 24; ++k) std::fprintf(stderr, " %08X", fp.w[k]);
+        for (size_t k = 0; k < fp.w.size() && k < 512; ++k) std::fprintf(stderr, " %08X", fp.w[k]);
         std::fprintf(stderr, "\n[rsx]   v0 outs:");
         for (int o = 0; o < 16 && n; ++o) std::fprintf(stderr, " [%d] %.2f %.2f %.2f %.2f", o, verts[0].out[o].x, verts[0].out[o].y, verts[0].out[o].z, verts[0].out[o].w);
         std::fprintf(stderr, "\n");
         }
     }
     ++draws;
+    static const char* dump_at = getenv("KILN_RSX_DUMP_AT");   // desktop: draw:ea[,draw:ea...] writes the 1280x720 surface after that draw
+    if (dump_at)
+        for (const char* q = dump_at; *q;) {
+            uint64_t at = strtoull(q, (char**)&q, 10);
+            uint32_t ea = *q == ':' ? strtoul(q + 1, (char**)&q, 16) : 0;
+            if (at + 1 == draws && ea) {
+                char nm[64];
+                snprintf(nm, sizeof nm, "/tmp/ps3/after%llu_%08X.png", (unsigned long long)at, ea);
+                rsx_write_png(nm, ea, 1280, 720, 5120);
+            }
+            if (*q == ',') ++q; else break;
+        }
 }
 
 void flush_draw() {
@@ -861,11 +930,15 @@ void clear_surface(uint32_t mask) {
         uint32_t c = R(0x1D90);   // A8R8G8B8
         if (s.fmt == 14 || s.fmt == 15 || s.fmt == 16) c = (c & 0xFF00FF00) | ((c >> 16) & 0xFF) | ((c & 0xFF) << 16);
         uint32_t m = (mask & 0x80 ? 0xFF000000 : 0) | (mask & 0x10 ? 0x00FF0000 : 0) | (mask & 0x20 ? 0x0000FF00 : 0) | (mask & 0x40 ? 0x000000FF : 0);
-        for (uint32_t y = y0; y < y0 + h; ++y)
-            for (uint32_t x = x0; x < x0 + w; ++x) {
-                uint32_t a = s.color_ea + y * s.pitch + x * 4;
-                w32(a, (c & m) | (r32(a) & ~m));
-            }
+        for (int tgt = 0; tgt < std::max(1, s.ntargets); ++tgt) {
+            uint32_t base = s.ntargets ? s.target_ea[tgt] : s.color_ea, pitch = s.ntargets ? s.target_pitch[tgt] : s.pitch;
+            if (!pitch) continue;
+            for (uint32_t y = y0; y < y0 + h; ++y)
+                for (uint32_t x = x0; x < x0 + w; ++x) {
+                    uint32_t a = base + y * pitch + x * 4;
+                    w32(a, (c & m) | (r32(a) & ~m));
+                }
+        }
     }
     if (mask & 3 && s.zpitch) {
         uint32_t zv = R(0x1D8C);

@@ -69,6 +69,20 @@ static void do_flip(uint32_t buffer) {
             char name[64];
             snprintf(name, sizeof name, "/flip%05llu.png", (unsigned long long)n);
             rsx_write_png(dir + name, MEM_RSX + d.offset, d.width, d.height, d.pitch);
+            // KILN_PS3_SURFS=ea:w:h:pitch,...: other render targets beside each shot (desktop checks of the passes)
+            if (const char* sf = getenv("KILN_PS3_SURFS")) {
+                int k = 0;
+                for (const char* q = sf; *q; ++k) {
+                    uint32_t ea = strtoul(q, (char**)&q, 16), w = 0, h = 0, pitch = 0;
+                    if (*q == ':') w = strtoul(q + 1, (char**)&q, 10);
+                    if (*q == ':') h = strtoul(q + 1, (char**)&q, 10);
+                    if (*q == ':') pitch = strtoul(q + 1, (char**)&q, 10);
+                    char nm[96];
+                    snprintf(nm, sizeof nm, "/flip%05llu_%08X.png", (unsigned long long)n, ea);
+                    if (w && h && pitch) rsx_write_png(dir + nm, ea, w, h, pitch);
+                    if (*q == ',') ++q; else break;
+                }
+            }
             log("flip %llu: buffer %u -> %s%s (%llu draws, %llu triangles so far)", (unsigned long long)n, buffer, dir.c_str(), name,
                 (unsigned long long)rsx_draw_count(), (unsigned long long)rsx_tri_count());
         }

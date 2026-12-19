@@ -3,6 +3,8 @@
 // DMA completes immediately, so tag status always reads "done".
 // SPDX-License-Identifier: MIT
 #include "spu_core.h"
+#include <atomic>
+#include <cstring>
 #include "ppu_host.h"
 
 #include <cmath>
@@ -27,6 +29,12 @@ static void dma(SpuCore& s, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t si
     if (!size) return;
     lsa &= LS_SIZE - 1;
     if (lsa + size > LS_SIZE) size = LS_SIZE - lsa;
+    static const char* watch = getenv("KILN_SPU_WATCH");   // desktop: KILN_SPU_WATCH=start-end (hex) logs SPU DMA touching it
+    if (watch) {
+        static uint32_t w0 = strtoul(watch, nullptr, 16), w1 = strchr(watch, '-') ? strtoul(strchr(watch, '-') + 1, nullptr, 16) : 0;
+        static std::atomic<int> left{40};
+        if (ea < w1 && ea + size > w0 && left-- > 0) log("SPU %s: %s %08X (%X bytes) ls %05X", s.name.c_str(), put ? "PUT" : "GET", ea, size, lsa);
+    }
     if (put) memcpy(PPUMEM + ea, s.ls + lsa, size);
     else memcpy(s.ls + lsa, PPUMEM + ea, size);
 }
