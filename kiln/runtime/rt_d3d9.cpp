@@ -884,6 +884,7 @@ struct Probe {
     Shader* ps = nullptr;
     int bad = 0;
     bool dumped_glsl = false;
+    bool dumped_neg = false;
 };
 // D3DSAMP_SRGBTEXTURE only applies to 8-bit colour formats (and DXT); Direct3D 9 ignores it on float, 10/16-bit and
 // depth textures. Decoding an HDR texture as sRGB would push its values through a 2.4 power (8.0 becomes ~150).
@@ -938,11 +939,32 @@ static void probe_target(Device* d, Surf* c, const char* why) {
         v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1], v[1][2], v[4][0], v[4][1], v[4][2], e ? " (readback failed)" : "");
     log("probe   pixels %zu: NaN %zu, inf %zu, negative %zu, over 1000 %zu, black %zu; min %g %g %g %g, max %g %g %g %g", tot, nan, inf, neg,
         big, black, mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3]);
-    if ((nan || inf) && !g_probe.dumped_glsl && g_probe.ps) {
-        g_probe.dumped_glsl = true;
+    const bool bad_nan = (nan || inf) && !g_probe.dumped_glsl;
+    const bool bad_neg = fl && neg * 100 > tot && !g_probe.dumped_neg;   // over 1% negative colour on a float target
+    if ((bad_nan || bad_neg) && g_probe.ps) {
+        if (bad_nan) g_probe.dumped_glsl = true;
+        if (bad_neg) g_probe.dumped_neg = true;
         const std::string& g = g_probe.ps->tr.glsl;
-        log("probe: the first pass with NaN/infinity, its pixel shader (%zu chars):", g.size());
-        for (size_t at = 0; at < g.size() && at < 24000; at += 900) log("probe ps: %s", g.substr(at, 900).c_str());
+        log("probe: the first pass with %s, its pixel shader (%zu chars), line by line:", bad_nan ? "NaN/infinity" : "negative colour", g.size());
+        size_t at = 0, n = 0;
+        std::string chunk;
+        while (at < g.size() && n < 600) {   // whole lines, grouped up to ~700 characters a log line
+            size_t e = g.find('\n', at);
+            if (e == std::string::npos) e = g.size();
+            std::string ln = g.substr(at, e - at);
+            at = e + 1;
+            if (!chunk.empty() && chunk.size() + ln.size() > 700) { log("probe ps %03zu| %s", n++, chunk.c_str()); chunk.clear(); }
+            chunk += (chunk.empty() ? "" : " \u00b6 ") + ln;
+        }
+        if (!chunk.empty()) log("probe ps %03zu| %s", n++, chunk.c_str());
+        for (int r = 0; r < 224; r += 2)   // the pixel shader constants in use (c0-c223), two a line, all-zero pairs skipped
+            if (memcmp(d->psc[r], "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 32))
+                log("probe pc[%d] %g %g %g %g | pc[%d] %g %g %g %g", r, d->psc[r][0], d->psc[r][1], d->psc[r][2], d->psc[r][3], r + 1,
+                    d->psc[r + 1][0], d->psc[r + 1][1], d->psc[r + 1][2], d->psc[r + 1][3]);
+        for (int k = 0; k < 16; ++k)
+            if (Tex* t = d->tex[k])
+                log("probe s%d: %ux%u fmt %u (GL %04X) srgb %u filter %u/%u/%u addr %u/%u", k, t->w, t->h, t->fmt, t->rt_internal,
+                    d->ss[k][11], d->ss[k][5], d->ss[k][6], d->ss[k][7], d->ss[k][1], d->ss[k][2]);
     }
     g_probe.draws = 0;
 }
