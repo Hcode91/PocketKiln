@@ -29,6 +29,7 @@ add_library(kiln_core STATIC
     src/recomp16.cpp
     src/ps3elf.cpp
     src/recomp_ppu.cpp
+    src/recomp_spu.cpp
     src/modules64.cpp
     src/inno.cpp
     src/gog_rar.cpp
@@ -224,4 +225,10 @@ target_link_libraries(kiln_runtime_ps3 PUBLIC kiln_core)
 if(NOT ANDROID AND KILN_PS3_GAME_LIB)
     add_executable(kiln-run-ps3 tools/kiln_run_ps3.cpp)
     target_link_libraries(kiln-run-ps3 PRIVATE kiln_runtime_ps3 ${KILN_PS3_GAME_LIB} kiln_core pthread)
+endif()
+# kiln-spu-fuzz: recompiled SPU code against the SPU interpreter (needs a C compiler at run time)
+if(NOT ANDROID)
+    add_executable(kiln-spu-fuzz tools/kiln_spu_fuzz.cpp)
+    target_compile_definitions(kiln-spu-fuzz PRIVATE KILN_RUNTIMEPPC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/runtimeppc")
+    target_link_libraries(kiln-spu-fuzz PRIVATE kiln_runtime_ps3 kiln_core pthread dl z)
 endif()

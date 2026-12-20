@@ -2,7 +2,9 @@
 // registers are kept host-order (see VB/VW in ppu_rt.h: element 0 is the big-endian first one, the preferred slot).
 // DMA completes immediately, so tag status always reads "done".
 // SPDX-License-Identifier: MIT
+#include <chrono>
 #include "spu_core.h"
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include "ppu_host.h"
@@ -20,9 +22,88 @@ static inline float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static inline uint32_t u32f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline float ftz(float f) { return (u32f(f) & 0x7F800000u) == 0 ? (f < 0 ? -0.0f : 0.0f) : f; }
 
+uint64_t gcm_flip_count();
+static std::atomic<uint64_t> g_rec_branches{0};
+// SPU speed, every 10 s in the log: instructions run (all SPUs) and frames shown
+static std::atomic<uint64_t> g_spu_total{0};
+static void spu_stats(uint64_t add) {
+    g_spu_total += add;
+    static std::atomic<int64_t> last_us{0};
+    static uint64_t last_insns = 0, last_flips = 0;
+    int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t l = last_us.load();
+    if (l == 0) { last_us.compare_exchange_strong(l, now); return; }
+    if (now - l < 10000000 || !last_us.compare_exchange_strong(l, now)) return;
+    uint64_t t = g_spu_total.load(), f = gcm_flip_count();
+    double secs = (now - l) / 1e6;
+    static uint64_t last_br = 0;
+    uint64_t br = g_rec_branches.load();
+    log("SPU: %.1f million interpreted instructions and %.1f million recompiled branches a second (all SPUs), %.1f frames a second",
+        (t - last_insns) / secs / 1e6, (br - last_br) / secs / 1e6, (f - last_flips) / secs);
+    last_insns = t; last_flips = f; last_br = br;
+}
+// desktop: KILN_SPU_PROF logs where interpreted SPU time goes (4 KB pages of local store; recompiled code isn't counted)
+static std::atomic<uint64_t> g_prof[2][64];
+static void spu_prof(uint32_t pc, bool group) {
+    g_prof[group][pc >> 12]++;
+    static std::atomic<uint64_t> n{0};
+    if ((++n % 200000000) == 0) for (int k = 0; k < 2; ++k) { std::string o; for (int i = 0; i < 64; ++i) if (g_prof[k][i] > n / 200) o += " " + std::to_string(i) + ":" + std::to_string(g_prof[k][i] * 100 / n) + "%"; log("SPU prof %s (4K pages):%s", k ? "thread groups" : "SPURS", o.c_str()); }
+}
 std::mutex g_resv_m;   // 128-byte atomic line updates (PUTLLC / PUTLLUC); hosts updating such lines take it too
 
-SpuCore::SpuCore() { memset(r, 0, sizeof r); memset(ls, 0, sizeof ls); }
+const SpuSection* g_spu_sections = nullptr;
+unsigned g_spu_sections_n = 0;
+
+SpuCore::SpuCore() {
+    memset(r, 0, sizeof r);
+    memset(ls, 0, sizeof ls);
+    pc = 0; budget = 0; code_written = 0;
+    static const bool off = getenv("KILN_SPU_INTERP") != nullptr;   // desktop: compare against the interpreter alone
+    if (g_spu_sections_n && !off) {
+        rec_state.assign(g_spu_sections_n, -1);
+        rec_lo = LS_SIZE;
+        for (unsigned i = 0; i < g_spu_sections_n; ++i) {
+            rec_lo = std::min(rec_lo, g_spu_sections[i].lo);
+            rec_hi = std::max(rec_hi, g_spu_sections[i].hi);
+        }
+    }
+}
+
+void SpuCore::ls_written_slow(uint32_t a, uint32_t n) {
+    for (unsigned i = 0; i < g_spu_sections_n; ++i)
+        if (a < g_spu_sections[i].hi && a + n > g_spu_sections[i].lo) rec_state[i] = -1;
+    if (rec_cur >= 0 && rec_state[rec_cur] < 0) rec_cur = -1;
+}
+
+// the section pc is in whose bytes are in local store now, or -1
+int SpuCore::rec_find(uint32_t at) {
+    for (unsigned i = 0; i < g_spu_sections_n; ++i) {
+        const SpuSection& s = g_spu_sections[i];
+        if (at < s.lo || at >= s.hi) continue;
+        if (rec_state[i] < 0) rec_state[i] = memcmp(ls + s.lo, s.code, s.hi - s.lo) == 0;
+        if (rec_state[i]) return (int)i;
+    }
+    return -1;
+}
+
+uint32_t SpuCore::rec_run() {
+    if (rec_hi == 0 || pc < rec_lo || pc >= rec_hi) return 0;
+    if (rec_cur < 0 || pc < g_spu_sections[rec_cur].lo || pc >= g_spu_sections[rec_cur].hi) {
+        rec_cur = rec_find(pc);
+        if (rec_cur < 0) return 0;
+    }
+    const int32_t B = 4096;
+    budget = B;
+    g_spu_sections[rec_cur].fn(this);
+    uint32_t taken = (uint32_t)(B - std::max(budget, 0));
+    g_rec_branches += taken;
+    if (code_written) {   // it changed its own code: look at the bytes again
+        code_written = 0;
+        std::fill(rec_state.begin(), rec_state.end(), (int8_t)-1);
+        rec_cur = -1;
+    }
+    return taken + 1;
+}
 
 static void dma(SpuCore& s, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t size) {
     bool put = (cmd & 0xF0) == 0x20;   // PUT 0x2x, GET 0x4x
@@ -36,7 +117,7 @@ static void dma(SpuCore& s, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t si
         if (ea < w1 && ea + size > w0 && left-- > 0) log("SPU %s: %s %08X (%X bytes) ls %05X", s.name.c_str(), put ? "PUT" : "GET", ea, size, lsa);
     }
     if (put) memcpy(PPUMEM + ea, s.ls + lsa, size);
-    else memcpy(s.ls + lsa, PPUMEM + ea, size);
+    else { memcpy(s.ls + lsa, PPUMEM + ea, size); s.ls_written(lsa, size); }
 }
 
 // a list transfer goes element by element; an element with the stall-and-notify flag halts the list once its own transfer is
@@ -93,6 +174,7 @@ void SpuCore::mfc_cmd(uint32_t cmd) {
             memcpy(reserve_data, PPUMEM + ea, 128);
         }
         memcpy(ls + (mfc_lsa & (LS_SIZE - 128)), reserve_data, 128);
+        ls_written(mfc_lsa & (LS_SIZE - 128), 128);
         reserved = true;
         reserve_ea = ea;
         atomic_stat = 4;
@@ -154,10 +236,15 @@ bool SpuCore::run(uint64_t max) {
             pc = 0;
             ints = false;
         }
+        if (!ints && rec_hi) {   // recompiled code runs as far as it can; the interpreter does the instruction it stops at
+            n += 8 * (uint64_t)rec_run();   // about 8 instructions a branch, for `max`
+            if (max && n >= max) return true;
+        }
+        if ((++insns & 0xFFFF) == 0) spu_stats(0x10000);
+        { static const bool prof = getenv("KILN_SPU_PROF"); if (prof) spu_prof(pc, name.rfind("spurs", 0) != 0); }
         uint32_t w = ls32(pc);
         if (g_trace >= 4) log("SPU %s %05X: %08X  r3 %08X r4 %08X r5 %08X", name.c_str(), pc, w, VW(r[3], 0), VW(r[4], 0), VW(r[5], 0));
         uint32_t npc = (pc + 4) & (LS_SIZE - 4);
-        ++insns;
         int rt = w & 0x7F, ra = (w >> 7) & 0x7F, rb = (w >> 14) & 0x7F;
         PV& T = r[rt];
         const PV A = r[ra], B = r[rb];

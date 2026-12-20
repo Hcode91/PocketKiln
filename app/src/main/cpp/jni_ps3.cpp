@@ -8,9 +8,11 @@
 #include <string>
 
 #include "kiln/recomp_ppu.h"
+#include "kiln/recomp_spu.h"
 
 extern "C" const char kiln_ps3_rt_header[];
 extern "C" const char kiln_ps3_vmx_header[];
+extern "C" const char kiln_ps3_spu_header[];
 
 namespace {
 std::string jstr(JNIEnv* env, jstring s) {
@@ -28,8 +30,8 @@ bool write_file(const std::string& path, const char* text) {
 }
 } // namespace
 
-// Recompiles a PS3 game's decrypted executable (EBOOT.elf) to C in [outDir] (ppu_funcs_NNN.c, ppu_table.c,
-// ppu_rt.h, ppu_vmx.h). Returns "" on success or an error message.
+// Recompiles a PS3 game's decrypted executable (EBOOT.elf) to C in [outDir] (ppu_funcs_NNN.c, ppu_table.c, the SPU
+// programs inside it as spu_sNNN.c and spu_table.c, ppu_rt.h, ppu_vmx.h, spu_rec.h). Returns "" on success or an error message.
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_hcode91_pocketkiln_Kiln_ps3Recompile(JNIEnv* env, jclass, jstring elfPath, jstring outDir, jobject listener) {
     jmethodID onProgress = nullptr;
@@ -48,23 +50,29 @@ Java_com_hcode91_pocketkiln_Kiln_ps3Recompile(JNIEnv* env, jclass, jstring elfPa
     kiln::RecompPpuStats st;
     progress("writing", 0, 1);
     if (!kiln::recomp_ppu(elf, opt, dir, st, err)) return env->NewStringUTF(("Recompiling: " + err).c_str());
+    kiln::RecompSpuStats sst;
+    if (!kiln::recomp_spu(elf, dir, sst, err)) return env->NewStringUTF(("Recompiling the SPU programs: " + err).c_str());
     progress("writing", 1, 1);
-    if (!write_file(dir + "/ppu_rt.h", kiln_ps3_rt_header) || !write_file(dir + "/ppu_vmx.h", kiln_ps3_vmx_header))
+    if (!write_file(dir + "/ppu_rt.h", kiln_ps3_rt_header) || !write_file(dir + "/ppu_vmx.h", kiln_ps3_vmx_header) ||
+        !write_file(dir + "/spu_rec.h", kiln_ps3_spu_header))
         return env->NewStringUTF("Couldn't write the headers");
     __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "PS3: recompiled %zu functions (%zu instructions) into %zu files; %zu jump tables",
                         st.functions, st.instructions, st.files, st.jump_tables);
+    __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "PS3: %zu SPU programs, %zu code sections, %zu SPU instructions", sst.programs,
+                        sst.sections, sst.instructions);
     for (auto& [what, n] : st.unimplemented)
         __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "PS3 recompiler: not done yet: %s: %zu", what.c_str(), n);
     return env->NewStringUTF("");
 }
 
-// Identifies the PS3 player's interface with game code (ppu_rt.h and ppu_vmx.h): a game built against another
+// Identifies the PS3 player's interface with game code (ppu_rt.h, ppu_vmx.h and spu_rec.h): a game built against another
 // must be rebuilt.
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_hcode91_pocketkiln_Kiln_ps3RuntimeId(JNIEnv* env, jclass) {
     uint64_t h = 1469598103934665603ull;
     for (const char* p = kiln_ps3_rt_header; *p; ++p) { h ^= (unsigned char)*p; h *= 1099511628211ull; }
     for (const char* p = kiln_ps3_vmx_header; *p; ++p) { h ^= (unsigned char)*p; h *= 1099511628211ull; }
+    for (const char* p = kiln_ps3_spu_header; *p; ++p) { h ^= (unsigned char)*p; h *= 1099511628211ull; }
     char buf[24];
     std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)h);
     return env->NewStringUTF(buf);

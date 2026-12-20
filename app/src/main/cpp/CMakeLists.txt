@@ -89,11 +89,12 @@ target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/vita_header.cpp jni_vita.c
 add_library(kilnps3 SHARED ps3_player.cpp)
 target_link_libraries(kilnps3 PRIVATE -Wl,--whole-archive kiln_runtime_ps3 -Wl,--no-whole-archive kiln_core aaudio android log dl z)
 target_link_options(kilnps3 PRIVATE -Wl,-z,max-page-size=16384)
-# ppu_rt.h and ppu_vmx.h as strings: the headers a PS3 game's C is compiled against on the phone
+# ppu_rt.h, ppu_vmx.h and spu_rec.h as strings: the headers a PS3 game's C is compiled against on the phone
 set(PS3_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtimeppc)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PS3_RT}/ppu_rt.h ${PS3_RT}/ppu_vmx.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PS3_RT}/ppu_rt.h ${PS3_RT}/ppu_vmx.h ${PS3_RT}/spu_rec.h)
 file(READ ${PS3_RT}/ppu_rt.h PS3_RT_H)
 file(READ ${PS3_RT}/ppu_vmx.h PS3_VMX_H)
+file(READ ${PS3_RT}/spu_rec.h PS3_SPU_H)
 configure_file(${CMAKE_CURRENT_LIST_DIR}/ps3_header.cpp.in ${CMAKE_BINARY_DIR}/ps3_header.cpp @ONLY)
 target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/ps3_header.cpp jni_ps3.cpp)
 

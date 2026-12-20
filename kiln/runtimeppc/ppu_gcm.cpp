@@ -54,6 +54,7 @@ uint32_t gcm_offset_to_ea(uint32_t off, uint32_t location) {
     return location == 0 ? MEM_RSX + (off & 0x0FFFFFFF) : io_to_ea(off);
 }
 
+uint64_t gcm_flip_count() { return g_gcm.flips.load(); }
 static void do_flip(uint32_t buffer) {
     uint64_t n = ++g_gcm.flips;
     if (g_trace) log("flip buffer %u", buffer);

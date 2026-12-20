@@ -75,7 +75,7 @@ object GameBuilder {
     fun recompVersion(cfg: GameConfig) = if (cfg.isJ2me) J2meBuilder.VERSION else if (cfg.isPs3) PS3_RECOMP_VERSION
         else if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
     /** The PS3 recompiler's version (kiln/src/recomp_ppu.cpp): raised when what it writes changes. */
-    const val PS3_RECOMP_VERSION = 1
+    const val PS3_RECOMP_VERSION = 2
 
     /** A library built here exists but for an older runtime: the game needs building again. */
     fun needsRebuild(gameDir: File, cfg: GameConfig) = File(gameDir, LIB_NAME).exists() && builtFor(gameDir, cfg) == null

@@ -1,9 +1,10 @@
 // PocketKiln PS3 runtime - an SPU: 256 KB local store, 128 vector registers, the MFC (DMA to and from main
 // memory, atomic reservations, tag groups) and the channel interface. Runs code with an interpreter; recompiled
-// code (later) uses the same state.
+// code (spu_rec.h, from the SPU programs in the EBOOT) uses the same state and runs wherever its bytes are loaded.
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "ppu_rt.h"
+#include "spu_rec.h"
+#include <vector>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -12,10 +13,10 @@ namespace ps3 {
 
 constexpr uint32_t LS_SIZE = 0x40000;
 
-struct SpuCore {
-    PV r[128];
-    uint32_t pc = 0;
-    alignas(16) uint8_t ls[LS_SIZE];
+extern const SpuSection* g_spu_sections;   // the game's recompiled SPU code (set before ps3_boot; may be none)
+extern unsigned g_spu_sections_n;
+
+struct SpuCore : SpuState {   // r, pc, ls (and what recompiled code needs) are in SpuState
     // MFC command parameters (channels 16-21)
     uint32_t mfc_lsa = 0, mfc_eah = 0, mfc_eal = 0, mfc_size = 0, mfc_tag = 0;
     uint32_t tag_mask = 0, tag_update = 0;
@@ -41,14 +42,26 @@ struct SpuCore {
     std::function<bool(SpuCore&, uint32_t ch, uint32_t v)> on_wrch;
     std::function<uint32_t(SpuCore&, uint32_t ch)> on_rchcnt;
 
+    // recompiled code: whether each of g_spu_sections is what's in local store now (-1: not looked at since it last changed)
+    std::vector<int8_t> rec_state;
+    int rec_cur = -1;                 // the section pc was last in, if it matches
+    uint32_t rec_lo = 0, rec_hi = 0;  // the span every section is in
+    uint32_t rec_run();               // runs recompiled code from pc if there is any: branches taken + 1, or 0 when there isn't
+    int rec_find(uint32_t pc);
+    // local store [a, a+n) was written by something other than recompiled code (DMA, the host, interpreted stores)
+    void ls_written(uint32_t a, uint32_t n) {
+        if (a < rec_hi && a + n > rec_lo) ls_written_slow(a, n);
+    }
+    void ls_written_slow(uint32_t a, uint32_t n);
+
     SpuCore();
     // run from pc until stopped, or until `max` instructions (0: no limit); returns false when stopped
     bool run(uint64_t max = 0);
     void mfc_cmd(uint32_t cmd);
     uint32_t ls32(uint32_t a) const { uint32_t v; memcpy(&v, ls + (a & (LS_SIZE - 4)), 4); return __builtin_bswap32(v); }
-    void ls32w(uint32_t a, uint32_t v) { v = __builtin_bswap32(v); memcpy(ls + (a & (LS_SIZE - 4)), &v, 4); }
+    void ls32w(uint32_t a, uint32_t v) { a &= LS_SIZE - 4; v = __builtin_bswap32(v); memcpy(ls + a, &v, 4); ls_written(a, 4); }
     void ldq(uint32_t a, PV& v) const { const uint8_t* p = ls + (a & (LS_SIZE - 16)); for (int i = 0; i < 16; ++i) v.u8[15 - i] = p[i]; }
-    void stq(uint32_t a, const PV& v) { uint8_t* p = ls + (a & (LS_SIZE - 16)); for (int i = 0; i < 16; ++i) p[i] = v.u8[15 - i]; }
+    void stq(uint32_t a, const PV& v) { a &= LS_SIZE - 16; uint8_t* p = ls + a; for (int i = 0; i < 16; ++i) p[i] = v.u8[15 - i]; ls_written(a, 16); }
 };
 
 }  // namespace ps3

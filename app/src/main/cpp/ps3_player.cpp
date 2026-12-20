@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "ppu_host.h"
+#include "spu_core.h"
 
 namespace ps3 { extern void (*g_audio_sink)(const float* stereo, int frames); }
 using namespace ps3;
@@ -131,9 +132,14 @@ Java_com_hcode91_pocketkiln_Ps3GameActivity_nativeStart(JNIEnv* env, jobject, js
         }
         g_ppu_table = table;
         g_ppu_table_n = *count;
+        // the SPU programs as native code (games built before there was any have none: the interpreter runs them)
+        auto secs = (const SpuSection*)dlsym(h, "spu_sections");
+        auto nsecs = (const unsigned*)dlsym(h, "spu_sections_n");
+        if (secs && nsecs) { g_spu_sections = secs; g_spu_sections_n = *nsecs; }
         g_present = present;
         start_audio();
-        std::fprintf(stderr, "[ps3 host] %u functions; starting %s from %s\n", g_ppu_table_n, eboot.c_str(), game.c_str());
+        std::fprintf(stderr, "[ps3 host] %u functions, %u SPU code sections; starting %s from %s\n", g_ppu_table_n, g_spu_sections_n, eboot.c_str(),
+                     game.c_str());
         std::string err = ps3_boot(eboot, game, save);
         std::fprintf(stderr, "[ps3 host] the game ended%s%s\n", err.empty() ? "" : ": ", err.c_str());
         std::fflush(stderr);

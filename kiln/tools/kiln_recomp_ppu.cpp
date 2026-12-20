@@ -1,7 +1,9 @@
-// PocketKiln - kiln-recomp-ppu <EBOOT.elf> <out_dir> [entries.txt]: recompiles a PS3 game's PPU code into C.
+// PocketKiln - kiln-recomp-ppu <EBOOT.elf> <out_dir> [entries.txt]: recompiles a PS3 game's PPU code (and the SPU
+// programs inside it) into C.
 // entries.txt: more function entries (hex addresses, one a line), e.g. learned from runs.
 // SPDX-License-Identifier: MIT
 #include "kiln/recomp_ppu.h"
+#include "kiln/recomp_spu.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +23,9 @@ int main(int argc, char** argv) {
     }
     kiln::RecompPpuStats st;
     if (!kiln::recomp_ppu(e, opt, argv[2], st, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    kiln::RecompSpuStats sst;
+    if (!kiln::recomp_spu(e, argv[2], sst, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    std::printf("SPU: %zu programs, %zu code sections, %zu instructions\n", sst.programs, sst.sections, sst.instructions);
     std::printf("%zu jump tables; ", st.jump_tables);
     std::printf("%zu functions, %zu instructions, %zu files; %zu imports, entry %08X, toc %08X\n", st.functions, st.instructions, st.files,
                 e.imports.size(), e.entry, e.toc);
