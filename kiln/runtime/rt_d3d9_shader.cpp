@@ -504,8 +504,10 @@ struct Translator {
                 assign(dst(prm[0].tok), e);
                 break;
             }
-            case 80: assign(dst(prm[0].tok), "mix(" + S(3) + "," + S(2) + ",vec4(greaterThan(" + S(1) + ",vec4(0.5))))"); break;
-            case 88: assign(dst(prm[0].tok), "mix(" + S(3) + "," + S(2) + ",vec4(greaterThanEqual(" + S(1) + ",vec4(0.0))))"); break;
+            // cnd / cmp pick one source per component: a boolean mix selects, where a numeric one would blend the
+            // other source in times 0 (infinity or NaN times 0 is NaN)
+            case 80: assign(dst(prm[0].tok), "mix(" + S(3) + "," + S(2) + ",greaterThan(" + S(1) + ",vec4(0.5)))"); break;
+            case 88: assign(dst(prm[0].tok), "mix(" + S(3) + "," + S(2) + ",greaterThanEqual(" + S(1) + ",vec4(0.0)))"); break;
             case 90: assign(dst(prm[0].tok), "vec4(k_dp3(vec4((" + S(1) + ").xy,0.0,0.0),vec4((" + S(2) + ").xy,0.0,0.0))+(" + S(3) + ").x)"); break;
             case 91: assign(dst(prm[0].tok), "dFdx(" + S(1) + ")"); break;
             case 92: assign(dst(prm[0].tok), "dFdy(" + S(1) + ")"); break;
