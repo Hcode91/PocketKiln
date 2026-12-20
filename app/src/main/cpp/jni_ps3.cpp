@@ -33,7 +33,7 @@ bool write_file(const std::string& path, const char* text) {
 // Recompiles a PS3 game's decrypted executable (EBOOT.elf) to C in [outDir] (ppu_funcs_NNN.c, ppu_table.c, the SPU
 // programs inside it as spu_sNNN.c and spu_table.c, ppu_rt.h, ppu_vmx.h, spu_rec.h). Returns "" on success or an error message.
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_hcode91_pocketkiln_Kiln_ps3Recompile(JNIEnv* env, jclass, jstring elfPath, jstring outDir, jobject listener) {
+Java_com_hcode91_pocketkiln_Kiln_ps3Recompile(JNIEnv* env, jclass, jstring elfPath, jstring outDir, jstring spuImages, jobject listener) {
     jmethodID onProgress = nullptr;
     if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;JJ)V");
     auto progress = [env, listener, onProgress](const char* phase, uint64_t done, uint64_t total) {
@@ -51,15 +51,15 @@ Java_com_hcode91_pocketkiln_Kiln_ps3Recompile(JNIEnv* env, jclass, jstring elfPa
     progress("writing", 0, 1);
     if (!kiln::recomp_ppu(elf, opt, dir, st, err)) return env->NewStringUTF(("Recompiling: " + err).c_str());
     kiln::RecompSpuStats sst;
-    if (!kiln::recomp_spu(elf, dir, sst, err)) return env->NewStringUTF(("Recompiling the SPU programs: " + err).c_str());
+    if (!kiln::recomp_spu(elf, dir, sst, err, kiln::parse_spu_images(jstr(env, spuImages)))) return env->NewStringUTF(("Recompiling the SPU programs: " + err).c_str());
     progress("writing", 1, 1);
     if (!write_file(dir + "/ppu_rt.h", kiln_ps3_rt_header) || !write_file(dir + "/ppu_vmx.h", kiln_ps3_vmx_header) ||
         !write_file(dir + "/spu_rec.h", kiln_ps3_spu_header))
         return env->NewStringUTF("Couldn't write the headers");
     __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "PS3: recompiled %zu functions (%zu instructions) into %zu files; %zu jump tables",
                         st.functions, st.instructions, st.files, st.jump_tables);
-    __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "PS3: %zu SPU programs, %zu code sections, %zu SPU instructions", sst.programs,
-                        sst.sections, sst.instructions);
+    __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "PS3: %zu SPU programs, %zu SPURS jobs, %zu more from the game's config; %zu code sections, %zu SPU instructions",
+                        sst.programs, sst.jobs, sst.extra, sst.sections, sst.instructions);
     for (auto& [what, n] : st.unimplemented)
         __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "PS3 recompiler: not done yet: %s: %zu", what.c_str(), n);
     return env->NewStringUTF("");

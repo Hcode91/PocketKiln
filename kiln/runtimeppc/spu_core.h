@@ -26,7 +26,7 @@ struct SpuCore : SpuState {   // r, pc, ls (and what recompiled code needs) are 
     alignas(16) uint8_t reserve_data[128];
     uint32_t srr0 = 0, event_mask = 0, event_stat = 0, dec = 0, dec_start_us = 0;
     uint32_t list_stall = 0;
-    bool ints = false;   // interrupts enabled (bie/bid, iret): a pending enabled event branches to LS 0
+    // (ints, in SpuState: interrupts enabled (bie/bid, iret): a pending enabled event branches to LS 0)
     struct StalledList { uint32_t cmd = 0, lsa = 0, la = 0, next = 0, count = 0; bool active = false; };
     StalledList stalled[32];   // list DMAs halted on a stall-and-notify element, by tag, until MFC_WrListStallAck
     void run_list(uint32_t tag);
@@ -46,8 +46,15 @@ struct SpuCore : SpuState {   // r, pc, ls (and what recompiled code needs) are 
     std::vector<int8_t> rec_state;
     int rec_cur = -1;                 // the section pc was last in, if it matches
     uint32_t rec_lo = 0, rec_hi = 0;  // the span every section is in
+    // where code came from: the last DMA transfers into local store, so code that runs a lot and isn't recompiled can
+    // be named (main memory address, size, local store address) for the recompiler
+    struct Get { uint32_t lsa = 0, ea = 0, size = 0; };
+    Get gets[32];
+    uint32_t ngets = 0, interp_run = 0;   // interp_run: instructions run with no recompiled code for them
+    void learn_code(uint32_t at);
     uint32_t rec_run();               // runs recompiled code from pc if there is any: branches taken + 1, or 0 when there isn't
     int rec_find(uint32_t pc);
+    bool code_matches(const SpuSection& s) const;
     // local store [a, a+n) was written by something other than recompiled code (DMA, the host, interpreted stores)
     void ls_written(uint32_t a, uint32_t n) {
         if (a < rec_hi && a + n > rec_lo) ls_written_slow(a, n);
@@ -58,6 +65,9 @@ struct SpuCore : SpuState {   // r, pc, ls (and what recompiled code needs) are 
     // run from pc until stopped, or until `max` instructions (0: no limit); returns false when stopped
     bool run(uint64_t max = 0);
     void mfc_cmd(uint32_t cmd);
+    void ch_count(uint32_t ch, uint32_t& v);
+    bool ch_read(uint32_t ch, uint32_t& v, bool may_wait);
+    bool ch_write(uint32_t ch, uint32_t v);
     uint32_t ls32(uint32_t a) const { uint32_t v; memcpy(&v, ls + (a & (LS_SIZE - 4)), 4); return __builtin_bswap32(v); }
     void ls32w(uint32_t a, uint32_t v) { a &= LS_SIZE - 4; v = __builtin_bswap32(v); memcpy(ls + a, &v, 4); ls_written(a, 4); }
     void ldq(uint32_t a, PV& v) const { const uint8_t* p = ls + (a & (LS_SIZE - 16)); for (int i = 0; i < 16; ++i) v.u8[15 - i] = p[i]; }

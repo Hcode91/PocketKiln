@@ -183,6 +183,7 @@ static void spu_kernel(SpuThread* tp) {
         if (size > LS_SIZE - LS_PM) size = LS_SIZE - LS_PM;
         memcpy(c.ls + LS_PM, PPUMEM + addr, size);
         c.ls_written(LS_PM, size);
+        c.gets[c.ngets++ % 32] = {LS_PM, addr, size};
         c.ls32w(KC_WKLADDR, 0);
         c.ls32w(KC_WKLADDR + 4, addr);
         c.ls32w(KC_WKLUID, rb(info + 0x14));

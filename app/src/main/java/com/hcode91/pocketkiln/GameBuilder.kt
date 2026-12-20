@@ -75,7 +75,7 @@ object GameBuilder {
     fun recompVersion(cfg: GameConfig) = if (cfg.isJ2me) J2meBuilder.VERSION else if (cfg.isPs3) PS3_RECOMP_VERSION
         else if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
     /** The PS3 recompiler's version (kiln/src/recomp_ppu.cpp): raised when what it writes changes. */
-    const val PS3_RECOMP_VERSION = 2
+    const val PS3_RECOMP_VERSION = 3
 
     /** A library built here exists but for an older runtime: the game needs building again. */
     fun needsRebuild(gameDir: File, cfg: GameConfig) = File(gameDir, LIB_NAME).exists() && builtFor(gameDir, cfg) == null
@@ -290,7 +290,7 @@ object GameBuilder {
         if (!eboot.exists()) throw Failed("The game's ${eboot.name} is missing. Put the decrypted EBOOT (as ${eboot.name}) in the game's folder, beside PS3_GAME.")
         return buildWith(ctx, cfg, gameDir, progress,
             recompile = { gen ->
-                Kiln.ps3Recompile(eboot.path, gen.path) { phase, done, total ->
+                Kiln.ps3Recompile(eboot.path, gen.path, cfg.spuImages.joinToString(",")) { phase, done, total ->
                     progress(if (phase == "writing") "Writing it as C" else "Reading the game's code",
                         if (phase == "writing" && total > 0) 4 + (done * 6 / total).toInt() else 2)
                 }

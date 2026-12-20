@@ -70,9 +70,10 @@ object Kiln {
     @JvmStatic
     external fun vitaRuntimeId(): String
 
-    /** Recompiles a PS3 game's decrypted executable (EBOOT.elf) to C in [outDir]. "" on success, else the error. */
+    /** Recompiles a PS3 game's decrypted executable (EBOOT.elf) to C in [outDir], with the SPU code it holds (and
+     *  [spuImages]: "ea:size:ls" entries, comma-separated). "" on success, else the error. */
     @JvmStatic
-    external fun ps3Recompile(elfPath: String, outDir: String, listener: ProgressListener?): String
+    external fun ps3Recompile(elfPath: String, outDir: String, spuImages: String, listener: ProgressListener?): String
 
     /** Like [runtimeId], for the PS3 player. */
     @JvmStatic

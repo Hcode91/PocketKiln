@@ -77,6 +77,9 @@ data class GameConfig(
     /** With [padCamera]: the drag moves the mouse instead (games that turn the camera with the mouse, as precisely
      *  as the finger moves), rather than pushing the right stick. */
     val padCameraMouse: Boolean = false,
+    /** PS3: SPU code the recompiler doesn't find in the EBOOT by itself ("ea:size:ls" in hex, as the PS3 player's log
+     *  names it: "SPU code to recompile"). */
+    val spuImages: List<String> = emptyList(),
     /** OHRRPGCE games: the key each controller button presses in the game ("A" to "ENTER": Android KEYCODE_ names). */
     val padKeys: Map<String, String> = emptyMap(),
     /** Windows games read from the keyboard: the key each "pad" layout button (and d-pad direction) presses
@@ -297,6 +300,7 @@ object GameCatalog {
             padStick = j.optBoolean("pad_stick", false),
             padCamera = j.optBoolean("pad_camera", false),
             padCameraMouse = j.optBoolean("pad_camera_mouse", false),
+            spuImages = j.optJSONArray("spu_images")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
         )
     }
 }

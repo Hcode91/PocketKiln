@@ -153,6 +153,22 @@ int main(int argc, char** argv) {
         }
         std::vector<uint32_t> part(body.begin(), body.begin() + lo);
         std::fprintf(stderr, "round %d: instruction %zu (%08X) differs: %s\n", round, lo - 1, body[lo - 1], trial(part, seed, dir, round).c_str());
+        if (getenv("KILN_FUZZ_MIN")) {   // drop instructions while it still differs: the few that make it
+            std::vector<uint32_t> cur = part;
+            for (size_t k = 0; k < cur.size();) {
+                std::vector<uint32_t> t = cur;
+                t.erase(t.begin() + k);
+                if (!trial(t, seed, dir, round).empty()) cur = t; else ++k;
+            }
+            for (uint32_t w : cur) std::fprintf(stderr, "  needed: %08X\n", w);
+            std::fprintf(stderr, "  -> %s\n", trial(cur, seed, dir, round).c_str());
+        }
+        if (getenv("KILN_FUZZ_ONE")) {   // each instruction of the failing run on its own (same starting state): which one
+            for (size_t k = 0; k < lo; ++k) {
+                std::string r = trial({body[k]}, seed, dir, round);
+                if (!r.empty()) std::fprintf(stderr, "  alone: %zu (%08X): %s\n", k, body[k], r.c_str());
+            }
+        }
     }
     std::printf("%d rounds, %d failures\n", rounds, failures);
     return failures ? 1 : 0;

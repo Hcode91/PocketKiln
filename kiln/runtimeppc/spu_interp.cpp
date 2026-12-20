@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <mutex>
+#include <set>
 #include <thread>
 
 namespace ps3 {
@@ -20,7 +21,9 @@ static inline u128 q(const PV& v) { return ((u128)v.u64[1] << 64) | v.u64[0]; }
 static inline void setq(PV& v, u128 x) { v.u64[0] = (uint64_t)x; v.u64[1] = (uint64_t)(x >> 64); }
 static inline float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static inline uint32_t u32f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-static inline float ftz(float f) { return (u32f(f) & 0x7F800000u) == 0 ? (f < 0 ? -0.0f : 0.0f) : f; }
+// denormals flush to zero; a NaN comes out as one fixed NaN (which one the host makes depends on how its compiler
+// ordered the operands, and recompiled code must give the same)
+static inline float ftz(float f) { uint32_t u = u32f(f); return (u & 0x7F800000u) == 0 ? (f < 0 ? -0.0f : 0.0f) : f != f ? f32(0x7FC00000u) : f; }
 
 uint64_t gcm_flip_count();
 static std::atomic<uint64_t> g_rec_branches{0};
@@ -51,13 +54,17 @@ static void spu_prof(uint32_t pc, bool group) {
 }
 std::mutex g_resv_m;   // 128-byte atomic line updates (PUTLLC / PUTLLUC); hosts updating such lines take it too
 
+static int rec_rdch(SpuState* s, uint32_t ch, uint32_t* v);
+static int rec_rchcnt(SpuState* s, uint32_t ch, uint32_t* v);
+static int rec_wrch(SpuState* s, uint32_t ch, uint32_t v);
 const SpuSection* g_spu_sections = nullptr;
 unsigned g_spu_sections_n = 0;
 
 SpuCore::SpuCore() {
     memset(r, 0, sizeof r);
     memset(ls, 0, sizeof ls);
-    pc = 0; budget = 0; code_written = 0;
+    pc = 0; budget = 0; code_written = 0; ints = 0;
+    rdch = rec_rdch; wrch = rec_wrch; rchcnt = rec_rchcnt;
     static const bool off = getenv("KILN_SPU_INTERP") != nullptr;   // desktop: compare against the interpreter alone
     if (g_spu_sections_n && !off) {
         rec_state.assign(g_spu_sections_n, -1);
@@ -69,9 +76,33 @@ SpuCore::SpuCore() {
     }
 }
 
+// whether [a, a+n) touches a line of s that holds code
+static bool touches_code(const SpuSection& s, uint32_t a, uint32_t n) {
+    uint32_t base = s.lo & ~15u;
+    if (a >= s.hi || a + n <= base) return false;
+    uint32_t l0 = (std::max(a, base) - base) >> 4, l1 = (std::min(a + n, s.hi) - 1 - base) >> 4;
+    for (uint32_t l = l0; l <= l1; ++l)
+        if ((s.lines[l >> 3] >> (l & 7)) & 1) return true;
+    return false;
+}
+
+// whether local store holds the section's code (its code lines; the data between them may be anything)
+bool SpuCore::code_matches(const SpuSection& s) const {
+    uint32_t base = s.lo & ~15u, nl = (s.hi - base + 15) >> 4;
+    for (uint32_t l = 0; l < nl;) {
+        if (!((s.lines[l >> 3] >> (l & 7)) & 1)) { ++l; continue; }
+        uint32_t e = l;
+        while (e < nl && ((s.lines[e >> 3] >> (e & 7)) & 1)) ++e;   // a run of code lines
+        uint32_t a = std::max(base + 16 * l, s.lo), b = std::min(base + 16 * e, s.hi);
+        if (memcmp(ls + a, s.code + (a - s.lo), b - a)) return false;
+        l = e;
+    }
+    return true;
+}
+
 void SpuCore::ls_written_slow(uint32_t a, uint32_t n) {
     for (unsigned i = 0; i < g_spu_sections_n; ++i)
-        if (a < g_spu_sections[i].hi && a + n > g_spu_sections[i].lo) rec_state[i] = -1;
+        if (rec_state[i] != -1 && touches_code(g_spu_sections[i], a, n)) rec_state[i] = -1;
     if (rec_cur >= 0 && rec_state[rec_cur] < 0) rec_cur = -1;
 }
 
@@ -80,10 +111,99 @@ int SpuCore::rec_find(uint32_t at) {
     for (unsigned i = 0; i < g_spu_sections_n; ++i) {
         const SpuSection& s = g_spu_sections[i];
         if (at < s.lo || at >= s.hi) continue;
-        if (rec_state[i] < 0) rec_state[i] = memcmp(ls + s.lo, s.code, s.hi - s.lo) == 0;
+        if (rec_state[i] < 0) rec_state[i] = code_matches(s);
         if (rec_state[i]) return (int)i;
     }
     return -1;
+}
+
+// ---- channels the SPU itself answers (the MFC, events, the decrementer): for the interpreter and recompiled code
+void SpuCore::ch_count(uint32_t ch, uint32_t& v) {
+    switch (ch) {
+    case 24: case 27: case 21: case 16: case 17: case 18: case 19: case 20: case 22: case 23: v = 1; return;
+    case 25: v = list_stall ? 1 : 0; return;
+    case 0: v = (pending_events() & event_mask) ? 1 : 0; if (v) return; [[fallthrough]];
+    default: v = on_rchcnt ? on_rchcnt(*this, ch) : 0;
+    }
+}
+// false: the host's channel (mailboxes, signals), or (with !may_wait) a read that would wait
+bool SpuCore::ch_read(uint32_t ch, uint32_t& v, bool may_wait) {
+    switch (ch) {
+    case 24: v = tag_mask; return true;            // MFC_RdTagStat: everything done
+    case 25: v = list_stall; list_stall = 0; return true;
+    case 27: v = atomic_stat; return true;
+    case 11: v = event_mask; return true;
+    case 13: v = 0; return true;
+    case 15: v = srr0; return true;
+    case 8: v = dec - (uint32_t)((now_us() - dec_start_us) * 80); return true;
+    case 0:   // SPU_RdEventStat: waits for an enabled event (a lost reservation is what job managers wait for)
+        if (pending_events() & event_mask) { v = event_stat & event_mask; return true; }
+        if (event_mask & 0x400 && reserved) {
+            if (!may_wait) return false;
+            while (!(pending_events() & event_mask)) std::this_thread::sleep_for(std::chrono::microseconds(20));
+            v = event_stat & event_mask;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+// false: the host's channel
+bool SpuCore::ch_write(uint32_t ch, uint32_t v) {
+    switch (ch) {
+    case 16: mfc_lsa = v; return true;
+    case 17: mfc_eah = v; return true;
+    case 18: mfc_eal = v; return true;
+    case 19: mfc_size = v & 0xFFFF; return true;
+    case 20: mfc_tag = v & 31; return true;
+    case 21: mfc_cmd(v); return true;
+    case 22: tag_mask = v; return true;
+    case 23: tag_update = v; return true;
+    case 26:   // MFC_WrListStallAck: the halted list goes on
+        list_stall &= ~(1u << (v & 31));
+        run_list(v & 31);
+        return true;
+    case 1: event_mask = v; return true;
+    case 2: event_stat &= ~v; return true;
+    case 7: dec = v; dec_start_us = (uint32_t)now_us(); return true;
+    case 14: srr0 = v; return true;
+    case 9: case 12: return true;   // MFC_WrMSSyncReq, ...
+    }
+    return false;
+}
+// recompiled code's channels: 0 the interpreter does it (the host's channel, or a wait), 1 done, 2 done but it brought
+// in new code over the running code's (a DMA): the code goes back to the runtime
+static int rec_rdch(SpuState* s, uint32_t ch, uint32_t* v) { return ((SpuCore*)s)->ch_read(ch, *v, false) ? 1 : 0; }
+static int rec_rchcnt(SpuState* s, uint32_t ch, uint32_t* v) { ((SpuCore*)s)->ch_count(ch, *v); return 1; }
+static int rec_wrch(SpuState* s, uint32_t ch, uint32_t v) {
+    SpuCore* c = (SpuCore*)s;
+    int cur = c->rec_cur;
+    if (!c->ch_write(ch, v)) return 0;
+    return cur >= 0 && c->rec_cur < 0 ? 2 : 1;
+}
+
+// Code that keeps running here without recompiled code: where it was loaded from, once, in the log ("SPU code to
+// recompile"), for a game's spu_images (the recompiler takes such code from the EBOOT by those numbers)
+void SpuCore::learn_code(uint32_t at) {
+    const Get* g = nullptr;
+    for (uint32_t k = 0; k < 32; ++k)
+        if (gets[k].size && at >= gets[k].lsa && at < gets[k].lsa + gets[k].size) { g = &gets[k]; break; }
+    if (!g) return;
+    uint32_t lsa = g->lsa, ea = g->ea, end = g->lsa + g->size;
+    for (bool grew = true; grew;) {   // transfers that continue it (code comes in pieces)
+        grew = false;
+        for (uint32_t k = 0; k < 32; ++k) {
+            const Get& o = gets[k];
+            if (!o.size) continue;
+            if (o.lsa == end && o.ea == ea + (end - lsa)) { end += o.size; grew = true; }
+            else if (o.lsa + o.size == lsa && o.ea + o.size == ea) { lsa = o.lsa; ea = o.ea; grew = true; }
+        }
+    }
+    static std::mutex m;
+    static std::set<uint64_t> seen;
+    std::lock_guard<std::mutex> lk(m);
+    if (!seen.insert((uint64_t)ea << 32 | lsa).second) return;
+    log("SPU code to recompile: ea %08X size %X at %05X (running at %05X)", ea, end - lsa, lsa, at);
 }
 
 uint32_t SpuCore::rec_run() {
@@ -92,7 +212,9 @@ uint32_t SpuCore::rec_run() {
         rec_cur = rec_find(pc);
         if (rec_cur < 0) return 0;
     }
-    const int32_t B = 4096;
+    // with interrupts on (SPURS code returns with them enabled), only a short way, so the interpreter's loop looks for a
+    // pending one often
+    const int32_t B = ints ? 32 : 4096;
     budget = B;
     g_spu_sections[rec_cur].fn(this);
     uint32_t taken = (uint32_t)(B - std::max(budget, 0));
@@ -117,7 +239,11 @@ static void dma(SpuCore& s, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t si
         if (ea < w1 && ea + size > w0 && left-- > 0) log("SPU %s: %s %08X (%X bytes) ls %05X", s.name.c_str(), put ? "PUT" : "GET", ea, size, lsa);
     }
     if (put) memcpy(PPUMEM + ea, s.ls + lsa, size);
-    else { memcpy(s.ls + lsa, PPUMEM + ea, size); s.ls_written(lsa, size); }
+    else {
+        memcpy(s.ls + lsa, PPUMEM + ea, size);
+        s.ls_written(lsa, size);
+        if (size >= 256) s.gets[s.ngets++ % 32] = {lsa, ea, size};   // (where code came from: see learn_code)
+    }
 }
 
 // a list transfer goes element by element; an element with the stall-and-notify flag halts the list once its own transfer is
@@ -236,8 +362,11 @@ bool SpuCore::run(uint64_t max) {
             pc = 0;
             ints = false;
         }
-        if (!ints && rec_hi) {   // recompiled code runs as far as it can; the interpreter does the instruction it stops at
-            n += 8 * (uint64_t)rec_run();   // about 8 instructions a branch, for `max`
+        if (rec_hi) {   // recompiled code runs as far as it can; the interpreter does the instruction it stops at
+            uint32_t ran = rec_run();
+            n += 8 * (uint64_t)ran;   // about 8 instructions a branch, for `max`
+            if (ran && ints && (pending_events() & event_mask)) continue;   // an interrupt to take first
+            if (!ran && rec_cur < 0 && ++interp_run >= 1000000) { learn_code(pc); interp_run = 0; }   // (code with none)
             if (max && n >= max) return true;
         }
         if ((++insns & 0xFFFF) == 0) spu_stats(0x10000);
@@ -394,34 +523,8 @@ bool SpuCore::run(uint64_t max) {
             case 0x10C: pc = npc; continue;                      // mtspr
             case 0x00D: case 0x00F: {   // rdch / rchcnt
                 uint32_t ch = ra, v = 0;
-                if (op11 == 0x00F) {
-                    switch (ch) {
-                    case 24: case 27: case 21: case 16: case 17: case 18: case 19: case 20: case 22: case 23: v = 1; break;
-                    case 25: v = list_stall ? 1 : 0; break;
-                    case 0: v = (pending_events() & event_mask) ? 1 : 0; if (v) break; [[fallthrough]];
-                    default: v = on_rchcnt ? on_rchcnt(*this, ch) : 0;
-                    }
-                } else {
-                    switch (ch) {
-                    case 24: v = tag_mask; break;            // MFC_RdTagStat: everything done
-                    case 25: v = list_stall; list_stall = 0; break;
-                    case 27: v = atomic_stat; break;
-                    case 11: v = event_mask; break;
-                    case 13: v = 0; break;
-                    case 15: v = srr0; break;
-                    case 8: v = dec - (uint32_t)((now_us() - dec_start_us) * 80); break;
-                    case 0:   // SPU_RdEventStat: waits for an enabled event (a lost reservation is what job managers wait for)
-                        if (pending_events() & event_mask) { v = event_stat & event_mask; break; }
-                        if (event_mask & 0x400 && reserved) {
-                            while (!(pending_events() & event_mask)) std::this_thread::sleep_for(std::chrono::microseconds(20));
-                            v = event_stat & event_mask;
-                            break;
-                        }
-                        [[fallthrough]];
-                    default:
-                        if (!on_rdch || !on_rdch(*this, ch, v)) { stopped = true; return false; }
-                    }
-                }
+                if (op11 == 0x00F) ch_count(ch, v);
+                else if (!ch_read(ch, v, true) && (!on_rdch || !on_rdch(*this, ch, v))) { stopped = true; return false; }
                 memset(&T, 0, 16);
                 VW(T, 0) = v;
                 pc = npc;
@@ -429,27 +532,7 @@ bool SpuCore::run(uint64_t max) {
             }
             case 0x10D: {   // wrch
                 uint32_t ch = ra, v = VW(T, 0);
-                switch (ch) {
-                case 16: mfc_lsa = v; break;
-                case 17: mfc_eah = v; break;
-                case 18: mfc_eal = v; break;
-                case 19: mfc_size = v & 0xFFFF; break;
-                case 20: mfc_tag = v & 31; break;
-                case 21: mfc_cmd(v); break;
-                case 22: tag_mask = v; break;
-                case 23: tag_update = v; break;
-                case 26:   // MFC_WrListStallAck: the halted list goes on
-                    list_stall &= ~(1u << (v & 31));
-                    run_list(v & 31);
-                    break;
-                case 1: event_mask = v; break;
-                case 2: event_stat &= ~v; break;
-                case 7: dec = v; dec_start_us = (uint32_t)now_us(); break;
-                case 14: srr0 = v; break;
-                case 9: case 12: break;   // MFC_WrMSSyncReq, ...
-                default:
-                    if (!on_wrch || !on_wrch(*this, ch, v)) { stopped = true; return false; }
-                }
+                if (!ch_write(ch, v) && (!on_wrch || !on_wrch(*this, ch, v))) { stopped = true; return false; }
                 pc = npc;
                 continue;
             }

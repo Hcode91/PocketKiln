@@ -24,8 +24,11 @@ int main(int argc, char** argv) {
     kiln::RecompPpuStats st;
     if (!kiln::recomp_ppu(e, opt, argv[2], st, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     kiln::RecompSpuStats sst;
-    if (!kiln::recomp_spu(e, argv[2], sst, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
-    std::printf("SPU: %zu programs, %zu code sections, %zu instructions\n", sst.programs, sst.sections, sst.instructions);
+    // KILN_SPU_IMAGES: the game's spu_images ("ea:size:ls", comma-separated)
+    const char* imgs = getenv("KILN_SPU_IMAGES");
+    if (!kiln::recomp_spu(e, argv[2], sst, err, kiln::parse_spu_images(imgs ? imgs : ""))) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    std::printf("SPU: %zu programs, %zu SPURS jobs, %zu from KILN_SPU_IMAGES; %zu code sections, %zu instructions\n", sst.programs, sst.jobs,
+                sst.extra, sst.sections, sst.instructions);
     std::printf("%zu jump tables; ", st.jump_tables);
     std::printf("%zu functions, %zu instructions, %zu files; %zu imports, entry %08X, toc %08X\n", st.functions, st.instructions, st.files,
                 e.imports.size(), e.entry, e.toc);

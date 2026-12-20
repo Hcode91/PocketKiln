@@ -31,6 +31,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   the Bink movie decoder and its SPURS jobs) are now recompiled to native code with the rest of the game, instead of
   running on the SPU interpreter; the interpreter still runs anything else (and the few instructions that talk to the
   rest of the system). PS3 games need rebuilding once.
+- **PS3: SPURS jobs recompiled too.** The SPURS job binaries in the EBOOT (found by their header) and code a game's
+  config names (spu_images: inFAMOUS's job manager) are recompiled with the rest, and recompiled code now does the
+  SPU's own channels (DMA, events) and runs with interrupts on, so the jobs behind inFAMOUS's title screen no longer
+  run on the interpreter (on the desktop: from about 56 to 6 million interpreted instructions a second). Only the
+  code in each program is checked against what's loaded (the data among it changes as it runs). Code that still runs
+  in the interpreter is named in the log ("SPU code to recompile"). PS3 games need rebuilding once.
 - **PS3: the GPU draws the graphics.** A new OpenGL ES renderer replaces the software one: the RSX's vertex and
   fragment programs are translated to GPU shaders, render targets live on the GPU, and textures are decoded once and
   kept until the game changes them. inFAMOUS now gets past the opening movies to the title screen ("Press the Start

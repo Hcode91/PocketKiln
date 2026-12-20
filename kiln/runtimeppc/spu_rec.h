@@ -19,16 +19,24 @@ typedef struct SpuState {
     uint32_t pc;
     int32_t budget;          /* taken branches left before recompiled code hands back */
     uint32_t code_written;   /* recompiled code stored into its own bytes */
-    uint32_t pad_;
+    uint32_t ints;           /* interrupts enabled (the E / D flags of indirect branches, iret) */
+    /* channels the SPU answers itself (the MFC, events): 0 leaves the instruction to the interpreter, 1 done, 2 (wrch)
+     * done but new code came in over the running code */
+    int (*rdch)(struct SpuState*, uint32_t ch, uint32_t* v);
+    int (*wrch)(struct SpuState*, uint32_t ch, uint32_t v);
+    int (*rchcnt)(struct SpuState*, uint32_t ch, uint32_t* v);
+    void* pad2_;
     uint8_t ls[SPU_LS_SIZE] __attribute__((aligned(16)));
 } SpuState;
 
-/* One executable section of an SPU program found in the game: where it goes in local store, its bytes (to know it's
- * the one loaded), and the recompiled code for it. */
+/* One executable section of an SPU program found in the game: where it goes in local store, its bytes, the recompiled
+ * code for it, and which of its 16-byte lines (from lo rounded down to 16, a bit each) hold code: those must match
+ * local store for the code to run (the rest is data the program changes). */
 typedef struct SpuSection {
     uint32_t lo, hi;
     const uint8_t* code;
     void (*fn)(SpuState*);
+    const uint8_t* lines;
 } SpuSection;
 
 #ifdef __cplusplus
@@ -43,13 +51,22 @@ typedef struct SpuSection {
 #define SB(i) for (int i = 0; i < 16; ++i)
 #define R(n) (s->r[n])
 static inline int32_t spu_sx(uint32_t v, int bits) { return (int32_t)(v << (32 - bits)) >> (32 - bits); }
-static inline float spu_ftz(float f) { uint32_t u; memcpy(&u, &f, 4); return (u & 0x7F800000u) == 0 ? (f < 0 ? -0.0f : 0.0f) : f; }
+static inline float spu_ftz(float f) {   /* as the interpreter's ftz: denormals to zero, any NaN the same one */
+    uint32_t u; memcpy(&u, &f, 4);
+    if ((u & 0x7F800000u) == 0) return f < 0 ? -0.0f : 0.0f;
+    if (f != f) { u = 0x7FC00000u; memcpy(&f, &u, 4); }
+    return f;
+}
 static inline void spu_ldq(SpuState* s, uint32_t a, int t) { const uint8_t* p = s->ls + (a & (SPU_LS_SIZE - 16)); PV v; for (int i = 0; i < 16; ++i) v.u8[15 - i] = p[i]; R(t) = v; }
-/* a store; 1 when it wrote into this code's own bytes (the code goes back to the runtime, which looks at them again) */
-static inline int spu_stq_c(SpuState* s, uint32_t a, int t, uint32_t lo, uint32_t len) {
+/* a store; 1 when it wrote over this code's own instructions (the code goes back to the runtime, which looks again) */
+static inline int spu_stq_c(SpuState* s, uint32_t a, int t, uint32_t lo, uint32_t hi, const uint8_t* lines) {
     a &= SPU_LS_SIZE - 16;
     uint8_t* p = s->ls + a; PV v = R(t); for (int i = 0; i < 16; ++i) p[i] = v.u8[15 - i];
-    if (a + 16 > lo && a < lo + len) { s->code_written = 1; return 1; }
+    uint32_t base = lo & ~15u;
+    if (a >= base && a < hi) {
+        uint32_t l = (a - base) >> 4;
+        if ((lines[l >> 3] >> (l & 7)) & 1) { s->code_written = 1; return 1; }
+    }
     return 0;
 }
 #if defined(__clang__)
@@ -252,6 +269,12 @@ static inline void spu_csflt(SpuState* s, int t, int a, int i8) { double sc = __
 static inline void spu_cuflt(SpuState* s, int t, int a, int i8) { double sc = __builtin_ldexp(1.0, i8 - 155); PV A = R(a), r; SL(i) r.f32[i] = (float)((double)A.u32[i] * sc); R(t) = r; }
 
 static inline void spu_link(SpuState* s, int t, uint32_t next) { memset(&R(t), 0, 16); VW(R(t), 0) = next; }
+/* an indirect branch's E (enable) / D (disable) interrupt flags. Enabling hands back to the runtime at the branch
+ * (budget 0: its target), which takes a pending interrupt there, as the interpreter would */
+static inline void spu_ints(SpuState* s, uint32_t w) {
+    if (w & 0x40000) { s->ints = 1; s->budget = 0; }
+    if (w & 0x80000) s->ints = 0;
+}
 #endif /* !__cplusplus */
 
 #endif
