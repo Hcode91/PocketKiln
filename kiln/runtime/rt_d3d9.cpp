@@ -885,6 +885,11 @@ struct Probe {
     int bad = 0;
     bool dumped_glsl = false;
     bool dumped_neg = false;
+    // state at the pass's last draw (by the time the target changes the game may already have rebound things)
+    const Tex* tex[16] = {};
+    uint32_t ss[16][14] = {};
+    float psc[224][4] = {};
+    uint32_t rs[256] = {};
 };
 // D3DSAMP_SRGBTEXTURE only applies to 8-bit colour formats (and DXT); Direct3D 9 ignores it on float, 10/16-bit and
 // depth textures. Decoding an HDR texture as sRGB would push its values through a 2.4 power (8.0 becomes ~150).
@@ -934,8 +939,8 @@ static void probe_target(Device* d, Surf* c, const char* why) {
     GLenum e = glGetError();
     const size_t tot = (size_t)w * h;
     const char* verdict = nan ? "NaN" : inf ? "INFINITE" : black == tot ? "all black" : "ok";
-    log("probe frame %d %s: %ux%u fmt %u (GL %04X), %d draws, vs %08X ps %08X: %s; centre %g %g %g %g, corners %g %g %g / %g %g %g%s%s%s", d->frame, why,
-        w, h, c->tex ? c->tex->fmt : c->fmt, ri, g_probe.draws, g_probe.vs ? g_probe.vs->obj : 0, g_probe.ps ? g_probe.ps->obj : 0, verdict,
+    log("probe frame %d %s: tex %p %ux%u fmt %u (GL %04X), %d draws, vs %08X ps %08X: %s; centre %g %g %g %g, corners %g %g %g / %g %g %g%s%s%s", d->frame, why,
+        (const void*)c->tex, w, h, c->tex ? c->tex->fmt : c->fmt, ri, g_probe.draws, g_probe.vs ? g_probe.vs->obj : 0, g_probe.ps ? g_probe.ps->obj : 0, verdict,
         v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1], v[1][2], v[4][0], v[4][1], v[4][2], e ? " (readback failed)" : "",
         g_probe.ps && g_probe.ps->tr.glsl.find("gl_FrontFacing") != std::string::npos ? " [uses vFace]" : "",
         g_probe.ps && g_probe.ps->tr.glsl.find("dFd") != std::string::npos ? " [uses dsx/dsy]" : "");
@@ -960,15 +965,19 @@ static void probe_target(Device* d, Surf* c, const char* why) {
         }
         if (!chunk.empty()) log("probe ps %03zu| %s", n++, chunk.c_str());
         for (int r = 0; r < 224; r += 2)   // the pixel shader constants in use (c0-c223), two a line, all-zero pairs skipped
-            if (memcmp(d->psc[r], "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 32))
-                log("probe pc[%d] %g %g %g %g | pc[%d] %g %g %g %g", r, d->psc[r][0], d->psc[r][1], d->psc[r][2], d->psc[r][3], r + 1,
-                    d->psc[r + 1][0], d->psc[r + 1][1], d->psc[r + 1][2], d->psc[r + 1][3]);
-        log("probe blend: enable %u src %u dst %u op %u, separate alpha %u (%u %u %u), colour write %X", d->rs[27], d->rs[19], d->rs[20],
-            d->rs[171], d->rs[206], d->rs[207], d->rs[208], d->rs[209], d->rs[168]);
-        for (int k = 0; k < 16; ++k)
-            if (Tex* t = d->tex[k])
-                log("probe s%d: %ux%u fmt %u (GL %04X) srgb %u filter %u/%u/%u addr %u/%u", k, t->w, t->h, t->fmt, t->rt_internal,
-                    d->ss[k][11], d->ss[k][5], d->ss[k][6], d->ss[k][7], d->ss[k][1], d->ss[k][2]);
+            if (memcmp(g_probe.psc[r], "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 32))
+                log("probe pc[%d] %g %g %g %g | pc[%d] %g %g %g %g", r, g_probe.psc[r][0], g_probe.psc[r][1], g_probe.psc[r][2], g_probe.psc[r][3], r + 1,
+                    g_probe.psc[r + 1][0], g_probe.psc[r + 1][1], g_probe.psc[r + 1][2], g_probe.psc[r + 1][3]);
+        log("probe blend: enable %u src %u dst %u op %u, separate alpha %u (%u %u %u), colour write %X", g_probe.rs[27], g_probe.rs[19], g_probe.rs[20],
+            g_probe.rs[171], g_probe.rs[206], g_probe.rs[207], g_probe.rs[208], g_probe.rs[209], g_probe.rs[168]);
+        for (auto& sm : g_probe.ps->tr.samplers) {   // every sampler the shader reads, as bound at its last draw
+            int k = sm.reg;
+            if (k < 0 || k >= 16) continue;
+            if (const Tex* t = g_probe.tex[k])
+                log("probe s%d: tex %p %ux%u fmt %u (GL %04X) srgb %u filter %u/%u/%u addr %u/%u", k, (const void*)t, t->w, t->h, t->fmt,
+                    t->rt_internal, g_probe.ss[k][11], g_probe.ss[k][5], g_probe.ss[k][6], g_probe.ss[k][7], g_probe.ss[k][1], g_probe.ss[k][2]);
+            else log("probe s%d: NOTHING BOUND", k);
+        }
     }
     g_probe.draws = 0;
 }
@@ -1841,6 +1850,11 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
     g_probe.draws++;
     g_probe.vs = d->vs;
     g_probe.ps = d->ps;
+    if (probe_frame(d)) {
+        for (int k = 0; k < 16; ++k) { g_probe.tex[k] = d->tex[k]; memcpy(g_probe.ss[k], d->ss[k], sizeof g_probe.ss[k]); }
+        memcpy(g_probe.psc, d->psc, sizeof g_probe.psc);
+        memcpy(g_probe.rs, d->rs, sizeof g_probe.rs);
+    }
     return true;
 }
 
