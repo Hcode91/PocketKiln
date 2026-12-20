@@ -25,6 +25,11 @@
     "msvcrt.dll": "msvcr100.dll"
   },
   "module_aliases_note": "FMOD Ex (fmodex.dll) imports the system C runtime, msvcrt.dll; the game's own msvcr100.dll has all of it",
+  "extra_entries": [
+    "0x02677D22"
+  ],
+  "extra_entries_note": "msvcr100.dll: a code address reached by an indirect jump when the intro cutscene ends, which the recompiler misses",
+  "build_rev": 1,
   "redist": [
     {
       "installer": "__redist/vcredist_x86.exe",
