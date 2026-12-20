@@ -27,6 +27,10 @@ static std::map<std::string, uint32_t> g_classes;   // class name (lower) -> wnd
 static uint32_t g_hwnd = 0x00010010;
 static uint32_t g_wndproc = 0;
 static std::deque<Msg> g_msgs;
+struct RawPacket { uint32_t id = 0; int dx = 0, dy = 0; uint32_t bflags = 0; int bdata = 0; };
+static bool g_raw_mouse = false;          // the game registered for the raw mouse
+static RawPacket g_raw_ring[64];          // recent WM_INPUT packets, by handle (0x5249nnnn)
+static uint32_t g_raw_seq = 0;
 static std::mutex g_msg_mu;
 extern std::atomic<uint32_t> g_presents;   // rt_d3d9.cpp: frames shown so far
 static std::map<uint32_t, std::thread::id> g_owner;   // window -> the thread that made it (under g_msg_mu)
@@ -140,6 +144,22 @@ static void pump_input() {
             if (((b ^ g_msg_mbuttons) >> i) & 1) queue_msg(g_hwnd, (b >> i) & 1 ? down_msg[i] : down_msg[i] + 1, mk, lp);
         g_msg_mbuttons = b;
         if (int w = mouse_take_wheel_msgs()) queue_msg(g_hwnd, 0x020A, mk | ((uint32_t)(int16_t)(w * 120) << 16), lp);
+    }
+    if (g_raw_mouse) {   // the mouse's movement since the last poll as one raw input packet
+        static uint32_t raw_buttons = 0;
+        MouseMotion mm = mouse_take_motion();
+        uint32_t bf = 0, changed = mm.buttons ^ raw_buttons;
+        static const uint32_t down_flag[3] = {0x1, 0x4, 0x10};   // RI_MOUSE_LEFT/RIGHT/MIDDLE_BUTTON_DOWN (UP is << 1)
+        for (int i = 0; i < 3; ++i) if ((changed >> i) & 1) bf |= (mm.buttons >> i) & 1 ? down_flag[i] : down_flag[i] << 1;
+        raw_buttons = mm.buttons;
+        if (mm.wheel) bf |= 0x400;
+        if (mm.dx || mm.dy || bf) {
+            std::lock_guard<std::mutex> lk(g_msg_mu);
+            uint32_t id = 0x52490000u | (++g_raw_seq & 0xFFFF);
+            RawPacket& p = g_raw_ring[id & 63];
+            p.id = id; p.dx = mm.dx; p.dy = mm.dy; p.bflags = bf; p.bdata = mm.wheel * 120;
+            queue_msg(g_hwnd, 0x00FF, 0, id);   // WM_INPUT
+        }
     }
     if (kplat::quit_requested() && !g_quit) {
         std::lock_guard<std::mutex> lk(g_msg_mu);
@@ -540,8 +560,46 @@ static void wsprintfW(KCpu* c) {
 }
 // raw input, mouse tracking and other window extras: no raw input devices here (controllers come through XInput)
 static void GetRawInputDeviceList(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 3, 0); }
-static void RegisterRawInputDevices(KCpu* c) { ret(c, 3, 1); }
-static void GetRawInputData(KCpu* c) { if (A(3)) wr32(A(3), 0); ret(c, 5, 0); }
+// A game that registers for the raw mouse (usage page 1, usage 2; Alan Wake's American Nightmare turns its camera
+// with it) gets the mouse's movement as WM_INPUT messages, each read back with GetRawInputData.
+static void RegisterRawInputDevices(KCpu* c) {
+    for (uint32_t i = 0; i < A(1); ++i) {
+        uint32_t d = A(0) + i * (A(2) ? A(2) : 12);
+        if (rd16(d) == 1 && rd16(d + 2) == 2 && !(rd32(d + 4) & 1)) {   // (not RIDEV_REMOVE)
+            if (!g_raw_mouse) log("raw input: the game reads the mouse as raw input");
+            g_raw_mouse = true;
+        }
+    }
+    ret(c, 3, 1);
+}
+static void GetRawInputData(KCpu* c) {
+    uint32_t h = A(0), cmd = A(1), data = A(2), psize = A(3);
+    const RawPacket* p = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_msg_mu);
+        if ((h >> 16) == 0x5249) { const RawPacket& q = g_raw_ring[h & 63]; if (q.id == h) p = &q; }
+    }
+    uint32_t need = cmd == 0x10000005 ? 16 : 40;   // RID_HEADER : RID_INPUT (RAWINPUTHEADER + RAWMOUSE)
+    if (kiln_switch("KILN_RAWLOG")) { static int n = 0; if (n++ < 8) log("GetRawInputData(%08X, %08X, %08X, size %u) packet %d", h, cmd, data, psize ? rd32(psize) : 0, p ? p->dx : -999); }
+    if (!p || !psize) { ret(c, 5, 0xFFFFFFFFu); return; }
+    if (!data) { wr32(psize, need); ret(c, 5, 0); return; }
+    if (rd32(psize) < need) { wr32(psize, need); ret(c, 5, 0xFFFFFFFFu); return; }
+    wr32(data, 0);              // RIM_TYPEMOUSE
+    wr32(data + 4, 40);
+    wr32(data + 8, 0x52490001); // hDevice
+    wr32(data + 12, 0);         // wParam: RIM_INPUT
+    if (need == 40) {
+        wr16(data + 16, 0);     // MOUSE_MOVE_RELATIVE
+        wr16(data + 18, 0);
+        wr16(data + 20, (uint16_t)p->bflags);
+        wr16(data + 22, (uint16_t)p->bdata);
+        wr32(data + 24, 0);
+        wr32(data + 28, (uint32_t)p->dx);
+        wr32(data + 32, (uint32_t)p->dy);
+        wr32(data + 36, 0);
+    }
+    ret(c, 5, need);
+}
 static void GetMessageExtraInfo(KCpu* c) { ret(c, 0, 0); }
 static void TrackMouseEvent(KCpu* c) { ret(c, 1, 1); }
 static void UnregisterClassW(KCpu* c) { ret(c, 2, 1); }

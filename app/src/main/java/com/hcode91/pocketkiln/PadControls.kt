@@ -32,6 +32,8 @@ class PadControls(
     private val onTap: ((x: Float, y: Float) -> Unit)? = null,
     private val stick: Boolean = false,
     private val camera: Boolean = false,
+    /** The camera drag moves the mouse (Kiln.mouseMove) rather than pushing the right stick. */
+    private val cameraMouse: Boolean = false,
     private val onChange: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) -> Unit,
 ) : View(context) {
     private class Btn(val def: GameConfig.PadButton, val bit: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
@@ -60,6 +62,7 @@ class PadControls(
     private var camLx = 0f; private var camLy = 0f
     private var camRx = 0f; private var camRy = 0f
     private var camAt = 0L
+    private var camMx = 0f; private var camMy = 0f   // mouse movement not sent yet (under a count)
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         unit = min(w, h) / 10f
@@ -146,7 +149,7 @@ class PadControls(
         held[id] = null
         taps[id] = Tap(x, y, android.os.SystemClock.uptimeMillis())
         if (x < width * 0.45f && stickId < 0) { stickId = id; stickOx = x; stickOy = y; stickX = 0f; stickY = 0f }
-        else if (camera && x >= width * 0.45f && camId < 0) { camId = id; camLx = x; camLy = y; camRx = 0f; camRy = 0f; camAt = android.os.SystemClock.uptimeMillis() }
+        else if (camera && x >= width * 0.45f && camId < 0) { camId = id; camLx = x; camLy = y; camRx = 0f; camRy = 0f; camMx = 0f; camMy = 0f; camAt = android.os.SystemClock.uptimeMillis() }
     }
 
     private fun move(id: Int, x: Float, y: Float) {
@@ -156,6 +159,14 @@ class PadControls(
             val m = hypot(dx, dy)
             if (m > 1f) { dx /= m; dy /= m }
             stickX = dx; stickY = dy
+            return
+        }
+        if (id == camId && cameraMouse) {
+            // the mouse moves with the finger, 1:1 in distance: no stick dead zone, no steps, it stops when the finger does
+            camMx += (x - camLx) * MOUSE_PER_UNIT / unit; camMy += (y - camLy) * MOUSE_PER_UNIT / unit
+            camLx = x; camLy = y
+            val ix = camMx.toInt(); val iy = camMy.toInt()
+            if (ix != 0 || iy != 0) { Kiln.mouseMove(ix, iy); camMx -= ix; camMy -= iy }
             return
         }
         if (id == camId) {
@@ -219,6 +230,8 @@ class PadControls(
     companion object {
         const val UP = 0x0001; const val DOWN = 0x0002; const val LEFT = 0x0004; const val RIGHT = 0x0008
         const val LT_BIT = 0x10000; const val RT_BIT = 0x20000
+        /** Mouse counts for a drag of one unit (a tenth of the screen's short side), with "pad_camera_mouse" */
+        const val MOUSE_PER_UNIT = 120f
         /** A button's bit in the state reported (as named in "pad_buttons"), 0 if unknown. */
         fun bitOf(name: String): Int = BITS[name.uppercase()] ?: 0
         private val BITS = mapOf(

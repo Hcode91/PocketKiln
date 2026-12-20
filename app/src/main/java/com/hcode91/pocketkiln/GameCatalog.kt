@@ -74,6 +74,9 @@ data class GameConfig(
     val padStick: Boolean = false,
     /** The "pad" layout: a finger dragged on the right, off the buttons, turns the camera (the right stick). */
     val padCamera: Boolean = false,
+    /** With [padCamera]: the drag moves the mouse instead (games that turn the camera with the mouse, as precisely
+     *  as the finger moves), rather than pushing the right stick. */
+    val padCameraMouse: Boolean = false,
     /** OHRRPGCE games: the key each controller button presses in the game ("A" to "ENTER": Android KEYCODE_ names). */
     val padKeys: Map<String, String> = emptyMap(),
     /** Windows games read from the keyboard: the key each "pad" layout button (and d-pad direction) presses
@@ -293,6 +296,7 @@ object GameCatalog {
             } ?: emptyList(),
             padStick = j.optBoolean("pad_stick", false),
             padCamera = j.optBoolean("pad_camera", false),
+            padCameraMouse = j.optBoolean("pad_camera_mouse", false),
         )
     }
 }

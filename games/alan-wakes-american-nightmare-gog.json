@@ -43,6 +43,7 @@
   "touch_layout": "pad",
   "pad_stick": true,
   "pad_camera": true,
+  "pad_camera_mouse": true,
   "pad_buttons": [
     {
       "label": "Jump",
@@ -122,7 +123,7 @@
     },
     {
       "do": "Drag on the right side",
-      "does": "Look around (the right stick)"
+      "does": "Look around (moves the mouse, as far as your finger moves)"
     },
     {
       "do": "Light (LT)",

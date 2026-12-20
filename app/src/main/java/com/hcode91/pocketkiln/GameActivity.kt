@@ -99,7 +99,7 @@ class GameActivity : Activity() {
         else if (cfg?.touchLayout == "action") ActionControls(this) { b, x, y, rx, ry, lt, rt ->
             touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
         }
-        else if (cfg?.touchLayout == "pad") PadControls(this, cfg?.padButtons ?: emptyList(), null, cfg?.padStick == true, cfg?.padCamera == true) { b, x, y, rx, ry, lt, rt ->
+        else if (cfg?.touchLayout == "pad") PadControls(this, cfg?.padButtons ?: emptyList(), null, cfg?.padStick == true, cfg?.padCamera == true, cfg?.padCameraMouse == true) { b, x, y, rx, ry, lt, rt ->
             touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
             padKeysChanged(b or (if (lt > 0) PadControls.LT_BIT else 0) or (if (rt > 0) PadControls.RT_BIT else 0))
         }
