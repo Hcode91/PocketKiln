@@ -731,6 +731,61 @@ static RtFormat rt_format(uint32_t fmt) {
     if (told.insert(fmt).second) log("d3d9: render target format %u -> GL %04X", fmt, f.internal);
     return f;
 }
+// Float textures the game fills itself (LockRect) keep their float data: they went through the 8-bit converter, which
+// clamped them to 0..1 (Alan Wake's American Nightmare's sky and ambient colour tables), and into a texture made as a
+// float render target the 8-bit upload failed outright. 32-bit ones stay 32-bit where the GPU can filter them.
+static bool is_float_fmt(uint32_t f) { return f >= F_R16F && f <= F_A32B32G32R32F; }
+static RtFormat tex_float_format(uint32_t fmt) {
+    has_float_rt();   // (reads the extensions)
+    RtFormat f;
+    bool f32 = g_float_linear != 0;
+    switch (fmt) {
+    case F_A16B16G16R16F: f.internal = GL_RGBA16F; f.type = GL_HALF_FLOAT; break;
+    case F_A32B32G32R32F: f.internal = f32 ? GL_RGBA32F : GL_RGBA16F; f.type = f32 ? GL_FLOAT : GL_HALF_FLOAT; break;
+    case F_R16F: f.internal = GL_R16F; f.format = GL_RED; f.type = GL_HALF_FLOAT; f.one_g = f.one_b = true; break;
+    case F_R32F: f.internal = f32 ? GL_R32F : GL_R16F; f.format = GL_RED; f.type = f32 ? GL_FLOAT : GL_HALF_FLOAT; f.one_g = f.one_b = true; break;
+    case F_G16R16F: f.internal = GL_RG16F; f.format = GL_RG; f.type = GL_HALF_FLOAT; f.one_b = true; break;
+    case F_G32R32F: f.internal = f32 ? GL_RG32F : GL_RG16F; f.format = GL_RG; f.type = f32 ? GL_FLOAT : GL_HALF_FLOAT; f.one_b = true; break;
+    }
+    return f;
+}
+static uint16_t f32_to_f16(float v) {
+    uint32_t x; memcpy(&x, &v, 4);
+    uint32_t sign = (x >> 16) & 0x8000, e = (x >> 23) & 0xFF, m = x & 0x7FFFFF;
+    if (e == 0xFF) return (uint16_t)(sign | 0x7C00 | (m ? 0x200 : 0));
+    int ne = (int)e - 127 + 15;
+    if (ne >= 31) return (uint16_t)(sign | 0x7C00);
+    if (ne <= 0) { if (ne < -10) return (uint16_t)sign; m |= 0x800000; return (uint16_t)(sign | (m >> (14 - ne))); }
+    return (uint16_t)(sign | (ne << 10) | (m >> 13));
+}
+// Uploads one level of a float texture from the game's memory as float data; false when it isn't stored as float.
+static bool float_upload(Tex* t, GLenum tg, int gl_level, const uint8_t* src, uint32_t w, uint32_t h) {
+    if (!is_float_fmt(t->fmt)) return false;
+    GLenum in = t->rt_internal;
+    bool half_dst = in == GL_RGBA16F || in == GL_R16F || in == GL_RG16F;
+    bool full_dst = in == GL_RGBA32F || in == GL_R32F || in == GL_RG32F;
+    if (!half_dst && !full_dst) return false;
+    int comps = (t->fmt == F_A16B16G16R16F || t->fmt == F_A32B32G32R32F) ? 4 : (t->fmt == F_G16R16F || t->fmt == F_G32R32F) ? 2 : 1;
+    bool half_src = t->fmt == F_A16B16G16R16F || t->fmt == F_R16F || t->fmt == F_G16R16F;
+    uint32_t pitch = pitch_of(t->fmt, w), row = w * comps * (half_src ? 2 : 4);
+    std::vector<uint8_t> out((size_t)w * h * comps * (half_dst ? 2 : 4));
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* s = src + (size_t)y * pitch;
+        uint8_t* d = &out[(size_t)y * w * comps * (half_dst ? 2 : 4)];
+        if (half_src == half_dst) memcpy(d, s, row);
+        else for (uint32_t i = 0; i < w * comps; ++i) {   // only 32-bit to 16-bit happens (16-bit sources go to 16-bit)
+            float v; memcpy(&v, s + 4 * i, 4);
+            uint16_t hv = f32_to_f16(v); memcpy(d + 2 * i, &hv, 2);
+        }
+    }
+    GLenum fmt = comps == 4 ? GL_RGBA : comps == 2 ? GL_RG : GL_RED;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(tg, gl_level, 0, 0, (GLsizei)w, (GLsizei)h, fmt, half_dst ? GL_HALF_FLOAT : GL_FLOAT, out.data());
+    static std::set<uint32_t> told;
+    if (told.insert(t->fmt).second) log("d3d9: the game fills float textures (format %u) itself: uploaded as float", t->fmt);
+    return true;
+}
+
 // Direct3D gives 1 for the channels a one- or two-channel float format lacks; GL gives 0
 static void rt_format_swizzle(GLenum target, const RtFormat& f) {
     if (f.one_g) glTexParameteri(target, GL_TEXTURE_SWIZZLE_G, GL_ONE);
@@ -777,7 +832,7 @@ static void tex_alloc(Tex* t) {
     glBindTexture(t->target, t->gl);
     // the per-game performance switches, for plain 2D textures the game fills itself
     if (t->kind == 0 && !t->is_rt) {
-        if (kplat::perf(kplat::PERF_HALF_TEX) && t->levels > 1 && !(t->usage & 0x400) && std::max(t->w, t->h) >= 1024)
+        if (kplat::perf(kplat::PERF_HALF_TEX) && t->levels > 1 && !(t->usage & 0x400) && !is_float_fmt(t->fmt) && std::max(t->w, t->h) >= 1024)
             t->skip = 1;   // (not with D3DUSAGE_AUTOGENMIPMAP: only the largest level comes from the game there)
         uint32_t bw = t->lw(t->skip), bh = t->lh(t->skip);
         if (kplat::perf(kplat::PERF_DXT_GPU) && is_dxt(t->fmt) && bw % 4 == 0 && bh % 4 == 0 && has_s3tc())
@@ -791,6 +846,7 @@ static void tex_alloc(Tex* t) {
     }
     RtFormat rf;
     if (t->is_rt && !is_depth(t->fmt) && t->kind != 2) rf = rt_format(t->fmt);
+    else if (is_float_fmt(t->fmt) && t->kind != 2) rf = tex_float_format(t->fmt);
     if (rf.internal != GL_RGBA8) {   // a float or 10-bit render target texture
         for (uint32_t l = 0; l < t->levels; ++l) {
             if (t->kind == 1)
@@ -851,6 +907,7 @@ static void tex_upload(Tex* t, int face, int level) {
         GLenum tg = t->kind == 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D;
         if (kgl_bc::decode(bc, tg, t->gl, gl_level, 0, 0, 0, (int)w, (int)h, KMEM + t->mem[idx], pitch_of(t->fmt, w), log)) return;
     }
+    if (float_upload(t, t->kind == 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D, gl_level, KMEM + t->mem[idx], w, h)) return;
     to_rgba(t->fmt, KMEM + t->mem[idx], w, h, pitch_of(t->fmt, w), rgba);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexSubImage2D(t->kind == 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D, gl_level, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -3449,8 +3506,51 @@ static void Dev_UpdateTexture(KCpu* c) {
     (void)d;
     ret(c, 3, 0);
 }
-static void Dev_GetRenderTargetData(KCpu* c) { ret(c, 3, 0); }
-static void Dev_UpdateSurface(KCpu* c) { ret(c, 5, 0); }
+static void Dev_GetRenderTargetData(KCpu* c) { static int n = 0; if (n++ < 5) log("STUB GetRenderTargetData"); ret(c, 3, 0); }
+// Copies a system-memory surface (or a rectangle of it) into a GPU one. Alan Wake's American Nightmare fills its sky /
+// ambient colour table (an 8x1 32-bit float texture) this way every frame; it was a no-op, so that table stayed empty.
+static void Dev_UpdateSurface(KCpu* c) {
+    Surf* s = H<Surf>(A(1));
+    Surf* t = H<Surf>(A(3));
+    if (s && t && s->fmt == t->fmt && !is_dxt(s->fmt)) {
+        uint32_t sx = 0, sy = 0, w = s->w, h = s->h, dx = 0, dy = 0;
+        if (A(2)) { sx = rd32(A(2)); sy = rd32(A(2) + 4); w = rd32(A(2) + 8) - sx; h = rd32(A(2) + 12) - sy; }
+        if (A(4)) { dx = rd32(A(4)); dy = rd32(A(4) + 4); }
+        uint32_t mem = 0;
+        if (s->tex) { uint32_t idx = s->face * s->tex->levels + s->level; if (idx < s->tex->mem.size()) mem = s->tex->mem[idx]; }
+        else mem = s->lockmem;
+        w = std::min(w, t->w > dx ? t->w - dx : 0); h = std::min(h, t->h > dy ? t->h - dy : 0);
+        int lv = 0; GLenum tg = GL_TEXTURE_2D;
+        GLuint gt = surf_color_tex(t, &lv, &tg);
+        if (mem && gt && w && h) {
+            gl_touched();
+            uint32_t pitch = pitch_of(s->fmt, s->w), bp = bpp(s->fmt);
+            const uint8_t* src = KMEM + mem + (size_t)sy * pitch + (size_t)sx * bp;
+            GLenum in = t->tex ? t->tex->rt_internal : t->rt_internal;
+            glBindTexture(tg == GL_TEXTURE_2D ? GL_TEXTURE_2D : GL_TEXTURE_CUBE_MAP, gt);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            if (is_float_fmt(s->fmt) && in != GL_RGBA8 && in != GL_RGB10_A2) {
+                int comps = (s->fmt == F_A16B16G16R16F || s->fmt == F_A32B32G32R32F) ? 4 : (s->fmt == F_G16R16F || s->fmt == F_G32R32F) ? 2 : 1;
+                bool half_src = s->fmt == F_A16B16G16R16F || s->fmt == F_R16F || s->fmt == F_G16R16F;
+                bool half_dst = in == GL_RGBA16F || in == GL_R16F || in == GL_RG16F;
+                std::vector<uint8_t> out((size_t)w * h * comps * (half_dst ? 2 : 4));
+                for (uint32_t y = 0; y < h; ++y) {
+                    const uint8_t* r = src + (size_t)y * pitch;
+                    uint8_t* o = &out[(size_t)y * w * comps * (half_dst ? 2 : 4)];
+                    if (half_src == half_dst) memcpy(o, r, (size_t)w * comps * (half_src ? 2 : 4));
+                    else for (uint32_t i = 0; i < w * comps; ++i) { float v; memcpy(&v, r + 4 * i, 4); uint16_t hv = f32_to_f16(v); memcpy(o + 2 * i, &hv, 2); }
+                }
+                glTexSubImage2D(tg, lv, (GLint)dx, (GLint)dy, (GLsizei)w, (GLsizei)h, comps == 4 ? GL_RGBA : comps == 2 ? GL_RG : GL_RED,
+                                half_dst ? GL_HALF_FLOAT : GL_FLOAT, out.data());
+            } else if (!is_float_fmt(s->fmt)) {
+                std::vector<uint8_t> rgba;
+                to_rgba(s->fmt, src, w, h, pitch, rgba);
+                glTexSubImage2D(tg, lv, (GLint)dx, (GLint)dy, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            }
+        }
+    }
+    ret(c, 5, 0);
+}
 static void Dev_CreateQuery(KCpu* c) {
     if (A(2)) wr32(A(2), com_new(c_query, nullptr));
     ret(c, 3, 0);

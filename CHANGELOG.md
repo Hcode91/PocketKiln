@@ -16,7 +16,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   picture): Direct3D 9 vertex shaders can now read textures (they were reading the pixel shader's instead, so the
   characters' ambient light came from the depth buffer), the half-pixel correction moved the picture the wrong way
   (the auto-exposure's 1x1 brightness pass was never drawn, so the exposure ran to its maximum), plus predicated
-  instructions, the front/back-face sign, vPos, NaN-free cmp/cnd and sRGB only on 8-bit textures.
+  instructions, the front/back-face sign, vPos, NaN-free cmp/cnd and sRGB only on 8-bit textures. Then it was far too bright and orange:
+  float textures the game fills itself are now kept as float (they were squashed to 8 bits) and UpdateSurface
+  (which fills its sky / ambient colour table every frame) does its copy; it now looks like the night it should be.
 
 - **J2ME: add any game as your own.** A .jar that isn't on PocketKiln's list can now be added anyway: pick the screen
   size its build was made for (its manifest's guess comes first). Its settings are kept on your phone only, with the
