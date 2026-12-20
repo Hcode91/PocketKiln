@@ -15,6 +15,7 @@ namespace kgt {
 
 bool g_on = false;
 thread_local bool t_direct = false;
+thread_local int t_copies = 0;
 
 namespace {
 
@@ -106,8 +107,6 @@ void* alloc(uint32_t bytes) {
     if (l->chunks.empty()) l->chunks.push_back({(uint8_t*)malloc(k_chunk), k_chunk, 0});
     Chunk* c = &l->chunks[l->cur];
     if (c->used + bytes > c->cap) {
-        // a long list is handed over as it grows, so the drawing thread starts on it while the game goes on
-        if (l->bytes() >= (4u << 20)) { submit(false); return alloc(bytes); }
         ++l->cur;
         if (l->cur >= l->chunks.size()) l->chunks.push_back({nullptr, 0, 0});
         c = &l->chunks[l->cur];
@@ -118,6 +117,13 @@ void* alloc(uint32_t bytes) {
     void* p = c->mem + c->used;
     c->used += bytes;
     return p;
+}
+
+// A long list is handed over as it grows, so the drawing thread starts on it while the game goes on. Only between
+// commands: never between a copy (kgt::copy) and the command that reads it, which must be played from the same list
+// (a list is reused as soon as it has been played).
+void split_if_long() {
+    if (g_rec && g_rec->bytes() >= (4u << 20)) submit(false);
 }
 
 void submit(bool frame_end) {

@@ -32,6 +32,8 @@ inline bool direct() { return !g_on || t_direct; }
 struct alignas(16) Cmd { void (*run)(void*); void (*kill)(void*); uint32_t size; };
 
 void* alloc(uint32_t bytes);            // room in the list being recorded (stays put until it has been played)
+void split_if_long();                   // hands a long list over (only where no copy waits for its command)
+extern thread_local int t_copies;       // copies recorded whose command hasn't been yet
 void submit(bool frame_end);            // hands what's recorded to the drawing thread; at a frame's end, keeps the
                                         // game no more than one frame ahead
 void wait_done(std::atomic<bool>& done);
@@ -40,6 +42,7 @@ void log_stats();
 
 template <class F> inline void defer(F&& f) {
     using T = std::decay_t<F>;
+    if (!t_copies) split_if_long();
     uint32_t body = (uint32_t)((sizeof(T) + 15) & ~(size_t)15);
     void* p = alloc((uint32_t)sizeof(Cmd) + body);
     Cmd* c = (Cmd*)p;
@@ -47,10 +50,13 @@ template <class F> inline void defer(F&& f) {
     c->kill = [](void* q) { ((T*)q)->~T(); };
     c->size = (uint32_t)sizeof(Cmd) + body;
     new ((char*)p + sizeof(Cmd)) T(std::forward<F>(f));
+    t_copies = 0;   // (a command follows the copies it reads)
 }
 // A copy of `n` bytes in the list being recorded, freed with it.
 inline const void* copy(const void* src, size_t n) {
     if (!src || !n) return src;
+    if (!t_copies) split_if_long();
+    ++t_copies;
     uint32_t body = (uint32_t)((n + 15) & ~(size_t)15);
     void* p = alloc((uint32_t)sizeof(Cmd) + body);
     Cmd* c = (Cmd*)p;   // a command that does nothing: just room
