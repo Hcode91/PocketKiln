@@ -23,6 +23,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   thread of their own, so the GPU driver's work for one frame overlaps the game's work on the next (on for this game
   only, "render_thread" in its config). The camera drag on the right now moves the mouse (the game turns its camera
   with raw mouse input, which now works), as far as the finger moves, instead of pushing the stick in steps.
+- **Alan Wake's American Nightmare: no more flicker on the splash screens and menus with the drawing thread.** A video
+  frame's data (it fills a block of the command list of its own) was freed as soon as that block had been played, but
+  the upload that reads it sits in the next block, so the next video frame could overwrite it first: half-black
+  frames, green bands and smeared titles. Big blocks are now only given back once the whole list has been played.
 - **PS3: SPU programs recompiled to native code.** The SPU programs inside a PS3 game's EBOOT (inFAMOUS has eight:
   the Bink movie decoder and its SPURS jobs) are now recompiled to native code with the rest of the game, instead of
   running on the SPU interpreter; the interpreter still runs anything else (and the few instructions that talk to the

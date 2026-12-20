@@ -64,7 +64,12 @@ void play(List* l) {
             at += cmd->size;
             ++n;
         }
-        // a big chunk made for one large command goes back to the normal size
+    }
+    // only now, with the whole list played: a copy can be read by a command in the next chunk (a big upload's data fills
+    // a chunk of its own, and its command follows in a new one), so no chunk is freed or reused before the end
+    for (size_t i = 0; i <= l->cur && i < l->chunks.size(); ++i) {
+        Chunk& c = l->chunks[i];
+        // a big chunk made for one large copy goes back to the normal size
         if (c.cap > k_chunk) { free(c.mem); c.mem = (uint8_t*)malloc(k_chunk); c.cap = k_chunk; }
         c.used = 0;
     }
