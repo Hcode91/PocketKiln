@@ -47,6 +47,9 @@ struct GameConfig {
     std::string work_dir;
     // "menus_by_recentring": the game hides the pointer and draws its own, and puts the pointer back in the middle on
     // every frame of gameplay (it looks with the mouse): the touch controls take frames without that as a menu
+    // "render_thread": Direct3D 9's GL calls are played on a drawing thread of their own, so the driver's work for a
+    // frame overlaps the game's work on the next (runtime/gl_thread.h)
+    bool render_thread = false;
     bool menus_by_recentring = false;
     uint32_t fill_max_width = 0;   // if wider, narrower and shorter instead (same shape)
     uint32_t fill_height = 0;

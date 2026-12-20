@@ -192,6 +192,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
         }
     if (const J* w = root.get("work_dir")) if (w->t == J::STR) out.work_dir = w->s;
     if (const J* m = root.get("menus_by_recentring")) out.menus_by_recentring = m->t == J::BOOL && m->b;
+    if (const J* m = root.get("render_thread")) out.render_thread = m->t == J::BOOL && m->b;
     if (const J* m = root.get("skip_files")) for (auto& x : m->a) if (x.t == J::STR) out.skip_files.push_back(x.s);
     // "fill_screen": { "height": 768, "ini": [ { "file": "...", "section": "...", "key": "...", "value": "{w}", "from": "<default file>" } ] }
     if (const J* f = root.get("fill_screen")) {

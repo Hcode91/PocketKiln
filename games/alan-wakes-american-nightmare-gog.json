@@ -30,6 +30,7 @@
   ],
   "extra_entries_note": "msvcr100.dll: a code address reached by an indirect jump when the intro cutscene ends, which the recompiler misses",
   "build_rev": 1,
+  "render_thread": true,
   "redist": [
     {
       "installer": "__redist/vcredist_x86.exe",

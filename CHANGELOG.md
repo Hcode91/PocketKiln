@@ -19,6 +19,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   instructions, the front/back-face sign, vPos, NaN-free cmp/cnd and sRGB only on 8-bit textures. Then it was far too bright and orange:
   float textures the game fills itself are now kept as float (they were squashed to 8 bits) and UpdateSurface
   (which fills its sky / ambient colour table every frame) does its copy; it now looks like the night it should be.
+- **Alan Wake's American Nightmare: a drawing thread.** Its GL calls are recorded on the game thread and played on a
+  thread of their own, so the GPU driver's work for one frame overlaps the game's work on the next (on for this game
+  only, "render_thread" in its config). The camera drag on the right now moves the mouse (the game turns its camera
+  with raw mouse input, which now works), as far as the finger moves, instead of pushing the stick in steps.
 
 - **J2ME: add any game as your own.** A .jar that isn't on PocketKiln's list can now be added anyway: pick the screen
   size its build was made for (its manifest's guess comes first). Its settings are kept on your phone only, with the

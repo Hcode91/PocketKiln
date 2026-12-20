@@ -15,6 +15,7 @@
 #include <GLES3/gl3.h>
 #include <EGL/egl.h>
 #include "gl_bc_decode.h"   // DXT decoded by a shader where the driver takes no S3TC
+#include "gl_thread.h"      // the drawing thread (per game): gl* calls below go through its wrappers
 
 #include <algorithm>
 #include <atomic>
@@ -397,6 +398,11 @@ struct Device {
 // draw-path caches below re-send their state on the next draw.
 static uint32_t g_gl_epoch = 1;
 static inline void gl_touched() { ++g_gl_epoch; }
+// Runs f where GL is: now, or (with the drawing thread) recorded to run there. f must take its inputs by value.
+template <class F> static void on_gl(F f) { if (kgt::direct()) f(); else kgt::defer(std::move(f)); }
+// "render_thread" in the game's config (rt_start.cpp): CreateDevice moves GL to a drawing thread
+static bool g_want_render_thread = false;
+void d3d9_use_render_thread(bool on) { g_want_render_thread = on; }
 static uint64_t g_up_bytes, g_vb_bytes;  // streamed vertex data since the last perf line: *UP draws, locked buffers
 
 // Streaming ring for DrawPrimitiveUP data. Split into 3 segments; a frame (or an overflowing run of
@@ -415,6 +421,7 @@ typedef void (*PFN_BufferStorageEXT)(GLenum, GLsizeiptr, const void*, GLbitfield
 static constexpr GLbitfield k_map_persistent = 0x0040, k_map_coherent = 0x0080;  // GL_MAP_PERSISTENT/COHERENT_BIT_EXT
 
 static void ring_init(StreamRing& r, GLenum target, uint32_t seg_bytes) {
+    if (!kgt::direct()) { kgt::sync([&] { ring_init(r, target, seg_bytes); }); return; }
     r.target = target;
     r.seg = seg_bytes;
     glGenBuffers(1, &r.buf);
@@ -433,9 +440,27 @@ static void ring_init(StreamRing& r, GLenum target, uint32_t seg_bytes) {
     if (!r.ptr) glBufferData(target, (GLsizeiptr)seg_bytes * 3, nullptr, GL_STREAM_DRAW);
 }
 
+// Marks segment `done` with a fence and waits until the GPU has finished with segment `next`.
+static void ring_fences(StreamRing& r, uint32_t done, uint32_t next) {
+    if (r.fence[done]) glDeleteSync(r.fence[done]);
+    r.fence[done] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (r.fence[next]) {
+        glClientWaitSync(r.fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        glDeleteSync(r.fence[next]);
+        r.fence[next] = nullptr;
+    }
+}
 // Moves on to the next segment, waiting until the GPU has finished reading it.
 static void ring_next(StreamRing& r) {
     if (!r.buf) return;
+    if (!kgt::direct()) {   // the fences live on the drawing thread (it writes the segments, in order)
+        uint32_t done = r.cur, next = (r.cur + 1) % 3;
+        StreamRing* rp = &r;
+        kgt::defer([rp, done, next] { ring_fences(*rp, done, next); });
+        r.cur = next;
+        r.off = 0;
+        return;
+    }
     if (r.fence[r.cur]) glDeleteSync(r.fence[r.cur]);
     r.fence[r.cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     r.cur = (r.cur + 1) % 3;
@@ -467,6 +492,7 @@ bool d3d_thread_check(const char* name) {
     thread_local int state = 0;   // 0 not yet, 1 has a shared context, 2 couldn't get one
     if (!state) {
         state = kplat::gl_acquire_shared() ? 1 : 2;
+        if (state == 1) kgt::t_direct = true;   // (its own context: GL directly, not through the drawing thread)
         log("Direct3D from a second thread: %s", state == 1 ? "on a shared GL context" : "no GL context could be made for it");
     }
     static std::atomic<int> logged{0};
@@ -559,6 +585,7 @@ static GLuint load_program_binary(const std::string& path) {
     return 0;
 }
 static void preload_shader_cache() {
+    if (!kgt::direct()) { kgt::sync([] { preload_shader_cache(); }); return; }
     std::string dir = shader_cache_dir();
     if (dir.empty()) return;
     double t0 = now_seconds();
@@ -576,6 +603,7 @@ static void preload_shader_cache() {
     if (n) log("shader cache: %d programs read ahead in %.0f ms", n, (now_seconds() - t0) * 1000.0);
 }
 static GLuint build_program(const std::string& vs, const std::string& fs_in, std::string& err) {
+    if (!kgt::direct()) return kgt::sync([&] { return build_program(vs, fs_in, err); });   // (whole, on the drawing thread)
     std::string fs = kplat::perf_fs(fs_in);   // the "medium precision pixel shaders" switch
     if (const char* hk = getenv("KILN_PSHACK")) {   // desktop testing: "find<TAB>replace" lines applied to matching shaders
         if (FILE* f = fopen(hk, "r")) {
@@ -797,6 +825,7 @@ static void rt_format_swizzle(GLenum target, const RtFormat& f) {
 // pixel of it is drawn (Alan Wake's American Nightmare's lighting passes only touch lit areas) then picks up garbage
 // (another pass's depth values as alpha, ~35): hard-edged black / cyan / white blotches. DXVK zeroes them as well.
 static void zero_new_target(GLenum target, GLuint tex, uint32_t levels, uint32_t w, uint32_t h) {
+    if (!kgt::direct()) { kgt::defer([=] { zero_new_target(target, tex, levels, w, h); }); return; }
     static GLuint fbo = 0;
     if (!fbo) glGenFramebuffers(1, &fbo);
     GLint prev = 0;
@@ -905,6 +934,21 @@ static void tex_upload(Tex* t, int face, int level) {
     if (is_dxt(t->fmt)) {   // the GPU decodes it where it can (a phone whose driver takes no S3TC)
         int bc = t->fmt == F_DXT1 ? 1 : (t->fmt == F_DXT2 || t->fmt == F_DXT3) ? 2 : 3;
         GLenum tg = t->kind == 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D;
+        if (!kgt::direct()) {   // decoded on the drawing thread (from a copy), the CPU decoder there if that fails
+            uint32_t pitch = pitch_of(t->fmt, w), fmt = t->fmt;
+            GLuint gl = t->gl;
+            const uint8_t* src = (const uint8_t*)kgt::copy(KMEM + t->mem[idx], level_bytes(t->fmt, w, h));
+            kgt::defer([=] {
+                if (kgl_bc::decode(bc, tg, gl, gl_level, 0, 0, 0, (int)w, (int)h, src, pitch, log)) return;
+                std::vector<uint8_t> px;
+                to_rgba(fmt, src, w, h, pitch, px);
+                ::glBindTexture(tg == GL_TEXTURE_2D ? GL_TEXTURE_2D : GL_TEXTURE_CUBE_MAP, gl);
+                ::glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                ::glTexSubImage2D(tg, gl_level, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            });
+            kgt::set_unpack_alignment(1);
+            return;
+        }
         if (kgl_bc::decode(bc, tg, t->gl, gl_level, 0, 0, 0, (int)w, (int)h, KMEM + t->mem[idx], pitch_of(t->fmt, w), log)) return;
     }
     if (float_upload(t, t->kind == 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D, gl_level, KMEM + t->mem[idx], w, h)) return;
@@ -1464,6 +1508,7 @@ static Program* ff_program(Device* d, VDecl* decl, uint32_t* tex_mask) {
     return last_pr;
 }
 static Program* ff_program_build(Device* d, VDecl* decl, uint32_t* tex_mask) {
+    if (!kgt::direct()) return kgt::sync([&] { return ff_program_build(d, decl, tex_mask); });
     bool rhw = false, has_normal = false, has_col0 = false, has_col1 = false;
     int ntc = 0;
     for (auto& e : decl->elems) {
@@ -1592,6 +1637,7 @@ static void mat_mul(const float* a, const float* b, float* o) {
 static const char* const k_ff_uniforms[17] = {"k_wvp", "k_wv", "k_vp", "k_posfix", "k_amb", "k_ldir", "k_ldif", "k_matdif", "k_matamb",
                                               "k_colvtx", "k_fogp", "k_tfactor", "k_fogcol", "k_atfunc", "k_atref", "k_matemi", "k_msrc"};
 static void program_locations(Program& pr) {
+    if (!kgt::direct()) { kgt::sync([&] { program_locations(pr); }); return; }
     pr.loc_c = glGetUniformLocation(pr.prog, "c");
     pr.loc_ci = glGetUniformLocation(pr.prog, "ci");
     pr.loc_cb = glGetUniformLocation(pr.prog, "cb");
@@ -2039,7 +2085,11 @@ static uint32_t ring_put(StreamRing& r, const void* data, uint32_t bytes, uint32
         abs = place();
     }
     g_up_bytes += bytes;
-    if (r.ptr) {
+    if (r.ptr && !kgt::direct()) {   // written by the drawing thread, after its wait for that segment
+        const void* src = kgt::copy(data, bytes);
+        uint8_t* dst = r.ptr + abs;
+        kgt::defer([dst, src, bytes] { memcpy(dst, src, bytes); });
+    } else if (r.ptr) {
         memcpy(r.ptr + abs, data, bytes);
     } else {
         glBindBuffer(r.target, r.buf);
@@ -2156,6 +2206,7 @@ static void D3D9_CreateDevice(KCpu* c) {
     // round to nearest. The game's float maths was written (and tuned) under that mode.
     if (!(A(4) & 0x2u)) c->fcw = (uint16_t)(c->fcw & ~0xF00u);
     if (!kplat::gl_init((int)w, (int)h)) { ret(c, 7, D3DERR_NOTAVAILABLE); return; }
+    if (g_want_render_thread) kgt::start([] { kplat::gl_release(); return true; }, [] { return kplat::gl_acquire(); });
     log("GL: %s / %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
     preload_shader_cache();
     d->pp[0] = w; d->pp[1] = h;
@@ -2402,11 +2453,11 @@ std::atomic<uint32_t> g_presents{0};     // frames shown so far
 
 static void present(Device* d) {
     double present_t0 = now_seconds();
-    {   // a GL error during the frame (a draw the driver refused): the first few, so a log shows them
+    on_gl([f = d->frame] {   // a GL error during the frame (a draw the driver refused): the first few, so a log shows them
         static int told = 0;
         GLenum e = glGetError();
-        if (e != GL_NO_ERROR && told < 8) { ++told; log("d3d9: GL error %04X during frame %d", e, d->frame); }
-    }
+        if (e != GL_NO_ERROR && told < 8) { ++told; log("d3d9: GL error %04X during frame %d", e, f); }
+    });
     gl_touched();
     ring_next(g_vring);
     ring_next(g_iring);
@@ -2429,11 +2480,16 @@ static void present(Device* d) {
     float sx = sw / bw, sy = sh / bh, s = std::min(sx, sy);
     float w = bw * s / sw * 2, h = bh * s / sh * 2;
     glUseProgram(d->blit_prog);
-    glUniform4f(glGetUniformLocation(d->blit_prog, "r"), -w / 2, -h / 2, w, h);
+    static GLint loc_r = -2, loc_t = -2, loc_ramp = -2, loc_g = -2;   // (the blit program is made once)
+    if (loc_r == -2) {
+        loc_r = glGetUniformLocation(d->blit_prog, "r"); loc_t = glGetUniformLocation(d->blit_prog, "t");
+        loc_ramp = glGetUniformLocation(d->blit_prog, "ramp"); loc_g = glGetUniformLocation(d->blit_prog, "g");
+    }
+    glUniform4f(loc_r, -w / 2, -h / 2, w, h);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, d->backbuffer->gl_tex);
     glBindSampler(0, 0);
-    glUniform1i(glGetUniformLocation(d->blit_prog, "t"), 0);
+    glUniform1i(loc_t, 0);
     // the game's gamma ramp (its brightness setting on PC): a 256-entry lookup per channel
     if (d->gamma_dirty) {
         d->gamma_dirty = false;
@@ -2452,12 +2508,12 @@ static void present(Device* d) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
     bool ramp = !d->gamma_identity && d->gamma_tex;
-    glUniform1i(glGetUniformLocation(d->blit_prog, "ramp"), ramp ? 1 : 0);
+    glUniform1i(loc_ramp, ramp ? 1 : 0);
     if (ramp) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, d->gamma_tex);
         glBindSampler(1, 0);
-        glUniform1i(glGetUniformLocation(d->blit_prog, "g"), 1);
+        glUniform1i(loc_g, 1);
         glActiveTexture(GL_TEXTURE0);
     }
     glBindVertexArray(d->vao);
@@ -2467,8 +2523,15 @@ static void present(Device* d) {
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     if (g_perf_overlay) perf_overlay(sh);
-    kplat::gl_swap();
-    kplat::on_frame(d->frame++);
+    if (kgt::g_on) {   // the swap is played on the drawing thread; the game goes on with the next frame
+        int f = d->frame++;
+        kgt::defer([f] { kplat::gl_swap(); kplat::on_frame(f); });
+        kgt::submit(true);
+        kgt::log_stats();
+    } else {
+        kplat::gl_swap();
+        kplat::on_frame(d->frame++);
+    }
     g_last_present_secs = now_seconds() - present_t0;
 }
 static void debug_poke() {   // debug: KILN_POKE=addr=value,... written before every present

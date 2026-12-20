@@ -225,6 +225,7 @@ void register_winsock();
 void register_gmotor_net();   // rt_netstub.cpp
 void window_fit_mode(uint32_t hwnd, int w, int h);   // rt_user32.cpp
 void cursor_menus_by_recentring();   // rt_user32.cpp: GameConfig::menus_by_recentring
+void d3d9_use_render_thread(bool on);   // rt_d3d9.cpp: GameConfig::render_thread
 void window_fit_windowed(uint32_t hwnd, int w, int h);   // rt_user32.cpp: only when the shapes differ
 void winsock_host_aliases(const std::map<std::string, std::string>& a);
 void registry_configure(const std::map<std::string, std::string>& values);   // rt_misc.cpp: GameConfig::registry

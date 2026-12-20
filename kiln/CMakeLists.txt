@@ -122,6 +122,7 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_dsound.cpp runtime/rt_ddraw.cpp runtime/rt_tapmenu.cpp runtime/rt_cdaudio.cpp runtime/rt_fmod3.cpp runtime/rt_xaudio2.cpp runtime/rt_glu.cpp
         runtime/rt_winsock.cpp runtime/rt_netstub.cpp
         runtime/rt_d3d9.cpp
+        runtime/gl_thread.cpp
         runtime/rt_dxvk9.cpp
         runtime/rt_d3d10.cpp
         runtime/rt_steam.cpp
