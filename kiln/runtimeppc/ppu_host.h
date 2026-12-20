@@ -99,6 +99,14 @@ extern unsigned g_ppu_table_n;
 std::string ps3_boot(const std::string& eboot, const std::string& root, const std::string& save_root);
 // the host shows each flipped frame: X8R8G8B8 rows, big-endian in memory, pitch bytes apart
 extern void (*g_present)(const uint8_t* pixels, uint32_t w, uint32_t h, uint32_t pitch);
+// the host's OpenGL ES 3 for the GPU renderer (rsx_gl.cpp), all called on the RSX thread; none (or init failing): the
+// software renderer, and g_present shows frames
+struct GlHost {
+    bool (*init)();                         // makes a GLES 3 context current on this thread
+    bool (*begin_frame)(int* w, int* h);    // framebuffer 0 ready to draw a frame into, and its size; false: no window now
+    void (*end_frame)();                    // shows it
+};
+extern const GlHost* g_gl_host;
 extern std::atomic<uint32_t> g_pad_buttons, g_pad_sticks;
 uint32_t tls_alloc();   // a TLS block for the calling/new thread; returns the value for r13
 void run_guest(PPU* c, uint32_t opd);   // call a guest function through its descriptor (r3.. already set)

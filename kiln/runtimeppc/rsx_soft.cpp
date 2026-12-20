@@ -5,6 +5,7 @@
 // against.
 // SPDX-License-Identifier: MIT
 #include "ppu_host.h"
+#include "rsx_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -21,16 +22,14 @@ namespace ps3 {
 uint32_t gcm_offset_to_ea(uint32_t off, uint32_t location);   // ppu_gcm.cpp: location 0 local, 1 main (io)
 
 bool rsx_write_png(const std::string& path, uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch);
-namespace {
-
-struct V4 { float x = 0, y = 0, z = 0, w = 0; float& operator[](int i) { return (&x)[i]; } float operator[](int i) const { return (&x)[i]; } };
-static inline float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+namespace rsx {
 
 uint32_t reg[0x10000 / 4];          // method registers by (method >> 2)
 uint32_t vp_ucode[512 * 4];         // transform program slots
 uint32_t vp_load = 0;               // next word to write
 float vp_const[468 * 4];
 uint32_t vc_load = 0;
+uint64_t vp_const_serial = 0;
 V4 attr_const[16];                  // SET_VERTEX_DATA*_M (immediate attributes)
 uint32_t prim = 0;                  // between BEGIN and END
 std::vector<uint32_t> draw_first, draw_count;   // DRAW_ARRAYS ranges
@@ -39,14 +38,12 @@ std::vector<uint32_t> inline_data;              // INLINE_ARRAY words
 uint64_t draws = 0, tris = 0;
 // immediate mode: inside BEGIN_END with no arrays, writing attribute 0 (the position) sends a vertex with the
 // current values of all of them (Bink's movies are drawn this way)
-struct ImmVtx { V4 a[16]; };
 std::vector<ImmVtx> imm_verts;
 void imm_attr_written(uint32_t i, bool last) {
     if (i == 0 && last && prim != 0) { ImmVtx v; memcpy(v.a, attr_const, sizeof v.a); imm_verts.push_back(v); }
 }
 
 
-inline uint32_t R(uint32_t m) { return reg[m >> 2]; }
 
 // ---------------------------------------------------------------- memory
 uint32_t ea_of(uint32_t off, uint32_t loc) { return gcm_offset_to_ea(off, loc); }
@@ -172,7 +169,7 @@ int attr_type_size(uint32_t type) {
     switch (type) { case 1: case 5: return 2; case 2: return 4; case 3: return 2; case 4: case 7: return 1; case 6: return 4; }
     return 4;
 }
-static float half_to_float(uint16_t h) {
+float half_to_float(uint16_t h) {
     uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023, f;
     if (e == 0) { if (!m) f = s << 31; else { float v = std::ldexp((float)m, -24); return s ? -v : v; } }
     else if (e == 31) f = (s << 31) | 0x7F800000 | (m << 13);
@@ -218,11 +215,6 @@ void fetch_vertex(uint32_t index, V4* in) {
 }
 
 // ---------------------------------------------------------------- textures
-struct Tex {
-    uint32_t ea = 0, w = 1, h = 1, fmt = 0, pitch = 0, remap = 0;
-    bool linear = false, enabled = false, unnorm = false;
-    uint32_t wrap_s = 1, wrap_t = 1;
-};
 
 uint32_t morton(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     // the RSX swizzle: interleave x and y bits while both have bits left, then the rest of the longer one
@@ -365,7 +357,6 @@ V4 sample(int unit, V4 uv) {
 }
 
 // ---------------------------------------------------------------- fragment program
-struct FpProgram { std::vector<uint32_t> w; };
 
 inline uint32_t fpw(uint32_t ea) { uint32_t v = r32(ea); return (v << 16) | (v >> 16); }
 
@@ -557,14 +548,6 @@ V4 run_fp(const FpProgram& p, const FpIn& in, bool& kill, V4* mrt = nullptr) {
 }
 
 // ---------------------------------------------------------------- surfaces and rasteriser
-struct Surface {
-    uint32_t color_ea = 0, depth_ea = 0, pitch = 0, zpitch = 0, w = 0, h = 0, fmt = 0, zfmt = 0, x = 0, y = 0;
-    bool swizzled = false;
-    // SET_SURFACE_COLOR_TARGET: which of the four colour surfaces (A B C D) are written; color_ea/pitch is the first of them
-    int ntargets = 0;
-    uint32_t target_ea[4] = {}, target_pitch[4] = {};
-    int target_out[4] = {};   // which fragment output feeds each written surface
-};
 Surface surface() {
     Surface s;
     uint32_t f = R(0x208);
@@ -902,6 +885,34 @@ void draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>* imm =
 }
 
 void flush_draw() {
+    if (rsx_gl_active()) {   // the GPU draws it; restarts stay in the list (the strips start again there)
+        std::vector<uint32_t> idx;
+        for (size_t k = 0; k < draw_first.size(); ++k) {
+            if (k) idx.push_back(RSX_RESTART);
+            for (uint32_t i = 0; i < draw_count[k]; ++i) idx.push_back(draw_first[k] + i);
+        }
+        if (!idx_first.empty()) {
+            uint32_t ia = R(0x181C), id = R(0x1820);
+            uint32_t ea = ea_of(ia, id & 1 ? 1 : 0);
+            bool u16 = ((id >> 4) & 15) == 1;
+            bool restart = R(0x1DAC) & 1;
+            uint32_t rindex = R(0x1DB0);
+            for (size_t k = 0; k < idx_first.size(); ++k) {
+                if (!idx.empty()) idx.push_back(RSX_RESTART);
+                for (uint32_t i = 0; i < idx_count[k]; ++i) {
+                    uint32_t j = idx_first[k] + i;
+                    uint32_t v = u16 ? r16(ea + 2 * j) : r32(ea + 4 * j);
+                    idx.push_back(restart && v == rindex ? RSX_RESTART : v);
+                }
+            }
+        }
+        if (!idx.empty()) rsx_gl_draw(idx, nullptr);
+        else if (!imm_verts.empty()) rsx_gl_draw({}, &imm_verts);
+        if (!idx.empty() || !imm_verts.empty()) ++draws;
+        imm_verts.clear();
+        draw_first.clear(); draw_count.clear(); idx_first.clear(); idx_count.clear(); inline_data.clear();
+        return;
+    }
     std::vector<uint32_t> idx;
     for (size_t k = 0; k < draw_first.size(); ++k)
         for (uint32_t i = 0; i < draw_count[k]; ++i) idx.push_back(draw_first[k] + i);
@@ -930,6 +941,7 @@ void flush_draw() {
 }
 
 void clear_surface(uint32_t mask) {
+    if (rsx_gl_active()) { rsx_gl_clear(mask); return; }
     Surface s = surface();
     if (dbg_draws > 0 && draws >= 1) {
         static uint64_t skip = 0;
@@ -966,7 +978,8 @@ void clear_surface(uint32_t mask) {
     }
 }
 
-}  // namespace
+}  // namespace rsx
+using namespace rsx;
 
 void rsx_method(uint32_t m, uint32_t arg) {
     if (m >= 0x10000) return;
@@ -976,7 +989,7 @@ void rsx_method(uint32_t m, uint32_t arg) {
         return;
     }
     if (m >= 0x1F00 && m < 0x1F80) {   // TRANSFORM_CONSTANT
-        if (vc_load < 468 * 4) memcpy(&vp_const[vc_load++], &arg, 4);
+        if (vc_load < 468 * 4) { memcpy(&vp_const[vc_load++], &arg, 4); ++vp_const_serial; }
         return;
     }
     if (m >= 0x1C00 && m < 0x1D00) {   // VERTEX_DATA4F_M
@@ -1028,6 +1041,12 @@ uint64_t rsx_tri_count() { return tris; }
 
 // write the display buffer to a PNG (desktop checks of what the game shows)
 bool rsx_write_png(const std::string& path, uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch) {
+    std::vector<uint8_t> gl;   // drawn by the GPU: what it drew, laid out as in memory
+    const uint8_t* src = PPUMEM;
+    uint32_t base = ea;
+    if (rsx_gl_read(ea, w, h, pitch, gl)) { src = gl.data(); base = 0; }
+    auto r32 = [&](uint32_t a) { return (uint32_t)src[a] << 24 | src[a + 1] << 16 | src[a + 2] << 8 | src[a + 3]; };
+    ea = base;
     std::vector<uint8_t> raw;
     raw.reserve((size_t)(w * 3 + 1) * h);
     for (uint32_t y = 0; y < h; ++y) {

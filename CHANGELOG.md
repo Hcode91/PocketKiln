@@ -27,6 +27,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   the Bink movie decoder and its SPURS jobs) are now recompiled to native code with the rest of the game, instead of
   running on the SPU interpreter; the interpreter still runs anything else (and the few instructions that talk to the
   rest of the system). PS3 games need rebuilding once.
+- **PS3: the GPU draws the graphics.** A new OpenGL ES renderer replaces the software one: the RSX's vertex and
+  fragment programs are translated to GPU shaders, render targets live on the GPU, and textures are decoded once and
+  kept until the game changes them. inFAMOUS now gets past the opening movies to the title screen ("Press the Start
+  Button" over Empire City). The software renderer is still there if the phone's OpenGL ES can't start.
 
 - **J2ME: add any game as your own.** A .jar that isn't on PocketKiln's list can now be added anyway: pick the screen
   size its build was made for (its manifest's guess comes first). Its settings are kept on your phone only, with the

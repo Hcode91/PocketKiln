@@ -1,16 +1,19 @@
 // PocketKiln - the PS3 player on Android (libkilnps3.so): the PS3 runtime (kiln/runtimeppc) with the phone's side of
 // it for Ps3GameActivity: the game's library loaded and started on a thread of its own, each flipped frame drawn on
-// the activity's Surface, cellAudio's mix played through AAudio, and the pad from the on-screen buttons or a controller.
+// the activity's Surface (drawn with OpenGL ES by the GPU renderer, else copied in), cellAudio's mix played through AAudio, and the pad from the on-screen buttons or a controller.
 // SPDX-License-Identifier: MIT
 #include <jni.h>
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <EGL/egl.h>
 #include <dlfcn.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -61,6 +64,71 @@ void present(const uint8_t* px, uint32_t w, uint32_t h, uint32_t pitch) {
     }
     ANativeWindow_unlockAndPost(g_win);
 }
+
+// ---------------------------------------------------------------- the GPU renderer's GL (on the RSX thread)
+// The window can come and go (the activity's surface): a pbuffer stands in while there's none. The surface the
+// renderer draws to follows g_win at the start of each frame; when the activity loses its surface it waits (a
+// little) for the renderer to let go of it.
+EGLDisplay g_dpy = EGL_NO_DISPLAY;
+EGLConfig g_cfg = nullptr;
+EGLContext g_ctx = EGL_NO_CONTEXT;
+EGLSurface g_pb = EGL_NO_SURFACE, g_ws = EGL_NO_SURFACE;
+ANativeWindow* g_ws_win = nullptr;   // the window g_ws draws to
+std::atomic<bool> g_gl_up{false};
+std::condition_variable g_win_cv;
+
+bool gl_init() {
+    g_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (!eglInitialize(g_dpy, nullptr, nullptr)) return false;
+    EGLint attr[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT, EGL_RED_SIZE, 8,
+                     EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+    EGLint n = 0;
+    if (!eglChooseConfig(g_dpy, attr, &g_cfg, 1, &n) || n == 0) return false;
+    EGLint cattr[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    g_ctx = eglCreateContext(g_dpy, g_cfg, EGL_NO_CONTEXT, cattr);
+    if (g_ctx == EGL_NO_CONTEXT) return false;
+    EGLint pb[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+    g_pb = eglCreatePbufferSurface(g_dpy, g_cfg, pb);
+    if (g_pb == EGL_NO_SURFACE || !eglMakeCurrent(g_dpy, g_pb, g_pb, g_ctx)) return false;
+    g_gl_up = true;
+    __android_log_print(ANDROID_LOG_INFO, "PocketKiln", "PS3: drawing with OpenGL ES");
+    return true;
+}
+
+void gl_drop_window() {   // (g_win_m held)
+    if (g_ws == EGL_NO_SURFACE) return;
+    eglMakeCurrent(g_dpy, g_pb, g_pb, g_ctx);
+    eglDestroySurface(g_dpy, g_ws);
+    g_ws = EGL_NO_SURFACE;
+    g_ws_win = nullptr;
+    g_win_cv.notify_all();
+}
+
+bool gl_begin(int* w, int* h) {
+    std::lock_guard<std::mutex> g(g_win_m);
+    if (g_ws_win != g_win) gl_drop_window();
+    if (!g_win || g_paused) return false;
+    if (g_ws == EGL_NO_SURFACE) {
+        g_ws = eglCreateWindowSurface(g_dpy, g_cfg, g_win, nullptr);
+        if (g_ws == EGL_NO_SURFACE) return false;
+        g_ws_win = g_win;
+    }
+    if (!eglMakeCurrent(g_dpy, g_ws, g_ws, g_ctx)) { gl_drop_window(); return false; }
+    eglSwapInterval(g_dpy, 0);   // the game paces itself (and the RSX thread mustn't wait on the display)
+    EGLint ww = 0, wh = 0;
+    eglQuerySurface(g_dpy, g_ws, EGL_WIDTH, &ww);
+    eglQuerySurface(g_dpy, g_ws, EGL_HEIGHT, &wh);
+    *w = ww; *h = wh;
+    return ww > 0 && wh > 0;
+}
+
+void gl_end() {
+    std::lock_guard<std::mutex> g(g_win_m);
+    if (g_ws != EGL_NO_SURFACE && !eglSwapBuffers(g_dpy, g_ws)) gl_drop_window();
+    if (g_ws != EGL_NO_SURFACE) eglMakeCurrent(g_dpy, g_pb, g_pb, g_ctx);   // off the window between frames
+}
+
+const GlHost g_android_gl = {gl_init, gl_begin, gl_end};
 
 // ---------------------------------------------------------------- sound: a ring of 48 kHz stereo floats
 constexpr size_t RING = 48000;   // a second
@@ -137,6 +205,7 @@ Java_com_hcode91_pocketkiln_Ps3GameActivity_nativeStart(JNIEnv* env, jobject, js
         auto nsecs = (const unsigned*)dlsym(h, "spu_sections_n");
         if (secs && nsecs) { g_spu_sections = secs; g_spu_sections_n = *nsecs; }
         g_present = present;
+        g_gl_host = &g_android_gl;
         start_audio();
         std::fprintf(stderr, "[ps3 host] %u functions, %u SPU code sections; starting %s from %s\n", g_ppu_table_n, g_spu_sections_n, eboot.c_str(),
                      game.c_str());
@@ -148,10 +217,13 @@ Java_com_hcode91_pocketkiln_Ps3GameActivity_nativeStart(JNIEnv* env, jobject, js
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Ps3GameActivity_nativeSurface(JNIEnv* env, jobject, jobject surface) {
-    std::lock_guard<std::mutex> g(g_win_m);
+    std::unique_lock<std::mutex> g(g_win_m);
     if (g_win) ANativeWindow_release(g_win);
     g_win = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
     g_win_w = g_win_h = 0;
+    // the GPU renderer still drawing to the old window: give it a moment to let go (it does at its next frame)
+    if (g_gl_up && g_ws != EGL_NO_SURFACE && g_ws_win != g_win)
+        g_win_cv.wait_for(g, std::chrono::milliseconds(250), [] { return g_ws == EGL_NO_SURFACE || g_ws_win == g_win; });
 }
 
 extern "C" JNIEXPORT void JNICALL

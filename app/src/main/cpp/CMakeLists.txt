@@ -87,7 +87,7 @@ target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/vita_header.cpp jni_vita.c
 # modules, SPURS with the SPU interpreter, the software RSX) with ps3_player.cpp's JNI. A game's library links against
 # it, so every runtime symbol is exported (whole-archive).
 add_library(kilnps3 SHARED ps3_player.cpp)
-target_link_libraries(kilnps3 PRIVATE -Wl,--whole-archive kiln_runtime_ps3 -Wl,--no-whole-archive kiln_core aaudio android log dl z)
+target_link_libraries(kilnps3 PRIVATE -Wl,--whole-archive kiln_runtime_ps3 -Wl,--no-whole-archive kiln_core EGL GLESv3 aaudio android log dl z)
 target_link_options(kilnps3 PRIVATE -Wl,-z,max-page-size=16384)
 # ppu_rt.h, ppu_vmx.h and spu_rec.h as strings: the headers a PS3 game's C is compiled against on the phone
 set(PS3_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtimeppc)

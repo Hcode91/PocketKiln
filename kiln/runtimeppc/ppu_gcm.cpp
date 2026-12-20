@@ -1,6 +1,6 @@
 // PocketKiln PS3 runtime - cellGcmSys and the RSX command processor. The game writes RSX commands into a FIFO in
 // main memory and moves the PUT pointer; the RSX thread here follows GET up to PUT: jumps, calls, semaphores,
-// labels, flips and handler calls. Drawing methods are collected for the renderer (not written yet).
+// labels, flips and handler calls. Drawing methods go to the renderer (rsx_gl.cpp on the GPU, else rsx_soft.cpp).
 // SPDX-License-Identifier: MIT
 #include "ppu_host.h"
 
@@ -46,6 +46,9 @@ static uint32_t ctrl_put() { return r32(g_gcm.control_addr); }
 static uint32_t ctrl_get() { return r32(g_gcm.control_addr + 4); }
 
 void rsx_method(uint32_t m, uint32_t arg);   // rsx_soft.cpp
+bool rsx_gl_active();                        // rsx_gl.cpp
+bool rsx_gl_present(uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch);
+void rsx_gl_poll();
 bool rsx_write_png(const std::string& path, uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch);
 uint64_t rsx_draw_count();
 uint64_t rsx_tri_count();
@@ -88,9 +91,10 @@ static void do_flip(uint32_t buffer) {
                 (unsigned long long)rsx_draw_count(), (unsigned long long)rsx_tri_count());
         }
     }
-    if (g_present && buffer < 8) {
+    if (buffer < 8) {
         auto& d = g_gcm.disp[buffer];
-        if (d.width && d.height) g_present(PPUMEM + MEM_RSX + d.offset, d.width, d.height, d.pitch);
+        if (d.width && d.height && !rsx_gl_present(MEM_RSX + d.offset, d.width, d.height, d.pitch) && g_present)
+            g_present(PPUMEM + MEM_RSX + d.offset, d.width, d.height, d.pitch);
     }
     if (g_gcm.flip_handler) call_guest(g_gcm.flip_handler, {1});
 }
@@ -134,8 +138,10 @@ static void method(uint32_t m, uint32_t arg) {
 
 static void rsx_thread() {
     adopt_host_thread("rsx");
+    rsx_gl_active();   // the GPU renderer's context is this thread's
     std::vector<uint32_t> call_stack;
     for (;;) {
+        rsx_gl_poll();
         uint32_t get = ctrl_get(), put = ctrl_put();
         if (get == put) {
             std::this_thread::sleep_for(std::chrono::microseconds(100));
