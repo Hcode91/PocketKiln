@@ -872,12 +872,66 @@ static GLuint surf_color_tex(Surf* s, int* level, GLenum* target) {
     return s->gl_tex;
 }
 
+
+// ------------------------------------------------------------------ render-target probe
+// For a few frames of each run (around 10 s and 40 s in), each time the game moves to another render target the one
+// it leaves is read back at five points, and any NaN, infinity or all-black result is logged with the shaders of
+// its last draw (and the first offending pixel shader's code): which pass makes a picture go black or blow out.
+// The readbacks stall the GPU, so only those frames do it.
+struct Probe {
+    int draws = 0;
+    Shader* vs = nullptr;
+    Shader* ps = nullptr;
+    int bad = 0;
+    bool dumped_glsl = false;
+};
+static Probe g_probe;
+static bool probe_frame(Device* d) { return (d->frame >= 300 && d->frame < 303) || (d->frame >= 1200 && d->frame < 1203); }
+static void probe_target(Device* d, Surf* c, const char* why) {
+    if (!c || !g_probe.draws) { g_probe.draws = 0; return; }
+    GLenum ri = c->tex ? c->tex->rt_internal : c->rt_internal;
+    bool fl = ri != GL_RGBA8 && ri != GL_RGB10_A2;
+    uint32_t w = c->w, h = c->h;
+    const uint32_t px[5][2] = {{w / 2, h / 2}, {w / 4, h / 4}, {3 * w / 4, h / 4}, {w / 4, 3 * h / 4}, {3 * w / 4, 3 * h / 4}};
+    float v[5][4];
+    int nan = 0, inf = 0, black = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (fl) glReadPixels((GLint)px[i][0], (GLint)px[i][1], 1, 1, GL_RGBA, GL_FLOAT, v[i]);
+        else {
+            uint8_t b[4] = {};
+            glReadPixels((GLint)px[i][0], (GLint)px[i][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, b);
+            for (int k = 0; k < 4; ++k) v[i][k] = b[k] / 255.f;
+        }
+        bool z = true;
+        for (int k = 0; k < 4; ++k) {
+            if (std::isnan(v[i][k])) ++nan;
+            else if (std::isinf(v[i][k])) ++inf;
+            if (k < 3 && v[i][k] != 0) z = false;
+        }
+        black += z;
+    }
+    GLenum e = glGetError();
+    const char* verdict = nan ? "NaN" : inf ? "INFINITE" : black == 5 ? "all black" : "ok";
+    log("probe frame %d %s: %ux%u fmt %u (GL %04X), %d draws, vs %08X ps %08X: %s; centre %g %g %g %g, corners %g %g %g / %g %g %g%s", d->frame, why,
+        w, h, c->tex ? c->tex->fmt : c->fmt, ri, g_probe.draws, g_probe.vs ? g_probe.vs->obj : 0, g_probe.ps ? g_probe.ps->obj : 0, verdict,
+        v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1], v[1][2], v[4][0], v[4][1], v[4][2], e ? " (readback failed)" : "");
+    if ((nan || inf) && !g_probe.dumped_glsl && g_probe.ps) {
+        g_probe.dumped_glsl = true;
+        const std::string& g = g_probe.ps->tr.glsl;
+        log("probe: the first pass with NaN/infinity, its pixel shader (%zu chars):", g.size());
+        for (size_t at = 0; at < g.size() && at < 24000; at += 900) log("probe ps: %s", g.substr(at, 900).c_str());
+    }
+    g_probe.draws = 0;
+}
+
 static void bind_fbo(Device* d) {
     static Surf* last_c[4] = {nullptr, nullptr, nullptr, nullptr};
     static Surf* last_ds = nullptr;
     static uint32_t last_epoch = 0;
     if (last_epoch == g_gl_epoch && last_c[0] == d->rt[0] && last_c[1] == d->rt[1] && last_c[2] == d->rt[2] && last_c[3] == d->rt[3] &&
         last_ds == d->ds) return;
+    if (probe_frame(d) && last_epoch == g_gl_epoch && last_c[0] && last_c[0] != d->rt[0]) probe_target(d, last_c[0], "left");
+    else g_probe.draws = 0;
     last_epoch = g_gl_epoch;
     for (int k = 0; k < 4; ++k) last_c[k] = d->rt[k];
     last_ds = d->ds;
@@ -1732,6 +1786,9 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         glVertexAttribPointer(loc, n, ty, norm, stride, (const void*)(uintptr_t)(base + e.offset));
         glVertexAttribDivisor(loc, divisor);
     }
+    g_probe.draws++;
+    g_probe.vs = d->vs;
+    g_probe.ps = d->ps;
     return true;
 }
 
@@ -2126,6 +2183,7 @@ static void present(Device* d) {
     perf_frame_start();
     cheats_apply();
     debug_camdump(d);
+    if (probe_frame(d) && d->rt[0]) { bind_fbo(d); probe_target(d, d->rt[0], "presented"); }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     int sw = kplat::surface_width(), sh = kplat::surface_height();
     glViewport(0, 0, sw, sh);
