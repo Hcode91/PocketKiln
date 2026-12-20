@@ -1084,8 +1084,11 @@ static void apply_states(Device* d) {
         glBlendColor(((bf >> 16) & 255) / 255.0f, ((bf >> 8) & 255) / 255.0f, (bf & 255) / 255.0f, (bf >> 24) / 255.0f);
     } else glDisable(GL_BLEND);
     uint32_t cull = rs[22];
-    if (cull == 1) { glDisable(GL_CULL_FACE); glFrontFace(GL_CCW); }
-    else { glEnable(GL_CULL_FACE); glCullFace(GL_BACK); glFrontFace(cull == 3 ? GL_CCW : GL_CW); }
+    // Rendering is y-flipped, so Direct3D's front faces (clockwise) are counter-clockwise in GL. GL's "front" always means
+    // Direct3D's front: vFace (gl_FrontFacing) and the two-sided stencil's CW/CCW ops then match in every cull mode.
+    glFrontFace(GL_CCW);
+    if (cull == 1) glDisable(GL_CULL_FACE);
+    else { glEnable(GL_CULL_FACE); glCullFace(cull == 3 ? GL_BACK : GL_FRONT); }
     if (rs[52]) {
         glEnable(GL_STENCIL_TEST);
         if (rs[185]) {
