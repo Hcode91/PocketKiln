@@ -169,7 +169,10 @@ struct Translator {
             for (int k = 0; k < 4; ++k) swz += cc[(sw >> (2 * k)) & 3];
         }
         std::string v = r + swz;
-        if (ty == R_PREDICATE) v = "vec4(" + v + ")";
+        if (ty == R_PREDICATE) {   // used as a value (if p0.x): NOT (13) is the only modifier it takes
+            if (((tok >> 24) & 0xF) == 13) return "vec4(not(" + v + "))";
+            return "vec4(" + v + ")";
+        }
         switch ((tok >> 24) & 0xF) {
         case 0: return v;
         case 1: return "(-" + v + ")";
@@ -186,6 +189,17 @@ struct Translator {
         case 12: return "(-abs(" + v + "))";
         default: return v;
         }
+    }
+
+    std::string cur_pred;   // the bvec4 an instruction's write is predicated on ("" when it isn't)
+
+    std::string pred_expr(uint32_t tok) {
+        uint32_t sw = (tok >> 16) & 0xFF;
+        const char* cc = "xyzw";
+        std::string v = "p" + std::to_string(rnum(tok)) + ".";
+        for (int k = 0; k < 4; ++k) v += cc[(sw >> (2 * k)) & 3];
+        preds.insert(rnum(tok));
+        return ((tok >> 24) & 0xF) == 13 ? "not(" + v + ")" : v;
     }
 
     struct Dst { std::string name; std::string mask; bool sat; int type; int num; int shift; };
@@ -225,6 +239,10 @@ struct Translator {
         }
         if (d.type == R_PREDICATE) {
             line(d.name + d.mask + " = bvec4(" + e + ")" + d.mask + ";");
+            return;
+        }
+        if (!cur_pred.empty()) {   // predicated (op p0.x ...): components whose predicate is false keep their old value
+            line(d.name + d.mask + " = mix(" + d.name + ", vec4(" + e + "), " + cur_pred + ")" + d.mask + ";");
             return;
         }
         line(d.name + d.mask + " = (" + e + ")" + d.mask + ";");
@@ -352,7 +370,7 @@ struct Translator {
                 prm.push_back(pa);
                 first = false;
             }
-            (void)pred_tok;
+            cur_pred = pred_tok ? pred_expr(pred_tok) : std::string();
             auto S = [&](int i) { return src(prm[i].tok, prm[i].rel, prm[i].has_rel); };
             if (ps && major < 2 && ps1_op(op, prm.size() > 0 ? prm[0].tok : 0, [&](int i) { return S(i); }, prm.size())) {
                 if (!err.empty()) return false;

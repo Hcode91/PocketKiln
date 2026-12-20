@@ -961,6 +961,8 @@ static void probe_target(Device* d, Surf* c, const char* why) {
             if (memcmp(d->psc[r], "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 32))
                 log("probe pc[%d] %g %g %g %g | pc[%d] %g %g %g %g", r, d->psc[r][0], d->psc[r][1], d->psc[r][2], d->psc[r][3], r + 1,
                     d->psc[r + 1][0], d->psc[r + 1][1], d->psc[r + 1][2], d->psc[r + 1][3]);
+        log("probe blend: enable %u src %u dst %u op %u, separate alpha %u (%u %u %u), colour write %X", d->rs[27], d->rs[19], d->rs[20],
+            d->rs[171], d->rs[206], d->rs[207], d->rs[208], d->rs[209], d->rs[168]);
         for (int k = 0; k < 16; ++k)
             if (Tex* t = d->tex[k])
                 log("probe s%d: %ux%u fmt %u (GL %04X) srgb %u filter %u/%u/%u addr %u/%u", k, t->w, t->h, t->fmt, t->rt_internal,
@@ -976,7 +978,7 @@ static void bind_fbo(Device* d) {
     if (last_epoch == g_gl_epoch && last_c[0] == d->rt[0] && last_c[1] == d->rt[1] && last_c[2] == d->rt[2] && last_c[3] == d->rt[3] &&
         last_ds == d->ds) return;
     if (probe_frame(d) && last_epoch == g_gl_epoch && last_c[0] && last_c[0] != d->rt[0]) probe_target(d, last_c[0], "left");
-    else g_probe.draws = 0;
+    else if (last_c[0] != d->rt[0]) g_probe.draws = 0;   // a depth-only change keeps counting into the same target
     last_epoch = g_gl_epoch;
     for (int k = 0; k < 4; ++k) last_c[k] = d->rt[k];
     last_ds = d->ds;
