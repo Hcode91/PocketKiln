@@ -923,7 +923,7 @@ static void probe_target(Device* d, Surf* c, const char* why) {
         for (int k = 0; k < 4; ++k) {
             if (std::isnan(q[k])) { n = true; continue; }
             if (std::isinf(q[k])) { f = true; continue; }
-            if (q[k] < 0) ng = true;
+            if (k < 3 && q[k] < -0.5f) ng = true;   // clearly negative colour (tiny negatives in alpha are harmless)
             if (q[k] > 1000) bg = true;
             mn[k] = std::min(mn[k], q[k]);
             mx[k] = std::max(mx[k], q[k]);
@@ -934,13 +934,15 @@ static void probe_target(Device* d, Surf* c, const char* why) {
     GLenum e = glGetError();
     const size_t tot = (size_t)w * h;
     const char* verdict = nan ? "NaN" : inf ? "INFINITE" : black == tot ? "all black" : "ok";
-    log("probe frame %d %s: %ux%u fmt %u (GL %04X), %d draws, vs %08X ps %08X: %s; centre %g %g %g %g, corners %g %g %g / %g %g %g%s", d->frame, why,
+    log("probe frame %d %s: %ux%u fmt %u (GL %04X), %d draws, vs %08X ps %08X: %s; centre %g %g %g %g, corners %g %g %g / %g %g %g%s%s%s", d->frame, why,
         w, h, c->tex ? c->tex->fmt : c->fmt, ri, g_probe.draws, g_probe.vs ? g_probe.vs->obj : 0, g_probe.ps ? g_probe.ps->obj : 0, verdict,
-        v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1], v[1][2], v[4][0], v[4][1], v[4][2], e ? " (readback failed)" : "");
-    log("probe   pixels %zu: NaN %zu, inf %zu, negative %zu, over 1000 %zu, black %zu; min %g %g %g %g, max %g %g %g %g", tot, nan, inf, neg,
+        v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1], v[1][2], v[4][0], v[4][1], v[4][2], e ? " (readback failed)" : "",
+        g_probe.ps && g_probe.ps->tr.glsl.find("gl_FrontFacing") != std::string::npos ? " [uses vFace]" : "",
+        g_probe.ps && g_probe.ps->tr.glsl.find("dFd") != std::string::npos ? " [uses dsx/dsy]" : "");
+    log("probe   pixels %zu: NaN %zu, inf %zu, negative colour %zu, over 1000 %zu, black %zu; min %g %g %g %g, max %g %g %g %g", tot, nan, inf, neg,
         big, black, mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3]);
     const bool bad_nan = (nan || inf) && !g_probe.dumped_glsl;
-    const bool bad_neg = fl && neg * 100 > tot && !g_probe.dumped_neg;   // over 1% negative colour on a float target
+    const bool bad_neg = fl && neg * 100 > tot && !g_probe.dumped_neg;   // over 1% clearly negative colour on a float target
     if ((bad_nan || bad_neg) && g_probe.ps) {
         if (bad_nan) g_probe.dumped_glsl = true;
         if (bad_neg) g_probe.dumped_neg = true;

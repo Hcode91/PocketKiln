@@ -601,7 +601,8 @@ struct Translator {
                 std::string nm = reg >= 100 ? "t" + std::to_string(reg - 100) : "v" + std::to_string(reg);
                 g << "  " << nm << " = " << varying_name(sem.first, sem.second) << ";\n";
             }
-            if (uses_vpos) g << "  k_vpos = vec4(gl_FragCoord.xy, 0.0, 0.0);\n";
+            // Direct3D 9 pixel centres are whole numbers (vPos of the top-left pixel is 0,0); GL's are at +0.5
+            if (uses_vpos) g << "  k_vpos = vec4(gl_FragCoord.xy - 0.5, 0.0, 0.0);\n";
             if (uses_vface) g << "  k_vface = vec4(gl_FrontFacing ? -1.0 : 1.0);\n";
             g << "  oC0 = vec4(0.0);\n";
         }
