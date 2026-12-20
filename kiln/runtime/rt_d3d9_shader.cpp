@@ -132,7 +132,8 @@ struct Translator {
         case R_CONSTINT: return std::string(ps ? "vec4(pci[" : "vec4(ci[") + std::to_string(num) + "])";
         case R_COLOROUT: if (num < 4) color_outs |= 1 << num; return "oC" + std::to_string(num);
         case R_DEPTHOUT: writes_depth = true; return "o_depth";
-        case R_SAMPLER: return "s" + std::to_string(num);
+        case R_SAMPLER: return (ps ? "s" : "vs") + std::to_string(num);   // vertex samplers have their own names (a GL
+                                                                               // uniform shared by both stages is one unit)
         case R_CONSTBOOL: return std::string(ps ? "pcb[" : "cb[") + std::to_string(num) + "]";
         case R_LOOP: uses_loop_reg = true; return "vec4(float(aL))";
         case R_MISC:
@@ -509,7 +510,7 @@ struct Translator {
                 int sn = rnum(prm[2].tok);
                 int ty = sampler_type.count(sn) ? sampler_type[sn] : 2;
                 std::string coord = S(1);
-                std::string s = "s" + std::to_string(sn);
+                std::string s = (ps ? "s" : "vs") + std::to_string(sn);
                 std::string uv = ty == 2 ? "(" + coord + ").xy" : "(" + coord + ").xyz";
                 std::string e;
                 if (op == 95) e = "textureLod(" + s + "," + uv + ",(" + coord + ").w)";
@@ -555,7 +556,7 @@ struct Translator {
                   "vec3 k_l2s(vec3 c){ c = clamp(c, 0.0, 1.0); return mix(c*12.92, 1.055*pow(c, vec3(1.0/2.4))-0.055, step(vec3(0.0031308), c)); }\n"
                   "vec4 k_dec(int n, vec4 c){ return ((k_srgbt >> n) & 1) != 0 ? vec4(k_s2l(c.rgb), c.a) : c; }\n";
         for (auto& [s, ty] : sampler_type)
-            g << "uniform " << (ty == 3 ? "samplerCube" : ty == 4 ? "highp sampler3D" : "sampler2D") << " s" << s << ";\n";
+            g << "uniform " << (ty == 3 ? "samplerCube" : ty == 4 ? "highp sampler3D" : "sampler2D") << (ps ? " s" : " vs") << s << ";\n";
         if (!ps) {
             for (auto& [reg, sem] : in_sem) g << "layout(location=" << reg << ") in vec4 a_v" << reg << ";\nvec4 v" << reg << ";\n";
             if (major >= 3) {

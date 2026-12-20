@@ -576,7 +576,28 @@ static void preload_shader_cache() {
     if (n) log("shader cache: %d programs read ahead in %.0f ms", n, (now_seconds() - t0) * 1000.0);
 }
 static GLuint build_program(const std::string& vs, const std::string& fs_in, std::string& err) {
-    const std::string fs = kplat::perf_fs(fs_in);   // the "medium precision pixel shaders" switch
+    std::string fs = kplat::perf_fs(fs_in);   // the "medium precision pixel shaders" switch
+    if (const char* hk = getenv("KILN_PSHACK")) {   // desktop testing: "find<TAB>replace" lines applied to matching shaders
+        if (FILE* f = fopen(hk, "r")) {
+            char ln[2048];
+            std::string marker;
+            bool first = true, hit = false;
+            while (fgets(ln, sizeof ln, f)) {
+                std::string l = ln;
+                while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+                if (first) { marker = l; first = false; hit = fs.find(marker) != std::string::npos; continue; }   // (every shader with it)
+                if (!hit) break;
+                size_t tab = l.find('\t');
+                if (tab == std::string::npos) continue;
+                std::string a = l.substr(0, tab), b = l.substr(tab + 1);
+                size_t at = fs.find(a);
+                if (at != std::string::npos) fs.replace(at, a.size(), b);
+                else log("PSHACK: not found: %s", a.c_str());
+            }
+            if (hit) log("PSHACK applied");
+            fclose(f);
+        }
+    }
     static std::string driver = std::string((const char*)glGetString(GL_RENDERER)) + "|" + (const char*)glGetString(GL_VERSION);
     uint64_t h = fnv64(fnv64(fnv64(1469598103934665603ull, driver), vs), "\x01" + fs);
     char name[32];
@@ -1181,6 +1202,39 @@ static GLenum wrap_mode(uint32_t a) {
     switch (a) { case 2: case 5: return GL_MIRRORED_REPEAT; case 3: case 4: return GL_CLAMP_TO_EDGE; default: return GL_REPEAT; }
 }
 
+// Vertex shader textures (vs_3_0 texldl; Direct3D's D3DVERTEXTEXTURESAMPLER0-3, kept in tex[16-19]) on GL units 16-19.
+// They were never bound: the vertex shader's s0 was the same GL uniform as the pixel shader's s0, so it read the pixel
+// shader's texture (Alan Wake's American Nightmare's characters read their spherical-harmonics ambient light from a
+// vertex texture and got the depth buffer instead: huge and negative light on Alan and others).
+static void bind_vertex_textures(Device* d, const std::vector<ShaderSampler>& samplers) {
+    static GLuint smp[4] = {};
+    static GLuint bound[4] = {};
+    static uint32_t epoch[4] = {};
+    for (auto& s : samplers) {
+        if (s.reg < 0 || s.reg >= 4) continue;
+        int u = 16 + s.reg;
+        Tex* t = d->tex[u];
+        if (t) tex_alloc(t);
+        GLenum tg = t ? t->target : (s.type == 3 ? GL_TEXTURE_CUBE_MAP : s.type == 4 ? GL_TEXTURE_3D : GL_TEXTURE_2D);
+        GLuint gl = t ? t->gl : 0;
+        if (bound[s.reg] != gl || epoch[s.reg] != g_gl_epoch) {
+            glActiveTexture(GL_TEXTURE0 + u);
+            glBindTexture(tg, gl);
+            bound[s.reg] = gl; epoch[s.reg] = g_gl_epoch;
+        }
+        if (!smp[s.reg]) glGenSamplers(1, &smp[s.reg]);
+        const uint32_t* ss = d->ss[u];
+        glSamplerParameteri(smp[s.reg], GL_TEXTURE_WRAP_S, wrap_mode(ss[1]));
+        glSamplerParameteri(smp[s.reg], GL_TEXTURE_WRAP_T, wrap_mode(ss[2]));
+        glSamplerParameteri(smp[s.reg], GL_TEXTURE_WRAP_R, wrap_mode(ss[3]));
+        bool lin = ss[6] != 1;
+        glSamplerParameteri(smp[s.reg], GL_TEXTURE_MAG_FILTER, lin && ss[5] != 1 ? GL_LINEAR : GL_NEAREST);
+        glSamplerParameteri(smp[s.reg], GL_TEXTURE_MIN_FILTER, (!t || t->levels <= 1 || ss[7] == 0) ? (lin ? GL_LINEAR : GL_NEAREST)
+                                                                : (lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST));
+        glBindSampler(u, smp[s.reg]);
+    }
+}
+
 static void bind_textures(Device* d, const std::vector<ShaderSampler>* samplers, uint32_t ff_mask) {
     struct Unit { GLuint gl = 0; GLenum target = 0; uint32_t epoch = 0; GLuint smp_bound = 0; GLint p[5] = {-1, -1, -1, -1, -1}; };
     static Unit units[16];
@@ -1508,6 +1562,10 @@ static void program_locations(Program& pr) {
         pr.loc_samp[s] = glGetUniformLocation(pr.prog, ("s" + std::to_string(s)).c_str());
         if (pr.loc_samp[s] >= 0) glUniform1i(pr.loc_samp[s], s);
     }
+    for (int s = 0; s < 4; ++s) {   // vertex texture samplers (D3DVERTEXTEXTURESAMPLER0-3): units 16-19
+        GLint l = glGetUniformLocation(pr.prog, ("vs" + std::to_string(s)).c_str());
+        if (l >= 0) glUniform1i(l, 16 + s);
+    }
 }
 // One shader with the fixed-function stage for the other half. The fixed-function vertex stage also writes the
 // varyings shaders use; the fixed-function pixel stage is given a header that reads them instead of its own.
@@ -1797,6 +1855,7 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         use_program(pr->prog);
         shader_uniforms(d, pr, decl, vpw, vph);
         bind_textures(d, &d->ps->tr.samplers, 0);
+        if (!d->vs->tr.samplers.empty()) bind_vertex_textures(d, d->vs->tr.samplers);
     } else if (d->vs || d->ps) {
         Program* ffp = ff_program(d, decl, &ff_mask);
         if (!ffp->ok) return false;
@@ -1807,6 +1866,7 @@ static bool setup_draw(Device* d, int32_t base_vertex, uint32_t up_stride) {
         ff_uniforms(d, pr, vpw, vph);
         if (d->ps) bind_textures(d, &d->ps->tr.samplers, 0);
         else bind_textures(d, nullptr, ff_mask);
+        if (d->vs && !d->vs->tr.samplers.empty()) bind_vertex_textures(d, d->vs->tr.samplers);
     } else {
         pr = ff_program(d, decl, &ff_mask);
         if (!pr->ok) return false;
@@ -2807,6 +2867,10 @@ static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
 // the first draw after which one holds negative colour: the draw that made it
 static void neg_check(Device* d, const char* kind) {
     static const char* spec = getenv("KILN_NEGCHECK");
+    if (spec && getenv("KILN_PSHACK")) {   // c223.x = 1 only in the checked frame, for frame-gated shader hacks
+        float want = d->frame == atoi(spec) ? 1.f : 0.f;
+        if (d->psc[223][0] != want) { d->psc[223][0] = want; d->psc_ser[223] = ++d->cser; d->ps_last = d->cser; }
+    }
     if (!spec || d->frame != atoi(spec)) return;
     static int n = 0;
     static std::set<const void*> bad;
@@ -2814,6 +2878,8 @@ static void neg_check(Device* d, const char* kind) {
     static int prev_n = 0;
     static std::string prev_desc, prev_glsl;
     static float prev_pc[224][4];
+    static Tex* prev_tex[16];
+    static std::string prev_defs;
     ++n;
     static GLuint fbo = 0;
     if (!fbo) glGenFramebuffers(1, &fbo);
@@ -2832,16 +2898,43 @@ static void neg_check(Device* d, const char* kind) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tg, t, lv);
         std::vector<float> px((size_t)c->w * c->h * 4);
         glReadPixels(0, 0, (GLint)c->w, (GLint)c->h, GL_RGBA, GL_FLOAT, px.data());
-        size_t neg = 0; float mn = 0;
-        for (size_t i = 0; i < px.size(); ++i) if ((i & 3) != 3 && px[i] < -0.5f) { ++neg; mn = std::min(mn, px[i]); }
+        size_t neg = 0; float mn = 0, cm[4] = {0, 0, 0, 0};
+        for (size_t i = 0; i < px.size(); ++i) { cm[i & 3] = std::min(cm[i & 3], px[i]); if ((i & 3) != 3 && px[i] < -0.5f) { ++neg; mn = std::min(mn, px[i]); } }
+        if (getenv("KILN_PSHACK") && neg) log("NEG: channel minimums %g %g %g %g", cm[0], cm[1], cm[2], cm[3]);
         if (neg) {
             bad.insert(c);
+            {   // where: a PPM, negative pixels red, the rest grey by brightness
+                char nm[96]; snprintf(nm, sizeof nm, "/tmp/awdump/negmask_%d.ppm", prev_n);
+                if (FILE* f = fopen(nm, "wb")) {
+                    fprintf(f, "P6 %u %u 255\n", c->w, c->h);
+                    for (int y = (int)c->h - 1; y >= 0; --y)
+                        for (uint32_t x = 0; x < c->w; ++x) {
+                            const float* q = &px[((size_t)y * c->w + x) * 4];
+                            bool n = q[0] < -0.5f || q[1] < -0.5f || q[2] < -0.5f;
+                            float l = std::min(1.f, std::max(0.f, (q[0] + q[1] + q[2]) / 3.f));
+                            unsigned char rgb[3] = {(unsigned char)(n ? 255 : l * 200), (unsigned char)(n ? 0 : l * 200), (unsigned char)(n ? 0 : l * 200)};
+                            fwrite(rgb, 1, 3, f);
+                        }
+                    fclose(f);
+                }
+            }
             log("NEG: target %p (rt%d %ux%u) has %zu negative colour values (min %g) before draw %d; made by draw %d: %s", (void*)c->tex, k,
                 c->w, c->h, neg, mn, n, prev_n, prev_desc.c_str());
             if (prev_ps) log("NEG: that draw's ps %p vs %p", prev_ps, prev_vs);
+            for (int u = 0; u < 16; ++u) {   // and its float inputs: already negative going in?
+                Tex* it = prev_tex[u];
+                if (!it || it->rt_internal == GL_RGBA8 || it->kind != 0 || !it->gl) continue;
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, it->gl, 0);
+                std::vector<float> q((size_t)it->w * it->h * 4);
+                glReadPixels(0, 0, (GLint)it->w, (GLint)it->h, GL_RGBA, GL_FLOAT, q.data());
+                size_t ng = 0, nan = 0; float lo = 0, hi = 0;
+                for (size_t i = 0; i < q.size(); ++i) { if (q[i] != q[i]) { ++nan; continue; } if ((i & 3) != 3 && q[i] < -0.5f) ++ng; lo = std::min(lo, q[i]); hi = std::max(hi, q[i]); }
+                log("NEG:   input s%d %p %ux%u: %zu negative, %zu NaN, range %g .. %g", u, (void*)it, it->w, it->h, ng, nan, lo, hi);
+            }
             if (prev_glsl.size()) {
                 char nm[96]; snprintf(nm, sizeof nm, "/tmp/awdump/neg_%d.glsl", prev_n);
-                if (FILE* f = fopen(nm, "w")) { fputs(prev_glsl.c_str(), f); fprintf(f, "\n// constants\n"); for (int r = 0; r < 224; ++r) fprintf(f, "// pc[%d] %g %g %g %g\n", r, prev_pc[r][0], prev_pc[r][1], prev_pc[r][2], prev_pc[r][3]); fclose(f); }
+                if (FILE* f = fopen(nm, "w")) { fputs(prev_glsl.c_str(), f); fprintf(f, "\n// constants\n"); for (int r = 0; r < 224; ++r) fprintf(f, "// pc[%d] %g %g %g %g\n", r, prev_pc[r][0], prev_pc[r][1], prev_pc[r][2], prev_pc[r][3]); fputs(prev_defs.c_str(), f); fclose(f); }
             }
         }
     }
@@ -2856,6 +2949,11 @@ static void neg_check(Device* d, const char* kind) {
              d->rs[27], d->rs[19], d->rs[20], d->rs[171], d->rs[168], tx.c_str());
     for (int k = 0; k < 4; ++k) prev_rt[k] = d->rt[k];
     prev_glsl = d->ps ? d->ps->tr.glsl : std::string();
+    for (int u = 0; u < 16; ++u) prev_tex[u] = d->tex[u];
+    prev_defs.clear();
+    if (d->vs) prev_defs += "\n/* VS:\n" + d->vs->tr.glsl + "\n*/\n";
+    if (VDecl* dc = d->decl) { for (auto& e : dc->elems) { char q[96]; snprintf(q, sizeof q, "// decl s%u+%u type %u usage %u.%u\n", e.stream, e.offset, e.type, e.usage, e.index); prev_defs += q; } }
+    if (d->ps) for (auto& df : d->ps->tr.deff) { char q[128]; snprintf(q, sizeof q, "// def c%d %g %g %g %g\n", df.reg, df.v[0], df.v[1], df.v[2], df.v[3]); prev_defs += q; }
     memcpy(prev_pc, d->psc, sizeof prev_pc);
     prev_desc = b; prev_n = n; prev_ps = d->ps ? (const void*)(uintptr_t)d->ps->obj : nullptr; prev_vs = d->vs ? (const void*)(uintptr_t)d->vs->obj : nullptr;
     if (getenv("KILN_NEGLIST")) log("draw %d: %s ps %p", n, b, prev_ps);

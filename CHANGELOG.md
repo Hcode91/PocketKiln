@@ -12,6 +12,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   fades in the main menu's Empire City scene; it's very slow (the graphics are drawn in software). The game's disc folder is never written to.
 - **Alan Wake's American Nightmare** looked far too dark: the Direct3D 9 layer now applies the game's gamma ramp
   (its brightness), sRGB reads and writes, and float (HDR) render targets.
+- **Alan Wake's American Nightmare's psychedelic colours fixed** (black silhouettes, cyan and white blotches, blown-out
+  picture): Direct3D 9 vertex shaders can now read textures (they were reading the pixel shader's instead, so the
+  characters' ambient light came from the depth buffer), the half-pixel correction moved the picture the wrong way
+  (the auto-exposure's 1x1 brightness pass was never drawn, so the exposure ran to its maximum), plus predicated
+  instructions, the front/back-face sign, vPos, NaN-free cmp/cnd and sRGB only on 8-bit textures.
 
 - **J2ME: add any game as your own.** A .jar that isn't on PocketKiln's list can now be added anyway: pick the screen
   size its build was made for (its manifest's guess comes first). Its settings are kept on your phone only, with the
