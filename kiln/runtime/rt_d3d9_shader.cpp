@@ -399,12 +399,12 @@ struct Translator {
             case 46: assign(dst(prm[0].tok), S(1)); break; // mova
             case 2: assign(dst(prm[0].tok), S(1) + "+" + S(2)); break;
             case 3: assign(dst(prm[0].tok), S(1) + "-" + S(2)); break;
-            case 4: assign(dst(prm[0].tok), S(1) + "*" + S(2) + "+" + S(3)); break;
-            case 5: assign(dst(prm[0].tok), S(1) + "*" + S(2)); break;
+            case 4: assign(dst(prm[0].tok), "k_mul(" + S(1) + "," + S(2) + ")+" + S(3)); break;
+            case 5: assign(dst(prm[0].tok), "k_mul(" + S(1) + "," + S(2) + ")"); break;
             case 6: assign(dst(prm[0].tok), "vec4(1.0/(" + S(1) + ").x)"); break;
             case 7: assign(dst(prm[0].tok), "vec4(inversesqrt(abs((" + S(1) + ").x)))"); break;
-            case 8: assign(dst(prm[0].tok), "vec4(dot((" + S(1) + ").xyz,(" + S(2) + ").xyz))"); break;
-            case 9: assign(dst(prm[0].tok), "vec4(dot(" + S(1) + "," + S(2) + "))"); break;
+            case 8: assign(dst(prm[0].tok), "vec4(k_dp3(" + S(1) + "," + S(2) + "))"); break;
+            case 9: assign(dst(prm[0].tok), "vec4(k_dp4(" + S(1) + "," + S(2) + "))"); break;
             case 10: assign(dst(prm[0].tok), "min(" + S(1) + "," + S(2) + ")"); break;
             case 11: assign(dst(prm[0].tok), "max(" + S(1) + "," + S(2) + ")"); break;
             case 12: assign(dst(prm[0].tok), "vec4(lessThan(" + S(1) + "," + S(2) + "))"); break;
@@ -421,7 +421,7 @@ struct Translator {
                 assign(dst(prm[0].tok), "vec4(1.0,(" + a + ").y*(" + b + ").y,(" + a + ").z,(" + b + ").w)");
                 break;
             }
-            case 18: assign(dst(prm[0].tok), "mix(" + S(3) + "," + S(2) + "," + S(1) + ")"); break;
+            case 18: { std::string c3 = S(3); assign(dst(prm[0].tok), "(k_mul(" + S(1) + ",(" + S(2) + ")-(" + c3 + "))+(" + c3 + "))"); break; }   // lrp
             case 19: assign(dst(prm[0].tok), "fract(" + S(1) + ")"); break;
             case 20: case 21: case 22: case 23: case 24: { // matrix multiplies
                 int rows = op == 20 ? 4 : op == 21 ? 3 : op == 22 ? 4 : op == 23 ? 3 : 2;
@@ -434,7 +434,7 @@ struct Translator {
                     if (r >= rows) { e += "0.0"; continue; }
                     uint32_t rt = (mt & ~0x7FFu) | (uint32_t)(rnum(mt) + r);
                     std::string m = src(rt, prm[2].rel, prm[2].has_rel);
-                    e += v3 ? "dot((" + a + ").xyz,(" + m + ").xyz)" : "dot(" + a + "," + m + ")";
+                    e += v3 ? "k_dp3(" + a + "," + m + ")" : "k_dp4(" + a + "," + m + ")";
                 }
                 assign(dst(prm[0].tok), e + ")");
                 break;
@@ -504,7 +504,7 @@ struct Translator {
             }
             case 80: assign(dst(prm[0].tok), "mix(" + S(3) + "," + S(2) + ",vec4(greaterThan(" + S(1) + ",vec4(0.5))))"); break;
             case 88: assign(dst(prm[0].tok), "mix(" + S(3) + "," + S(2) + ",vec4(greaterThanEqual(" + S(1) + ",vec4(0.0))))"); break;
-            case 90: assign(dst(prm[0].tok), "vec4(dot((" + S(1) + ").xy,(" + S(2) + ").xy)+(" + S(3) + ").x)"); break;
+            case 90: assign(dst(prm[0].tok), "vec4(k_dp3(vec4((" + S(1) + ").xy,0.0,0.0),vec4((" + S(2) + ").xy,0.0,0.0))+(" + S(3) + ").x)"); break;
             case 91: assign(dst(prm[0].tok), "dFdx(" + S(1) + ")"); break;
             case 92: assign(dst(prm[0].tok), "dFdy(" + S(1) + ")"); break;
             default:
@@ -520,6 +520,11 @@ struct Translator {
     std::string build() {
         std::ostringstream g;
         g << "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+        // Direct3D 9's multiply: 0 times anything (infinity, NaN) is 0. Games rely on it (an infinite or NaN
+        // value multiplied by a zero weight); with float render targets a NaN otherwise spreads over the screen
+        g << "vec4 k_mul(vec4 a, vec4 b){ return mix(a*b, vec4(0.0), bvec4(ivec4(equal(a,vec4(0.0))) | ivec4(equal(b,vec4(0.0))))); }\n"
+             "float k_dp3(vec4 a, vec4 b){ vec4 p = k_mul(a,b); return p.x+p.y+p.z; }\n"
+             "float k_dp4(vec4 a, vec4 b){ vec4 p = k_mul(a,b); return p.x+p.y+p.z+p.w; }\n";
         if (ps) g << "uniform vec4 pc[224];\nuniform ivec4 pci[16];\nuniform bool pcb[16];\n";
         else g << "uniform vec4 c[256];\nuniform ivec4 ci[16];\nuniform bool cb[16];\n";
         if (!ps) g << "uniform vec4 k_posfix;\nuniform int k_bgra;\n";
