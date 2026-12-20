@@ -885,6 +885,17 @@ struct Probe {
     int bad = 0;
     bool dumped_glsl = false;
 };
+// D3DSAMP_SRGBTEXTURE only applies to 8-bit colour formats (and DXT); Direct3D 9 ignores it on float, 10/16-bit and
+// depth textures. Decoding an HDR texture as sRGB would push its values through a 2.4 power (8.0 becomes ~150).
+static bool srgb_capable(const Tex* t) {
+    if (!t) return false;
+    if (t->rt_internal != GL_RGBA8) return false;
+    switch (t->fmt) {
+    case 31: case 34: case 35: case 36: case 81: case 111: case 112: case 113: case 114: case 115: case 116: return false;
+    }
+    return !(t->fmt >= 70 && t->fmt <= 85);   // depth / stencil formats
+}
+
 static Probe g_probe;
 static bool probe_frame(Device* d) { return (d->frame >= 300 && d->frame < 303) || (d->frame >= 1200 && d->frame < 1203); }
 static void probe_target(Device* d, Surf* c, const char* why) {
@@ -894,27 +905,39 @@ static void probe_target(Device* d, Surf* c, const char* why) {
     uint32_t w = c->w, h = c->h;
     const uint32_t px[5][2] = {{w / 2, h / 2}, {w / 4, h / 4}, {3 * w / 4, h / 4}, {w / 4, 3 * h / 4}, {3 * w / 4, 3 * h / 4}};
     float v[5][4];
-    int nan = 0, inf = 0, black = 0;
-    for (int i = 0; i < 5; ++i) {
-        if (fl) glReadPixels((GLint)px[i][0], (GLint)px[i][1], 1, 1, GL_RGBA, GL_FLOAT, v[i]);
-        else {
-            uint8_t b[4] = {};
-            glReadPixels((GLint)px[i][0], (GLint)px[i][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, b);
-            for (int k = 0; k < 4; ++k) v[i][k] = b[k] / 255.f;
-        }
-        bool z = true;
+    // the whole target is read back, so NaN, infinity and negative pixels anywhere are counted (not just 5 points)
+    std::vector<float> all((size_t)w * h * 4);
+    if (fl) glReadPixels(0, 0, (GLint)w, (GLint)h, GL_RGBA, GL_FLOAT, all.data());
+    else {
+        std::vector<uint8_t> b((size_t)w * h * 4);
+        glReadPixels(0, 0, (GLint)w, (GLint)h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
+        for (size_t i = 0; i < b.size(); ++i) all[i] = b[i] / 255.f;
+    }
+    for (int i = 0; i < 5; ++i) for (int k = 0; k < 4; ++k) v[i][k] = all[((size_t)px[i][1] * w + px[i][0]) * 4 + k];
+    size_t nan = 0, inf = 0, neg = 0, big = 0, black = 0;
+    float mn[4] = {1e30f, 1e30f, 1e30f, 1e30f}, mx[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    for (size_t p = 0; p < (size_t)w * h; ++p) {
+        const float* q = &all[p * 4];
+        bool n = false, f = false, ng = false, bg = false;
         for (int k = 0; k < 4; ++k) {
-            if (std::isnan(v[i][k])) ++nan;
-            else if (std::isinf(v[i][k])) ++inf;
-            if (k < 3 && v[i][k] != 0) z = false;
+            if (std::isnan(q[k])) { n = true; continue; }
+            if (std::isinf(q[k])) { f = true; continue; }
+            if (q[k] < 0) ng = true;
+            if (q[k] > 1000) bg = true;
+            mn[k] = std::min(mn[k], q[k]);
+            mx[k] = std::max(mx[k], q[k]);
         }
-        black += z;
+        nan += n; inf += f; neg += ng; big += bg;
+        black += q[0] == 0 && q[1] == 0 && q[2] == 0;
     }
     GLenum e = glGetError();
-    const char* verdict = nan ? "NaN" : inf ? "INFINITE" : black == 5 ? "all black" : "ok";
+    const size_t tot = (size_t)w * h;
+    const char* verdict = nan ? "NaN" : inf ? "INFINITE" : black == tot ? "all black" : "ok";
     log("probe frame %d %s: %ux%u fmt %u (GL %04X), %d draws, vs %08X ps %08X: %s; centre %g %g %g %g, corners %g %g %g / %g %g %g%s", d->frame, why,
         w, h, c->tex ? c->tex->fmt : c->fmt, ri, g_probe.draws, g_probe.vs ? g_probe.vs->obj : 0, g_probe.ps ? g_probe.ps->obj : 0, verdict,
         v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1], v[1][2], v[4][0], v[4][1], v[4][2], e ? " (readback failed)" : "");
+    log("probe   pixels %zu: NaN %zu, inf %zu, negative %zu, over 1000 %zu, black %zu; min %g %g %g %g, max %g %g %g %g", tot, nan, inf, neg,
+        big, black, mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3]);
     if ((nan || inf) && !g_probe.dumped_glsl && g_probe.ps) {
         g_probe.dumped_glsl = true;
         const std::string& g = g_probe.ps->tr.glsl;
@@ -1587,7 +1610,7 @@ static void shader_uniforms(Device* d, Program* pr, VDecl* decl, float vpw, floa
             GLenum ri = r0->tex ? r0->tex->rt_internal : r0->rt_internal;
             if (ri != GL_RGBA8) sw = 0;
         }
-        for (int k = 0; k < 16; ++k) if (d->ss[k][11]) st |= 1 << k;
+        for (int k = 0; k < 16; ++k) if (d->ss[k][11] && srgb_capable(d->tex[k])) st |= 1 << k;
         if (pr->loc_srgbw >= 0 && pr->last_srgbw != sw) { glUniform1i(pr->loc_srgbw, sw); pr->last_srgbw = sw; }
         if (pr->loc_srgbt >= 0 && pr->last_srgbt != st) { glUniform1i(pr->loc_srgbt, st); pr->last_srgbt = st; }
         static bool told_w = false, told_t = false;
@@ -1918,7 +1941,7 @@ static void D3D9_CreateDevice(KCpu* c) {
     Device* d = new Device();
     for (int k = 0; k < 14; ++k) d->pp[k] = rd32(pp + 4 * k);
     uint32_t w = d->pp[0] ? d->pp[0] : 640, h = d->pp[1] ? d->pp[1] : 480;
-    log("CreateDevice backbuffer %ux%u fmt %u windowed %u autodepth %u (%u) flags %X", w, h, d->pp[2], d->pp[8], d->pp[9], d->pp[10], A(4));
+    log("CreateDevice backbuffer %ux%u fmt %u windowed %u autodepth %u (%u) flags %X, perf switches %X", w, h, d->pp[2], d->pp[8], d->pp[9], d->pp[10], A(4), kplat::perf_flags());
     g_gl_thread = std::this_thread::get_id();
     // Without D3DCREATE_FPU_PRESERVE, Direct3D 9 switches the calling thread's x87 FPU to single precision,
     // round to nearest. The game's float maths was written (and tuned) under that mode.
