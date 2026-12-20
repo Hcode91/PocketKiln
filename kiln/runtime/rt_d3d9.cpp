@@ -668,7 +668,7 @@ static bool has_s3tc() {
 
 // render targets in the game's own precision: float (HDR) and 10-bit targets stay float / 10-bit instead of 8-bit, which
 // would clamp lighting above 1 and band the darks before the game's tone mapping (Alan Wake's American Nightmare)
-static int g_float_rt = -1, g_float_blend = 0;
+static int g_float_rt = -1, g_float_blend = 0, g_float_linear = 0;
 static bool has_float_rt() {
     if (g_float_rt < 0) {
         g_float_rt = 0;
@@ -678,9 +678,14 @@ static bool has_float_rt() {
             if (const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i)) {
                 if (!strcmp(e, "GL_EXT_color_buffer_float")) g_float_rt = 1;
                 if (!strcmp(e, "GL_EXT_float_blend")) g_float_blend = 1;
+                if (!strcmp(e, "GL_OES_texture_float_linear")) g_float_linear = 1;
             }
-        log("float render targets: %s%s", g_float_rt ? "on" : "this GPU can't (no GL_EXT_color_buffer_float), 8-bit as before",
-            g_float_rt ? (g_float_blend ? ", 32-bit ones too" : "; 32-bit ones made 16-bit (no GL_EXT_float_blend: 32-bit float targets couldn't blend)") : "");
+        log("float render targets: %s%s%s", g_float_rt ? "on" : "this GPU can't (no GL_EXT_color_buffer_float), 8-bit as before",
+            g_float_rt ? (g_float_blend ? ", 32-bit blending" : ", no 32-bit blending") : "",
+            g_float_rt ? (g_float_linear ? ", 32-bit filtering" : ", no 32-bit filtering") : "");
+        // a 32-bit float target is used as 16-bit unless the GPU can both blend into it and filter it (sampled with
+        // linear filtering, an unfilterable one reads as black)
+        g_float_blend = g_float_blend && g_float_linear;
     }
     return g_float_rt != 0;
 }

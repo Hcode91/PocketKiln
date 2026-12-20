@@ -413,7 +413,7 @@ struct Translator {
             case 15: case 79: assign(dst(prm[0].tok), "vec4(log2(abs((" + S(1) + ").x)))"); break;
             case 16: { // lit
                 std::string s = S(1);
-                assign(dst(prm[0].tok), "vec4(1.0, max((" + s + ").x,0.0), ((" + s + ").x>0.0 ? pow(max((" + s + ").y,0.0), clamp((" + s + ").w,-127.9961,127.9961)) : 0.0), 1.0)");
+                assign(dst(prm[0].tok), "vec4(1.0, max((" + s + ").x,0.0), ((" + s + ").x>0.0 ? exp2(k_mul(vec4(clamp((" + s + ").w,-127.9961,127.9961)), vec4(log2(max((" + s + ").y,0.0)))).x) : 0.0), 1.0)");
                 break;
             }
             case 17: { // dst
@@ -470,7 +470,9 @@ struct Translator {
                 indent = 1;
                 break;
             }
-            case 32: assign(dst(prm[0].tok), "vec4(pow(abs((" + S(1) + ").x),(" + S(2) + ").x))"); break;
+            // pow as Direct3D 9 does it, 2^(y * log2|x|) with its 0 * anything = 0: pow(0, 0) = 1, pow(0, y > 0) = 0
+            // (GLSL's pow is undefined for x = 0, and some GPUs give NaN)
+            case 32: assign(dst(prm[0].tok), "vec4(exp2(k_mul(vec4((" + S(2) + ").x), vec4(log2(abs((" + S(1) + ").x)))).x))"); break;
             case 33: assign(dst(prm[0].tok), "vec4(cross((" + S(1) + ").xyz,(" + S(2) + ").xyz),0.0)"); break;
             case 34: assign(dst(prm[0].tok), "sign(" + S(1) + ")"); break;
             case 35: assign(dst(prm[0].tok), "abs(" + S(1) + ")"); break;
