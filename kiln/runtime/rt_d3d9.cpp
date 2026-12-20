@@ -680,6 +680,7 @@ static bool has_float_rt() {
                 if (!strcmp(e, "GL_EXT_float_blend")) g_float_blend = 1;
                 if (!strcmp(e, "GL_OES_texture_float_linear")) g_float_linear = 1;
             }
+        if (const char* e = getenv("KILN_FLOAT_RT")) g_float_rt = atoi(e) ? g_float_rt : 0;   // desktop testing
         log("float render targets: %s%s%s", g_float_rt ? "on" : "this GPU can't (no GL_EXT_color_buffer_float), 8-bit as before",
             g_float_rt ? (g_float_blend ? ", 32-bit blending" : ", no 32-bit blending") : "",
             g_float_rt ? (g_float_linear ? ", 32-bit filtering" : ", no 32-bit filtering") : "");
@@ -715,6 +716,39 @@ static void rt_format_swizzle(GLenum target, const RtFormat& f) {
     if (f.one_b) glTexParameteri(target, GL_TEXTURE_SWIZZLE_B, GL_ONE);
 }
 
+// A new render target starts out zeroed. GL leaves a new texture's contents undefined: desktop drivers hand out zeroed
+// memory, but phone drivers (Adreno) can hand back a freed texture's old pixels. A game that reads a target before every
+// pixel of it is drawn (Alan Wake's American Nightmare's lighting passes only touch lit areas) then picks up garbage
+// (another pass's depth values as alpha, ~35): hard-edged black / cyan / white blotches. DXVK zeroes them as well.
+static void zero_new_target(GLenum target, GLuint tex, uint32_t levels, uint32_t w, uint32_t h) {
+    static GLuint fbo = 0;
+    if (!fbo) glGenFramebuffers(1, &fbo);
+    GLint prev = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev);
+    GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean cm[4];
+    glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+    GLfloat cc[4];
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0, 0, 0, 0);
+    for (uint32_t l = 0; l < std::max(1u, levels); ++l) {
+        if ((w >> l) == 0 && (h >> l) == 0) break;
+        for (int f = 0; f < (target == GL_TEXTURE_CUBE_MAP ? 6 : 1); ++f) {
+            GLenum tg = target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D;
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tg, tex, (GLint)l);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) glClear(GL_COLOR_BUFFER_BIT);
+        }
+    }
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
+    if (sc) glEnable(GL_SCISSOR_TEST);
+    glColorMask(cm[0], cm[1], cm[2], cm[3]);
+    glClearColor(cc[0], cc[1], cc[2], cc[3]);
+}
+
 static void tex_alloc(Tex* t) {
     if (t->allocated) return;
     gl_touched();
@@ -748,6 +782,7 @@ static void tex_alloc(Tex* t) {
         glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)t->levels - 1);
         t->rt_internal = rf.internal;
         t->allocated = true;
+        zero_new_target(t->target, t->gl, t->levels, t->w, t->h);
         return;
     }
     for (uint32_t l = 0; l + t->skip < t->levels; ++l) {
@@ -762,6 +797,7 @@ static void tex_alloc(Tex* t) {
     }
     glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)(t->levels - t->skip) - 1);
     t->allocated = true;
+    if (t->is_rt && t->kind != 2 && !is_depth(t->fmt)) zero_new_target(t->target, t->gl, t->levels, t->w, t->h);
 }
 
 static void tex_upload(Tex* t, int face, int level) {
@@ -852,6 +888,7 @@ static Surf* make_rt_surface(uint32_t w, uint32_t h, uint32_t fmt, bool depth) {
         s->rt_internal = rf.internal;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        zero_new_target(GL_TEXTURE_2D, s->gl_tex, 1, w, h);
     }
     s->usage = depth ? 2 : 1;
     s->obj = com_new(c_surf, s);
@@ -902,8 +939,20 @@ static bool srgb_capable(const Tex* t) {
     return !(t->fmt >= 70 && t->fmt <= 85);   // depth / stencil formats
 }
 
+// Direct3D 9 samples pixel i at screen position i, GL at i + 0.5, so the geometry moves half a pixel right and down
+// (down in Direct3D's picture; the y flip turns that into -y here). It moved the other way, a whole pixel off: the
+// last column and row fell outside a game's own half-pixel-corrected full-screen quads, and a 1x1 target (the
+// auto-exposure luminance at the end of a downsample chain) got no pixel at all and stayed 0, so the exposure ran away
+// (Alan Wake's American Nightmare: blown-out picture, black and cyan blotches). Like Wine, a hair under half a pixel
+// (63/128; in clip units 63/64 of 1/size), so sample points never land exactly on an edge.
+static const float k_halfpx = 63.0f / 64.0f;
+
 static Probe g_probe;
-static bool probe_frame(Device* d) { return (d->frame >= 300 && d->frame < 303) || (d->frame >= 1200 && d->frame < 1203); }
+static bool probe_frame(Device* d) {
+    static const int at = getenv("KILN_PROBE_AT") ? atoi(getenv("KILN_PROBE_AT")) : -1;   // desktop testing: probe that frame instead
+    if (at >= 0) return d->frame == at;
+    return (d->frame >= 300 && d->frame < 303) || (d->frame >= 1200 && d->frame < 1203);
+}
 static void probe_target(Device* d, Surf* c, const char* why) {
     if (!c || !g_probe.draws) { g_probe.draws = 0; return; }
     GLenum ri = c->tex ? c->tex->rt_internal : c->rt_internal;
@@ -1635,7 +1684,7 @@ static void shader_uniforms(Device* d, Program* pr, VDecl* decl, float vpw, floa
         pr->ints_valid = true;
     }
     if (pr->loc_posfix >= 0 && (pr->last_posfix[0] != vpw || pr->last_posfix[1] != vph)) {
-        glUniform4f(pr->loc_posfix, -1.0f / vpw, 1.0f / vph, -1.0f, 0.0f);
+        glUniform4f(pr->loc_posfix, k_halfpx / vpw, -k_halfpx / vph, -1.0f, 0.0f);
         pr->last_posfix[0] = vpw; pr->last_posfix[1] = vph;
     }
     int atf = d->rs[15] ? (int)d->rs[25] : 8;
@@ -1673,7 +1722,7 @@ static void ff_uniforms(Device* d, Program* pr, float vpw, float vph) {
     mat_mul(d->transforms[256], d->transforms[2], u.wv);   // world * view
     mat_mul(u.wv, d->transforms[3], u.wvp);                 // * projection
     u.vp[0] = (float)d->viewport[0]; u.vp[1] = (float)d->viewport[1]; u.vp[2] = vpw; u.vp[3] = vph;
-    u.posfix[0] = -1.0f / vpw; u.posfix[1] = 1.0f / vph; u.posfix[2] = -1.0f;
+    u.posfix[0] = k_halfpx / vpw; u.posfix[1] = -k_halfpx / vph; u.posfix[2] = -1.0f;
     uint32_t amb = d->rs[139];
     u.amb[0] = ((amb >> 16) & 255) / 255.f; u.amb[1] = ((amb >> 8) & 255) / 255.f; u.amb[2] = (amb & 255) / 255.f; u.amb[3] = 1.f;
     int nl = 0;
@@ -2754,7 +2803,93 @@ static Buf* streamed_vb(Device* d) {
 static void quad_log(Device* d, const uint8_t* v, uint32_t nv, uint32_t stride);
 // KILN_DRAWLOG=<frame>: one line per draw in that presented frame with the state that decides how it looks;
 // KILN_DRAWSTOP=<n> leaves out every frame's draws after the n-th (true = skip this draw)
+// KILN_NEGCHECK=<frame> (desktop testing): before each draw of that frame, read back every float target bound and log
+// the first draw after which one holds negative colour: the draw that made it
+static void neg_check(Device* d, const char* kind) {
+    static const char* spec = getenv("KILN_NEGCHECK");
+    if (!spec || d->frame != atoi(spec)) return;
+    static int n = 0;
+    static std::set<const void*> bad;
+    static const void* prev_ps = nullptr; static const void* prev_vs = nullptr;
+    static int prev_n = 0;
+    static std::string prev_desc, prev_glsl;
+    static float prev_pc[224][4];
+    ++n;
+    static GLuint fbo = 0;
+    if (!fbo) glGenFramebuffers(1, &fbo);
+    GLint was = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &was);
+    static Surf* prev_rt[4] = {};
+    for (int k = 0; k < 4; ++k) {
+        Surf* c = prev_rt[k];   // what the previous draw wrote
+        if (!c || bad.count(c)) continue;
+        GLenum ri = c->tex ? c->tex->rt_internal : c->rt_internal;
+        if (ri == GL_RGBA8 || ri == GL_RGB10_A2) continue;
+        int lv = 0; GLenum tg = GL_TEXTURE_2D;
+        GLuint t = surf_color_tex(c, &lv, &tg);
+        if (!t) continue;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tg, t, lv);
+        std::vector<float> px((size_t)c->w * c->h * 4);
+        glReadPixels(0, 0, (GLint)c->w, (GLint)c->h, GL_RGBA, GL_FLOAT, px.data());
+        size_t neg = 0; float mn = 0;
+        for (size_t i = 0; i < px.size(); ++i) if ((i & 3) != 3 && px[i] < -0.5f) { ++neg; mn = std::min(mn, px[i]); }
+        if (neg) {
+            bad.insert(c);
+            log("NEG: target %p (rt%d %ux%u) has %zu negative colour values (min %g) before draw %d; made by draw %d: %s", (void*)c->tex, k,
+                c->w, c->h, neg, mn, n, prev_n, prev_desc.c_str());
+            if (prev_ps) log("NEG: that draw's ps %p vs %p", prev_ps, prev_vs);
+            if (prev_glsl.size()) {
+                char nm[96]; snprintf(nm, sizeof nm, "/tmp/awdump/neg_%d.glsl", prev_n);
+                if (FILE* f = fopen(nm, "w")) { fputs(prev_glsl.c_str(), f); fprintf(f, "\n// constants\n"); for (int r = 0; r < 224; ++r) fprintf(f, "// pc[%d] %g %g %g %g\n", r, prev_pc[r][0], prev_pc[r][1], prev_pc[r][2], prev_pc[r][3]); fclose(f); }
+            }
+        }
+    }
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)was);
+    char b[512];
+    std::string tx;
+    for (int k = 0; k < 8; ++k) if (Tex* t = d->tex[k]) { char q[96]; snprintf(q, sizeof q, " s%d=%p/%ux%u/f%u/L%u/u%X/m%u%u%u.%u.%u", k, (void*)t, t->w, t->h, t->fmt, t->levels, t->usage, d->ss[k][5], d->ss[k][6], d->ss[k][7], d->ss[k][8], d->ss[k][9]); tx += q; }
+    { char q[64]; Surf* r = d->rt[0]; snprintf(q, sizeof q, " rt0 %ux%u lvl %d", r ? r->w : 0, r ? r->h : 0, r ? r->level : -1); tx += q; }
+    snprintf(b, sizeof b, "%s rt %p %p %p %p ab %u %u>%u op %u cw %X%s", kind, d->rt[0] ? (void*)d->rt[0]->tex : nullptr,
+             d->rt[1] ? (void*)d->rt[1]->tex : nullptr, d->rt[2] ? (void*)d->rt[2]->tex : nullptr, d->rt[3] ? (void*)d->rt[3]->tex : nullptr,
+             d->rs[27], d->rs[19], d->rs[20], d->rs[171], d->rs[168], tx.c_str());
+    for (int k = 0; k < 4; ++k) prev_rt[k] = d->rt[k];
+    prev_glsl = d->ps ? d->ps->tr.glsl : std::string();
+    memcpy(prev_pc, d->psc, sizeof prev_pc);
+    prev_desc = b; prev_n = n; prev_ps = d->ps ? (const void*)(uintptr_t)d->ps->obj : nullptr; prev_vs = d->vs ? (const void*)(uintptr_t)d->vs->obj : nullptr;
+    if (getenv("KILN_NEGLIST")) log("draw %d: %s ps %p", n, b, prev_ps);
+}
+
+// KILN_LOG1X1=1 (desktop testing): log every 1x1 float target's value after it's drawn (auto-exposure tracking)
+static void log_1x1(Device* d) {
+    static const bool on = getenv("KILN_LOG1X1") != nullptr;
+    if (!on) return;
+    static Surf* prev = nullptr;
+    static uint32_t prev_ps = 0;
+    static GLuint fbo = 0;
+    if (prev) {
+        if (!fbo) glGenFramebuffers(1, &fbo);
+        GLint was = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &was);
+        int lv = 0; GLenum tg = GL_TEXTURE_2D;
+        GLuint t = surf_color_tex(prev, &lv, &tg);
+        float v[4] = {};
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tg, t, lv);
+        glReadPixels((GLint)prev->w / 2, (GLint)prev->h / 2, 1, 1, GL_RGBA, GL_FLOAT, v);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)was);
+        log("1x1 frame %d: %ux%u %p by ps %08X = %g %g %g %g", d->frame, prev->w, prev->h, (void*)prev->tex, prev_ps, v[0], v[1], v[2], v[3]);
+        prev = nullptr;
+    }
+    Surf* r = d->rt[0];
+    if (r && r->w <= 128 && r->h <= 128 && (r->tex ? r->tex->rt_internal : r->rt_internal) != GL_RGBA8) { prev = r; prev_ps = d->ps ? d->ps->obj : 0; }
+}
+
 static bool draw_log(Device* d, const char* kind, uint32_t type, uint32_t count) {
+    log_1x1(d);
+    neg_check(d, kind);
     static const char* spec = kiln_switch("KILN_DRAWLOG");
     static const char* stop = kiln_switch("KILN_DRAWSTOP");
     if (!spec && !stop) return false;
