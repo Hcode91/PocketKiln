@@ -39,6 +39,12 @@ int main(int argc, char** argv) {
     ps2::g_gs_host.frame = [](const uint32_t* px, int w, int h) {
         static int n = 0;
         ++n;
+        // KILN_PS2_TRACE_AT="from:to:level" traces only those frames
+        static int tf = 0, tt = 0, tl = 0;
+        static bool tparsed = (getenv("KILN_PS2_TRACE_AT") && std::sscanf(getenv("KILN_PS2_TRACE_AT"), "%d:%d:%d", &tf, &tt, &tl) == 3, true);
+        (void)tparsed;
+        if (tl && n == tf) ps2::g_trace = tl;
+        if (tl && n == tt) ps2::g_trace = 0;
         uint16_t held = 0;
         for (auto& p : presses) if (n >= p[0] && n < p[0] + p[2]) held |= (uint16_t)p[1];
         ps2::g_pad_buttons = (uint16_t)~held;

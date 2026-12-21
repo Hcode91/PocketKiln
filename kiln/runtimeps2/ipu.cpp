@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <vector>
 
 namespace ps2 {
 
@@ -171,10 +172,12 @@ uint16_t g_vqclut[16];
 uint32_t g_th0 = 0, g_th1 = 0;
 int g_dc_pred[3] = {128, 128, 128};
 
+std::vector<uint8_t> g_pulled;   // quadwords taken from channel 4 while a command runs (kept if it starts again)
 bool fill_one() {
     uint8_t q[16];
     if (!dma_ipu_pull(q)) return false;
     g_in.insert(g_in.end(), q, q + 16);
+    g_pulled.insert(g_pulled.end(), q, q + 16);
     return true;
 }
 size_t avail_bits() { return g_in.size() * 8 - g_bp; }
@@ -340,18 +343,9 @@ void vdec(uint32_t cmd) {
     int tbl = (int)((cmd >> 26) & 3);
     int len = 0, v = 0;
     switch (tbl) {
-    case 0: {   // macroblock_address_increment, escapes added
-        int total = 0, l;
-        for (;;) {
-            v = vlc(T_MBAI, &l);
-            len += l;
-            if (v == 34) continue;
-            if (v == 35) { total += 33; continue; }
-            break;
-        }
-        v += total;
+    case 0:   // macroblock_address_increment: stuffing (0x22) and escape (0x23) come back as they are, the game adds them
+        v = vlc(T_MBAI, &len);
         break;
-    }
     case 1: {
         int pct = (int)((g_ctrl >> 24) & 7);
         v = vlc(pct == 1 ? T_MBT_I : pct == 2 ? T_MBT_P : pct == 3 ? T_MBT_B : T_MBT_D, &len);
@@ -441,6 +435,7 @@ void run_cmd() {
     uint32_t bp0 = g_bp;
     size_t out0 = g_out.size();
     int dc0[3] = {g_dc_pred[0], g_dc_pred[1], g_dc_pred[2]};
+    g_pulled.clear();
     try {
         switch (cmd >> 28) {
         case 0:   // BCLR
@@ -476,6 +471,7 @@ void run_cmd() {
         try { if (((g_bp & 7) == 0) && peek(24) == 1) g_ctrl |= 1u << 15; } catch (NeedData&) {}
     } catch (NeedData&) {
         g_in = in0;
+        g_in.insert(g_in.end(), g_pulled.begin(), g_pulled.end());   // what came from the DMA meanwhile stays
         g_bp = bp0;
         g_out.resize(out0);
         std::memcpy(g_dc_pred, dc0, sizeof dc0);

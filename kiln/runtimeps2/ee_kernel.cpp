@@ -526,7 +526,7 @@ void syscall(Ee* c, int n) {
         auto it = g_threads.find((int)A(0));
         if (it == g_threads.end()) { ret(-1); return; }
         GThread* t = it->second;
-        if (t->status == TS_WAIT && t->wait == WAIT_SLEEP) make_ready(t);
+        if ((t->status & TS_WAIT) && t->wait == WAIT_SLEEP) make_ready(t);   // a suspended sleeper stops sleeping, stays suspended
         else t->wakeups++;
         ret(A(0));
         if (n > 0) maybe_preempt();
