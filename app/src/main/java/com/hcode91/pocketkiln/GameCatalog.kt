@@ -92,6 +92,8 @@ data class GameConfig(
     val ps2Boot: String = "",
     val ps2Overlays: String = "",
     val ps2Skip: String = "",
+    /** functions the PS2 player does itself ("ADDR=name,..."; the game's "ps2": {"hle": {"ADDR": "name"}}) */
+    val ps2Hle: String = "",
     /** Windows games read from the keyboard: the key each "pad" layout button (and d-pad direction) presses
      *  ("A" to "g", "UP" to "w": names as for fps_buttons), alongside the controller state. */
     val padWinKeys: Map<String, Int> = emptyMap(),
@@ -301,6 +303,7 @@ object GameCatalog {
             ps2Boot = j.optJSONObject("ps2")?.optString("boot") ?: "",
             ps2Overlays = j.optJSONObject("ps2")?.optString("overlays") ?: "",
             ps2Skip = j.optJSONObject("ps2")?.optJSONArray("skip_overlays")?.let { a -> (0 until a.length()).joinToString(",") { a.getString(it) } } ?: "",
+            ps2Hle = j.optJSONObject("ps2")?.optJSONObject("hle")?.let { o -> o.keys().asSequence().joinToString(",") { k -> "$k=${o.getString(k)}" } } ?: "",
             padWinKeys = j.optJSONObject("pad_win_keys")?.let { o ->
                 o.keys().asSequence().associateWith { FpsControls.keyCode(o.getString(it)) }.filterValues { it in 1..0xFF }
             } ?: emptyMap(),

@@ -42,9 +42,10 @@ Java_com_hcode91_pocketkiln_Kiln_ps2DiscBoot(JNIEnv* env, jclass, jstring iso) {
 
 // Recompiles a PS2 game from its disc image to C in [outDir]: the executable SYSTEM.CNF boots, and the code
 // overlays in [overlayPac] (Yuke's BIN.PAC, a path on the disc; "" for none) but those named in [skip]
-// ("A,B"). Writes ee_funcs_NNN.c, ee_table.c, ov_*.c, ee_overlays.c, ee_rt.h and ee_mmi.h. "" on success, else the error.
+// ("A,B"); [hle] ("ADDR=name,...") the functions the player may do itself. Writes ee_funcs_NNN.c, ee_table.c, ov_*.c, ee_overlays.c, ee_rt.h and ee_mmi.h. "" on success, else the error.
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_hcode91_pocketkiln_Kiln_ps2Recompile(JNIEnv* env, jclass, jstring jiso, jstring outDir, jstring jpac, jstring jskip, jobject listener) {
+Java_com_hcode91_pocketkiln_Kiln_ps2Recompile(JNIEnv* env, jclass, jstring jiso, jstring outDir, jstring jpac, jstring jskip, jstring jhle,
+                                              jobject listener) {
     jmethodID onProgress = nullptr;
     if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;JJ)V");
     auto progress = [env, listener, onProgress](const char* phase, uint64_t done, uint64_t total) {
@@ -62,6 +63,7 @@ Java_com_hcode91_pocketkiln_Kiln_ps2Recompile(JNIEnv* env, jclass, jstring jiso,
     kiln::Ps2Elf elf;
     if (!elf.load(elf_bytes, err)) return env->NewStringUTF(("Reading the game's executable: " + err).c_str());
     kiln::RecompEeOptions opt;
+    opt.hle = kiln::parse_ee_hle(jstr(env, jhle));
     kiln::RecompEeStats st;
     progress("writing", 0, 2);
     if (!kiln::recomp_ee(elf, opt, dir, st, err)) return env->NewStringUTF(("Recompiling: " + err).c_str());

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -182,6 +183,28 @@ struct Ctx {
                     }
                 } else if (im.code(x)) {
                     starts.insert(x);   // a pointer to code (function tables, jump tables, callbacks)
+                }
+            }
+        }
+        // code after a return (and its slot, and padding) that no branch leads to: a function of its own. Some are
+        // called only through pointers made elsewhere (an overlay storing the address of a function in the main program)
+        {
+            std::set<uint32_t> branched;
+            for (uint32_t a = im.text_start; a + 4 <= im.text_end; a += 4) {
+                uint32_t t;
+                Kind k = kind(a, im.u32(a), t);
+                if (k == K_BR || k == K_BRL || k == K_J) branched.insert(t);
+            }
+            for (uint32_t a = im.text_start; a + 12 <= im.text_end; a += 4) {
+                if (im.u32(a) != 0x03E00008u) continue;
+                uint32_t n = a + 8;
+                while (im.code(n) && im.u32(n) == 0) n += 4;
+                if (im.code(n) && !branched.count(n)) starts.insert(n);
+                // the compiler leaves an unused "addiu sp, sp, n" and padding after a function that needs no stack
+                if (im.code(n) && (im.u32(n) >> 16) == 0x27BD && !(im.u32(n) & 0x8000) && im.u32(n + 4) == 0) {
+                    n += 8;
+                    while (im.code(n) && im.u32(n) == 0) n += 4;
+                    if (im.code(n) && !branched.count(n)) starts.insert(n);
                 }
             }
         }
@@ -500,6 +523,7 @@ struct Ctx {
     void emit_func(uint32_t s, std::string& out, std::set<std::string>& decls) {
         uint32_t e = end_of(s);
         out += "void " + name(s) + "(Ee*c){\n";
+        if (auto h = opt.hle.find(s); h != opt.hle.end()) out += fmt("if(ee_hle(c,\"%s\"))return;\n", h->second.c_str());
         for (uint32_t a = s; a < e; a += 4) {
             uint32_t w = im.u32(a), t = 0;
             Kind k = kind(a, w, t);
@@ -607,6 +631,7 @@ bool run(const Image& im, uint32_t entry, const RecompEeOptions& opt, const std:
     Ctx x(im, opt, st);
     if (im.code(entry)) x.starts.insert(entry);
     for (uint32_t a : opt.extra_entries) if (im.code(a)) x.starts.insert(a);
+    for (auto& [a, n] : opt.hle) if (im.code(a)) x.starts.insert(a);
     if (im.code(im.text_start)) x.starts.insert(im.text_start);
     x.discover();
     std::vector<uint32_t> fs(x.starts.begin(), x.starts.end());
@@ -654,6 +679,23 @@ bool recomp_ee(const Ps2Elf& e, const RecompEeOptions& opt, const std::string& o
                 o.dynamic_sites.insert(r.off);
     }
     return run(im, e.entry, o, out_dir, st, err);
+}
+
+std::map<uint32_t, std::string> parse_ee_hle(const std::string& list) {
+    std::map<uint32_t, std::string> out;
+    size_t i = 0;
+    while (i < list.size()) {
+        size_t e = list.find(',', i);
+        if (e == std::string::npos) e = list.size();
+        std::string item = list.substr(i, e - i);
+        size_t q = item.find('=');
+        if (q != std::string::npos && q + 1 < item.size()) {
+            uint32_t a = (uint32_t)std::strtoul(item.substr(0, q).c_str(), nullptr, 16);
+            if (a) out[a] = item.substr(q + 1);
+        }
+        i = e + 1;
+    }
+    return out;
 }
 
 bool snr2_parse(const uint8_t* img, size_t size, uint32_t va, bool absolute, Snr2& out, std::string& err) {

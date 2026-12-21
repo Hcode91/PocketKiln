@@ -86,7 +86,7 @@ object Kiln {
     /** Recompiles a PS2 game from its disc image to C in [outDir]: the executable it boots and, from [overlayPac] (a
      *  path on the disc, "" for none), its code overlays but those in [skip] ("A,B"). "" on success, else the error. */
     @JvmStatic
-    external fun ps2Recompile(iso: String, outDir: String, overlayPac: String, skip: String, listener: ProgressListener?): String
+    external fun ps2Recompile(iso: String, outDir: String, overlayPac: String, skip: String, hle: String, listener: ProgressListener?): String
 
     /** Like [runtimeId], for the PS2 player. */
     @JvmStatic

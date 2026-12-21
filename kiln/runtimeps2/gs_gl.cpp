@@ -1,0 +1,1130 @@
+// PocketKiln PS2 runtime - the Graphics Synthesizer on the GPU (OpenGL ES 3 with framebuffer fetch), on a thread of
+// its own. The GIF side (gs.cpp) queues what the game does, in order; this side does it.
+//
+// The GS's 4 MB is kept twice: GS_VRAM, and as textures for the areas the game draws to (colour and depth "targets").
+// Which one is current is tracked for each of the 512 pages (8 KB): a page a target has drawn to is read back only if
+// something needs its bytes, and one that was uploaded to is loaded into a target only when it's drawn over. The
+// pixel pipeline (alpha test, destination alpha, depth test, blending, masks) is done in the shader on whole numbers,
+// reading the target's own pixel, so it follows the GS (and the software renderer) step by step.
+// SPDX-License-Identifier: MIT
+#include "gs_int.h"
+
+#include <GLES3/gl3.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+namespace ps2 {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+uint64_t us() { return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(); }
+
+// ---------------------------------------------------------------- the queue
+struct GV { float x, y, z; uint32_t zi; uint8_t c[4]; float s, t, q, f; };   // a vertex
+
+// what a draw depends on (compared as bytes: no padding, everything set)
+struct State {
+    uint32_t fbp, fbw, fpsm, fbmsk, zbp, zpsm;
+    uint32_t tme, fge, abe, fst, ztst, zwrite, ate, atst, aref, afail, date, datm;
+    uint32_t a, b, c, d, fix, pabe, fba, colclamp, fogcol, zflat;
+    uint32_t tbp, tbw, psm, tw, th, tcc, tfx, csa, wms, wmt, minu, maxu, minv, maxv, ta0, ta1, aem, bilinear;
+    uint32_t lines;
+    int32_t sx0, sy0, sx1, sy1;
+};
+
+enum Op { DRAW, CLUT, XFER, DATA, COPY, FETCH, SHOW, IMAGE };
+struct Cmd {
+    Op op;
+    uint32_t at = 0, n = 0;              // vertices / bytes
+    State st;                            // DRAW
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // DRAW: the pixels it can touch
+    float u0 = 0, v0 = 0, u1 = 0, v1 = 0;   // DRAW: the texels
+    uint64_t r[3] = {};                  // CLUT: TEX0, TEXA, TEXCLUT
+    Xfer x;                              // XFER; COPY: the destination
+    int spsm = 0; uint32_t sbp = 0, sbw = 0, sx = 0, sy = 0;   // COPY: the source
+    Shown s{};                           // SHOW; IMAGE: w, h
+};
+struct Chunk {
+    std::vector<Cmd> cmds;
+    std::vector<GV> verts;
+    std::vector<uint8_t> data;
+    int shows = 0;
+};
+
+std::mutex g_m;
+std::condition_variable g_cv, g_done_cv;
+std::deque<std::unique_ptr<Chunk>> g_q;
+std::vector<std::unique_ptr<Chunk>> g_free;
+int g_queued_shows = 0;
+bool g_busy = false;
+int g_state = 0;   // 0 not tried, 1 running, -1 no GPU renderer
+std::unique_ptr<Chunk> g_ch;   // being filled (GIF side)
+uint64_t g_clut_key[3] = {~0ull, ~0ull, ~0ull};   // the CLUT load last asked for, while nothing can have changed its colours
+// CLUT loads wait here until something is drawn with a palette (or their colours are about to be replaced): games load
+// some they never use, from wherever the register happens to point (the frame buffer, which would be read back)
+struct ClutLoad { uint64_t r[3]; };
+std::vector<ClutLoad> g_cluts;
+std::atomic<uint64_t> g_st_busy{0}, g_st_draws{0}, g_st_reads{0}, g_st_read_us{0}, g_st_tex{0}, g_st_tex_us{0}, g_st_wait{0};
+
+void submit() {
+    if (!g_ch || g_ch->cmds.empty()) return;
+    std::unique_lock<std::mutex> lk(g_m);
+    if (g_q.size() >= 12 || g_queued_shows > 2) {   // the GPU side is behind: wait for it
+        uint64_t t = us();
+        g_done_cv.wait(lk, [] { return g_q.size() < 12 && g_queued_shows <= 2; });
+        g_st_wait += us() - t;
+    }
+    g_queued_shows += g_ch->shows;
+    g_q.push_back(std::move(g_ch));
+    if (!g_free.empty()) { g_ch = std::move(g_free.back()); g_free.pop_back(); }
+    else g_ch = std::make_unique<Chunk>();
+    lk.unlock();
+    g_cv.notify_one();
+}
+Cmd& push(Op op) {
+    if (!g_ch) g_ch = std::make_unique<Chunk>();
+    if (g_ch->cmds.size() >= 400 || g_ch->verts.size() > 30000 || g_ch->data.size() > (2u << 20)) submit();
+    g_ch->cmds.emplace_back();
+    g_ch->cmds.back().op = op;
+    return g_ch->cmds.back();
+}
+
+int clut_part(uint64_t tex0) {   // the entries a load fills / a texture uses: -1 all, or a sixteenth
+    uint32_t psm = (uint32_t)(tex0 >> 20) & 63;
+    return psm == T8 || psm == T8H ? -1 : (int)(tex0 >> 56) & 15;
+}
+void queue_cluts(int part = -1) {   // those that fill any of [part]
+    std::erase_if(g_cluts, [&](const ClutLoad& l) {
+        int k = clut_part(l.r[0]);
+        if (part >= 0 && k >= 0 && k != part) return false;
+        std::memcpy(push(CLUT).r, l.r, sizeof l.r);
+        return true;
+    });
+}
+
+// ---------------------------------------------------------------- pages
+constexpr int PAGES = 512;
+enum Fam { F32, F16, F16S, FZ32, FZ16, FZ16S };   // a target's memory layout
+Fam fam_of(int psm) {
+    switch (psm) {
+    case CT16: return F16;
+    case CT16S: return F16S;
+    case Z32: case Z24: return FZ32;
+    case Z16: return FZ16;
+    case Z16S: return FZ16S;
+    default: return F32;
+    }
+}
+int fam_psm(Fam f) { static const int p[] = {CT32, CT16, CT16S, Z32, Z16, Z16S}; return p[f]; }
+bool is_z(Fam f) { return f >= FZ32; }
+
+struct Target {
+    uint32_t bp, bw;
+    Fam fam;
+    int ph;            // a page's height (its width is 64)
+    int w, h;
+    GLuint tex = 0, fbo = 0;
+    bool valid[PAGES] = {};   // by page of the memory: the texture has its current contents
+    int page(int px, int py) const { return (int)((bp / 32 + (uint32_t)py * bw + (uint32_t)px) & (PAGES - 1)); }
+};
+std::vector<std::unique_ptr<Target>> g_targets;
+// owner: GS_VRAM is out of date, this target has it. The top byte of each 32-bit word is followed on its own: games keep
+// 4 and 8-bit textures there, under a 24-bit depth buffer or frame, which leaves it alone.
+struct Page { Target* owner = nullptr; uint64_t ver = 1, ver_top = 1; bool top = false; };   // top: the owner's top bytes are newer too
+Page g_page[PAGES];
+uint64_t g_clock = 1;
+std::map<uint64_t, GLuint> g_fbos;
+
+std::vector<uint32_t> g_buf;
+
+void target_alloc(Target& t, int h) {
+    GLuint old = t.tex;
+    int oldh = t.h;
+    glGenTextures(1, &t.tex);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, is_z(t.fam) ? GL_R32UI : GL_RGBA8, t.w, h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (old) {   // grown: what it had
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, t.fbo);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, t.w, oldh);
+    }
+    t.h = h;
+    if (!t.fbo) glGenFramebuffers(1, &t.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
+    if (old) {
+        for (auto it = g_fbos.begin(); it != g_fbos.end();) {
+            if ((uint32_t)it->first == old || (uint32_t)(it->first >> 32) == old) { glDeleteFramebuffers(1, &it->second); it = g_fbos.erase(it); }
+            else ++it;
+        }
+        glDeleteTextures(1, &old);
+    }
+}
+
+Target& target(uint32_t bp, uint32_t bw, Fam fam, int need_h) {
+    int ph = (fam == F32 || fam == FZ32) ? 32 : 64;
+    need_h = std::min(2048, (need_h + ph - 1) / ph * ph);
+    for (auto& t : g_targets)
+        if (t->bp == bp && t->bw == bw && t->fam == fam) {
+            if (t->h < need_h) target_alloc(*t, need_h);
+            return *t;
+        }
+    auto t = std::make_unique<Target>();
+    t->bp = bp; t->bw = bw; t->fam = fam; t->ph = ph;
+    t->w = (int)bw * 64;
+    target_alloc(*t, std::max(need_h, 256));
+    g_targets.push_back(std::move(t));
+    return *g_targets.back();
+}
+
+// a target's pixels to / from the memory (one page)
+void page_out(const Target& t, int px, int py, const uint32_t* s, int stride) {
+    int psm = fam_psm(t.fam);
+    bool c16 = t.fam == F16 || t.fam == F16S;
+    for (int y = 0; y < t.ph; ++y)
+        for (int x = 0; x < 64; ++x) {
+            uint32_t v = s[y * stride + x];
+            write_px(psm, t.bp, t.bw, (uint32_t)(px * 64 + x), (uint32_t)(py * t.ph + y), c16 ? c32to16(v) : v);
+        }
+}
+void page_in(const Target& t, int px, int py, uint32_t* d) {
+    int psm = fam_psm(t.fam);
+    bool c16 = t.fam == F16 || t.fam == F16S;
+    for (int y = 0; y < t.ph; ++y)
+        for (int x = 0; x < 64; ++x) {
+            uint32_t v = read_px(psm, t.bp, t.bw, (uint32_t)(px * 64 + x), (uint32_t)(py * t.ph + y));
+            d[y * 64 + x] = c16 ? c16to32(v, 0, 0x80, false) : v;
+        }
+}
+
+// read back everything [owner] has that GS_VRAM lacks, among the pages asked for
+void read_back(Target* t, const std::vector<int>& pages) {
+    bool want[PAGES] = {};
+    for (int p : pages) if (g_page[p].owner == t) want[p] = true;
+    int x0 = 99, y0 = 9999, x1 = -1, y1 = -1;
+    for (int py = 0; py * t->ph < t->h; ++py)
+        for (int px = 0; px < (int)t->bw; ++px)
+            if (want[t->page(px, py)]) { x0 = std::min(x0, px); x1 = std::max(x1, px); y0 = std::min(y0, py); y1 = std::max(y1, py); }
+    if (x1 >= 0) {
+        uint64_t t0 = us();
+        int w = (x1 - x0 + 1) * 64, h = (y1 - y0 + 1) * t->ph;
+        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        if (is_z(t->fam)) {
+            std::vector<uint32_t> q((size_t)w * h * 4);
+            glReadPixels(x0 * 64, y0 * t->ph, w, h, GL_RGBA_INTEGER, GL_UNSIGNED_INT, q.data());
+            g_buf.resize((size_t)w * h);
+            for (size_t i = 0; i < g_buf.size(); ++i) g_buf[i] = q[i * 4];
+        } else {
+            g_buf.resize((size_t)w * h);
+            glReadPixels(x0 * 64, y0 * t->ph, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_buf.data());
+        }
+        for (int py = y0; py <= y1; ++py)
+            for (int px = x0; px <= x1; ++px)
+                if (want[t->page(px, py)]) {
+                    page_out(*t, px, py, g_buf.data() + (size_t)(py - y0) * t->ph * w + (px - x0) * 64, w);
+                    want[t->page(px, py)] = false;
+                }
+        g_st_reads++;
+        g_st_read_us += us() - t0;
+    }
+    for (int p : pages) if (g_page[p].owner == t) g_page[p].owner = nullptr;
+}
+void need_memory(const std::vector<int>& pages) {
+    for (int p : pages) while (g_page[p].owner) read_back(g_page[p].owner, pages);
+}
+
+// the pages a rectangle of a buffer lies in
+void rect_pages(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, std::vector<int>& out) {
+    out.clear();
+    const Layout& l = layout(psm);
+    uint32_t per_row = std::max<uint32_t>(1, (bw * 64) >> l.pws);
+    bool seen[PAGES] = {};
+    for (int py = y0 >> l.phs; py <= y1 >> l.phs; ++py)
+        for (int px = x0 >> l.pws; px <= x1 >> l.pws; ++px)
+            for (uint32_t k = 0; k < ((bp & 31) ? 2u : 1u); ++k) {
+                uint32_t p = (bp / 32 + (uint32_t)py * per_row + (uint32_t)px + k) & (PAGES - 1);
+                if (!seen[p]) { seen[p] = true; out.push_back((int)p); }
+            }
+}
+
+// a target's texture brought up to date over a rectangle about to be drawn on or read
+void refresh(Target& t, int x0, int y0, int x1, int y1) {
+    static std::vector<int> pg;
+    pg.clear();
+    int px1 = std::min(x1 >> 6, (int)t.bw - 1), py1 = std::min(y1, t.h - 1) / t.ph;
+    for (int py = y0 / t.ph; py <= py1; ++py)
+        for (int px = x0 >> 6; px <= px1; ++px)
+            if (int p = t.page(px, py); !t.valid[p]) pg.push_back(p);
+    if (pg.empty()) return;
+    need_memory(pg);
+    uint32_t b[64 * 64];
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    for (int py = y0 / t.ph; py <= py1; ++py)
+        for (int px = x0 >> 6; px <= px1; ++px) {
+            int p = t.page(px, py);
+            if (t.valid[p]) continue;
+            page_in(t, px, py, b);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, px * 64, py * t.ph, 64, t.ph, is_z(t.fam) ? GL_RED_INTEGER : GL_RGBA,
+                            is_z(t.fam) ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE, b);
+            t.valid[p] = true;
+        }
+}
+void drawn(Target& t, int x0, int y0, int x1, int y1, bool top) {   // top: the words' top bytes too
+    int px1 = std::min(x1 >> 6, (int)t.bw - 1), py1 = std::min(y1, t.h - 1) / t.ph;
+    ++g_clock;
+    for (int py = y0 / t.ph; py <= py1; ++py)
+        for (int px = x0 >> 6; px <= px1; ++px) {
+            int p = t.page(px, py);
+            Page& g = g_page[p];
+            if (g.owner != &t) {
+                for (auto& o : g_targets) o->valid[p] = false;
+                g.top = false;
+            }
+            g.owner = &t;
+            g.ver = g_clock;
+            if (top) { g.top = true; g.ver_top = g_clock; }
+            t.valid[p] = true;
+        }
+}
+void written(const std::vector<int>& pages) {   // GS_VRAM was changed there (and is current)
+    ++g_clock;
+    for (int p : pages) {
+        g_page[p].ver = g_page[p].ver_top = g_clock;
+        for (auto& o : g_targets) o->valid[p] = false;
+    }
+}
+
+// ---------------------------------------------------------------- shaders
+const char* VS = R"(
+precision highp float; precision highp int;
+layout(location=0) in vec2 aPos; layout(location=1) in float aZ; layout(location=2) in uint aZi; layout(location=3) in vec4 aCol;
+layout(location=4) in vec4 aTex;
+uniform vec2 uSize;
+out vec4 vCol; out vec3 vTex; out float vFog; out float vZ; flat out uint vZi;
+void main() {
+    gl_Position = vec4((aPos + 0.5) / uSize * 2.0 - 1.0, 0.0, 1.0);
+    gl_PointSize = 1.0;
+    vCol = aCol; vTex = aTex.xyz; vFog = aTex.w; vZ = aZ; vZi = aZi;
+}
+)";
+// U: the state (see draw()); colours are whole numbers 0..255 throughout
+const char* FS = R"(
+precision highp float; precision highp int; precision highp sampler2D; precision highp usampler2D;
+uniform ivec4 U[12];
+in vec4 vCol; in vec3 vTex; in float vFog; in float vZ; flat in uint vZi;
+layout(location=0) inout highp vec4 oC;
+#ifdef USE_Z
+layout(location=1) inout highp uvec4 oZ;
+#endif
+#ifdef TME
+uniform sampler2D uTex; uniform sampler2D uPal;
+int wrap(int c, int size, int mode, int mn, int mx) {
+    if (mode == 0) return c & (size - 1);
+    if (mode == 1) return clamp(c, 0, size - 1);
+    if (mode == 2) return clamp(c, mn, mx);
+    return (c & mn) | mx;
+}
+// U[6]: w, h, wms, wmt; U[7]: minu, maxu, minv, maxv; U[8]: from a target: x, y, kind, csa; U[9]: ta0, ta1, aem, bilinear
+ivec4 texel(int u, int v) {
+    u = wrap(u, U[6].x, U[6].z, U[7].x, U[7].y);
+    v = wrap(v, U[6].y, U[6].w, U[7].z, U[7].w);
+    ivec4 t = ivec4(texelFetch(uTex, ivec2(u, v) + U[8].xy, 0) * 255.0 + 0.5);
+    int kind = U[8].z;
+    if (kind == 0) return t;
+    if (kind == 1) { t.a = (U[9].z != 0 && t.rgb == ivec3(0)) ? 0 : U[9].x; return t; }                        // 24-bit
+    if (kind == 2) { t.a = t.a >= 128 ? U[9].y : (U[9].z != 0 && t.rgb == ivec3(0)) ? 0 : U[9].x; return t; }  // 16-bit
+    int i = kind == 3 ? t.a : U[8].w * 16 + (kind == 4 ? (t.a & 15) : (t.a >> 4));                              // T8H, T4HL, T4HH
+    return ivec4(texelFetch(uPal, ivec2(i, 0), 0) * 255.0 + 0.5);
+}
+ivec4 tex(vec2 uv) {
+    if (U[9].w == 0) { ivec2 i = ivec2(floor(uv + 0.002)); return texel(i.x, i.y); }
+    uv -= 0.5;
+    ivec2 i = ivec2(floor(uv));
+    vec2 f = uv - vec2(i);
+    vec4 a = mix(vec4(texel(i.x, i.y)), vec4(texel(i.x + 1, i.y)), f.x);
+    vec4 b = mix(vec4(texel(i.x, i.y + 1)), vec4(texel(i.x + 1, i.y + 1)), f.x);
+    return ivec4(mix(a, b, f.y) + 0.5);
+}
+#endif
+uint pack16(ivec4 c) { return uint(c.r >> 3) | uint(c.g >> 3) << 5 | uint(c.b >> 3) << 10 | uint(c.a >> 7) << 15; }
+void main() {
+    ivec4 c = ivec4(vCol + 0.004);
+    // U[0]: tfx, tcc, fst, fge; U[1]: fog colour, frame kind (0: 32, 1: 24, 2: 16 bits)
+#ifdef TME
+    vec2 uv = U[0].z != 0 ? vTex.xy : vTex.xy / vTex.z;
+    ivec4 t = tex(uv);
+    if (U[0].x == 0) { c.rgb = min(c.rgb * t.rgb >> 7, 255); if (U[0].y != 0) c.a = min(c.a * t.a >> 7, 255); }
+    else if (U[0].x == 1) { c.rgb = t.rgb; if (U[0].y != 0) c.a = t.a; }
+    else { c.rgb = min((c.rgb * t.rgb >> 7) + c.a, 255); if (U[0].y != 0) c.a = U[0].x == 2 ? min(c.a + t.a, 255) : t.a; }
+#endif
+    if (U[0].w != 0) { int f = int(vFog + 0.004); c.rgb = (c.rgb * f + U[1].rgb * (255 - f)) >> 8; }
+    // U[2]: ate, atst, aref, afail
+    bool wrgb = true, wa = true, wz = U[4].z != 0;
+    if (U[2].x != 0) {
+        int m = U[2].y, r = U[2].z;
+        bool ok = m == 1 || (m == 2 && c.a < r) || (m == 3 && c.a <= r) || (m == 4 && c.a == r) || (m == 5 && c.a >= r) || (m == 6 && c.a > r) || (m == 7 && c.a != r);
+        if (!ok) {
+            if (U[2].w == 0) discard;
+            if (U[2].w == 1) wz = false;
+            else if (U[2].w == 2) { wrgb = false; wa = false; }
+            else { wa = false; wz = false; }
+        }
+    }
+    ivec4 raw = ivec4(oC * 255.0 + 0.5), dst = raw;
+    int fk = U[1].w;
+    if (fk == 1) dst.a = 128;
+    // U[3]: date, datm, pabe, fba; U[4]: ztst, z max kind, z write, z flat
+    if (U[3].x != 0 && (raw.a >> 7) != U[3].y) discard;
+#ifdef USE_Z
+    uint z = U[4].w != 0 ? vZi : uint(clamp(vZ, 0.0, 4294967040.0));
+    uint zm = U[4].y == 0 ? 0xFFFFFFFFu : U[4].y == 1 ? 0xFFFFFFu : 0xFFFFu;
+    z = min(z, zm);
+    uint zd = oZ.r & zm;
+    if (U[4].x == 0 || (U[4].x == 2 && z < zd) || (U[4].x == 3 && z <= zd)) discard;
+    if (wz) oZ = uvec4((oZ.r & ~zm) | z, 0u, 0u, 1u);
+#endif
+    // U[5]: blend a, b, c, d (a = -1: off); U[10]: fix, colclamp, frame mask
+    if (U[5].x >= 0 && (U[3].z == 0 || c.a >= 128)) {
+        ivec3 A = U[5].x == 0 ? c.rgb : U[5].x == 1 ? dst.rgb : ivec3(0);
+        ivec3 B = U[5].y == 0 ? c.rgb : U[5].y == 1 ? dst.rgb : ivec3(0);
+        int C = U[5].z == 0 ? c.a : U[5].z == 1 ? dst.a : U[10].x;
+        ivec3 D = U[5].w == 0 ? c.rgb : U[5].w == 1 ? dst.rgb : ivec3(0);
+        c.rgb = ((A - B) * C >> 7) + D;
+    }
+    c.rgb = U[10].y != 0 ? clamp(c.rgb, 0, 255) : c.rgb & 255;
+    if (U[3].w != 0) c.a |= 128;
+    if (!wa) c.a = dst.a;
+    if (!wrgb) c = raw;   // (neither)
+    ivec4 m = ivec4(U[10].z, U[10].z >> 8, U[10].z >> 16, U[10].z >> 24) & 255;
+    if (fk == 2) {
+        uint n = pack16(c), o = pack16(raw), mm = pack16(m);
+        n = (n & ~mm) | (o & mm);
+        c = ivec4(int(n & 31u) << 3, int((n >> 5) & 31u) << 3, int((n >> 10) & 31u) << 3, (n >> 15) != 0u ? 128 : 0);
+    } else {
+        c = (c & ~m) | (raw & m);
+        if (fk == 1) c.a = raw.a;
+    }
+    oC = vec4(c) / 255.0;
+}
+)";
+const char* SHOW_VS = R"(
+uniform vec4 uSrc; out vec2 vUv;
+void main() { vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1); vUv = uSrc.xy + p * uSrc.zw; gl_Position = vec4(p.x * 2.0 - 1.0, (p.y * 2.0 - 1.0) * FLIP, 0.0, 1.0); }
+)";
+const char* SHOW_FS = R"(
+precision highp float; uniform highp sampler2D uTex; in vec2 vUv; out vec4 o;
+void main() { o = vec4(texture(uTex, vUv).rgb, 1.0); }
+)";
+
+GLuint compile(GLenum type, const std::string& src) {
+    GLuint s = glCreateShader(type);
+    const char* p = src.c_str();
+    glShaderSource(s, 1, &p, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char b[1024];
+        glGetShaderInfoLog(s, sizeof b, nullptr, b);
+        log("GS: a shader didn't compile: %s", b);
+        return 0;
+    }
+    return s;
+}
+GLuint link(const std::string& vs, const std::string& fs) {
+    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f) return 0;
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    if (!ok) {
+        char b[1024];
+        glGetProgramInfoLog(p, sizeof b, nullptr, b);
+        log("GS: a shader didn't link: %s", b);
+        return 0;
+    }
+    return p;
+}
+struct Prog { GLuint p = 0; GLint size = -1, u = -1; } g_prog[4];   // bit 0: textured, bit 1: depth
+struct ShowProg { GLuint p = 0; GLint src = -1; } g_show[2];        // [1]: to the window (upside down for GL)
+GLuint g_vao = 0, g_vbo = 0, g_vao0 = 0, g_pal = 0, g_tmp = 0, g_img = 0, g_out = 0, g_out_fbo = 0;
+int g_tmp_w = 0, g_tmp_h = 0, g_img_w = 0, g_img_h = 0, g_out_w = 0, g_out_h = 0;
+uint32_t g_clut[256];
+uint64_t g_clut_hash = 0;
+bool g_pal_dirty = true;
+
+GLuint new_tex(GLenum filter) {
+    GLuint t;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (GLint)filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, (GLint)filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return t;
+}
+
+bool gl_setup() {
+    const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+    if (!ext || !std::strstr(ext, "GL_EXT_shader_framebuffer_fetch")) {
+        log("GS: this GPU has no framebuffer fetch: drawing in software");
+        return false;
+    }
+    const std::string head = "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require\n";
+    for (int i = 0; i < 4; ++i) {
+        std::string def = head + ((i & 1) ? "#define TME\n" : "") + ((i & 2) ? "#define USE_Z\n" : "");
+        g_prog[i].p = link("#version 300 es\n" + std::string(VS), def + FS);
+        if (!g_prog[i].p) return false;
+        g_prog[i].size = glGetUniformLocation(g_prog[i].p, "uSize");
+        g_prog[i].u = glGetUniformLocation(g_prog[i].p, "U");
+        glUseProgram(g_prog[i].p);
+        if (i & 1) {
+            glUniform1i(glGetUniformLocation(g_prog[i].p, "uTex"), 0);
+            glUniform1i(glGetUniformLocation(g_prog[i].p, "uPal"), 1);
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        g_show[i].p = link(std::string("#version 300 es\n#define FLIP ") + (i ? "-1.0" : "1.0") + "\n" + SHOW_VS, std::string("#version 300 es\n") + SHOW_FS);
+        if (!g_show[i].p) return false;
+        g_show[i].src = glGetUniformLocation(g_show[i].p, "uSrc");
+        glUseProgram(g_show[i].p);
+        glUniform1i(glGetUniformLocation(g_show[i].p, "uTex"), 0);
+    }
+    glGenVertexArrays(1, &g_vao0);
+    glGenVertexArrays(1, &g_vao);
+    glBindVertexArray(g_vao);
+    glGenBuffers(1, &g_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    for (GLuint i = 0; i < 5; ++i) glEnableVertexAttribArray(i);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, x));
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, z));
+    glVertexAttribIPointer(2, 1, GL_UNSIGNED_INT, sizeof(GV), (void*)offsetof(GV, zi));
+    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(GV), (void*)offsetof(GV, c));
+    glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, s));
+    g_pal = new_tex(GL_NEAREST);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 1);
+    glDisable(GL_DITHER);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    log("GS: drawing on the GPU (%s)", (const char*)glGetString(GL_RENDERER));
+    return true;
+}
+
+// ---------------------------------------------------------------- textures
+struct TexKey {
+    uint32_t tbp, tbw, psm, w, h, csa, ta;
+    uint64_t clut;
+    bool operator<(const TexKey& o) const { return std::memcmp(this, &o, sizeof *this) < 0; }
+};
+struct TexEntry { GLuint tex = 0; uint64_t ver = 0, used = 0; size_t bytes = 0; std::vector<int> stale; };
+std::map<TexKey, TexEntry> g_texs;
+size_t g_tex_bytes = 0;
+
+bool paletted(uint32_t psm) { return psm == T8 || psm == T4 || psm == T8H || psm == T4HL || psm == T4HH; }
+
+void decode(const State& s, uint32_t w, uint32_t h, std::vector<uint32_t>& out) {
+    out.resize((size_t)w * h);
+    uint32_t bw = s.tbw ? s.tbw : 1;
+    const Layout& l = layout((int)s.psm);
+    uint32_t per_row = std::max<uint32_t>(1, (bw * 64) >> l.pws);
+    // block by block: the block's place once, its pixels by the column tables
+    for (uint32_t by = 0; by < h; by += (uint32_t)l.bh)
+        for (uint32_t bx = 0; bx < w; bx += (uint32_t)l.bw) {
+            uint32_t page = (by >> l.phs) * per_row + (bx >> l.pws);
+            uint32_t blk = (s.tbp + page * 32 + l.bt[((by & (l.ph - 1)) >> l.bhs) * l.btw + ((bx & (l.pw - 1)) >> l.bws)]) & 0x3FFF;
+            const uint8_t* m = GS_VRAM + blk * 256;
+            uint32_t ye = std::min<uint32_t>((uint32_t)l.bh, h - by), xe = std::min<uint32_t>((uint32_t)l.bw, w - bx);
+            for (uint32_t y = 0; y < ye; ++y) {
+                uint32_t* o = &out[(size_t)(by + y) * w + bx];
+                switch (s.psm) {
+                case T8: for (uint32_t x = 0; x < xe; ++x) o[x] = g_clut[m[ct8[y][x]]]; break;
+                case T4: for (uint32_t x = 0; x < xe; ++x) { uint32_t e = ct4[y][x]; o[x] = g_clut[(s.csa & 15) * 16 + ((m[e >> 1] >> ((e & 1) * 4)) & 15)]; } break;
+                case T8H: for (uint32_t x = 0; x < xe; ++x) o[x] = g_clut[m[ct32[y][x] * 4 + 3]]; break;
+                case T4HL: for (uint32_t x = 0; x < xe; ++x) o[x] = g_clut[(s.csa & 15) * 16 + (m[ct32[y][x] * 4 + 3] & 15)]; break;
+                case T4HH: for (uint32_t x = 0; x < xe; ++x) o[x] = g_clut[(s.csa & 15) * 16 + (m[ct32[y][x] * 4 + 3] >> 4)]; break;
+                case CT24: case Z24:
+                    for (uint32_t x = 0; x < xe; ++x) { uint32_t v; std::memcpy(&v, m + ct32[y][x] * 4, 4); v &= 0xFFFFFF; o[x] = v | ((s.aem && !v) ? 0 : s.ta0 << 24); }
+                    break;
+                case CT16: case CT16S: case Z16: case Z16S:
+                    for (uint32_t x = 0; x < xe; ++x) { uint16_t v; std::memcpy(&v, m + ct16[y][x] * 2, 2); o[x] = c16to32(v, s.ta0, s.ta1, s.aem); }
+                    break;
+                default: for (uint32_t x = 0; x < xe; ++x) std::memcpy(&o[x], m + ct32[y][x] * 4, 4); break;
+                }
+            }
+        }
+}
+
+struct Bound { GLuint tex; int ox, oy, kind; };
+
+// the texture for a draw: from a target the game drew it in, or decoded from the memory
+Bound texture_for(const Cmd& c, const Target* ct, const Target* zt) {
+    const State& s = c.st;
+    // the texels it can use, after wrapping
+    auto range = [](float a, float b, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx, int& lo, int& hi) {
+        int max = (int)size - 1;
+        int l = a > -1e6f ? (int)std::floor(a) - 1 : -1000000, h = b < 1e6f ? (int)std::floor(b) + 1 : 1000000;
+        if (mode == 0) { if (l < 0 || h > max) { l = 0; h = max; } }
+        else if (mode == 1) { l = std::clamp(l, 0, max); h = std::clamp(h, 0, max); }
+        else if (mode == 2) { l = std::clamp(l, (int)mn, std::max((int)mn, (int)mx)); h = std::clamp(h, (int)mn, std::max((int)mn, (int)mx)); }
+        else { l = (int)mx; h = (int)(mn | mx); }
+        lo = l; hi = h;
+    };
+    int u0, u1, v0, v1;
+    range(c.u0, c.u1, s.tw, s.wms, s.minu, s.maxu, u0, u1);
+    range(c.v0, c.v1, s.th, s.wmt, s.minv, s.maxv, v0, v1);
+    uint32_t bw = s.tbw ? s.tbw : 1;
+    static std::vector<int> pg;
+    rect_pages((int)s.psm, s.tbp, bw, u0, v0, u1, v1, pg);
+    Target* o = nullptr;
+    bool one = true;
+    // a texture in the top bytes: only out of date if those were drawn over
+    bool tops = s.psm == T8H || s.psm == T4HL || s.psm == T4HH;
+    auto stale = [&](int p) { return g_page[p].owner && (!tops || g_page[p].top); };
+    for (int p : pg) if (stale(p)) { if (!o) o = g_page[p].owner; else if (o != g_page[p].owner) one = false; }
+    if (o && one && (s.tbp & 31) == 0 && !is_z(o->fam) && (s.tbw == o->bw || (v1 < o->ph && u1 < (int)o->bw * 64))) {
+        int kind = -1;
+        if (o->fam == F32) kind = s.psm == CT32 ? 0 : s.psm == CT24 ? 1 : s.psm == T8H ? 3 : s.psm == T4HL ? 4 : s.psm == T4HH ? 5 : -1;
+        else if ((o->fam == F16 && s.psm == CT16) || (o->fam == F16S && s.psm == CT16S)) kind = 2;
+        uint32_t dp = (s.tbp / 32 - o->bp / 32) & (PAGES - 1);
+        int ox = (int)(dp % o->bw) * 64, oy = (int)(dp / o->bw) * o->ph;
+        if (kind >= 0 && ox + u1 < o->w && oy + v1 < 2048) {
+            if (oy + v1 >= o->h) target_alloc(*o, std::min(2048, (oy + v1 + o->ph) / o->ph * o->ph));
+            refresh(*o, ox + u0, oy + v0, ox + u1, oy + v1);
+            if (kind >= 3 && g_pal_dirty) {
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, g_pal);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, g_clut);
+                g_pal_dirty = false;
+            }
+            if (o != ct && o != zt) return {o->tex, ox, oy, kind};
+            // it draws from the buffer it's drawing to: from a copy of that part, as it was
+            glActiveTexture(GL_TEXTURE2);
+            if (!g_tmp || g_tmp_w < o->w || g_tmp_h < o->h) {
+                if (g_tmp) glDeleteTextures(1, &g_tmp);
+                g_tmp_w = std::max(g_tmp_w, o->w); g_tmp_h = std::max(g_tmp_h, o->h);
+                g_tmp = new_tex(GL_NEAREST);
+                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, g_tmp_w, g_tmp_h);
+            }
+            glBindTexture(GL_TEXTURE_2D, g_tmp);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, o->fbo);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, ox + u0, oy + v0, ox + u0, oy + v0, u1 - u0 + 1, v1 - v0 + 1);
+            return {g_tmp, ox, oy, kind};
+        }
+    }
+    if (o) need_memory(pg);
+    uint32_t w = s.tw, h = s.th;
+    if (s.wms >= 2) w = std::min<uint32_t>(1024, s.wms == 2 ? s.maxu + 1 : (s.minu | s.maxu) + 1);
+    if (s.wmt >= 2) h = std::min<uint32_t>(1024, s.wmt == 2 ? s.maxv + 1 : (s.minv | s.maxv) + 1);
+    TexKey k;
+    std::memset(&k, 0, sizeof k);
+    k.tbp = s.tbp; k.tbw = bw; k.psm = s.psm; k.w = w; k.h = h;
+    if (paletted(s.psm)) { k.csa = (s.psm == T8 || s.psm == T8H) ? 0 : s.csa & 15; k.clut = g_clut_hash; }
+    else if (s.psm != CT32 && s.psm != Z32) k.ta = s.ta0 | s.ta1 << 8 | s.aem << 16;
+    TexEntry& e = g_texs[k];
+    uint64_t ver = 0;
+    for (int p : pg) ver = std::max(ver, tops ? g_page[p].ver_top : g_page[p].ver);
+    bool ok = e.tex && e.ver >= ver;
+    if (ok && !e.stale.empty()) for (int p : pg) if (std::find(e.stale.begin(), e.stale.end(), p) != e.stale.end()) ok = false;
+    e.used = g_clock;
+    if (!ok) {
+        uint64_t t0 = us();
+        static std::vector<uint32_t> px;
+        static std::vector<int> all;
+        rect_pages((int)s.psm, s.tbp, bw, 0, 0, (int)w - 1, (int)h - 1, all);
+        e.stale.clear();
+        for (int p : all) if (stale(p)) e.stale.push_back(p);   // not used by this draw, so not read back
+        decode(s, w, h, px);
+        glActiveTexture(GL_TEXTURE0);
+        if (!e.tex) {
+            e.tex = new_tex(GL_NEAREST);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, (GLsizei)w, (GLsizei)h);
+            e.bytes = (size_t)w * h * 4;
+            g_tex_bytes += e.bytes;
+        } else {
+            glBindTexture(GL_TEXTURE_2D, e.tex);
+        }
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        e.ver = ++g_clock;
+        g_st_tex++;
+        g_st_tex_us += us() - t0;
+        GLuint made = e.tex;
+        while (g_tex_bytes > (192u << 20)) {   // the longest unused goes
+            auto old = g_texs.end();
+            for (auto it = g_texs.begin(); it != g_texs.end(); ++it)
+                if (it->second.tex != made && (old == g_texs.end() || it->second.used < old->second.used)) old = it;
+            if (old == g_texs.end()) break;
+            glDeleteTextures(1, &old->second.tex);
+            g_tex_bytes -= old->second.bytes;
+            g_texs.erase(old);
+        }
+        return {made, 0, 0, 0};
+    }
+    return {e.tex, 0, 0, 0};
+}
+
+// ---------------------------------------------------------------- the commands
+void draw(const Cmd& c) {
+    const State& s = c.st;
+    if (c.x0 > c.x1 || c.y0 > c.y1) return;
+    bool use_z = s.ztst != 1 || s.zwrite;
+    int x1 = std::min(c.x1, (int)s.fbw * 64 - 1);
+    if (c.x0 > x1) return;
+    // both first: a target that grows changes its texture
+    target(s.fbp, s.fbw, fam_of((int)s.fpsm), c.y1 + 1);
+    if (use_z) target(s.zbp, s.fbw, fam_of((int)s.zpsm), c.y1 + 1);
+    Target& ct = target(s.fbp, s.fbw, fam_of((int)s.fpsm), c.y1 + 1);
+    Target* zt = use_z ? &target(s.zbp, s.fbw, fam_of((int)s.zpsm), c.y1 + 1) : nullptr;
+    refresh(ct, c.x0, c.y0, x1, c.y1);
+    if (zt) refresh(*zt, c.x0, c.y0, x1, c.y1);
+    Bound b{0, 0, 0, 0};
+    if (s.tme) b = texture_for(c, &ct, zt);
+    GLuint fbo = ct.fbo;
+    int H = ct.h;
+    if (zt) {
+        GLuint& f = g_fbos[(uint64_t)zt->tex << 32 | ct.tex];
+        if (!f) {
+            glGenFramebuffers(1, &f);
+            glBindFramebuffer(GL_FRAMEBUFFER, f);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ct.tex, 0);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, zt->tex, 0);
+            const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+            glDrawBuffers(2, bufs);
+            if (GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER); st != GL_FRAMEBUFFER_COMPLETE) log("GS: a frame + depth buffer isn't complete (%X)", st);
+        }
+        fbo = f;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, ct.w, H);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(c.x0, c.y0, x1 - c.x0 + 1, c.y1 - c.y0 + 1);
+    const Prog& p = g_prog[(s.tme ? 1 : 0) | (use_z ? 2 : 0)];
+    glUseProgram(p.p);
+    glUniform2f(p.size, (float)ct.w, (float)H);
+    int fk = s.fpsm == CT24 ? 1 : (s.fpsm == CT16 || s.fpsm == CT16S) ? 2 : 0;
+    int zk = s.zpsm == Z32 ? 0 : s.zpsm == Z24 ? 1 : 2;
+    const int u[12][4] = {
+        {(int)s.tfx, (int)s.tcc, (int)s.fst, (int)s.fge},
+        {(int)(s.fogcol & 255), (int)((s.fogcol >> 8) & 255), (int)((s.fogcol >> 16) & 255), fk},
+        {(int)s.ate, (int)s.atst, (int)s.aref, (int)s.afail},
+        {(int)s.date, (int)s.datm, (int)s.pabe, (int)s.fba},
+        {(int)s.ztst, zk, (int)s.zwrite, (int)s.zflat},
+        {s.abe ? (int)s.a : -1, (int)s.b, (int)s.c, (int)s.d},
+        {(int)s.tw, (int)s.th, (int)s.wms, (int)s.wmt},
+        {(int)s.minu, (int)s.maxu, (int)s.minv, (int)s.maxv},
+        {b.ox, b.oy, b.kind, (int)(s.csa & 15)},
+        {(int)s.ta0, (int)s.ta1, (int)s.aem, (int)s.bilinear},
+        {(int)s.fix, (int)s.colclamp, (int)s.fbmsk, 0},
+        {0, 0, 0, 0}};
+    glUniform4iv(p.u, 12, &u[0][0]);
+    if (s.tme) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, g_pal);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, b.tex);
+    }
+    glBindVertexArray(g_vao);
+    glDrawArrays(s.lines ? GL_LINES : GL_TRIANGLES, (GLint)c.at, (GLsizei)c.n);
+    g_st_draws++;
+    if (zt && s.zwrite) drawn(*zt, c.x0, c.y0, x1, c.y1, s.zpsm != Z24);
+    if (s.fbmsk != 0xFFFFFFFFu) drawn(ct, c.x0, c.y0, x1, c.y1, s.fpsm != CT24 && s.fbmsk < 0xFF000000u);
+}
+
+Xfer g_x;
+std::vector<int> g_x_pages, g_read_pages;
+
+void xfer_begin(const Xfer& x) {
+    g_x = x;
+    g_x_pages.clear();
+    if (!x.w || !x.h) { g_x.on = false; return; }
+    rect_pages(x.psm, x.bp, x.bw, (int)x.x0, (int)x.y0, (int)(x.x0 + x.w) - 1, (int)(x.y0 + x.h) - 1, g_x_pages);
+    // pages the transfer replaces entirely needn't be read back first
+    const Layout& l = layout(x.psm);
+    if ((x.bp & 31) == 0 && x.psm != CT24 && x.psm != Z24 && x.psm != T8H && x.psm != T4HL && x.psm != T4HH) {
+        uint32_t per_row = std::max<uint32_t>(1, (x.bw * 64) >> l.pws);
+        for (uint32_t py = (x.y0 + (uint32_t)l.ph - 1) >> l.phs; (py + 1) << l.phs <= x.y0 + x.h; ++py)
+            for (uint32_t px = (x.x0 + (uint32_t)l.pw - 1) >> l.pws; (px + 1) << l.pws <= x.x0 + x.w; ++px)
+                g_page[(x.bp / 32 + py * per_row + px) & (PAGES - 1)].owner = nullptr;
+    }
+    need_memory(g_x_pages);
+    written(g_x_pages);
+}
+
+void copy(const Cmd& c) {
+    std::vector<int> sp;
+    const Xfer& x = c.x;
+    if (!x.w || !x.h) return;
+    rect_pages(c.spsm, c.sbp, c.sbw, (int)c.sx, (int)c.sy, (int)(c.sx + x.w) - 1, (int)(c.sy + x.h) - 1, sp);
+    need_memory(sp);
+    xfer_begin(x);
+    g_x.on = false;
+    for (uint32_t yy = 0; yy < x.h; ++yy)
+        for (uint32_t xx = 0; xx < x.w; ++xx)
+            write_px(x.psm, x.bp, x.bw, (x.x0 + xx) & 2047, (x.y0 + yy) & 2047, read_px(c.spsm, c.sbp, c.sbw, (c.sx + xx) & 2047, (c.sy + yy) & 2047));
+}
+
+void clut(const Cmd& c) {
+    uint32_t cbp = bits<uint32_t>(c.r[0], 37, 14), cpsm = bits<uint32_t>(c.r[0], 51, 4), csm = bits<uint32_t>(c.r[0], 55, 1);
+    int psm = cpsm == 0 ? CT32 : cpsm == 2 ? CT16 : CT16S;
+    std::vector<int> pg;
+    if (csm == 0) rect_pages(psm, cbp, 1, 0, 0, 15, 15, pg);
+    else rect_pages(psm, cbp, std::max<uint32_t>(1, bits<uint32_t>(c.r[2], 0, 6)), (int)bits<uint32_t>(c.r[2], 6, 6) * 16, (int)bits<uint32_t>(c.r[2], 12, 10),
+                    (int)bits<uint32_t>(c.r[2], 6, 6) * 16 + 255, (int)bits<uint32_t>(c.r[2], 12, 10), pg);
+    need_memory(pg);
+    clut_load(c.r[0], c.r[1], c.r[2], g_clut);
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t v : g_clut) h = (h ^ v) * 1099511628211ull;
+    if (h != g_clut_hash) { g_clut_hash = h; g_pal_dirty = true; }
+}
+
+// a picture (part of a texture) to the window, or to the host's frame callback
+void show(GLuint tex, float x, float y, float sw, float sh, int w, int h) {
+    int ww = 0, wh = 0;
+    glDisable(GL_SCISSOR_TEST);
+    glActiveTexture(GL_TEXTURE0);
+    if (g_gs_host.gl && g_gs_host.gl->begin && !g_gs_host.frame) {
+        if (!g_gs_host.gl->begin(&ww, &wh)) return;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, ww, wh);
+        glUseProgram(g_show[1].p);
+        glUniform4f(g_show[1].src, x, y, sw, sh);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glBindVertexArray(g_vao0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        g_gs_host.gl->end();
+        return;
+    }
+    if (!g_gs_host.frame) return;
+    if (g_out_w != w || g_out_h != h) {
+        if (g_out) glDeleteTextures(1, &g_out);
+        g_out = new_tex(GL_NEAREST);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        if (!g_out_fbo) glGenFramebuffers(1, &g_out_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_out_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_out, 0);
+        g_out_w = w; g_out_h = h;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, g_out_fbo);
+    glViewport(0, 0, w, h);
+    glUseProgram(g_show[0].p);
+    glUniform4f(g_show[0].src, x, y, sw, sh);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glBindVertexArray(g_vao0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    std::vector<uint32_t> px((size_t)w * h);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    g_gs_host.frame(px.data(), w, h);
+}
+
+void show_buffer(const Shown& s) {
+    if (s.x + (uint32_t)s.w > s.fbw * 64 || s.y + (uint32_t)s.h > 2048) return;
+    Target& t = target(s.fbp, s.fbw, fam_of(s.psm), (int)s.y + s.h);
+    refresh(t, (int)s.x, (int)s.y, (int)s.x + s.w - 1, (int)s.y + s.h - 1);
+    show(t.tex, (float)s.x / (float)t.w, (float)s.y / (float)t.h, (float)s.w / (float)t.w, (float)s.h / (float)t.h, s.w, s.h);
+}
+void show_image(const uint32_t* px, int w, int h) {
+    glActiveTexture(GL_TEXTURE0);
+    if (!g_img || g_img_w != w || g_img_h != h) {
+        if (g_img) glDeleteTextures(1, &g_img);
+        g_img = new_tex(GL_NEAREST);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        g_img_w = w; g_img_h = h;
+    }
+    glBindTexture(GL_TEXTURE_2D, g_img);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    show(g_img, 0, 0, 1, 1, w, h);
+}
+
+void run(Chunk& ch) {
+    uint64_t t0 = us();
+    if (!ch.verts.empty()) {
+        glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(ch.verts.size() * sizeof(GV)), ch.verts.data(), GL_STREAM_DRAW);
+    }
+    for (Cmd& c : ch.cmds) {
+        switch (c.op) {
+        case DRAW: draw(c); break;
+        case CLUT: clut(c); break;
+        case XFER: xfer_begin(c.x); break;
+        case DATA: if (g_x.on) { xfer_put(g_x, ch.data.data() + c.at, c.n); written(g_x_pages); } break;
+        case COPY: copy(c); break;
+        case FETCH:
+            rect_pages(c.x.psm, c.x.bp, c.x.bw, (int)c.x.x0, (int)c.x.y0, (int)(c.x.x0 + c.x.w) - 1, (int)(c.x.y0 + c.x.h) - 1, g_read_pages);
+            need_memory(g_read_pages);
+            break;
+        case SHOW: show_buffer(c.s); break;
+        case IMAGE: show_image((const uint32_t*)(ch.data.data() + c.at), c.s.w, c.s.h); break;
+        }
+    }
+    static int told = 0;
+    if (GLenum e = glGetError(); e && told++ < 5) log("GS: OpenGL error %X", e);
+    g_st_busy += us() - t0;
+}
+
+void gpu_thread() {
+    bool ok = g_gs_host.gl->init() && gl_setup();
+    {
+        std::lock_guard<std::mutex> lk(g_m);
+        g_state = ok ? 1 : -1;
+    }
+    g_done_cv.notify_all();
+    if (!ok) return;
+    for (;;) {
+        std::unique_ptr<Chunk> c;
+        {
+            std::unique_lock<std::mutex> lk(g_m);
+            g_busy = false;
+            if (g_q.empty()) g_done_cv.notify_all();
+            g_cv.wait(lk, [] { return !g_q.empty(); });
+            c = std::move(g_q.front());
+            g_q.pop_front();
+            g_busy = true;
+        }
+        run(*c);
+        int shows = c->shows;
+        c->cmds.clear();
+        c->verts.clear();
+        c->data.clear();
+        c->shows = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_m);
+            g_queued_shows -= shows;
+            if (g_free.size() < 12) g_free.push_back(std::move(c));
+        }
+        g_done_cv.notify_all();
+    }
+}
+
+void finish() {   // everything queued so far, done
+    submit();
+    std::unique_lock<std::mutex> lk(g_m);
+    g_done_cv.wait(lk, [] { return g_q.empty() && !g_busy; });
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- the GIF side
+bool gpu_on() {
+    if (g_state == 1) return true;
+    if (g_state < 0 || !g_gs_host.gl) return false;
+    if (!GS_VRAM) GS_VRAM = (uint8_t*)calloc(1, 4 << 20);
+    std::thread(gpu_thread).detach();
+    std::unique_lock<std::mutex> lk(g_m);
+    g_done_cv.wait(lk, [] { return g_state != 0; });
+    return g_state == 1;
+}
+
+void gpu_prim(int type, const Draw& d, const Pt* p) {
+    State s;
+    std::memset(&s, 0, sizeof s);
+    bool z_on = d.zte;
+    if (z_on && d.ztst == 0) return;   // never
+    if (d.ate && d.atst == 0 && d.afail == 0) return;
+    s.fbp = d.fbp; s.fbw = d.fbw ? d.fbw : 1; s.fpsm = d.fpsm; s.fbmsk = d.fbmsk;
+    s.ztst = z_on ? d.ztst : 1;
+    if (s.ztst == 2) {   // "greater or equal" with the largest depth there is: always
+        uint32_t zmax = d.zpsm == Z32 ? 0xFFFFFFFFu : d.zpsm == Z24 ? 0xFFFFFF : 0xFFFF;
+        const Pt* z = type == 6 ? p + 1 : p;
+        int k = (type == 6 || type == 0) ? 1 : (type == 1 || type == 2) ? 2 : 3;
+        bool top = true;
+        for (int i = 0; i < k; ++i) if ((double)z[i].z < (double)zmax) top = false;
+        if (top) s.ztst = 1;
+    }
+    s.zwrite = z_on && !d.zmsk;
+    if (s.ztst != 1 || s.zwrite) { s.zbp = d.zbp; s.zpsm = d.zpsm; }
+    s.tme = d.tme; s.fge = d.fge; s.abe = d.abe;
+    if (d.ate && d.atst == 0 && d.afail != 0) {   // always "fails": colour only, depth only, or colour without alpha
+        if (d.afail == 2) s.fbmsk = 0xFFFFFFFFu;
+        else s.zwrite = 0;
+        if (d.afail == 3) s.fbmsk |= 0xFF000000u;
+        if (s.ztst == 1 && !s.zwrite) s.zbp = s.zpsm = 0;
+    } else if (d.ate && d.atst != 1) { s.ate = 1; s.atst = d.atst; s.aref = d.aref; s.afail = d.afail; }
+    if (d.date) { s.date = 1; s.datm = d.datm; }
+    if (d.abe) { s.a = d.a; s.b = d.b; s.c = d.cc; s.d = d.d; s.fix = d.fix; s.pabe = d.pabe; }
+    s.fba = d.fba; s.colclamp = d.colclamp;
+    if (d.fge) s.fogcol = d.fogcol & 0xFFFFFF;
+    if (d.tme) {
+        const Tex& t = d.tex;
+        s.fst = d.fst;
+        s.tbp = t.tbp; s.tbw = t.tbw; s.psm = t.psm; s.tw = t.w; s.th = t.h; s.tcc = t.tcc; s.tfx = t.tfx;
+        s.wms = t.wms; s.wmt = t.wmt;
+        if (t.wms >= 2) { s.minu = t.minu; s.maxu = t.maxu; }
+        if (t.wmt >= 2) { s.minv = t.minv; s.maxv = t.maxv; }
+        if (paletted(t.psm)) s.csa = t.csa;
+        else { s.ta0 = t.ta0; s.ta1 = t.ta1; s.aem = t.aem; }
+        s.bilinear = t.bilinear;
+    }
+    s.sx0 = d.sx0; s.sy0 = d.sy0; s.sx1 = d.sx1; s.sy1 = d.sy1;
+    s.lines = type == 1 || type == 2;
+
+    GV v[6];
+    int n = 0;
+    auto put = [&](const Pt& a, float x, float y, float u, float w, const Pt& col, const Pt& zf) {
+        GV& g = v[n++];
+        g.x = x; g.y = y; g.z = a.z; g.zi = (uint32_t)std::min((double)zf.z, 4294967295.0);
+        g.c[0] = (uint8_t)col.r; g.c[1] = (uint8_t)col.g; g.c[2] = (uint8_t)col.b; g.c[3] = (uint8_t)col.a;
+        g.s = u; g.t = w; g.q = a.q; g.f = zf.f;
+    };
+    float fx0, fy0, fx1, fy1;
+    int x0, y0, x1, y1;
+    if (type == 6) {   // a sprite: exactly the whole pixels it covers, its texture and depth from the second vertex
+        Pt a = p[0], b = p[1];
+        if (a.x > b.x) std::swap(a.x, b.x), std::swap(a.u, b.u);
+        if (a.y > b.y) std::swap(a.y, b.y), std::swap(a.v, b.v);
+        float du = (b.x - a.x) != 0 ? (b.u - a.u) / (b.x - a.x) : 0, dv = (b.y - a.y) != 0 ? (b.v - a.v) / (b.y - a.y) : 0;
+        x0 = (int)std::ceil(a.x); x1 = (int)std::ceil(b.x) - 1; y0 = (int)std::ceil(a.y); y1 = (int)std::ceil(b.y) - 1;
+        x0 = std::max(x0, d.sx0); x1 = std::min(x1, d.sx1); y0 = std::max(y0, d.sy0); y1 = std::min(y1, d.sy1);
+        if (x0 > x1 || y0 > y1) return;
+        // corners half a pixel out (the shader adds that half back): the values land on the pixels
+        fx0 = (float)x0 - 0.5f; fx1 = (float)x1 + 0.5f; fy0 = (float)y0 - 0.5f; fy1 = (float)y1 + 0.5f;
+        float u0 = a.u + du * (fx0 - a.x), u1 = a.u + du * (fx1 - a.x), v0 = a.v + dv * (fy0 - a.y), v1 = a.v + dv * (fy1 - a.y);
+        s.zflat = 1;
+        a.q = b.q;
+        put(b, fx0, fy0, u0, v0, b, b); put(b, fx1, fy0, u1, v0, b, b); put(b, fx0, fy1, u0, v1, b, b);
+        put(b, fx1, fy0, u1, v0, b, b); put(b, fx1, fy1, u1, v1, b, b); put(b, fx0, fy1, u0, v1, b, b);
+    } else if (type == 0) {
+        x0 = x1 = (int)p[0].x; y0 = y1 = (int)p[0].y;
+        fx0 = (float)x0 - 0.5f; fx1 = (float)x0 + 0.5f; fy0 = (float)y0 - 0.5f; fy1 = (float)y0 + 0.5f;
+        s.zflat = 1;
+        put(p[0], fx0, fy0, p[0].u, p[0].v, p[0], p[0]); put(p[0], fx1, fy0, p[0].u, p[0].v, p[0], p[0]); put(p[0], fx0, fy1, p[0].u, p[0].v, p[0], p[0]);
+        put(p[0], fx1, fy0, p[0].u, p[0].v, p[0], p[0]); put(p[0], fx1, fy1, p[0].u, p[0].v, p[0], p[0]); put(p[0], fx0, fy1, p[0].u, p[0].v, p[0], p[0]);
+    } else {
+        int k = s.lines ? 2 : 3;
+        const Pt& last = p[k - 1];
+        bool same = true;
+        for (int i = 0; i < k; ++i) if (p[i].z != last.z) same = false;
+        s.zflat = same;
+        fx0 = fy0 = 1e9f; fx1 = fy1 = -1e9f;
+        for (int i = 0; i < k; ++i) {
+            put(p[i], p[i].x, p[i].y, p[i].u, p[i].v, d.iip ? p[i] : last, p[i]);
+            fx0 = std::min(fx0, p[i].x); fx1 = std::max(fx1, p[i].x); fy0 = std::min(fy0, p[i].y); fy1 = std::max(fy1, p[i].y);
+        }
+        x0 = (int)std::floor(fx0); x1 = (int)std::ceil(fx1); y0 = (int)std::floor(fy0); y1 = (int)std::ceil(fy1);
+    }
+    x0 = std::max(x0, d.sx0); x1 = std::min(x1, d.sx1); y0 = std::max(y0, d.sy0); y1 = std::min(y1, d.sy1);
+    if (x0 > x1 || y0 > y1) return;
+    float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+    if (d.tme) {
+        u0 = v0 = 1e30f; u1 = v1 = -1e30f;
+        for (int i = 0; i < n; ++i) {
+            float q = d.fst ? 1.0f : v[i].q, u = v[i].s / q, w = v[i].t / q;
+            if (!(q > 0) || !(std::fabs(u) < 1e7f) || !(std::fabs(w) < 1e7f)) { u0 = v0 = -1e30f; u1 = v1 = 1e30f; break; }
+            u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, w); v1 = std::max(v1, w);
+        }
+    }
+    if (d.tme && !g_cluts.empty() && paletted(s.psm)) queue_cluts(s.psm == T8 || s.psm == T8H ? -1 : (int)(s.csa & 15));
+    Cmd* c = (g_ch && !g_ch->cmds.empty()) ? &g_ch->cmds.back() : nullptr;
+    if (!c || c->op != DRAW || g_ch->verts.size() > 60000 || std::memcmp(&c->st, &s, sizeof s) != 0) {
+        c = &push(DRAW);
+        c->st = s;
+        c->at = (uint32_t)g_ch->verts.size();
+        c->x0 = x0; c->y0 = y0; c->x1 = x1; c->y1 = y1;
+        c->u0 = u0; c->u1 = u1; c->v0 = v0; c->v1 = v1;
+        // drawing over the colours the CLUT was loaded from: load it again next time
+        uint32_t cp = (uint32_t)(g_clut_key[0] >> 37) & 0x3FFF, fp = s.fbp / 32, n_p = s.fbw * ((uint32_t)s.sy1 / 32 + 1);
+        if (((cp / 32 - fp) & (PAGES - 1)) < n_p) g_clut_key[0] = ~0ull;
+    } else {
+        c->x0 = std::min(c->x0, x0); c->y0 = std::min(c->y0, y0); c->x1 = std::max(c->x1, x1); c->y1 = std::max(c->y1, y1);
+        c->u0 = std::min(c->u0, u0); c->u1 = std::max(c->u1, u1); c->v0 = std::min(c->v0, v0); c->v1 = std::max(c->v1, v1);
+    }
+    g_ch->verts.insert(g_ch->verts.end(), v, v + n);
+    c->n += (uint32_t)n;
+}
+
+void gpu_clut(uint64_t tex0, uint64_t texa, uint64_t texclut) {
+    uint64_t k[3] = {tex0 & ((0x3Full << 20) | (0xFFFFFFull << 37)), texa, texclut};   // the format, and the CLUT's fields
+    if (std::memcmp(k, g_clut_key, sizeof k) == 0) return;
+    std::memcpy(g_clut_key, k, sizeof k);
+    // a load over the same entries takes the place of one nobody used
+    int me = clut_part(tex0);
+    std::erase_if(g_cluts, [&](const ClutLoad& l) { return me < 0 || clut_part(l.r[0]) == me; });
+    g_cluts.push_back({{tex0, texa, texclut}});
+}
+// the memory at [bp] is about to change: palettes waiting to be loaded from there are loaded first
+static void before_change(int psm, uint32_t bp, uint32_t bw, uint32_t y1) {
+    g_clut_key[0] = ~0ull;
+    const Layout& l = layout(psm);
+    uint32_t first = bp / 32, n = std::max<uint32_t>(1, (bw * 64) >> l.pws) * ((y1 >> l.phs) + 1) + 1;
+    for (const ClutLoad& c : g_cluts)
+        if ((((uint32_t)(c.r[0] >> 37) & 0x3FFF) / 32 + 1 - first) % PAGES <= n) { queue_cluts(); return; }
+}
+void gpu_xfer_begin(const Xfer& x) {
+    before_change(x.psm, x.bp, x.bw, x.y0 + x.h);
+    push(XFER).x = x;
+}
+void gpu_xfer_data(const uint8_t* p, size_t n) {
+    Cmd* c = (g_ch && !g_ch->cmds.empty()) ? &g_ch->cmds.back() : nullptr;
+    if (!c || c->op != DATA || g_ch->data.size() > (4u << 20)) {
+        c = &push(DATA);
+        c->at = (uint32_t)g_ch->data.size();
+    }
+    g_ch->data.insert(g_ch->data.end(), p, p + n);
+    c->n += (uint32_t)n;
+}
+void gpu_copy(int spsm, uint32_t sbp, uint32_t sbw, uint32_t sx, uint32_t sy, int dpsm, uint32_t dbp, uint32_t dbw,
+              uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    before_change(dpsm, dbp, dbw, dy + h);
+    Cmd& c = push(COPY);
+    c.spsm = spsm; c.sbp = sbp; c.sbw = sbw; c.sx = sx; c.sy = sy;
+    c.x = Xfer{true, dpsm, dbp, dbw, dx, dy, w, h, dx, dy, 0, 0};
+}
+void gpu_read(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!w || !h) return;
+    Cmd& c = push(FETCH);
+    c.x = Xfer{true, psm, bp, bw, x, y, w, h, x, y, 0, 0};
+    finish();
+}
+void gpu_state(uint32_t* clut) {
+    queue_cluts();
+    gpu_read(CT32, 0, 16, 0, 0, 1024, 1024);   // all 4 MB
+    std::memcpy(clut, g_clut, sizeof g_clut);
+}
+bool gs_use_gpu() { return gpu_on(); }
+void gs_finish() { if (g_state == 1) finish(); }
+void gpu_show(const Shown& s) {
+    push(SHOW).s = s;
+    g_ch->shows++;
+    submit();
+}
+void gpu_show_image(const uint32_t* px, int w, int h) {
+    Cmd& c = push(IMAGE);
+    while (g_ch->data.size() & 3) g_ch->data.push_back(0);
+    c.at = (uint32_t)g_ch->data.size();
+    c.s.w = w; c.s.h = h;
+    g_ch->data.insert(g_ch->data.end(), (const uint8_t*)px, (const uint8_t*)(px + (size_t)w * h));
+    g_ch->shows++;
+    submit();
+}
+void gpu_stats(char* out, size_t n) {
+    std::snprintf(out, n, "GPU side busy %llu ms (%llu draws; %llu textures made, %llu ms; %llu read back, %llu ms); game waited %llu ms",
+                  (unsigned long long)g_st_busy.exchange(0) / 5000, (unsigned long long)g_st_draws.exchange(0) / 5, (unsigned long long)g_st_tex.exchange(0) / 5,
+                  (unsigned long long)g_st_tex_us.exchange(0) / 5000, (unsigned long long)g_st_reads.exchange(0) / 5, (unsigned long long)g_st_read_us.exchange(0) / 5000,
+                  (unsigned long long)g_st_wait.exchange(0) / 5000);
+}
+
+} // namespace ps2

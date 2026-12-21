@@ -179,7 +179,36 @@ void process(Vif& v) {
 
 } // namespace
 
+// VU1's side for GS recordings (gs.cpp): everything in it, saved or restored
+void vu1_state(std::vector<uint8_t>& b, bool save) {
+    Vif& v = g_vif[1];
+    size_t at = 0;
+    auto f = [&](void* p, size_t n) {
+        if (save) b.insert(b.end(), (uint8_t*)p, (uint8_t*)p + n);
+        else if (at + n <= b.size()) std::memcpy(p, b.data() + at, n);
+        at += n;
+    };
+    uint32_t left = (uint32_t)(v.q.size() - v.pos);
+    if (save && v.pos) { v.q.erase(v.q.begin(), v.q.begin() + (long)v.pos); v.pos = 0; }
+    f(&left, 4);
+    if (!save) { v.q.assign(left, 0); v.pos = 0; }
+    f(v.q.data(), left * 4u);
+    for (uint32_t* x : {&v.cl, &v.wl, &v.mode, &v.mask, &v.base, &v.ofst, &v.tops, &v.itops, &v.top, &v.itop, &v.dbf, &v.mark}) f(x, 4);
+    f(v.row, 16);
+    f(v.col, 16);
+    f(&g_vu[1], sizeof g_vu[1]);
+    f(VU_MEM[1], 16384);
+    f(VU_CODE[1], 16384);
+}
+
+struct Recorded {   // what this makes the VU send to the GS isn't recorded: this is
+    bool on;
+    Recorded(int unit, const void* p, size_t n) : on(unit == 1) { if (on) gs_record_vif1(p, n); }
+    ~Recorded() { if (on) gs_record_vif1(nullptr, 0); }
+};
+
 void vif_transfer(int unit, const uint8_t* qw, size_t nqw) {
+    Recorded rec(unit, qw, nqw * 16);
     Vif& v = g_vif[unit & 1];
     v.unit = unit & 1;
     if (v.pos > 0 && v.pos == v.q.size()) { v.q.clear(); v.pos = 0; }
@@ -191,6 +220,7 @@ void vif_transfer(int unit, const uint8_t* qw, size_t nqw) {
 }
 
 void vif_words(int unit, const uint32_t* w, size_t n) {
+    Recorded rec(unit, w, n * 4);
     Vif& v = g_vif[unit & 1];
     v.unit = unit & 1;
     v.q.insert(v.q.end(), w, w + n);

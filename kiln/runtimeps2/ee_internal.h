@@ -70,11 +70,26 @@ void ipu_write(uint32_t a, uint32_t v);
 void ipu_fifo_write(const uint8_t* qw);
 void ipu_fifo_read(uint8_t* qw);
 void ipu_dma_kick();   // local -> host pixels into memory
+void gs_record(const char* path);   // development: what's sent to the GS from now on, to a file (null: stop)
+void gs_record_vif1(const void* p, size_t n);   // null: it's been dealt with
+void vu1_state(std::vector<uint8_t>& b, bool save);
+bool gs_replay(const char* path, int limit);
+void gs_finish();                  // waits for the GPU renderer to be done
 void gs_present();                 // at each vertical blank: show the display buffer
+// OpenGL ES from the host, for the GPU renderer: called on its thread. begin: makes the window current and gives its
+// size (false: no window now); end: shows it.
+struct GsGl {
+    bool (*init)();
+    bool (*begin)(int* w, int* h);
+    void (*end)();
+};
 struct GsHost {
-    std::function<void(const uint32_t* rgba, int w, int h)> frame;   // a finished frame (RGBA8)
+    std::function<void(const uint32_t* rgba, int w, int h)> frame;   // a finished frame (RGBA8); with [gl], optional
+    const GsGl* gl = nullptr;                                        // the GPU renderer draws if it's set
 };
 extern GsHost g_gs_host;
+bool gs_use_gpu();   // starts the GPU renderer; false if it can't draw here (software then)
+void gs_show_image(const uint32_t* rgba, int w, int h);   // a picture of the player's own instead of the GS's
 
 // ---- VIF / VU (vif.cpp, vu.cpp) ----
 void vif_transfer(int unit, const uint8_t* qw, size_t nqw);

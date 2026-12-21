@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 #include "ee_internal.h"
 #include "kiln/recomp_ee.h"
+#include "desktop_gl_ps2.h"
 
 #include <array>
 #include <cstdlib>
@@ -16,6 +17,8 @@ extern "C" const EeOverlay* const ee_overlays[];
 
 int main(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: kiln-run-ps2 <game.elf> <disc.iso | folder>\n"); return 2; }
+    static const ps2::GsGl gl = {desktop_gl_init, nullptr, nullptr};
+    if (getenv("KILN_PS2_GL")) ps2::g_gs_host.gl = &gl;   // the GPU renderer (frames read back)
     if (const char* t = getenv("KILN_PS2_TRACE")) ps2::g_trace = atoi(t);
     if (const char* m = getenv("KILN_PS2_SAVE")) ps2::g_save_dir = m;   // memory card 1 is <this>/mc0
 
@@ -45,6 +48,15 @@ int main(int argc, char** argv) {
         (void)tparsed;
         if (tl && n == tf) ps2::g_trace = tl;
         if (tl && n == tt) ps2::g_trace = 0;
+        // KILN_PS2_RECORD="from:to:file[,...]" records the GS's input for kiln-gs-replay
+        static const std::string recs = getenv("KILN_PS2_RECORD") ? getenv("KILN_PS2_RECORD") : "";
+        for (size_t i = 0; i < recs.size();) {
+            size_t e = std::min(recs.find(',', i), recs.size());
+            int a = 0, b = 0;
+            char path[400];
+            if (std::sscanf(recs.substr(i, e - i).c_str(), "%d:%d:%399s", &a, &b, path) == 3) { if (n == a) ps2::gs_record(path); if (n == b) ps2::gs_record(nullptr); }
+            i = e + 1;
+        }
         uint16_t held = 0;
         for (auto& p : presses) if (n >= p[0] && n < p[0] + p[2]) held |= (uint16_t)p[1];
         ps2::g_pad_buttons = (uint16_t)~held;

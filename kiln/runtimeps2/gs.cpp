@@ -3,141 +3,23 @@
 // (texture with CLUTs, fog, alpha test, destination alpha test, depth test, alpha blending, masks), transfers,
 // and the display circuits.
 // SPDX-License-Identifier: MIT
-#include "ee_internal.h"
+#include "gs_int.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace ps2 {
 
 GsHost g_gs_host;
+uint8_t* GS_VRAM;
 
 namespace {
 
-uint8_t* VRAM;   // 4 MB
-
-enum Psm {
-    CT32 = 0x00, CT24 = 0x01, CT16 = 0x02, CT16S = 0x0A, T8 = 0x13, T4 = 0x14, T8H = 0x1B, T4HL = 0x24, T4HH = 0x2C,
-    Z32 = 0x30, Z24 = 0x31, Z16 = 0x32, Z16S = 0x3A,
-};
-
-// ---- the memory layouts (page / block / column arrangement of each format) ----
-const uint8_t bt32[4][8] = {{0, 1, 4, 5, 16, 17, 20, 21}, {2, 3, 6, 7, 18, 19, 22, 23}, {8, 9, 12, 13, 24, 25, 28, 29}, {10, 11, 14, 15, 26, 27, 30, 31}};
-const uint8_t btz32[4][8] = {{24, 25, 28, 29, 8, 9, 12, 13}, {26, 27, 30, 31, 10, 11, 14, 15}, {16, 17, 20, 21, 0, 1, 4, 5}, {18, 19, 22, 23, 2, 3, 6, 7}};
-const uint8_t bt16[8][4] = {{0, 2, 8, 10}, {1, 3, 9, 11}, {4, 6, 12, 14}, {5, 7, 13, 15}, {16, 18, 24, 26}, {17, 19, 25, 27}, {20, 22, 28, 30}, {21, 23, 29, 31}};
-const uint8_t bt16s[8][4] = {{0, 2, 16, 18}, {1, 3, 17, 19}, {8, 10, 24, 26}, {9, 11, 25, 27}, {4, 6, 20, 22}, {5, 7, 21, 23}, {12, 14, 28, 30}, {13, 15, 29, 31}};
-const uint8_t btz16[8][4] = {{24, 26, 16, 18}, {25, 27, 17, 19}, {28, 30, 20, 22}, {29, 31, 21, 23}, {8, 10, 0, 2}, {9, 11, 1, 3}, {12, 14, 4, 6}, {13, 15, 5, 7}};
-const uint8_t btz16s[8][4] = {{8, 10, 0, 2}, {9, 11, 1, 3}, {12, 14, 4, 6}, {13, 15, 5, 7}, {24, 26, 16, 18}, {25, 27, 17, 19}, {28, 30, 20, 22}, {29, 31, 21, 23}};
-const uint8_t ct32[8][8] = {{0, 1, 4, 5, 8, 9, 12, 13}, {2, 3, 6, 7, 10, 11, 14, 15}, {16, 17, 20, 21, 24, 25, 28, 29}, {18, 19, 22, 23, 26, 27, 30, 31},
-                            {32, 33, 36, 37, 40, 41, 44, 45}, {34, 35, 38, 39, 42, 43, 46, 47}, {48, 49, 52, 53, 56, 57, 60, 61}, {50, 51, 54, 55, 58, 59, 62, 63}};
-const uint8_t ct16[8][16] = {
-    {0, 2, 8, 10, 16, 18, 24, 26, 1, 3, 9, 11, 17, 19, 25, 27}, {4, 6, 12, 14, 20, 22, 28, 30, 5, 7, 13, 15, 21, 23, 29, 31},
-    {32, 34, 40, 42, 48, 50, 56, 58, 33, 35, 41, 43, 49, 51, 57, 59}, {36, 38, 44, 46, 52, 54, 60, 62, 37, 39, 45, 47, 53, 55, 61, 63},
-    {64, 66, 72, 74, 80, 82, 88, 90, 65, 67, 73, 75, 81, 83, 89, 91}, {68, 70, 76, 78, 84, 86, 92, 94, 69, 71, 77, 79, 85, 87, 93, 95},
-    {96, 98, 104, 106, 112, 114, 120, 122, 97, 99, 105, 107, 113, 115, 121, 123}, {100, 102, 108, 110, 116, 118, 124, 126, 101, 103, 109, 111, 117, 119, 125, 127}};
-const uint8_t ct8[16][16] = {
-    {0, 4, 16, 20, 32, 36, 48, 52, 2, 6, 18, 22, 34, 38, 50, 54}, {8, 12, 24, 28, 40, 44, 56, 60, 10, 14, 26, 30, 42, 46, 58, 62},
-    {33, 37, 49, 53, 1, 5, 17, 21, 35, 39, 51, 55, 3, 7, 19, 23}, {41, 45, 57, 61, 9, 13, 25, 29, 43, 47, 59, 63, 11, 15, 27, 31},
-    {96, 100, 112, 116, 64, 68, 80, 84, 98, 102, 114, 118, 66, 70, 82, 86}, {104, 108, 120, 124, 72, 76, 88, 92, 106, 110, 122, 126, 74, 78, 90, 94},
-    {65, 69, 81, 85, 97, 101, 113, 117, 67, 71, 83, 87, 99, 103, 115, 119}, {73, 77, 89, 93, 105, 109, 121, 125, 75, 79, 91, 95, 107, 111, 123, 127},
-    {128, 132, 144, 148, 160, 164, 176, 180, 130, 134, 146, 150, 162, 166, 178, 182}, {136, 140, 152, 156, 168, 172, 184, 188, 138, 142, 154, 158, 170, 174, 186, 190},
-    {161, 165, 177, 181, 129, 133, 145, 149, 163, 167, 179, 183, 131, 135, 147, 151}, {169, 173, 185, 189, 137, 141, 153, 157, 171, 175, 187, 191, 139, 143, 155, 159},
-    {224, 228, 240, 244, 192, 196, 208, 212, 226, 230, 242, 246, 194, 198, 210, 214}, {232, 236, 248, 252, 200, 204, 216, 220, 234, 238, 250, 254, 202, 206, 218, 222},
-    {193, 197, 209, 213, 225, 229, 241, 245, 195, 199, 211, 215, 227, 231, 243, 247}, {201, 205, 217, 221, 233, 237, 249, 253, 203, 207, 219, 223, 235, 239, 251, 255}};
-uint16_t ct4[16][32];   // built from the 8-bit columns' pattern (see init)
-
-// a format's page and block shapes (all powers of two: shifts and masks below)
-struct Layout { int pw, ph, bw, bh, bpp; const uint8_t* bt; int btw; int pws, phs, bws, bhs; };
-constexpr int lg2(int v) { return v <= 1 ? 0 : 1 + lg2(v / 2); }
-constexpr Layout mk(int pw, int ph, int bw, int bh, int bpp, const uint8_t* bt, int btw) {
-    return {pw, ph, bw, bh, bpp, bt, btw, lg2(pw), lg2(ph), lg2(bw), lg2(bh)};
-}
-const Layout L_CT32 = mk(64, 32, 8, 8, 32, &bt32[0][0], 8), L_Z32 = mk(64, 32, 8, 8, 32, &btz32[0][0], 8),
-             L_CT16 = mk(64, 64, 16, 8, 16, &bt16[0][0], 4), L_CT16S = mk(64, 64, 16, 8, 16, &bt16s[0][0], 4),
-             L_Z16 = mk(64, 64, 16, 8, 16, &btz16[0][0], 4), L_Z16S = mk(64, 64, 16, 8, 16, &btz16s[0][0], 4),
-             L_T8 = mk(128, 64, 16, 16, 8, &bt32[0][0], 8), L_T4 = mk(128, 128, 32, 16, 4, &bt16[0][0], 4);
-inline const Layout& layout_of(int psm) {
-    switch (psm) {
-    case CT32: case CT24: case T8H: case T4HL: case T4HH: return L_CT32;
-    case Z32: case Z24: return L_Z32;
-    case CT16: return L_CT16;
-    case CT16S: return L_CT16S;
-    case Z16: return L_Z16;
-    case Z16S: return L_Z16S;
-    case T8: return L_T8;
-    case T4: return L_T4;
-    default: return L_CT32;
-    }
-}
-
-// by format (PSM is 6 bits)
-struct LayoutTable {
-    const Layout* l[64];
-    LayoutTable() { for (int i = 0; i < 64; ++i) l[i] = &layout_of(i); }
-};
-const LayoutTable g_layouts;
-inline const Layout& layout(int psm) { return *g_layouts.l[psm & 63]; }
-
-// the element's index in the memory, in units of the format's element size
-inline uint32_t elem(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
-    const Layout& l = layout(psm);
-    uint32_t per_row = std::max<uint32_t>(1, (bw * 64) >> l.pws);
-    uint32_t page = (y >> l.phs) * per_row + (x >> l.pws);
-    uint32_t bx = (x & (l.pw - 1)) >> l.bws, by = (y & (l.ph - 1)) >> l.bhs;
-    uint32_t blk = (bp + page * 32 + l.bt[by * l.btw + bx]) & 0x3FFF;
-    uint32_t cx = x & (l.bw - 1), cy = y & (l.bh - 1);
-    switch (l.bpp) {
-    case 32: return blk * 64 + ct32[cy][cx];
-    case 16: return blk * 128 + ct16[cy][cx];
-    case 8: return blk * 256 + ct8[cy][cx];
-    default: return blk * 512 + ct4[cy][cx];
-    }
-}
-
-uint32_t read_px(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
-    uint32_t e = elem(psm, bp, bw, x, y);
-    switch (psm) {
-    case CT32: case Z32: { uint32_t v; std::memcpy(&v, VRAM + e * 4, 4); return v; }
-    case CT24: case Z24: { uint32_t v; std::memcpy(&v, VRAM + e * 4, 4); return v & 0xFFFFFF; }
-    case CT16: case CT16S: case Z16: case Z16S: { uint16_t v; std::memcpy(&v, VRAM + e * 2, 2); return v; }
-    case T8: return VRAM[e];
-    case T4: return (VRAM[e >> 1] >> ((e & 1) * 4)) & 15;
-    case T8H: return VRAM[e * 4 + 3];
-    case T4HL: return VRAM[e * 4 + 3] & 15;
-    case T4HH: return VRAM[e * 4 + 3] >> 4;
-    }
-    return 0;
-}
-
-void write_px(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t v) {
-    uint32_t e = elem(psm, bp, bw, x, y);
-    switch (psm) {
-    case CT32: case Z32: std::memcpy(VRAM + e * 4, &v, 4); return;
-    case CT24: case Z24: { uint32_t o; std::memcpy(&o, VRAM + e * 4, 4); o = (o & 0xFF000000u) | (v & 0xFFFFFF); std::memcpy(VRAM + e * 4, &o, 4); return; }
-    case CT16: case CT16S: case Z16: case Z16S: { uint16_t h = (uint16_t)v; std::memcpy(VRAM + e * 2, &h, 2); return; }
-    case T8: VRAM[e] = (uint8_t)v; return;
-    case T4: { uint8_t& b = VRAM[e >> 1]; b = (e & 1) ? (uint8_t)((b & 0x0F) | (v << 4)) : (uint8_t)((b & 0xF0) | (v & 15)); return; }
-    case T8H: VRAM[e * 4 + 3] = (uint8_t)v; return;
-    case T4HL: VRAM[e * 4 + 3] = (uint8_t)((VRAM[e * 4 + 3] & 0xF0) | (v & 15)); return;
-    case T4HH: VRAM[e * 4 + 3] = (uint8_t)((VRAM[e * 4 + 3] & 0x0F) | (v << 4)); return;
-    }
-}
-
-inline uint32_t c16to32(uint32_t v, uint32_t ta0, uint32_t ta1, bool aem) {
-    uint32_t r = (v & 0x1F) << 3, g = ((v >> 5) & 0x1F) << 3, b = ((v >> 10) & 0x1F) << 3;
-    uint32_t a = (v & 0x8000) ? ta1 : (aem && !(v & 0x7FFF)) ? 0 : ta0;
-    return r | g << 8 | b << 16 | a << 24;
-}
-inline uint32_t c32to16(uint32_t v) {
-    return ((v >> 3) & 0x1F) | (((v >> 11) & 0x1F) << 5) | (((v >> 19) & 0x1F) << 10) | ((v >> 31) << 15);
-}
-
 // ---- registers ----
-struct Ctx {
-    uint64_t tex0 = 0, tex1 = 0, clamp = 0, xyoffset = 0, scissor = 0, alpha = 0, test = 0, fba = 0, frame = 0, zbuf = 0, miptbp1 = 0, miptbp2 = 0;
-};
 Ctx g_ctx[2];
 uint64_t g_prim = 0, g_prmode = 0, g_prmodecont = 1, g_rgbaq = 0, g_st = 0, g_uv = 0, g_fog = 0, g_texclut = 0, g_texa = 0, g_fogcol = 0;
 uint64_t g_dimx = 0, g_dthe = 0, g_colclamp = 1, g_pabe = 0, g_scanmsk = 0;
@@ -148,7 +30,7 @@ uint64_t g_csr = 0, g_imr = 0xFF00;
 uint32_t g_clut[256];    // the CLUT buffer, as 32-bit colours (16-bit entries are expanded when loaded)
 
 // the current transfer (host -> local)
-struct Xfer { bool on = false; int psm = 0; uint32_t bp = 0, bw = 0, x0 = 0, y0 = 0, w = 0, h = 0, x = 0, y = 0; uint64_t pend = 0; int pend_bits = 0; } g_x;
+Xfer g_x;
 
 struct Vtx { int32_t x, y; uint32_t z; uint8_t r, g, b, a; float s, t, q; uint32_t u, v; uint8_t f; };
 Vtx g_vq[3];
@@ -157,35 +39,7 @@ int g_vn = 0;   // vertices queued
 int ctxi() { uint64_t p = (g_prmodecont & 1) ? g_prim : g_prmode; return (p >> 9) & 1; }
 uint64_t attr() { return (g_prmodecont & 1) ? g_prim : g_prmode; }
 
-template <typename T> T bits(uint64_t v, int lo, int n) { return (T)((v >> lo) & ((1ull << n) - 1)); }
-
 // ---- textures ----
-void load_clut(uint64_t tex0) {
-    uint32_t cbp = bits<uint32_t>(tex0, 37, 14), cpsm = bits<uint32_t>(tex0, 51, 4), csm = bits<uint32_t>(tex0, 55, 1);
-    uint32_t csa = bits<uint32_t>(tex0, 56, 5), psm = bits<uint32_t>(tex0, 20, 6);
-    int n = (psm == T8 || psm == T8H) ? 256 : 16;
-    uint32_t ta0 = bits<uint32_t>(g_texa, 0, 8), ta1 = bits<uint32_t>(g_texa, 32, 8);
-    bool aem = bits<uint32_t>(g_texa, 15, 1);
-    uint32_t cpsm_fmt = cpsm == 0 ? CT32 : cpsm == 2 ? CT16 : CT16S;
-    for (int i = 0; i < n; ++i) {
-        uint32_t x, y;
-        if (csm == 0) {   // CSM1: 16x16 (8-bit) or 8x2 (4-bit), with bits 3 and 4 of the index swapped for 256 entries
-            int k = n == 256 ? ((i & 0xE7) | ((i & 8) << 1) | ((i & 16) >> 1)) : i;
-            x = k & (n == 256 ? 15 : 7);
-            y = k / (n == 256 ? 16 : 8);
-        } else {          // CSM2: a line at TEXCLUT's offset
-            x = bits<uint32_t>(g_texclut, 6, 6) * 16 + (uint32_t)i;
-            y = bits<uint32_t>(g_texclut, 12, 10);
-        }
-        uint32_t cbw = csm == 0 ? 1 : bits<uint32_t>(g_texclut, 0, 6);
-        uint32_t v = read_px((int)cpsm_fmt, cbp, cbw ? cbw : 1, x, y);
-        uint32_t c = cpsm == 0 ? v : c16to32(v, ta0, ta1, aem);
-        int dst = n == 16 ? (int)((csa & 15) * 16 + (uint32_t)i) : i;
-        if (cpsm != 0 && n == 16 && csa >= 16) dst = (int)(((csa - 16) & 15) * 16 + (uint32_t)i);
-        g_clut[dst & 255] = c;
-    }
-}
-
 void maybe_load_clut(uint64_t tex0) {
     uint32_t cld = bits<uint32_t>(tex0, 61, 3), psm = bits<uint32_t>(tex0, 20, 6);
     if (psm != T8 && psm != T4 && psm != T8H && psm != T4HL && psm != T4HH) return;
@@ -199,15 +53,10 @@ void maybe_load_clut(uint64_t tex0) {
     case 4: load = cbp != cbp0; cbp0 = cbp; break;
     case 5: load = cbp != cbp1; cbp1 = cbp; break;
     }
-    if (load) load_clut(tex0);
+    if (!load) return;
+    if (gpu_on()) gpu_clut(tex0, g_texa, g_texclut);
+    else clut_load(tex0, g_texa, g_texclut, g_clut);
 }
-
-struct Tex {
-    uint32_t tbp, tbw, psm, w, h, tcc, tfx, csa, cpsm;
-    uint32_t wms, wmt, minu, maxu, minv, maxv;
-    uint32_t ta0, ta1;
-    bool aem, bilinear;
-};
 
 uint32_t texel(const Tex& t, int u, int v) {
     auto wrap = [](int c, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx) -> int {
@@ -244,7 +93,7 @@ uint32_t sample(const Tex& t, float u, float v) {   // u, v in texels
         (t.wmt < 2 || (t.wmt == 2 && (uint32_t)v0 >= t.minv && (uint32_t)v0 + 1 <= t.maxv))) {
         // the four inside a 32-bit texture, none wrapped or clamped: straight from memory (what texel() would read)
         uint32_t tbw = t.tbw ? t.tbw : 1;
-        auto at = [&](uint32_t x, uint32_t y) { uint32_t v; std::memcpy(&v, VRAM + elem(CT32, t.tbp, tbw, x, y) * 4, 4); return v; };
+        auto at = [&](uint32_t x, uint32_t y) { uint32_t v; std::memcpy(&v, GS_VRAM + elem(CT32, t.tbp, tbw, x, y) * 4, 4); return v; };
         c00 = at((uint32_t)u0, (uint32_t)v0); c10 = at((uint32_t)u0 + 1, (uint32_t)v0);
         c01 = at((uint32_t)u0, (uint32_t)v0 + 1); c11 = at((uint32_t)u0 + 1, (uint32_t)v0 + 1);
     } else {
@@ -260,24 +109,6 @@ uint32_t sample(const Tex& t, float u, float v) {   // u, v in texels
 }
 
 // ---- pixels ----
-struct Draw {
-    const Ctx* c;
-    uint64_t prim;
-    bool tme, fge, abe, iip, fst;
-    Tex tex;
-    // frame / depth
-    uint32_t fbp, fbw, fpsm, fbmsk;
-    uint32_t zbp, zpsm;
-    bool zmsk;
-    // tests
-    bool ate, date, zte;
-    uint32_t atst, aref, afail, datm, ztst;
-    uint32_t a, b, cc, d, fix;
-    bool pabe, fba, colclamp;
-    int sx0, sx1, sy0, sy1;
-    uint32_t fogcol;
-};
-
 void setup(Draw& d) {
     int ci = ctxi();
     d.c = &g_ctx[ci];
@@ -340,8 +171,6 @@ void setup(Draw& d) {
         t.bilinear = bits<uint32_t>(c.tex1, 5, 1);
     }
 }
-
-inline int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 // one pixel: colour (r,g,b,a), z, texture coordinates (texels), fog
 void pixel(const Draw& d, int x, int y, int r, int g, int b, int a, uint32_t z, float u, float v, int fog) {
@@ -435,8 +264,6 @@ void pixel(const Draw& d, int x, int y, int r, int g, int b, int a, uint32_t z, 
 }
 
 // ---- primitives ----
-struct Pt { float x, y, z, r, g, b, a, u, v, q, f; };
-
 Pt to_pt(const Draw& d, const Vtx& v) {
     Pt p;
     int ox = bits<int>(d.c->xyoffset, 0, 16), oy = bits<int>(d.c->xyoffset, 32, 16);
@@ -466,6 +293,7 @@ void tri(const Draw& d, Pt a, Pt b, Pt c, const Pt& flat) {
     auto bias = [](const Pt& p, const Pt& q) { float dy = q.y - p.y, dx = q.x - p.x; return (dy < 0 || (dy == 0 && dx > 0)) ? 0.0f : -1e-4f; };
     float b0 = bias(b, c), b1 = bias(c, a), b2 = bias(a, b);
     float inv = 1.0f / area;
+    bool zflat = a.z == b.z && b.z == c.z;   // exactly that depth everywhere (the weights' rounding would make it flicker)
     for (int y = miny; y <= maxy; ++y) {
         for (int x = minx; x <= maxx; ++x) {
             float px = (float)x, py = (float)y;
@@ -474,14 +302,14 @@ void tri(const Draw& d, Pt a, Pt b, Pt c, const Pt& flat) {
             w0 *= inv; w1 *= inv; w2 *= inv;
             int r, g, bb, al;
             if (d.iip) {
-                r = (int)(a.r * w0 + b.r * w1 + c.r * w2);
-                g = (int)(a.g * w0 + b.g * w1 + c.g * w2);
-                bb = (int)(a.b * w0 + b.b * w1 + c.b * w2);
-                al = (int)(a.a * w0 + b.a * w1 + c.a * w2);
+                r = (int)(a.r * w0 + b.r * w1 + c.r * w2 + 0.004f);
+                g = (int)(a.g * w0 + b.g * w1 + c.g * w2 + 0.004f);
+                bb = (int)(a.b * w0 + b.b * w1 + c.b * w2 + 0.004f);
+                al = (int)(a.a * w0 + b.a * w1 + c.a * w2 + 0.004f);
             } else {
                 r = (int)flat.r; g = (int)flat.g; bb = (int)flat.b; al = (int)flat.a;
             }
-            double z = (double)a.z * w0 + (double)b.z * w1 + (double)c.z * w2;
+            double z = zflat ? (double)a.z : (double)a.z * w0 + (double)b.z * w1 + (double)c.z * w2;
             float u = 0, v = 0;
             if (d.tme) {
                 if (persp) {
@@ -493,7 +321,7 @@ void tri(const Draw& d, Pt a, Pt b, Pt c, const Pt& flat) {
                     v = a.v * w0 + b.v * w1 + c.v * w2;
                 }
             }
-            int fog = (int)(a.f * w0 + b.f * w1 + c.f * w2);
+            int fog = (int)(a.f * w0 + b.f * w1 + c.f * w2 + 0.004f);
             pixel(d, x, y, r, g, bb, al, (uint32_t)std::min(z, 4294967295.0), u, v, fog);
         }
     }
@@ -548,6 +376,8 @@ void line(const Draw& d, const Pt& a, const Pt& b) {
 }
 
 unsigned long g_prims = 0;
+int g_copies = 0;          // times drawing moved to the buffer that's on screen (games that draw elsewhere and copy)
+uint32_t g_last_fbp = ~0u;
 // speed: host time spent drawing, uploading images and presenting (microseconds), shown in the log every 5 seconds
 uint64_t g_us_draw = 0, g_us_xfer = 0, g_us_present = 0;
 inline uint64_t now_us() {
@@ -569,7 +399,12 @@ void kick(bool draw) {
         Pt p[3];
         for (int i = 0; i < need; ++i) p[i] = to_pt(d, g_vq[i]);
         g_prims++;
-        switch (type) {
+        if (d.fbp != g_last_fbp) {
+            g_last_fbp = d.fbp;
+            if (d.fbp == bits<uint32_t>(g_priv[(g_priv[0] & 2) ? 9 : 7], 0, 9) * 32) g_copies++;
+        }
+        if (gpu_on()) gpu_prim(type, d, p);
+        else switch (type) {
         case 0: pixel(d, (int)p[0].x, (int)p[0].y, (int)p[0].r, (int)p[0].g, (int)p[0].b, (int)p[0].a, (uint32_t)p[0].z, p[0].u / p[0].q, p[0].v / p[0].q, (int)p[0].f); break;
         case 1: case 2: line(d, p[0], p[1]); break;
         case 3: case 4: case 5: tri(d, p[0], p[1], p[2], p[2]); break;
@@ -603,7 +438,6 @@ void vertex(uint64_t xyz, uint32_t z, uint8_t f, bool draw) {
 }
 
 // ---- transfers ----
-int psm_bits(int psm);
 std::vector<uint8_t> g_readback;   // local -> host: the pixels waiting to be read
 size_t g_readback_at = 0;
 void xfer_start(uint64_t dir) {
@@ -615,6 +449,9 @@ void xfer_start(uint64_t dir) {
     uint32_t w = bits<uint32_t>(g_trxreg, 0, 12), h = bits<uint32_t>(g_trxreg, 32, 12);
     if (xdir == 0) {
         g_x = Xfer{true, (int)dpsm, dbp, dbw ? dbw : 1, dsax, dsay, w, h, dsax, dsay, 0, 0};
+        if (gpu_on()) gpu_xfer_begin(g_x);
+    } else if (xdir == 2 && gpu_on()) {
+        gpu_copy((int)spsm, sbp, sbw ? sbw : 1, ssax, ssay, (int)dpsm, dbp, dbw ? dbw : 1, dsax, dsay, w, h);
     } else if (xdir == 2) {   // local -> local
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x) {
@@ -622,6 +459,7 @@ void xfer_start(uint64_t dir) {
                 write_px((int)dpsm, dbp, dbw ? dbw : 1, (dsax + x) & 2047, (dsay + y) & 2047, v);
             }
     } else if (xdir == 1) {   // local -> host: packed as it would be sent, read by the next VIF1 transfer to memory
+        if (gpu_on()) gpu_read((int)spsm, sbp, sbw ? sbw : 1, ssax, ssay, w, h);
         int bpp = psm_bits((int)spsm);
         g_readback.assign(((size_t)w * h * bpp + 7) / 8, 0);
         size_t bit = 0;
@@ -638,42 +476,9 @@ void xfer_start(uint64_t dir) {
 }
 
 
-int psm_bits(int psm) {
-    switch (psm) {
-    case CT32: case Z32: return 32;
-    case CT24: case Z24: return 24;
-    case CT16: case CT16S: case Z16: case Z16S: return 16;
-    case T8: case T8H: return 8;
-    default: return 4;
-    }
-}
-
 void xfer_data(const uint8_t* p, size_t bytes) {
-    if (!g_x.on) return;
-    int bpp = psm_bits(g_x.psm);
-    if (g_x.pend_bits == 0 && (bpp == 32 || bpp == 16 || bpp == 8)) {   // whole pixels: no bits left over between them
-        size_t step = (size_t)bpp / 8, i = 0;
-        for (; i + step <= bytes; i += step) {
-            uint32_t v = 0;
-            std::memcpy(&v, p + i, step);
-            write_px(g_x.psm, g_x.bp, g_x.bw, g_x.x & 2047, g_x.y & 2047, v);
-            if (++g_x.x >= g_x.x0 + g_x.w) { g_x.x = g_x.x0; if (++g_x.y >= g_x.y0 + g_x.h) { g_x.on = false; return; } }
-        }
-        p += i;
-        bytes -= i;
-    }
-    for (size_t i = 0; i < bytes; ++i) {
-        g_x.pend |= (uint64_t)p[i] << g_x.pend_bits;
-        g_x.pend_bits += 8;
-        while (g_x.pend_bits >= bpp) {
-            uint32_t v = (uint32_t)(g_x.pend & ((1ull << bpp) - 1));
-            g_x.pend >>= bpp;
-            g_x.pend_bits -= bpp;
-            if (g_x.y < g_x.y0 + g_x.h) write_px(g_x.psm, g_x.bp, g_x.bw, g_x.x & 2047, g_x.y & 2047, v);
-            if (++g_x.x >= g_x.x0 + g_x.w) { g_x.x = g_x.x0; g_x.y++; }
-            if (g_x.y >= g_x.y0 + g_x.h) { g_x.on = false; return; }
-        }
-    }
+    if (gpu_on()) gpu_xfer_data(p, bytes);
+    else xfer_put(g_x, p, bytes);
 }
 
 // ---- registers ----
@@ -748,6 +553,71 @@ GifPath g_path[4];
 
 } // namespace
 
+void clut_load(uint64_t tex0, uint64_t texa, uint64_t texclut, uint32_t* clut) {
+    uint32_t cbp = bits<uint32_t>(tex0, 37, 14), cpsm = bits<uint32_t>(tex0, 51, 4), csm = bits<uint32_t>(tex0, 55, 1);
+    uint32_t csa = bits<uint32_t>(tex0, 56, 5), psm = bits<uint32_t>(tex0, 20, 6);
+    int n = (psm == T8 || psm == T8H) ? 256 : 16;
+    uint32_t ta0 = bits<uint32_t>(texa, 0, 8), ta1 = bits<uint32_t>(texa, 32, 8);
+    bool aem = bits<uint32_t>(texa, 15, 1);
+    uint32_t cpsm_fmt = cpsm == 0 ? CT32 : cpsm == 2 ? CT16 : CT16S;
+    for (int i = 0; i < n; ++i) {
+        uint32_t x, y;
+        if (csm == 0) {   // CSM1: 16x16 (8-bit) or 8x2 (4-bit), with bits 3 and 4 of the index swapped for 256 entries
+            int k = n == 256 ? ((i & 0xE7) | ((i & 8) << 1) | ((i & 16) >> 1)) : i;
+            x = k & (n == 256 ? 15 : 7);
+            y = k / (n == 256 ? 16 : 8);
+        } else {          // CSM2: a line at TEXCLUT's offset
+            x = bits<uint32_t>(texclut, 6, 6) * 16 + (uint32_t)i;
+            y = bits<uint32_t>(texclut, 12, 10);
+        }
+        uint32_t cbw = csm == 0 ? 1 : bits<uint32_t>(texclut, 0, 6);
+        uint32_t v = read_px((int)cpsm_fmt, cbp, cbw ? cbw : 1, x, y);
+        uint32_t c = cpsm == 0 ? v : c16to32(v, ta0, ta1, aem);
+        int dst = n == 16 ? (int)((csa & 15) * 16 + (uint32_t)i) : i;
+        if (cpsm != 0 && n == 16 && csa >= 16) dst = (int)(((csa - 16) & 15) * 16 + (uint32_t)i);
+        clut[dst & 255] = c;
+    }
+}
+
+int psm_bits(int psm) {
+    switch (psm) {
+    case CT32: case Z32: return 32;
+    case CT24: case Z24: return 24;
+    case CT16: case CT16S: case Z16: case Z16S: return 16;
+    case T8: case T8H: return 8;
+    default: return 4;
+    }
+}
+
+bool xfer_put(Xfer& x, const uint8_t* p, size_t bytes) {
+    if (!x.on) return false;
+    int bpp = psm_bits(x.psm);
+    if (x.pend_bits == 0 && (bpp == 32 || bpp == 16 || bpp == 8)) {   // whole pixels: no bits left over between them
+        size_t step = (size_t)bpp / 8, i = 0;
+        for (; i + step <= bytes; i += step) {
+            uint32_t v = 0;
+            std::memcpy(&v, p + i, step);
+            write_px(x.psm, x.bp, x.bw, x.x & 2047, x.y & 2047, v);
+            if (++x.x >= x.x0 + x.w) { x.x = x.x0; if (++x.y >= x.y0 + x.h) { x.on = false; return false; } }
+        }
+        p += i;
+        bytes -= i;
+    }
+    for (size_t i = 0; i < bytes; ++i) {
+        x.pend |= (uint64_t)p[i] << x.pend_bits;
+        x.pend_bits += 8;
+        while (x.pend_bits >= bpp) {
+            uint32_t v = (uint32_t)(x.pend & ((1ull << bpp) - 1));
+            x.pend >>= bpp;
+            x.pend_bits -= bpp;
+            if (x.y < x.y0 + x.h) write_px(x.psm, x.bp, x.bw, x.x & 2047, x.y & 2047, v);
+            if (++x.x >= x.x0 + x.w) { x.x = x.x0; x.y++; }
+            if (x.y >= x.y0 + x.h) { x.on = false; return false; }
+        }
+    }
+    return true;
+}
+
 size_t gs_readback(uint8_t* dst, size_t n) {
     size_t k = std::min(n, g_readback.size() - std::min(g_readback.size(), g_readback_at));
     if (k) std::memcpy(dst, g_readback.data() + g_readback_at, k);
@@ -767,8 +637,76 @@ void gs_init_tables() {
             ct4[y][x] = (uint16_t)(base[y & 7][x & 7] + 2 * (x >> 3) + (y >= 8 ? 256 : 0));
 }
 
+// ---- recordings (development): the GS's state, then everything sent to it, for kiln-gs-replay ----
+static FILE* g_rec = nullptr;
+static int g_rec_vif = 0;   // inside a VIF1 transfer
+template <typename F> static void state_vars(F f) {
+    f(&g_ctx, sizeof g_ctx); f(&g_prim, 8); f(&g_prmode, 8); f(&g_prmodecont, 8); f(&g_rgbaq, 8); f(&g_st, 8); f(&g_uv, 8);
+    f(&g_fog, 8); f(&g_texclut, 8); f(&g_texa, 8); f(&g_fogcol, 8); f(&g_colclamp, 8); f(&g_pabe, 8);
+    f(&g_bitbltbuf, 8); f(&g_trxpos, 8); f(&g_trxreg, 8); f(&g_q, 4); f(g_priv, sizeof g_priv); f(g_clut, sizeof g_clut);
+    f(&g_x, sizeof g_x); f(g_vq, sizeof g_vq); f(&g_vn, sizeof g_vn); f(g_path, sizeof g_path); f(GS_VRAM, 4 << 20);
+}
+static void rec(char kind, uint32_t arg, const void* p, uint32_t n) {
+    std::fwrite(&kind, 1, 1, g_rec);
+    std::fwrite(&arg, 4, 1, g_rec);
+    std::fwrite(&n, 4, 1, g_rec);
+    std::fwrite(p, 1, n, g_rec);
+}
+void gs_record_vif1(const void* p, size_t n) {
+    if (!p) { g_rec_vif--; return; }
+    if (g_rec && !g_rec_vif) rec('V', 0, p, (uint32_t)n);
+    g_rec_vif++;
+}
+static std::mutex g_rec_m;
+static std::string g_rec_ask;
+static std::atomic<bool> g_rec_asked{false};
+void gs_record(const char* path) {   // null: stop. From any thread: done at the next picture
+    std::lock_guard<std::mutex> lk(g_rec_m);
+    g_rec_ask = path ? path : "";
+    g_rec_asked = true;
+}
+static void rec_begin() {
+    std::string ask;
+    { std::lock_guard<std::mutex> lk(g_rec_m); ask = g_rec_ask; g_rec_asked = false; }
+    const char* path = ask.empty() ? nullptr : ask.c_str();
+    if (path && gpu_on()) gpu_state(g_clut);
+    if (g_rec) std::fclose(g_rec);
+    g_rec = path && GS_VRAM ? std::fopen(path, "wb") : nullptr;
+    if (!g_rec) return;
+    state_vars([](const void* p, size_t n) { std::fwrite(p, 1, n, g_rec); });
+    std::vector<uint8_t> b;
+    vu1_state(b, true);
+    rec('U', 0, b.data(), (uint32_t)b.size());
+}
+bool gs_replay(const char* path, int limit) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    if (!GS_VRAM) GS_VRAM = (uint8_t*)calloc(1, 4 << 20);
+    gs_init_tables();
+    if (!VU_MEM[1]) { VU_MEM[1] = (uint8_t*)calloc(1, 0x4000); VU_CODE[1] = (uint8_t*)calloc(1, 0x4000); }
+    bool ok = true;
+    state_vars([&](void* p, size_t n) { ok = ok && std::fread(p, 1, n, f) == n; });
+    if (gpu_on()) for (int i = 0; i < 2; ++i) gpu_clut(g_ctx[i].tex0, g_texa, g_texclut);
+    char kind;
+    uint32_t h[2];
+    std::vector<uint8_t> d;
+    int shown = 0;
+    while (ok && std::fread(&kind, 1, 1, f) == 1 && std::fread(h, 4, 2, f) == 2) {
+        d.resize(h[1]);
+        if (std::fread(d.data(), 1, h[1], f) != h[1]) break;
+        if (kind == 'G') gif_transfer(d.data(), h[1] / 16, (int)h[0]);
+        else if (kind == 'U') vu1_state(d, false);
+        else if (kind == 'V') vif_words(1, (const uint32_t*)d.data(), h[1] / 4);
+        else if (kind == 'P') { uint64_t v; std::memcpy(&v, d.data(), 8); gs_write_priv(h[0], v); }
+        else if (kind == 'S') { gs_present(); if (++shown >= limit) break; }
+    }
+    std::fclose(f);
+    return ok;
+}
+
 void gs_write_priv(uint32_t a, uint64_t v) {
     uint32_t o = (a >> 4) & 0x7F;
+    if (g_rec && a < 0x12001000) rec('P', a, &v, 8);
     if (a >= 0x12001000) {
         switch (a & 0xFF0) {
         case 0x000:   // CSR: writing 1 clears an event; RESET
@@ -892,13 +830,21 @@ size_t gif_packet(const uint8_t* qw, size_t nqw, int path) {
 void gif_transfer(const uint8_t* qw, size_t nqw, int path) {
     static bool inited = false;
     if (!inited) { gs_init_tables(); inited = true; }
-    if (!VRAM) VRAM = (uint8_t*)calloc(1, 4 << 20);
-    gif_packet(qw, nqw, path);
+    if (!GS_VRAM) GS_VRAM = (uint8_t*)calloc(1, 4 << 20);
+    size_t used = gif_packet(qw, nqw, path);
+    if (g_rec && !g_rec_vif) rec('G', (uint32_t)path, qw, (uint32_t)used * 16);
+}
+
+void gs_show_image(const uint32_t* px, int w, int h) {
+    if (gpu_on()) gpu_show_image(px, w, h);
+    else if (g_gs_host.frame) g_gs_host.frame(px, w, h);
 }
 
 static void present_frame();
 void gs_present() {
     uint64_t t0 = now_us();
+    if (g_rec_asked) rec_begin();
+    if (g_rec) rec('S', 0, &t0, 0);
     present_frame();
     g_us_present += now_us() - t0;
     // every 5 seconds (250 PAL vsyncs): the game's own frame rate (its display buffer flips) and where host time went
@@ -908,15 +854,17 @@ void gs_present() {
     if (fb != last_fb) { flips++; last_fb = fb; }
     if (++vs == 250) {
         log("speed: %.1f game frames a second; GS each second: drawing %llu ms (%lu primitives), image uploads %llu ms, "
-            "showing %llu ms", flips / 5.0, (unsigned long long)g_us_draw / 5000, (g_prims - last_prims) / 5,
+            "showing %llu ms", (flips ? flips : g_copies) / 5.0, (unsigned long long)g_us_draw / 5000, (g_prims - last_prims) / 5,
             (unsigned long long)g_us_xfer / 5000, (unsigned long long)g_us_present / 5000);
-        vs = flips = 0;
+        if (gpu_on()) { char b[256]; gpu_stats(b, sizeof b); log("speed: %s", b); }
+        vs = flips = g_copies = 0;
         last_prims = g_prims;
         g_us_draw = g_us_xfer = g_us_present = 0;
     }
 }
 static void present_frame() {
-    if (!VRAM) VRAM = (uint8_t*)calloc(1, 4 << 20);
+    if (movie_present()) return;
+    if (!GS_VRAM) GS_VRAM = (uint8_t*)calloc(1, 4 << 20);
     static int frame = 0;
     frame++;
     uint64_t pmode = g_priv[0];
@@ -924,7 +872,7 @@ static void present_frame() {
     if (g_trace >= 1 && frame % 50 == 0)
         log("frame %d: %lu primitives so far, PMODE %llX DISPFB %llX/%llX FRAME %llX", frame, g_prims, (unsigned long long)pmode,
             (unsigned long long)g_priv[7], (unsigned long long)g_priv[9], (unsigned long long)g_ctx[0].frame);
-    if (circ < 0 || !g_gs_host.frame) return;
+    if (circ < 0 || (!g_gs_host.frame && !gpu_on())) return;
     uint64_t dispfb = g_priv[circ ? 9 : 7], display = g_priv[circ ? 10 : 8];
     uint32_t fbp = bits<uint32_t>(dispfb, 0, 9) * 32, fbw = bits<uint32_t>(dispfb, 9, 6), psm = bits<uint32_t>(dispfb, 15, 5);
     uint32_t dbx = bits<uint32_t>(dispfb, 32, 11), dby = bits<uint32_t>(dispfb, 43, 11);
@@ -935,8 +883,9 @@ static void present_frame() {
     // interlaced, frame mode (FFMD 1): each field is a whole picture (every line of it), so the buffer is half the
     // display's height; field mode reads alternate lines of a full-height buffer
     if ((g_priv[2] & 1) && (g_priv[2] & 2) && h > 300) h /= 2;
-    std::vector<uint32_t> img((size_t)w * h);
     int fmt = psm == 0 ? CT32 : psm == 1 ? CT24 : psm == 2 ? CT16 : CT16S;
+    if (gpu_on()) { gpu_show({fbp, fbw ? fbw : 1, dbx, dby, fmt, w, h}); return; }
+    std::vector<uint32_t> img((size_t)w * h);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
             uint32_t v = read_px(fmt, fbp, fbw ? fbw : 1, (dbx + (uint32_t)x) & 2047, (dby + (uint32_t)y) & 2047);

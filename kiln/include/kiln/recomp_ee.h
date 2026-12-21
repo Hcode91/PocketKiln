@@ -43,6 +43,8 @@ struct RecompEeOptions {
     std::set<uint32_t> dynamic_sites;
     // code that runs wherever it is loaded (an overlay): addresses are <prefix>_base + offset
     bool relative = false;
+    // functions the player may do itself (by name; a game's "hle" list): each begins by offering the call to it
+    std::map<uint32_t, std::string> hle;
 };
 
 struct RecompEeStats {
@@ -53,6 +55,9 @@ struct RecompEeStats {
 
 // Writes <prefix>_funcs_NNN.c and <prefix>_table.c into out_dir. The code is [text_start, text_end) of the
 // image; data is scanned (all of the image's memory) for pointers to code.
+// "ADDR=name,ADDR=name" (hex addresses): a game's list of functions the player may do itself (RecompEeOptions::hle)
+std::map<uint32_t, std::string> parse_ee_hle(const std::string& list);
+
 bool recomp_ee(const Ps2Elf& elf, const RecompEeOptions& opt, const std::string& out_dir, RecompEeStats& st, std::string& err);
 bool recomp_ee_image(const EeCodeImage& img, const RecompEeOptions& opt, const std::string& out_dir, RecompEeStats& st,
                      std::string& err);
