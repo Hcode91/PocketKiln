@@ -5,7 +5,10 @@
 #include "ee_internal.h"
 #include "kiln/recomp_ee.h"
 
+#include <array>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 extern "C" const EeTableEntry ee_table[];
 extern "C" const unsigned ee_table_n;
@@ -20,9 +23,25 @@ int main(int argc, char** argv) {
     static std::string shots = getenv("KILN_PS2_SHOTS") ? getenv("KILN_PS2_SHOTS") : "";
     static int every = getenv("KILN_PS2_SHOT_EVERY") ? atoi(getenv("KILN_PS2_SHOT_EVERY")) : 25;
     static int quit = getenv("KILN_PS2_QUIT") ? atoi(getenv("KILN_PS2_QUIT")) : 0;
+    // KILN_PS2_PRESS="frame:hexbits[:frames],...": holds pad buttons (PS2 bits, pressed = 1) from a frame for a
+    // number of frames (default 10)
+    static std::vector<std::array<int, 3>> presses;
+    if (const char* p = getenv("KILN_PS2_PRESS")) {
+        for (const char* s = p; *s;) {
+            int f = 0, d = 10; unsigned b = 0;
+            int got = std::sscanf(s, "%d:%x:%d", &f, &b, &d);
+            if (got >= 2) presses.push_back({f, (int)b, got == 3 ? d : 10});
+            const char* c = std::strchr(s, ',');
+            if (!c) break;
+            s = c + 1;
+        }
+    }
     ps2::g_gs_host.frame = [](const uint32_t* px, int w, int h) {
         static int n = 0;
         ++n;
+        uint16_t held = 0;
+        for (auto& p : presses) if (n >= p[0] && n < p[0] + p[2]) held |= (uint16_t)p[1];
+        ps2::g_pad_buttons = (uint16_t)~held;
         if (!shots.empty() && every > 0 && n % every == 0) {
             char path[512];
             std::snprintf(path, sizeof path, "%s/f%05d.ppm", shots.c_str(), n);
