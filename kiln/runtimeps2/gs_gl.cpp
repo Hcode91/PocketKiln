@@ -102,12 +102,13 @@ int clut_part(uint64_t tex0) {   // the entries a load fills / a texture uses: -
     return psm == T8 || psm == T8H ? -1 : (int)(tex0 >> 56) & 15;
 }
 void queue_cluts(int part = -1) {   // those that fill any of [part]
-    std::erase_if(g_cluts, [&](const ClutLoad& l) {
+    std::vector<ClutLoad> later;
+    for (const ClutLoad& l : g_cluts) {
         int k = clut_part(l.r[0]);
-        if (part >= 0 && k >= 0 && k != part) return false;
-        std::memcpy(push(CLUT).r, l.r, sizeof l.r);
-        return true;
-    });
+        if (part >= 0 && k >= 0 && k != part) later.push_back(l);
+        else std::memcpy(push(CLUT).r, l.r, sizeof l.r);
+    }
+    g_cluts.swap(later);
 }
 
 // ---------------------------------------------------------------- pages
@@ -1062,7 +1063,7 @@ void gpu_clut(uint64_t tex0, uint64_t texa, uint64_t texclut) {
     std::memcpy(g_clut_key, k, sizeof k);
     // a load over the same entries takes the place of one nobody used
     int me = clut_part(tex0);
-    std::erase_if(g_cluts, [&](const ClutLoad& l) { return me < 0 || clut_part(l.r[0]) == me; });
+    g_cluts.erase(std::remove_if(g_cluts.begin(), g_cluts.end(), [&](const ClutLoad& l) { return me < 0 || clut_part(l.r[0]) == me; }), g_cluts.end());
     g_cluts.push_back({{tex0, texa, texclut}});
 }
 // the memory at [bp] is about to change: palettes waiting to be loaded from there are loaded first
