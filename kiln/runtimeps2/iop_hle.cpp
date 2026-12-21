@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MIT
 #include "ee_internal.h"
 
+#include <array>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -29,11 +31,26 @@ std::map<uint32_t, uint32_t> g_server_buf;
 // the IOP buffer, then waits for the IOP to send one back with a higher number
 struct Dtx { uint32_t id, ee, size; };
 std::map<uint32_t, Dtx> g_dtx;   // by IOP buffer
-std::map<uint32_t, uint32_t> g_dtx_slot;   // the stream slots the EE opened (function 0x400): id -> the slot's EE address
+// CRI's sound output (RNA) on the IOP side: the EE sends decoded PCM chunks into IOP memory through stream slots (DTX 0)
+// and gets each back once it has been played. They are held and given back at the playback rate while the output
+// they feed is playing (DTX 1 command 2): ADXT starts playing only once enough is waiting.
+struct DtxSlot {
+    uint32_t ee = 0, iop_sj = 0;                    // the slot's EE address; the IOP stream it feeds
+    std::deque<std::array<uint8_t, 16>> held;       // chunks not played yet (as the EE sent them)
+    double budget = 0;                              // bytes that may be given back
+};
+std::map<uint32_t, DtxSlot> g_dtx_slot;   // by id (function 0x400 gave it)
+struct Rna { std::vector<uint32_t> sjs; bool on = false; uint32_t rate = 48000; };
+std::map<uint32_t, Rna> g_rna;   // the outputs (function 0x408 {channels, -, IOP streams...}) by id
+uint64_t g_rna_t = 0;            // when held chunks were last looked at (microseconds)
 uint32_t g_pad_area[2];   // the EE's pad areas (two 128-byte frames each), as opened
 uint32_t g_pad_frame = 0;
 std::vector<std::pair<uint32_t, std::vector<uint8_t>>> g_after_reply;   // commands that follow the RPC's end   // sid -> IOP buffer
 std::map<uint32_t, uint32_t> g_heap_used;   // IOP heap blocks: address -> size
+
+uint64_t host_micros() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 uint32_t heap_alloc(uint32_t size) {
     size = (size + 255) & ~255u;
@@ -193,8 +210,14 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
             }
             uint32_t id = next++;
             // a stream slot opened {EE stream, IOP stream, lane, the slot's EE address}: DTX 0's replies name the slot
-            if (fn == 0x400 && in_size >= 16) g_dtx_slot[id] = in32(12);
+            if (fn == 0x400 && in_size >= 16) { DtxSlot& sl = g_dtx_slot[id]; sl = DtxSlot{}; sl.ee = in32(12); sl.iop_sj = in32(4); }
             if (fn == 0x401 && in_size >= 4) g_dtx_slot.erase(in32(0));   // closed
+            if (fn == 0x408 && in_size >= 8) {   // an output {channels, -, the IOP stream of each channel}
+                Rna& r = g_rna[id];
+                r = Rna{};
+                for (uint32_t c = 0; c < std::min<uint32_t>(in32(0), 2) && 8 + 4 * c + 4 <= in_size; ++c) r.sjs.push_back(in32(8 + 4 * c));
+                if (g_trace >= 1) log("RNA %X created", id);
+            }
             ret32(0, id);
             return out;
         }
@@ -354,21 +377,59 @@ void dtx_received(const Dtx& d, uint32_t iop) {
     uint32_t seq;
     std::memcpy(&seq, b + d.size - 4, 4);
     std::vector<uint8_t> reply(d.size, 0);
-    if (d.id == 0) {   // stream data: {count, -, -, -, entries of 16 bytes: kind, lane, -, -, stream, chunk (address, size)}
+    if (d.id == 0) {   // stream data: {count, -, -, -, entries of 16 bytes: kind, lane, -, -, slot id, chunk (address, size)}
         uint32_t n;
         std::memcpy(&n, b, 4);
         n = std::min<uint32_t>(n, (d.size - 0x50) / 16);
-        // each chunk goes back to its slot's stream on the free lane (as if played at once); the EE sent the slot's id,
-        // the reply names the slot by its EE address. One whose slot is gone is marked to be skipped (+0 set).
-        std::memcpy(reply.data(), b, 0x10 + 16 * n);
         for (uint32_t i = 0; i < n; ++i) {
-            uint8_t* e = reply.data() + 0x10 + 16 * i;
+            std::array<uint8_t, 16> e;
+            std::memcpy(e.data(), b + 0x10 + 16 * i, 16);
             uint32_t sid;
-            std::memcpy(&sid, e + 4, 4);
+            std::memcpy(&sid, e.data() + 4, 4);
             auto it = g_dtx_slot.find(sid);
-            if (it == g_dtx_slot.end()) { e[0] = 1; continue; }
-            std::memcpy(e + 4, &it->second, 4);
-            e[1] = 0;
+            if (it != g_dtx_slot.end()) it->second.held.push_back(e);
+        }
+        // time passes for the outputs that are on; what they have played goes back (to the free lane, the slot named by
+        // its EE address)
+        uint64_t now = host_micros();
+        double dt = g_rna_t ? (double)(now - g_rna_t) / 1e6 : 0;
+        g_rna_t = now;
+        if (dt > 0.25) dt = 0.25;
+        uint32_t m = 0, cap = (d.size - 0x50) / 16;
+        for (auto& [sid, sl] : g_dtx_slot) {
+            const Rna* r = nullptr;
+            for (auto& [rid, rr] : g_rna)
+                for (uint32_t sj : rr.sjs) if (sj == sl.iop_sj) r = &rr;
+            bool playing = r ? r->on : true;   // a slot feeding no known output: played at once
+            if (!playing) { sl.budget = 0; continue; }
+            sl.budget += r ? dt * r->rate * 2 : 1e12;
+            while (!sl.held.empty() && m < cap) {
+                std::array<uint8_t, 16> e = sl.held.front();
+                uint32_t size;
+                std::memcpy(&size, e.data() + 12, 4);
+                if (sl.budget < size) break;
+                sl.budget -= size;
+                sl.held.pop_front();
+                e[0] = 0;
+                e[1] = 0;
+                std::memcpy(e.data() + 4, &sl.ee, 4);
+                std::memcpy(reply.data() + 0x10 + 16 * m++, e.data(), 16);
+            }
+            if (sl.held.empty() && sl.budget > 65536) sl.budget = 65536;   // nothing waiting: no credit piles up
+        }
+        std::memcpy(reply.data(), &m, 4);
+    }
+    if (d.id == 1) {   // output commands {command, output, value, -}: 2 is the play switch, 4 sets the sample rate
+        uint32_t n;
+        std::memcpy(&n, b, 4);
+        n = std::min<uint32_t>(n, (d.size - 0x50) / 16);
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t e[4];
+            std::memcpy(e, b + 0x10 + 16 * i, 16);
+            auto it = g_rna.find(e[1]);
+            if (it == g_rna.end()) continue;
+            if ((e[0] & 0xFFFF) == 2) { it->second.on = e[2] != 0; if (g_trace >= 1) log("RNA %X: %s", e[1], e[2] ? "on" : "off"); }
+            if ((e[0] & 0xFFFF) == 4 && e[2] >= 8000 && e[2] <= 96000) it->second.rate = e[2];
         }
     }
     if (g_trace >= 1) {
