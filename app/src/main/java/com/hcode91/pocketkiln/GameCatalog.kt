@@ -87,6 +87,11 @@ data class GameConfig(
     /** Electron games: the file the game comes as, when its name has its version in it (a regex, matched without case):
      *  the Linux AppImage. Its app.asar is taken out of it when the game is added. */
     val exePattern: String = "",
+    /** PS2 games: the executable the disc boots ("SLES_544.89"), the code overlays' archive on the disc (Yuke's
+     *  BIN.PAC) and the overlays in it that aren't recompiled (the online ones). */
+    val ps2Boot: String = "",
+    val ps2Overlays: String = "",
+    val ps2Skip: String = "",
     /** Windows games read from the keyboard: the key each "pad" layout button (and d-pad direction) presses
      *  ("A" to "g", "UP" to "w": names as for fps_buttons), alongside the controller state. */
     val padWinKeys: Map<String, Int> = emptyMap(),
@@ -152,8 +157,10 @@ data class GameConfig(
     val isVita get() = platform == "vita"
     /** A PS3 game: its decrypted EBOOT recompiled, run from its own folder (with PS3_GAME) on the PS3 player (libkilnps3.so). */
     val isPs3 get() = platform == "ps3"
+    /** A PS2 game: recompiled from its disc image (an ISO), run on the PS2 player. */
+    val isPs2 get() = platform == "ps2"
     /** A console game recompiled from its executable in its own folder (PS Vita, PS3): nothing analysed, no PC options. */
-    val isConsole get() = isVita || isPs3
+    val isConsole get() = isVita || isPs3 || isPs2
     /** A 64-bit Windows game, run on the 64-bit runtime. */
     val isWin64 get() = platform == "win64-x64"
     val isWin32 get() = platform == "win32-x86"
@@ -170,7 +177,7 @@ data class GameConfig(
     /** Runs as it is on a player in the app: nothing to build, no PC options or mods. */
     val isPlayerGame get() = isGodot || isOhr || isRgss || isWiiuWeb || isElectron
     /** The library section it's listed in: "pc", "pc64", "iphone", "wiiu", "vita", "ps3" or "web". */
-    val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; isPs3 -> "ps3"; isElectron -> "web"; else -> "pc" }
+    val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; isPs3 -> "ps3"; isPs2 -> "ps2"; isElectron -> "web"; else -> "pc" }
 }
 
 /** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position. */
@@ -291,6 +298,9 @@ object GameCatalog {
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
             webKeys = j.optJSONArray("web_keys") ?: org.json.JSONArray(),
             exePattern = j.optString("exe_pattern"),
+            ps2Boot = j.optJSONObject("ps2")?.optString("boot") ?: "",
+            ps2Overlays = j.optJSONObject("ps2")?.optString("overlays") ?: "",
+            ps2Skip = j.optJSONObject("ps2")?.optJSONArray("skip_overlays")?.let { a -> (0 until a.length()).joinToString(",") { a.getString(it) } } ?: "",
             padWinKeys = j.optJSONObject("pad_win_keys")?.let { o ->
                 o.keys().asSequence().associateWith { FpsControls.keyCode(o.getString(it)) }.filterValues { it in 1..0xFF }
             } ?: emptyMap(),

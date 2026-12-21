@@ -17,8 +17,12 @@ void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 extern int g_trace;
 extern int g_eie;     // interrupts enabled (Status.EIE: EI / DI)   // KILN_PS2_TRACE: 1 syscalls, 2 + hardware, 3 + every call through the table
 
+// starts the game (returns when it ends, with what went wrong if anything)
+std::string boot(const std::string& elf_path, const std::string& disc, const EeTableEntry* table, unsigned n, const EeOverlay* const* overlays);
+
 // ---- code ----
 void register_table(const EeTableEntry* t, unsigned n);   // the game's table (sorted)
+void register_overlay(const EeOverlay* o);                 // code the game loads at run time
 EeFunc lookup(uint32_t addr);
 void run_at(Ee* c, uint32_t pc);                           // until it returns to EXIT_MAGIC
 constexpr uint32_t EXIT_MAGIC = 0x0000FFF0u;

@@ -18,7 +18,7 @@ namespace {
 constexpr uint32_t IOP_CMDBUF = 0x0001F000;   // where the EE sends commands
 constexpr uint32_t SRV_BUFS = 0x00100000;     // each server's receive buffer: 64 KB apart
 constexpr uint32_t CMD_CHANGE_SADDR = 0x80000000, CMD_SET_SREG = 0x80000001, CMD_INIT_CMD = 0x80000002, CMD_RESET = 0x80000003,
-                   CMD_RPC_END = 0x80000008, CMD_RPC_BIND = 0x80000009, CMD_RPC_CALL = 0x8000000A, CMD_RPC_RDATA = 0x8000000C;
+                   CMD_RPC_END = 0x80000008, CMD_RPC_BIND = 0x80000009, CMD_RPC_CALL = 0x8000000A;
 
 std::map<uint32_t, uint32_t> g_sregs;   // SIF registers (1-4 and the system ones 0x8000000x)
 uint32_t g_ee_buf = 0;                  // the EE's receive buffer (CHANGE_SADDR)

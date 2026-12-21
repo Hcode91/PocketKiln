@@ -91,7 +91,7 @@ class MainActivity : Activity() {
         val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
         return variants(cfg).firstOrNull { it.id == id } ?: cfg
     }
-    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "web" -> "PC HTML5 games"; "vita" -> "PS Vita"; "ps3" -> "PS3"; "android" -> "OUYA / Android"; "j2me" -> "J2ME (Java phones)"; else -> "Windows PC" }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "web" -> "PC HTML5 games"; "ps2" -> "PS2"; "vita" -> "PS Vita"; "ps3" -> "PS3"; "android" -> "OUYA / Android"; "j2me" -> "J2ME (Java phones)"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -252,7 +252,7 @@ class MainActivity : Activity() {
     }
 
     private fun name(cfg: GameConfig) = cfg.title.substringBefore(" (").trim()
-    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else if (cfg.isPs3) "PS3" else if (cfg.isJ2me) "J2ME" else "PC" }
+    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else if (cfg.isPs3) "PS3" else if (cfg.isPs2) "PS2" else if (cfg.isJ2me) "J2ME" else "PC" }
     private fun platformName(cfg: GameConfig) = sectionName(cfg.section)
 
     private fun stateText(s: State) = when (s) {
@@ -266,7 +266,7 @@ class MainActivity : Activity() {
 
     private fun refreshLibrary() {
         grid.removeAllViews()
-        platformIcon.setImageResource(when (section) { "iphone", "j2me" -> R.drawable.ic_phone; "wiiu", "vita", "ps3", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
+        platformIcon.setImageResource(when (section) { "iphone", "j2me" -> R.drawable.ic_phone; "wiiu", "vita", "ps2", "ps3", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
         platformLabel.text = sectionName(section)
         if (androidGames) { refreshAndroidLibrary(); return }
         val list = shown
@@ -1258,6 +1258,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
         p.addView(row(R.drawable.ic_pc, "PC HTML5 games (Electron)", "${count("web")} · from your game's folder (its Linux .AppImage or Windows install)", "web"))
+        p.addView(row(R.drawable.ic_console, "PS2", "${count("ps2")} · from your game's disc image (.iso)", "ps2"))
         p.addView(row(R.drawable.ic_console, "PS3", "${count("ps3")} · from your game's disc folder (with a decrypted EBOOT.elf)", "ps3"))
         p.addView(row(R.drawable.ic_console, "PS Vita", "${count("vita")} · from your game's folder (decrypted eboot.elf)", "vita"))
         p.addView(row(R.drawable.ic_phone, "J2ME (Java phones)", "${count("j2me")} · from your game's .jar", "j2me"))
@@ -1285,6 +1286,8 @@ class MainActivity : Activity() {
             cfg.isJ2me -> { progress -> J2meBuilder.build(cfg, dir, progress) }
             // a PS Vita game: its decrypted eboot.elf, read from its folder
             cfg.isPs3 -> { val eboot = gameFolderExe(cfg); { progress -> GameBuilder.buildPs3(app, cfg, dir, eboot, progress) } }
+            // a PS2 game: recompiled from its disc image, read in its folder
+            cfg.isPs2 -> { val iso = ps2Disc(cfg); { progress -> GameBuilder.buildPs2(app, cfg, dir, iso, progress) } }
             cfg.isVita -> { val eboot = gameFolderExe(cfg); { progress -> GameBuilder.buildVita(app, cfg, dir, eboot, progress) } }
             // a game split over an exe and DLLs (Unity) is read from its folder, where the DLLs are
             cfg.isWin64 -> { val exe = if (cfg.hasModules) gameFolderExe(cfg) else File(dir, cfg.exe); val data = gameMakerData(cfg); { progress -> GameBuilder.build64(app, cfg, dir, exe, data, progress) } }
@@ -1764,6 +1767,17 @@ class MainActivity : Activity() {
             val wrong = mutableListOf<Pair<GameConfig, String>>()
             for (dir in candidates) {
                 for (cfg in catalog.filter { !it.fromFile }) {
+                    if (cfg.isPs2) {
+                        // its disc image: any .iso in the folder whose SYSTEM.CNF boots the game's executable
+                        val base = treePath(tree, dir) ?: continue
+                        val iso = dir.listFiles().filter { f -> f.isFile && (f.name ?: "").lowercase().endsWith(".iso") }
+                            .firstOrNull { f -> post("Checking ${f.name}…"); Kiln.ps2DiscBoot(File(base, f.name!!).path).equals(cfg.ps2Boot, ignoreCase = true) }
+                            ?: continue
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("tree_${cfg.id}", dir.uri.toString())
+                            .putString("path_${cfg.id}", base).putString("disc_${cfg.id}", iso.name).apply()
+                        found += cfg
+                        continue
+                    }
                     if (cfg.isElectron) {
                         // its Windows folder (resources/app.asar, played from there) or its Linux AppImage (whose
                         // app.asar is taken out into the app now: the AppImage is a compressed image)
@@ -2593,6 +2607,7 @@ class MainActivity : Activity() {
         if (cfg.isIphone) return GameBuilder.builtIosLibrary(gameDir(cfg.id))
         if (cfg.isVita) return GameBuilder.builtVitaLibrary(gameDir(cfg.id))
         if (cfg.isPs3) return GameBuilder.builtPs3Library(gameDir(cfg.id))
+        if (cfg.isPs2) return GameBuilder.builtPs2Library(gameDir(cfg.id))
         if (cfg.isJ2me) return J2meBuilder.built(gameDir(cfg.id))
         val bundled = File(applicationInfo.nativeLibraryDir, "libkiln_${cfg.id.replace('-', '_')}.so")
         if (bundled.exists()) return bundled
@@ -2630,6 +2645,22 @@ class MainActivity : Activity() {
                 .putExtra("docs", File(gameDir(cfg.id), "Documents").path)
                 .putExtra("texUpscale", getSharedPreferences(PREFS, MODE_PRIVATE).getInt("ios_tex_upscale_${cfg.id}", 1))
                 .putExtra("renderScale", getSharedPreferences(PREFS, MODE_PRIVATE).getInt("ios_render_scale_${cfg.id}", 1))
+                .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
+            return
+        }
+        if (cfg.isPs2) {
+            // the PS2 player has a process of its own (Ps2GameActivity) and reads the game's disc image where it is
+            val iso = ps2Disc(cfg)
+            if (!Environment.isExternalStorageManager() || !iso.isFile) {
+                AlertDialog.Builder(this).setTitle("Disc image not found")
+                    .setMessage("Couldn't open ${iso.path}. Make sure file access is allowed and the storage is connected, or add the game's folder again.")
+                    .setPositiveButton("OK", null).show()
+                return
+            }
+            startActivity(Intent(this, Ps2GameActivity::class.java)
+                .putExtra("library", lib.path)
+                .putExtra("disc", iso.path)
+                .putExtra("save", saveDir(cfg).apply { mkdirs() }.path)
                 .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
             return
         }
@@ -2836,6 +2867,12 @@ class MainActivity : Activity() {
                 .putExtra(RgssGameActivity.EXTRA_GAME_ID, cfg.id)
                 .putExtra(RgssGameActivity.EXTRA_GAME_FOLDER, folder.path))
         }
+    }
+
+    /** A PS2 game's disc image, in the folder it was added from. */
+    private fun ps2Disc(cfg: GameConfig): File {
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        return File(prefs.getString("path_${cfg.id}", "") ?: "", prefs.getString("disc_${cfg.id}", "") ?: "")
     }
 
     /** An Electron game's app.asar: taken out of its AppImage into the app, or in its Windows folder. */

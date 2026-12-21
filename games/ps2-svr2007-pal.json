@@ -1,0 +1,15 @@
+{
+  "id": "ps2-svr2007-pal",
+  "title": "WWE SmackDown vs. Raw 2007 (PS2)",
+  "platform": "ps2",
+  "exe": "SYSTEM.CNF",
+  "sha1": "",
+  "in_progress": true,
+  "version": "your own disc image (.iso) of the PAL (Europe / Australia) release, SLES-54489",
+  "notes": "The PS2 version, recompiled from its disc image: the Emotion Engine's code (the game and its 22 code overlays) to native Android code, run on PocketKiln's PS2 player. Very early: it boots on the desktop test runner but doesn't show a picture yet.",
+  "ps2": {
+    "boot": "SLES_544.89",
+    "overlays": "BIN\\BIN.PAC",
+    "skip_overlays": ["DNAS", "NET", "LBYM"]
+  }
+}

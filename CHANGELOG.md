@@ -15,6 +15,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   the game's own system calls), the SIF and an IOP done at a high level (module loading, the disc), the DMA
   controller, the VIFs, a VU0/VU1 interpreter and a software GS. First game: WWE SmackDown vs. Raw 2007 (PAL), which
   boots through its kernel setup and IOP start-up on the desktop and asks for its first files from the disc.
+  Code the game loads as it runs (its 22 overlays in BIN.PAC, linked by SN Systems' run-time linker) is recompiled
+  too, and the instructions that linker fills in are read from memory as they run. A PS2 section, built from the
+  game's disc image, and a PS2 player are in place (the game isn't listed until it shows something).
 - **PS3 games (very early): inFAMOUS.** A new PS3 section: add the game's disc folder (PS3_GAME and PS3_DISC.SFB)
   with its decrypted executable saved in it as EBOOT.elf, and PocketKiln recompiles the Cell PPU code to native
   Android code on your phone and runs it on its new PS3 player (PPU threads, LV2 system calls, the system modules,

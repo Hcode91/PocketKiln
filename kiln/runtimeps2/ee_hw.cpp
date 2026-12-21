@@ -19,7 +19,6 @@ uint32_t g_dctrl = 0, g_dpcr = 0, g_dsqwc = 0, g_drbsr = 0, g_drbor = 0, g_dstad
 // own alarm code to the kernel; SetAlarm is done here)
 uint32_t g_timer_mode[4] = {0, 0, 0, 0x100}, g_timer_comp[4], g_timer_hold[4];
 uint64_t g_timer_base[4];
-uint32_t g_hw_misc[0x2000 / 4];   // registers kept as written (by offset in 0x10000000..0x10001FFF and others)
 uint32_t g_vif_regs[2][0x80];
 uint32_t g_gif_regs[0x40];
 

@@ -82,6 +82,20 @@ file(READ ${VITA_RT}/vita_abi.h VITA_ABI_H)
 configure_file(${CMAKE_CURRENT_LIST_DIR}/vita_header.cpp.in ${CMAKE_BINARY_DIR}/vita_header.cpp @ONLY)
 target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/vita_header.cpp jni_vita.cpp)
 
+# ---------------------------------------------------------------- PS2 games
+# libkilnps2.so: the player recompiled PS2 games run on (kiln/runtimeps2: the EE kernel, the SIF and IOP services,
+# DMA, VIF, VU, the GS) with ps2_player.cpp's JNI. A game's library links against it.
+add_library(kilnps2 SHARED ps2_player.cpp)
+target_link_libraries(kilnps2 PRIVATE -Wl,--whole-archive kiln_runtime_ps2 -Wl,--no-whole-archive kiln_core android log dl)
+target_link_options(kilnps2 PRIVATE -Wl,-z,max-page-size=16384)
+# ee_rt.h and ee_mmi.h as strings: the headers a PS2 game's C is compiled against on the phone
+set(PS2_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtimeps2)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PS2_RT}/ee_rt.h ${PS2_RT}/ee_mmi.h)
+file(READ ${PS2_RT}/ee_rt.h PS2_RT_H)
+file(READ ${PS2_RT}/ee_mmi.h PS2_MMI_H)
+configure_file(${CMAKE_CURRENT_LIST_DIR}/ps2_header.cpp.in ${CMAKE_BINARY_DIR}/ps2_header.cpp @ONLY)
+target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/ps2_header.cpp jni_ps2.cpp)
+
 # ---------------------------------------------------------------- PS3 games
 # libkilnps3.so: the player recompiled PS3 games run on (kiln/runtimeppc: PPU threads, LV2 system calls, HLE system
 # modules, SPURS with the SPU interpreter, the software RSX) with ps3_player.cpp's JNI. A game's library links against

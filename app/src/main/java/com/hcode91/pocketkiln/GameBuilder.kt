@@ -54,6 +54,7 @@ object GameBuilder {
         if (cfg.isJ2me) J2meBuilder.built(gameDir)
         else if (cfg.isIphone) builtIosLibrary(gameDir) else if (cfg.isVita) builtVitaLibrary(gameDir)
         else if (cfg.isPs3) builtPs3Library(gameDir)
+        else if (cfg.isPs2) builtPs2Library(gameDir)
         else builtLibrary(gameDir, cfg.isWin64, mayKeepBeforeMemoryOrder(cfg))
 
     /** The game runs, but was built by an older recompiler: building it again would bring in the improvements. */
@@ -73,9 +74,12 @@ object GameBuilder {
 
     /** The version of the recompiler that builds this game: the ARM one (iPhone and Vita games) or the PC one. */
     fun recompVersion(cfg: GameConfig) = if (cfg.isJ2me) J2meBuilder.VERSION else if (cfg.isPs3) PS3_RECOMP_VERSION
+        else if (cfg.isPs2) PS2_RECOMP_VERSION
         else if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
     /** The PS3 recompiler's version (kiln/src/recomp_ppu.cpp): raised when what it writes changes. */
     const val PS3_RECOMP_VERSION = 3
+    /** The PS2 recompiler's version (kiln/src/recomp_ee.cpp): raised when what it writes changes. */
+    const val PS2_RECOMP_VERSION = 1
 
     /** A library built here exists but for an older runtime: the game needs building again. */
     fun needsRebuild(gameDir: File, cfg: GameConfig) = File(gameDir, LIB_NAME).exists() && builtFor(gameDir, cfg) == null
@@ -300,6 +304,31 @@ object GameBuilder {
             // the player, and the system's libm for exp2/log2
             linkWith = listOf("libkilnps3.so"), system = true,
             runtime = Kiln.ps3RuntimeId())
+    }
+
+    /** Builds a PS2 game from its disc image ([iso]): the Emotion Engine recompiler and the PS2 player (libkilnps2.so). */
+    fun buildPs2(ctx: Context, cfg: GameConfig, gameDir: File, iso: File, progress: (String, Int) -> Unit): String {
+        if (!iso.exists()) throw Failed("The game's disc image (${iso.name}) is missing. Add the game's folder again.")
+        return buildWith(ctx, cfg, gameDir, progress,
+            recompile = { gen ->
+                Kiln.ps2Recompile(iso.path, gen.path, cfg.ps2Overlays, cfg.ps2Skip) { phase, done, total ->
+                    progress(if (phase == "writing") "Writing it as C" else "Reading the game's code",
+                        if (phase == "writing" && total > 0) 4 + (done * 6 / total).toInt() else 2)
+                }
+            },
+            flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING"),
+            hidden = { false },
+            linkWith = listOf("libkilnps2.so"), system = false,
+            runtime = Kiln.ps2RuntimeId())
+    }
+
+    /** The game's library, if it was built on this phone for the PS2 player in this version of the app. */
+    fun builtPs2Library(gameDir: File): File? {
+        val lib = File(gameDir, LIB_NAME)
+        val info = File(gameDir, "build.json")
+        if (!lib.exists() || !info.exists()) return null
+        val runtime = runCatching { JSONObject(info.readText()).getString("runtime") }.getOrNull()
+        return if (runtime == Kiln.ps2RuntimeId()) lib else null
     }
 
     /** The game's library, if it was built on this phone for the PS3 player in this version of the app. */

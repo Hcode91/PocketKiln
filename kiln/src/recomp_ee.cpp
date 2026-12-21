@@ -120,6 +120,9 @@ struct Ctx {
     Ctx(const Image& i, const RecompEeOptions& o, RecompEeStats& s) : im(i), opt(o), st(s) {}
 
     std::string name(uint32_t a) const { return fmt("%s_%08X", opt.prefix.c_str(), a); }
+    // an address as C: a constant, or (for code that runs wherever it's loaded) base + offset
+    std::string A(uint32_t a) const { return opt.relative ? fmt("(%s_base+0x%Xu)", opt.prefix.c_str(), a) : fmt("0x%08Xu", a); }
+    bool dyn(uint32_t a) const { return opt.dynamic_sites.count(a) != 0; }
     uint32_t end_of(uint32_t s) const {
         auto it = starts.upper_bound(s);
         return it == starts.end() ? im.text_end : std::min(*it, im.text_end);
@@ -165,7 +168,9 @@ struct Ctx {
                 const uint8_t* p = v->data() + o;
                 uint32_t a = b + (uint32_t)o;
                 uint32_t x = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
-                if (im.code(a)) {
+                if (im.code(a) && dyn(a)) {
+                    // patched when the program runs: nothing to learn from it here
+                } else if (im.code(a)) {
                     uint32_t t;
                     if (kind(a, x, t) == K_JAL && im.code(t)) starts.insert(t);
                     // addresses made by lui + addiu / ori (function pointers handed to the kernel, callbacks)
@@ -189,6 +194,7 @@ struct Ctx {
                 for (uint32_t a = s; a < e; a += 4) {
                     uint32_t t;
                     Kind k = kind(a, im.u32(a), t);
+                    if (dyn(a) && (k == K_J || k == K_JAL)) t = 0;
                     if ((k == K_BR || k == K_BRL || k == K_J || k == K_BAL || k == K_BALL) && im.code(t) && (t < s || t >= e))
                         add.push_back(t);
                     if (k != K_NONE && a + 4 == e && im.code(a + 8)) add.push_back(a + 8);
@@ -448,6 +454,10 @@ struct Ctx {
 
     // one non-control instruction
     std::string plain(uint32_t a, uint32_t w) {
+        if (dyn(a)) {   // its immediate is patched in memory when the program runs: done from there
+            st.via_runtime["linked at run time"]++;
+            return fmt("ee_dyn(c,%s);", A(a).c_str());
+        }
         if (w == 0) return ";";
         int op = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31;
         uint32_t uimm = w & 0xFFFF;
@@ -482,7 +492,7 @@ struct Ctx {
     std::string go(uint32_t from, uint32_t t, uint32_t s, uint32_t e, std::set<std::string>& decls) {
         std::string tick = t <= from ? "EE_TICK(c);" : "";
         if (t >= s && t < e) return tick + fmt("goto L_%08X;", t);
-        if (!im.code(t)) return fmt("ee_jr(c,0x%08Xu);return;", t);
+        if (!im.code(t)) return fmt("ee_jr(c,%s);return;", A(t).c_str());
         decls.insert(name(t));
         return tick + fmt("EE_TAIL(%s);", name(t).c_str());
     }
@@ -510,14 +520,33 @@ struct Ctx {
             std::string next = go(a, a + 8, s, e, decls);
             if (a + 8 > a && a + 8 >= e) next = im.code(a + 8) ? (decls.insert(name(a + 8)), fmt("EE_TAIL(%s);", name(a + 8).c_str()))
                                                                  : std::string("ee_unimpl(c,0,\"ran off the code\");return;");
+            if (dyn(a) && (k == K_J || k == K_JAL)) {
+                // the target is patched in memory when the program runs (a function of code loaded later)
+                std::string at = A(a);
+                out += fmt("{uint32_t a_=%s,t_=((a_+4)&0xF0000000u)|((LW(a_)&0x3FFFFFFu)<<2);", at.c_str());
+                if (k == K_JAL) {
+                    out += fmt("c->r[31].d[0]=SX32(%s);", A(a + 8).c_str()) + slot + "ee_call(c,t_);";
+                    out += fmt("if(c->ret!=%s)return;}", A(a + 8).c_str()) + next;
+                } else {
+                    out += slot + "ee_jr(c,t_);return;}";
+                }
+                out += "\n";
+                a += 4;
+                if (a < e) {
+                    st.instructions++;
+                    out += fmt("L_%08X:", a) + slot;
+                    out += a + 4 < e ? fmt("goto L_%08X;\n", a + 4) : next + "\n";
+                }
+                continue;
+            }
             switch (k) {
             case K_BR: case K_BAL:
                 out += fmt("{int t_=%s;", cond(w).c_str());
-                if (k == K_BAL) out += fmt("c->r[31].d[0]=0x%08Xull;", a + 8);
+                if (k == K_BAL) out += fmt("c->r[31].d[0]=SX32(%s);", A(a + 8).c_str());
                 out += slot + "if(t_){" + go(a, t, s, e, decls) + "}" + next + "}";
                 break;
             case K_BRL: case K_BALL:
-                if (k == K_BALL) out += fmt("{int t_=%s;c->r[31].d[0]=0x%08Xull;if(t_){", cond(w).c_str(), a + 8);
+                if (k == K_BALL) out += fmt("{int t_=%s;c->r[31].d[0]=SX32(%s);if(t_){", cond(w).c_str(), A(a + 8).c_str());
                 else out += fmt("if(%s){", cond(w).c_str());
                 out += slot + go(a, t, s, e, decls) + "}" + (k == K_BALL ? "}" : "") + next;
                 break;
@@ -525,14 +554,14 @@ struct Ctx {
                 out += slot + go(a, t, s, e, decls);
                 break;
             case K_JAL:
-                out += fmt("c->r[31].d[0]=0x%08Xull;", a + 8) + slot;
+                out += fmt("c->r[31].d[0]=SX32(%s);", A(a + 8).c_str()) + slot;
                 if (im.code(t)) {
                     decls.insert(name(t));
                     out += fmt("%s(c);", name(t).c_str());
                 } else {
-                    out += fmt("ee_call(c,0x%08Xu);", t);
+                    out += fmt("ee_call(c,%s);", A(t).c_str());
                 }
-                out += fmt("if(c->ret!=0x%08Xu)return;", a + 8) + next;
+                out += fmt("if(c->ret!=%s)return;", A(a + 8).c_str()) + next;
                 break;
             case K_JR: {
                 int rs = (w >> 21) & 31;
@@ -544,9 +573,9 @@ struct Ctx {
             case K_JALR: {
                 int rs = (w >> 21) & 31, rd = (w >> 11) & 31;
                 out += fmt("{uint32_t t_=(uint32_t)%s;", R(rs).c_str());
-                if (rd) out += fmt("c->r[%d].d[0]=0x%08Xull;", rd, a + 8);
+                if (rd) out += fmt("c->r[%d].d[0]=SX32(%s);", rd, A(a + 8).c_str());
                 out += slot + "ee_call(c,t_);";
-                out += fmt("if(c->ret!=0x%08Xu)return;}", a + 8) + next;
+                out += fmt("if(c->ret!=%s)return;}", A(a + 8).c_str()) + next;
                 break;
             }
             default: break;
@@ -589,11 +618,13 @@ bool run(const Image& im, uint32_t entry, const RecompEeOptions& opt, const std:
         std::set<std::string> decls;
         for (size_t i = k * per; i < std::min(fs.size(), (k + 1) * per); ++i) x.emit_func(fs[i], body, decls);
         std::string head = "#include \"ee_rt.h\"\n";
+        if (opt.relative) head += fmt("extern uint32_t %s_base;\n", opt.prefix.c_str());
         for (auto& dn : decls) head += "void " + dn + "(Ee*);\n";
         if (!write_if_changed(fmt("%s/%s_funcs_%03zu.c", out_dir.c_str(), opt.prefix.c_str(), k), head + body, err)) return false;
     }
     st.files = nfiles;
     std::string t = "#include \"ee_rt.h\"\n";
+    if (opt.relative) t += fmt("uint32_t %s_base;\n", opt.prefix.c_str());
     for (uint32_t f : fs) t += "void " + x.name(f) + "(Ee*);\n";
     t += fmt("const EeTableEntry %s_table[] = {\n", opt.prefix.c_str());
     for (uint32_t f : fs) t += fmt("{0x%08Xu,%s},\n", f, x.name(f).c_str());
@@ -608,7 +639,156 @@ bool recomp_ee(const Ps2Elf& e, const RecompEeOptions& opt, const std::string& o
     im.text_start = e.text_start;
     im.text_end = e.text_end;
     for (auto& s : e.segs) im.mem.push_back({s.va, &s.data});
-    return run(im, e.entry, opt, out_dir, st, err);
+    RecompEeOptions o = opt;
+    // SN Systems' linking information (.sndata): the program's own functions that code loaded later calls (entries),
+    // and its instructions that the run-time linker fills in (calls and addresses into that code)
+    for (auto& sec : e.secs) {
+        if (sec.name != ".sndata" || !sec.size) continue;
+        const uint8_t* p = e.ptr(sec.va, sec.size);
+        Snr2 sn;
+        std::string e2;
+        if (!p || !snr2_parse(p, sec.size, sec.va, true, sn, e2)) continue;
+        for (auto& sy : sn.syms) if (sy.value && im.code(sy.value)) o.extra_entries.push_back(sy.value);
+        for (auto& r : sn.rels)
+            if ((r.type == 4 || r.type == 5 || r.type == 6) && r.sym < sn.syms.size() && !sn.syms[r.sym].value && im.code(r.off))
+                o.dynamic_sites.insert(r.off);
+    }
+    return run(im, e.entry, o, out_dir, st, err);
+}
+
+bool snr2_parse(const uint8_t* img, size_t size, uint32_t va, bool absolute, Snr2& out, std::string& err) {
+    auto u32 = [&](size_t o) -> uint32_t { return o + 4 <= size ? img[o] | img[o + 1] << 8 | img[o + 2] << 16 | (uint32_t)img[o + 3] << 24 : 0; };
+    if (size < 64 || memcmp(img, "SNR2", 4) != 0) { err = "not SNR2"; return false; }
+    for (int i = 0; i < 15; ++i) out.head[i] = u32(4 + 4 * (size_t)i);
+    auto off = [&](uint32_t p) -> size_t { return absolute ? (size_t)(p - va) : (size_t)p; };
+    size_t ro = off(out.head[0]), so = off(out.head[2]);
+    uint32_t rn = out.head[1], sn = out.head[3];
+    if (ro + (size_t)rn * 12 > size || so + (size_t)sn * 12 > size) { err = "SNR2 tables out of range"; return false; }
+    for (uint32_t i = 0; i < rn; ++i) {
+        uint32_t o = u32(ro + 12 * i), info = u32(ro + 12 * i + 4), add = u32(ro + 12 * i + 8);
+        out.rels.push_back({o, info & 0xFF, info >> 8, add});
+    }
+    for (uint32_t i = 0; i < sn; ++i) out.syms.push_back({u32(so + 12 * i), u32(so + 12 * i + 4), u32(so + 12 * i + 8)});
+    return true;
+}
+
+namespace {
+// Yuke's byte-pair encoding: "BPE " version, packed size, size; blocks of a pair table then data
+bool bpe(const uint8_t* d, size_t n, std::vector<uint8_t>& out) {
+    if (n < 16 || memcmp(d, "BPE ", 4) != 0) return false;
+    uint32_t csize = d[8] | d[9] << 8 | d[10] << 16 | (uint32_t)d[11] << 24, usize = d[12] | d[13] << 8 | d[14] << 16 | (uint32_t)d[15] << 24;
+    size_t i = 16, end = std::min<size_t>(n, 16 + (size_t)csize);
+    out.clear();
+    out.reserve(usize);
+    uint8_t left[256], right[256], stack[512];
+    while (i < end && out.size() < usize) {
+        for (int k = 0; k < 256; ++k) { left[k] = (uint8_t)k; right[k] = 0; }
+        int c = 0;
+        for (;;) {
+            if (i >= end) return false;
+            int count = d[i++];
+            if (count > 127) { c += count - 127; count = 0; }
+            if (c == 256) break;
+            for (int k = 0; k <= count; ++k) {
+                if (i >= end) return false;
+                left[c] = d[i++];
+                if (c != left[c]) { if (i >= end) return false; right[c] = d[i++]; }
+                ++c;
+            }
+            if (c == 256) break;
+        }
+        if (i + 2 > end) return false;
+        size_t size = d[i] | d[i + 1] << 8;
+        i += 2;
+        for (size_t k = 0; k < size && i < end; ++k) {
+            int sp = 0;
+            stack[sp++] = d[i++];
+            while (sp) {
+                uint8_t x = stack[--sp];
+                if (x == left[x]) out.push_back(x);
+                else { if (sp + 2 > 512) return false; stack[sp++] = right[x]; stack[sp++] = left[x]; }
+            }
+        }
+    }
+    return out.size() == usize;
+}
+} // namespace
+
+bool yukes_overlays(const std::vector<uint8_t>& pac, std::vector<std::pair<std::string, std::vector<uint8_t>>>& out, std::string& err) {
+    auto u16 = [&](size_t o) -> uint32_t { return o + 2 <= pac.size() ? pac[o] | pac[o + 1] << 8 : 0; };
+    if (pac.size() < 0x4000 || memcmp(pac.data(), "DPAC", 4) != 0 || memcmp(pac.data() + 0x800, "OVRM", 4) != 0) {
+        err = "not the game's BIN.PAC (a DPAC with an OVRM table)";
+        return false;
+    }
+    for (size_t e = 0x808; e + 8 <= 0x1000; e += 8) {
+        if (!pac[e]) break;
+        std::string name((const char*)&pac[e], strnlen((const char*)&pac[e], 4));
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+        size_t at = 0x4000 + (size_t)u16(e + 4) * 0x800;
+        if (at + 32 > pac.size() || memcmp(&pac[at], "PAC ", 4) != 0) { err = "BIN.PAC: overlay " + name + " isn't where its table says"; return false; }
+        std::vector<uint8_t> file;
+        if (!bpe(&pac[at + 16], pac.size() - at - 16, file)) { err = "BIN.PAC: overlay " + name + " doesn't unpack"; return false; }
+        out.push_back({name, std::move(file)});
+    }
+    return !out.empty();
+}
+
+bool recomp_ee_overlay(const std::string& name, const std::vector<uint8_t>& file, const std::string& out_dir, RecompEeStats& st,
+                       std::string& err) {
+    Snr2 sn;
+    if (!snr2_parse(file.data(), file.size(), 0, false, sn, err)) { err = name + ": " + err; return false; }
+    EeCodeImage img;
+    img.name = name;
+    img.va = 0;
+    img.code = file;
+    RecompEeOptions opt;
+    opt.prefix = "ov_" + name;
+    opt.relative = true;
+    // the code: after the header, up to the last relocated instruction's function end
+    uint32_t last = 0x80;
+    for (auto& r : sn.rels) {
+        if (r.type == 4 || r.type == 5 || r.type == 6) { opt.dynamic_sites.insert(r.off); last = std::max(last, r.off); }
+    }
+    auto u32 = [&](uint32_t o) -> uint32_t { return o + 4 <= file.size() ? file[o] | file[o + 1] << 8 | file[o + 2] << 16 | (uint32_t)file[o + 3] << 24 : 0; };
+    uint32_t end = last + 4;
+    while (end + 8 <= file.size() && u32(end) != 0x03E00008u) end += 4;
+    end += 8;
+    // the overlay's references to itself are linked at 0 and moved to where it's loaded by the game's linker (a list
+    // of its own, not decoded here): every lui that could be the top of an address in the overlay, and the
+    // instructions that add the bottom half to that register, are read from memory as they run (a lui that's just a
+    // number reads the same number)
+    for (uint32_t a = 0x80; a + 4 <= end; a += 4) {
+        uint32_t w = u32(a);
+        if ((w >> 26) != 0x0F || ((w & 0xFFFF) << 16) >= file.size() + 0x10000) continue;
+        opt.dynamic_sites.insert(a);
+        uint32_t r = (w >> 16) & 31;
+        for (uint32_t b = a + 4, k = 0; k < 48 && b + 4 <= end; b += 4, ++k) {
+            uint32_t x = u32(b), op = x >> 26, rs = (x >> 21) & 31, rt = (x >> 16) & 31;
+            bool imm_user = op == 0x09 || op == 0x19 || op == 0x0D || (op >= 0x1E && op <= 0x3F && op != 0x2F && op != 0x33);
+            if (imm_user && rs == r) opt.dynamic_sites.insert(b);
+            // the register taken over by something else: its address is done with
+            bool writes_rt = op == 0x0F || (op >= 0x08 && op <= 0x0E) || op == 0x19 || (op >= 0x20 && op <= 0x27) || op == 0x37 || op == 0x1E;
+            if (writes_rt && rt == r && !(imm_user && rs == r && (op == 0x09 || op == 0x19 || op == 0x0D))) break;
+            if (op == 0 && ((x >> 11) & 31) == r && (x & 63) != 8) break;
+            if (x == 0x03E00008u) break;
+        }
+    }
+    for (auto& sy : sn.syms) if (sy.value >= 0x80 && sy.value < end) img.entries.push_back(sy.value);
+    if (sn.head[5] >= 0x80 && sn.head[5] < end) img.entries.push_back(sn.head[5]);
+    if (sn.head[6] >= 0x80 && sn.head[6] < end) img.entries.push_back(sn.head[6]);
+    Image im;
+    im.text_start = 0x80;
+    im.text_end = end;
+    im.mem.push_back({0, &img.code});
+    for (uint32_t a : img.entries) opt.extra_entries.push_back(a);
+    if (!run(im, 0x80, opt, out_dir, st, err)) return false;
+    // what the runtime knows the overlay by: its size and the first words of its header (the SNR2 block as loaded)
+    std::string d = "#include \"ee_rt.h\"\n";
+    d += fmt("extern uint32_t %s_base;\nextern const EeTableEntry %s_table[];\nextern const unsigned %s_table_n;\n", opt.prefix.c_str(), opt.prefix.c_str(), opt.prefix.c_str());
+    d += fmt("const EeOverlay %s_desc = {\"%s\", %uu, %uu, {", opt.prefix.c_str(), name.c_str(), (unsigned)file.size(), end);
+    for (int i = 0; i < 8; ++i) d += fmt("0x%08Xu%s", u32(4 * (uint32_t)i), i < 7 ? "," : "");
+    d += fmt("}, %s_table, &%s_table_n, &%s_base};\n", opt.prefix.c_str(), opt.prefix.c_str(), opt.prefix.c_str());
+    return write_if_changed(fmt("%s/%s_desc.c", out_dir.c_str(), opt.prefix.c_str()), d, err);
 }
 
 bool recomp_ee_image(const EeCodeImage& img, const RecompEeOptions& opt, const std::string& out_dir, RecompEeStats& st, std::string& err) {

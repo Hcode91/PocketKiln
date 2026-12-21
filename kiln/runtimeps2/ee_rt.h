@@ -72,6 +72,15 @@ typedef struct VuRegs {
 
 typedef void (*EeFunc)(Ee*);
 typedef struct EeTableEntry { uint32_t addr; EeFunc fn; } EeTableEntry;
+/* code loaded at run time (an SNR2 overlay): its functions by offset, found in memory by its header */
+typedef struct EeOverlay {
+    const char* name;
+    uint32_t size, code_end;
+    uint32_t head[8];
+    const EeTableEntry* table;
+    const unsigned* table_n;
+    uint32_t* base;
+} EeOverlay;
 
 extern uint8_t* EE_RAM;    /* 32 MB */
 extern uint8_t* EE_SPR;    /* 16 KB */
@@ -92,6 +101,7 @@ void ee_jr(Ee* c, uint32_t addr);            /* jr to anything but ra: the funct
 void ee_syscall(Ee* c, uint32_t at);
 void ee_break(Ee* c, uint32_t at);
 void ee_unimpl(Ee* c, uint32_t at, const char* what);
+void ee_dyn(Ee* c, uint32_t at);             /* an instruction the game's run-time linker patched: done as it now is */
 uint32_t ee_mfc0(Ee* c, int r);
 void ee_mtc0(Ee* c, int r, uint32_t v);
 void ee_ei(Ee* c);

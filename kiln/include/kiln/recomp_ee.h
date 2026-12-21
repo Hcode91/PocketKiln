@@ -38,6 +38,11 @@ struct RecompEeOptions {
     std::vector<uint32_t> extra_entries;   // more function entries (learned from runs)
     uint32_t funcs_per_file = 500;
     std::string prefix = "ee";             // C names: <prefix>_<address>; table: <prefix>_table
+    // instructions the game's run-time linker patches (SN Systems' SNR2 relocations against symbols of code loaded
+    // later): their immediate field or jump target is read from memory when they run
+    std::set<uint32_t> dynamic_sites;
+    // code that runs wherever it is loaded (an overlay): addresses are <prefix>_base + offset
+    bool relative = false;
 };
 
 struct RecompEeStats {
@@ -51,5 +56,28 @@ struct RecompEeStats {
 bool recomp_ee(const Ps2Elf& elf, const RecompEeOptions& opt, const std::string& out_dir, RecompEeStats& st, std::string& err);
 bool recomp_ee_image(const EeCodeImage& img, const RecompEeOptions& opt, const std::string& out_dir, RecompEeStats& st,
                      std::string& err);
+
+// SN Systems' SNR2 linking information: a program's own (in its .sndata) or an overlay's (the whole file).
+struct Snr2 {
+    struct Rel { uint32_t off, type, sym, add; };   // type: 2 word, 4 jump (26 bits), 5 HI16, 6 LO16
+    struct Sym { uint32_t name, value, hash; };     // value 0: defined elsewhere
+    uint32_t head[16] = {};
+    std::vector<Rel> rels;
+    std::vector<Sym> syms;
+};
+// [img] holds the SNR2 block; [absolute]: its pointers are addresses (a program's) with the block at [va], else
+// offsets into the block (an overlay's)
+bool snr2_parse(const uint8_t* img, size_t size, uint32_t va, bool absolute, Snr2& out, std::string& err);
+// Yuke's BIN.PAC: a DPAC whose OVRM table lists the code overlays, each BPE-compressed (name, decompressed file)
+bool yukes_overlays(const std::vector<uint8_t>& pac, std::vector<std::pair<std::string, std::vector<uint8_t>>>& out, std::string& err);
+// Recompiles an SNR2 overlay (as yukes_overlays gives it) into <prefix>_* files; [main] is the program's SNR2
+bool recomp_ee_overlay(const std::string& name, const std::vector<uint8_t>& file, const std::string& out_dir, RecompEeStats& st,
+                       std::string& err);
+
+
+// A file from a PS2 disc image by its path ("SYSTEM.CNF", "BIN\\BIN.PAC", "cdrom0:\\SLES_544.89;1"), and the
+// executable SYSTEM.CNF boots ("cdrom0:\\SLES_544.89;1", or "" with [err])
+bool ps2_iso_file(const std::string& iso, const std::string& path, std::vector<uint8_t>& out, std::string& err);
+std::string ps2_iso_boot(const std::string& iso, std::string& err);
 
 } // namespace kiln

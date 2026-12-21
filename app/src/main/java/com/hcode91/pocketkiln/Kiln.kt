@@ -79,6 +79,19 @@ object Kiln {
     @JvmStatic
     external fun ps3RuntimeId(): String
 
+    /** The executable a PS2 disc image boots ("SLES_544.89"), or "" when it isn't one. */
+    @JvmStatic
+    external fun ps2DiscBoot(iso: String): String
+
+    /** Recompiles a PS2 game from its disc image to C in [outDir]: the executable it boots and, from [overlayPac] (a
+     *  path on the disc, "" for none), its code overlays but those in [skip] ("A,B"). "" on success, else the error. */
+    @JvmStatic
+    external fun ps2Recompile(iso: String, outDir: String, overlayPac: String, skip: String, listener: ProgressListener?): String
+
+    /** Like [runtimeId], for the PS2 player. */
+    @JvmStatic
+    external fun ps2RuntimeId(): String
+
     /**
      * Recompiles a 64-bit Windows game's executable to C in [outDir]; with [dataWin] (a GameMaker game's data.win, or "")
      * its bytecode too. "" on success, else the error.

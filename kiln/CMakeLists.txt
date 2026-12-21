@@ -31,6 +31,7 @@ add_library(kiln_core STATIC
     src/recomp_ppu.cpp
     src/recomp_spu.cpp
     src/recomp_ee.cpp
+    src/ps2iso.cpp
     src/modules64.cpp
     src/inno.cpp
     src/gog_rar.cpp
@@ -231,7 +232,7 @@ if(NOT ANDROID AND KILN_PS3_GAME_LIB)
 endif()
 # PS2 runtime for recompiled PS2 games (EE kernel, SIF / IOP services, DMA, VIF, VU, GS)
 add_library(kiln_runtime_ps2 STATIC runtimeps2/ee_runtime.cpp runtimeps2/ee_kernel.cpp runtimeps2/ee_hw.cpp runtimeps2/iop_hle.cpp
-    runtimeps2/ps2_disc.cpp runtimeps2/ps2_pad.cpp runtimeps2/vu.cpp runtimeps2/vif.cpp runtimeps2/gs.cpp)
+    runtimeps2/ps2_disc.cpp runtimeps2/ps2_pad.cpp runtimeps2/ps2_boot.cpp runtimeps2/vu.cpp runtimeps2/vif.cpp runtimeps2/gs.cpp)
 target_include_directories(kiln_runtime_ps2 PUBLIC runtimeps2)
 target_link_libraries(kiln_runtime_ps2 PUBLIC kiln_core)
 # Desktop runner: links the game library made from kiln-recomp-ee's output (-DKILN_PS2_GAME_LIB=/path/libgame.a)

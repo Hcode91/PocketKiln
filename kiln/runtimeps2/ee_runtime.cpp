@@ -53,15 +53,42 @@ std::string cstr(uint32_t a, size_t max) {
 
 // ---- the table ----
 static std::vector<std::pair<const EeTableEntry*, unsigned>> g_tables;
-static std::vector<uint32_t> g_missing;
+static std::vector<const EeOverlay*> g_overlays;
 
 void register_table(const EeTableEntry* t, unsigned n) { g_tables.push_back({t, n}); }
+void register_overlay(const EeOverlay* o) { g_overlays.push_back(o); }
+
+static EeFunc find_in(const EeTableEntry* t, unsigned n, uint32_t addr) {
+    const EeTableEntry* e = std::lower_bound(t, t + n, addr, [](const EeTableEntry& x, uint32_t a) { return x.addr < a; });
+    return e != t + n && e->addr == addr ? e->fn : nullptr;
+}
+
+// an overlay is where its header (the start of its file, as loaded) is
+static bool overlay_at(const EeOverlay* o, uint32_t base) {
+    if (base + o->size > 0x02000000u) return false;
+    return std::memcmp(EE_RAM + base, o->head, sizeof o->head) == 0;
+}
 
 EeFunc lookup(uint32_t addr) {
     addr &= 0x1FFFFFFF;
-    for (auto& [t, n] : g_tables) {
-        const EeTableEntry* e = std::lower_bound(t, t + n, addr, [](const EeTableEntry& x, uint32_t a) { return x.addr < a; });
-        if (e != t + n && e->addr == addr) return e->fn;
+    for (auto& [t, n] : g_tables)
+        if (EeFunc f = find_in(t, n, addr)) return f;
+    // code loaded at run time: an overlay already found here, or one whose header is just before the address
+    for (const EeOverlay* o : g_overlays) {
+        uint32_t b = *o->base;
+        if (b && addr >= b && addr < b + o->code_end && overlay_at(o, b))
+            if (EeFunc f = find_in(o->table, *o->table_n, addr - b)) return f;
+    }
+    if (addr >= 0x02000000u) return nullptr;
+    for (uint32_t b = addr & ~15u, lim = addr > 0x180000 ? addr - 0x180000 : 0; b > lim; b -= 16) {
+        if (std::memcmp(EE_RAM + b, "SNR2", 4) != 0) continue;
+        for (const EeOverlay* o : g_overlays) {
+            if (!overlay_at(o, b) || addr - b >= o->code_end) continue;
+            if (*o->base != b) log("overlay %s is at %08X", o->name, b);
+            *o->base = b;
+            return find_in(o->table, *o->table_n, addr - b);
+        }
+        break;
     }
     return nullptr;
 }
@@ -115,6 +142,44 @@ void ee_break(Ee* c, uint32_t at) {
 
 void ee_unimpl(Ee* c, uint32_t at, const char* what) {
     fatal("instruction not done yet at %08X: %s (thread %d)", at, what, c->id);
+}
+
+// an instruction the game's run-time linker filled in: its immediate as it is in memory now
+void ee_dyn(Ee* c, uint32_t at) {
+    uint32_t w = LW(at);
+    int op = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31;
+    int32_t imm = (int16_t)(w & 0xFFFF);
+    uint64_t S = c->r[rs].d[0];
+    uint32_t a = (uint32_t)S + (uint32_t)imm;
+    auto set = [&](uint64_t v) { if (rt) c->r[rt].d[0] = v; };
+    switch (op) {
+    case 0x0F: set(SX32(w << 16)); return;                                   // lui
+    case 0x09: set(SX32((uint32_t)S + (uint32_t)imm)); return;               // addiu
+    case 0x19: set(S + (uint64_t)(int64_t)imm); return;                      // daddiu
+    case 0x0D: set(S | (w & 0xFFFF)); return;                                // ori
+    case 0x0C: set(S & (w & 0xFFFF)); return;                                // andi
+    case 0x0E: set(S ^ (w & 0xFFFF)); return;                                // xori
+    case 0x0A: set((int64_t)S < (int64_t)imm); return;                       // slti
+    case 0x0B: set(S < (uint64_t)(int64_t)imm); return;                      // sltiu
+    case 0x20: set((uint64_t)(int64_t)(int8_t)LB(a)); return;
+    case 0x21: set((uint64_t)(int64_t)(int16_t)LH(a)); return;
+    case 0x23: set(SX32(LW(a))); return;
+    case 0x24: set(LB(a)); return;
+    case 0x25: set(LH(a)); return;
+    case 0x27: set(LW(a)); return;
+    case 0x37: set(LD(a)); return;
+    case 0x1E: if (rt) LQ(a, &c->r[rt]); return;
+    case 0x28: SB(a, (uint8_t)c->r[rt].d[0]); return;
+    case 0x29: SH(a, (uint16_t)c->r[rt].d[0]); return;
+    case 0x2B: SW(a, (uint32_t)c->r[rt].d[0]); return;
+    case 0x3F: SD(a, c->r[rt].d[0]); return;
+    case 0x1F: SQ(a, &c->r[rt]); return;
+    case 0x31: c->fpr.u[rt] = LW(a); return;                                 // lwc1
+    case 0x39: SW(a, c->fpr.u[rt]); return;                                  // swc1
+    case 0x36: if (rt) LQ(a, &EE_VU0->vf[rt]); return;                       // lqc2
+    case 0x3E: SQ(a, &EE_VU0->vf[rt]); return;                               // sqc2
+    }
+    fatal("a linked instruction at %08X (%08X) isn't done yet", at, w);
 }
 
 uint32_t ee_mfc0(Ee* c, int r) {

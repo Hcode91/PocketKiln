@@ -129,8 +129,6 @@ float g_q = 1.0f;
 uint64_t g_priv[0x80];   // privileged registers by (offset >> 4)
 uint64_t g_csr = 0, g_imr = 0xFF00;
 uint32_t g_clut[256];    // the CLUT buffer, as 32-bit colours (16-bit entries are expanded when loaded)
-uint64_t g_clut_tex0 = ~0ull;
-uint32_t g_signal_pending = 0;
 
 // the current transfer (host -> local)
 struct Xfer { bool on = false; int psm = 0; uint32_t bp = 0, bw = 0, x0 = 0, y0 = 0, w = 0, h = 0, x = 0, y = 0; uint64_t pend = 0; int pend_bits = 0; } g_x;
@@ -138,7 +136,6 @@ struct Xfer { bool on = false; int psm = 0; uint32_t bp = 0, bw = 0, x0 = 0, y0 
 struct Vtx { int32_t x, y; uint32_t z; uint8_t r, g, b, a; float s, t, q; uint32_t u, v; uint8_t f; };
 Vtx g_vq[3];
 int g_vn = 0;   // vertices queued
-int g_strip_flip = 0;
 
 int ctxi() { uint64_t p = (g_prmodecont & 1) ? g_prim : g_prmode; return (p >> 9) & 1; }
 uint64_t attr() { return (g_prmodecont & 1) ? g_prim : g_prmode; }
