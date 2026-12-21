@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstring>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -101,9 +102,10 @@ void walk(Dir* d, const std::string& host, const std::string& rel, uint32_t& lba
     std::sort(names.begin(), names.end());
     for (auto& n : names) {
         std::string hp = host + "/" + n, r = rel.empty() ? n : rel + "/" + n;
-        std::ifstream f(hp, std::ios::binary | std::ios::ate);
-        if (!f) { walk(d, hp, r, lba); continue; }
-        uint32_t size = (uint32_t)f.tellg();
+        struct stat st;
+        if (stat(hp.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { walk(d, hp, r, lba); continue; }
+        uint32_t size = (uint32_t)st.st_size;
         std::string key = norm(r);
         d->files[key] = {lba, size};
         d->by_lba[lba] = {hp, size};

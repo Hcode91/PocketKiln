@@ -14,11 +14,12 @@ namespace {
 
 struct DmaCh { uint32_t chcr = 0, madr = 0, qwc = 0, tadr = 0, asr0 = 0, asr1 = 0, sadr = 0; };
 DmaCh g_dma[10];
-uint32_t g_dctrl = 0, g_dpcr = 0, g_dsqwc = 0, g_drbsr = 0, g_drbor = 0, g_dstadr = 0, g_denable = 0x1201;
+uint32_t g_dctrl = 1, g_dpcr = 0, g_dsqwc = 0, g_drbsr = 0, g_drbor = 0, g_dstadr = 0, g_denable = 0x1201;
 // timer 3's compare interrupt starts on: the kernel uses it for alarms (so the game's library doesn't add its
 // own alarm code to the kernel; SetAlarm is done here)
 uint32_t g_timer_mode[4] = {0, 0, 0, 0x100}, g_timer_comp[4], g_timer_hold[4];
-uint64_t g_timer_base[4];
+// a timer's count: count0 + the ticks since bus0; prev: the unwrapped count when interrupts were last looked at
+uint64_t g_t_count0[4], g_t_bus0[4], g_t_prev[4];
 uint32_t g_vif_regs[2][0x80];
 uint32_t g_gif_regs[0x40];
 
@@ -44,13 +45,27 @@ uint8_t* dma_mem(uint32_t addr, bool spr) {
     return EE_RAM + (addr & 0x1FFFFF0);
 }
 
-uint32_t timer_count(int t) {
+uint64_t bus_now() { return cycles() / 2; }   // the bus clock: 147.456 MHz
+
+// ticks counted since the timer was last set (not wrapped)
+uint64_t timer_ticks(int t) {
     uint32_t mode = g_timer_mode[t];
-    if (!(mode & 0x80)) return (uint32_t)g_timer_base[t] & 0xFFFF;   // stopped: as written
-    static const uint32_t div[4] = {1, 16, 256, 9370};   // bus clock, /16, /256, hblank (PAL ~ 9437; close)
-    uint64_t bus = cycles() / 2;
-    uint64_t n = (bus - (g_timer_base[t] >> 16)) / div[mode & 3];
-    return (uint32_t)n & 0xFFFF;
+    if (!(mode & 0x80)) return g_t_count0[t];
+    static const uint64_t div[4] = {1, 16, 256, 9437};   // bus clock, /16, /256, PAL h-blanks
+    return g_t_count0[t] + (bus_now() - g_t_bus0[t]) / div[mode & 3];
+}
+
+uint32_t timer_period(int t) {   // ZRET: the count goes back to 0 after COMP
+    return (g_timer_mode[t] & 0x40) && g_timer_comp[t] ? (g_timer_comp[t] & 0xFFFF) + 1 : 0x10000;
+}
+
+uint32_t timer_count(int t) { return (uint32_t)(timer_ticks(t) % timer_period(t)); }
+
+// restarts counting from the count it shows now (when its settings change)
+void timer_rebase(int t, uint32_t count) {
+    g_t_count0[t] = count;
+    g_t_bus0[t] = bus_now();
+    g_t_prev[t] = count;
 }
 
 void run_chain(int ch, const std::function<void(const uint8_t*, size_t)>& sink, bool tte) {
@@ -152,6 +167,26 @@ void dma_start(int ch) {
 
 void hw_vsync(bool start) { hw_vsync_gs(start); }
 
+// the timers' compare and overflow interrupts since they were last looked at (INTC 9-12)
+void timers_poll() {
+    for (int t = 0; t < 4; ++t) {
+        uint32_t mode = g_timer_mode[t];
+        if (!(mode & 0x80) || !(mode & 0x300)) continue;
+        uint64_t now = timer_ticks(t), prev = g_t_prev[t];
+        if (now <= prev) continue;
+        g_t_prev[t] = now;
+        uint64_t per = timer_period(t), comp = g_timer_comp[t] & 0xFFFF;
+        bool hit = false;
+        if (mode & 0x100) {   // CMPE: the count reached COMP
+            uint64_t k = (prev / per) * per + comp;
+            if (k <= prev) k += per;
+            if (k <= now) { g_timer_mode[t] |= 0x400; hit = true; }
+        }
+        if ((mode & 0x200) && per == 0x10000 && (now >> 16) != (prev >> 16)) { g_timer_mode[t] |= 0x800; hit = true; }   // OVFE
+        if (hit) raise_intc(9 + t);
+    }
+}
+
 uint32_t hw_read(uint32_t a, int size) {
     if (a >= 0x12000000 && a < 0x12002000) return (uint32_t)(gs_read_priv(a & ~7u) >> ((a & 4) * 8));
     if (a >= 0x11000000 && a < 0x11010000) {
@@ -232,12 +267,15 @@ void hw_write(uint32_t a, uint64_t v64, int size) {
     if (a < 0x10002000) {
         int t = (a >> 11) & 3;
         switch (a & 0x7F0) {
-        case 0x00: g_timer_base[t] = ((cycles() / 2) << 16) | (v & 0xFFFF); break;   // restart the count from v (roughly)
-        case 0x10:
-            if ((v & 0x80) && !(g_timer_mode[t] & 0x80)) g_timer_base[t] = (cycles() / 2) << 16;
-            g_timer_mode[t] = v & ~0xC00u;
+        case 0x00: timer_rebase(t, v & 0xFFFF); break;
+        case 0x10: {
+            uint32_t now = timer_count(t);
+            // the flags (EQUF, OVFF) clear when 1 is written to them
+            g_timer_mode[t] = (v & 0x3FF) | (g_timer_mode[t] & 0xC00 & ~(v & 0xC00));
+            timer_rebase(t, now);
             break;
-        case 0x20: g_timer_comp[t] = v; break;
+        }
+        case 0x20: { uint32_t now = timer_count(t); g_timer_comp[t] = v & 0xFFFF; timer_rebase(t, now); break; }
         case 0x30: g_timer_hold[t] = v; break;
         }
         return;
@@ -248,7 +286,7 @@ void hw_write(uint32_t a, uint64_t v64, int size) {
         switch (a & 0xF0) {
         case 0x00:
             d.chcr = v;
-            if ((v & 0x100) && (g_dctrl & 1)) dma_start(ch);
+            if (v & 0x100) dma_start(ch);   // (D_CTRL.DMAE is on from the BIOS)
             break;
         case 0x10: d.madr = v; break;
         case 0x20: d.qwc = v & 0xFFFF; break;

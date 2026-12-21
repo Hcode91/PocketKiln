@@ -113,6 +113,7 @@ bool deliver() {
         g_vblank_in = true;
         g_vsync_count++;
         hw_vsync(true);
+        pad_vsync();
         gs_present();
         g_next_vend = g_next_vstart + std::chrono::microseconds((int)(g_frame_s * 1e6 * 0.08));
         g_next_vstart += std::chrono::microseconds((int)(g_frame_s * 1e6));
@@ -127,6 +128,7 @@ bool deliver() {
         ran = true;
     }
     iop_poll();
+    timers_poll();
     if (run_pending()) ran = true;
     if (!g_alarms.empty()) {
         uint64_t h = hsyncs();
@@ -631,7 +633,7 @@ void syscall(Ee* c, int n) {
         ret(0);
         return;
     case 0x5B: ret(0); return;   // the game's kernel-patch helper (see SetSyscall)
-    case 0x76: ret(0); return;                                        // SifDmaStat: done
+    case 0x76: ret(-1); return;                                       // SifDmaStat: done (negative)
     case 0x77: ret(sif_set_dma(A(0), (int)A(1))); return;             // SifSetDma
     case 0x78: ret(0); return;                                        // SifSetDChain
     case 0x79: sif_set_reg(A(0), A(1)); ret(1); return;

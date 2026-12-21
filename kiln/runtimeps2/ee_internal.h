@@ -50,7 +50,8 @@ uint32_t hw_read(uint32_t a, int size);
 void hw_write(uint32_t a, uint64_t v, int size);
 void hw_write128(uint32_t a, const EeR* v);
 void hw_read128(uint32_t a, EeR* v);
-void hw_vsync(bool start);         // the GS's CSR on a vertical blank
+void hw_vsync(bool start);
+void timers_poll();         // the GS's CSR on a vertical blank
 extern uint32_t g_intc_stat, g_intc_mask;
 extern uint32_t g_dmac_stat;       // D_STAT: low 16 bits channel interrupts, high 16 masks
 
@@ -78,7 +79,8 @@ void sif_init();
 int sif_set_dma(uint32_t list, int n);   // the SifSetDma system call
 uint32_t sif_get_reg(uint32_t r);
 void sif_set_reg(uint32_t r, uint32_t v);
-void iop_poll();                         // replies that are due
+void iop_poll();
+void pad_vsync();                         // replies that are due
 extern uint8_t* IOP_RAM;                 // 2 MB
 
 // ---- the disc ----

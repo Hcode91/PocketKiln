@@ -16,15 +16,31 @@ uint8_t* IOP_RAM;
 namespace {
 
 constexpr uint32_t IOP_CMDBUF = 0x0001F000;   // where the EE sends commands
-constexpr uint32_t SRV_BUFS = 0x00100000;     // each server's receive buffer: 64 KB apart
+constexpr uint32_t SRV_BUFS = 0x001C0000;     // each server's receive buffer: 16 KB apart (16 of them)
+constexpr uint32_t HEAP_START = 0x00080000, HEAP_END = 0x001C0000;   // IOP memory the EE allocates
 constexpr uint32_t CMD_CHANGE_SADDR = 0x80000000, CMD_SET_SREG = 0x80000001, CMD_INIT_CMD = 0x80000002, CMD_RESET = 0x80000003,
                    CMD_RPC_END = 0x80000008, CMD_RPC_BIND = 0x80000009, CMD_RPC_CALL = 0x8000000A;
 
 std::map<uint32_t, uint32_t> g_sregs;   // SIF registers (1-4 and the system ones 0x8000000x)
 uint32_t g_ee_buf = 0;                  // the EE's receive buffer (CHANGE_SADDR)
 std::deque<std::vector<uint8_t>> g_out;   // replies waiting for the EE
-std::map<uint32_t, uint32_t> g_server_buf;   // sid -> IOP buffer
-uint32_t g_heap = 0x00180000;             // IOP heap (AllocSysMemory through the iopheap server)
+std::map<uint32_t, uint32_t> g_server_buf;
+uint32_t g_pad_area[2];   // the EE's pad areas (two 128-byte frames each), as opened
+uint32_t g_pad_frame = 0;
+std::vector<std::pair<uint32_t, std::vector<uint8_t>>> g_after_reply;   // commands that follow the RPC's end   // sid -> IOP buffer
+std::map<uint32_t, uint32_t> g_heap_used;   // IOP heap blocks: address -> size
+
+uint32_t heap_alloc(uint32_t size) {
+    size = (size + 255) & ~255u;
+    uint32_t at = HEAP_START;
+    for (auto& [a, n] : g_heap_used) {
+        if (a - at >= size) break;
+        at = std::max(at, a + n);
+    }
+    if (at + size > HEAP_END) return 0;
+    g_heap_used[at] = size;
+    return at;
+}
 
 uint32_t iop32(uint32_t a) { uint32_t v; std::memcpy(&v, IOP_RAM + (a & 0x1FFFFF), 4); return v; }
 uint32_t rd32(const std::vector<uint8_t>& p, size_t o) { uint32_t v = 0; if (o + 4 <= p.size()) std::memcpy(&v, p.data() + o, 4); return v; }
@@ -70,7 +86,24 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
     auto ret32 = [&](size_t o, uint32_t v) { if (o + 4 <= out.size()) std::memcpy(out.data() + o, &v, 4); };
     switch (sid) {
     case 0x80000006: {   // LOADFILE: module loads
+        if (fn == 255) {   // its version, which the EE's library checks
+            std::memcpy(out.data(), "3000", std::min<size_t>(4, out.size()));
+            return out;
+        }
         std::string path((const char*)in + 8, strnlen((const char*)in + 8, std::min<uint32_t>(252, in_size > 8 ? in_size - 8 : 0)));
+        if (fn == 6) {   // from IOP memory: the module's name from its IOPMOD header
+            path = "?";
+            for (int k = 0; k < 3; ++k) {
+                uint32_t a = in32(4 * (size_t)k) & 0x1FFFFF;
+                if (a + 0x100 > 0x200000 || std::memcmp(IOP_RAM + a, "\x7F" "ELF", 4) != 0) continue;
+                uint32_t phoff = iop32(a + 28), phn = IOP_RAM[a + 44] | IOP_RAM[a + 45] << 8;
+                for (uint32_t i = 0; i < phn && i < 8; ++i) {
+                    uint32_t ph = a + phoff + 32 * i;
+                    if (iop32(ph) == 0x70000080) { path = iop_str(a + iop32(ph + 4) + 0x1A, 64); break; }
+                }
+                break;
+            }
+        }
         log("IOP: load module %s (function %u)", path.c_str(), fn);
         ret32(0, 2);   // a module id
         ret32(4, 0);   // its start result
@@ -78,10 +111,12 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
     }
     case 0x80000003: {   // IOP heap
         if (fn == 1) {   // alloc(size)
-            uint32_t size = (in32(0) + 255) & ~255u;
-            ret32(0, g_heap);
-            g_heap += size;
-            if (g_heap >= 0x001F0000) g_heap = 0x00180000;
+            uint32_t a = heap_alloc(in32(0));
+            if (!a) log("IOP heap: no room for %u bytes", in32(0));
+            ret32(0, a);
+        } else if (fn == 2) {   // free(address)
+            g_heap_used.erase(in32(0));
+            ret32(0, 0);
         } else {
             log("IOP heap: function %u (%08X)", fn, in32(0));
             ret32(0, 0);
@@ -112,6 +147,11 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
             if (g_trace >= 1 || !ok) log("CD read: sector %u x %u -> %08X%s", lsn, n, buf, ok ? "" : " (failed)");
             to_ee(buf, data.data(), data.size());
             ret32(0, ok ? 1 : 0);
+            // the read's end, as the IOP's CDVD server tells it: its callback command (sceCdCallback)
+            std::vector<uint8_t> cb(24);
+            put32(cb, 16, fn);
+            put32(cb, 20, ok ? 0 : 0x30);
+            g_after_reply.push_back({0x80000012, cb});
             return out;
         }
         ret32(0, 1);   // seek, standby, stop, pause, ...
@@ -134,12 +174,54 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
         ret32(0, ok ? 1 : 0);
         return out;
     }
+    case 0x90000200:   // CRI's DTX (EE <-> IOP transfer channels for the ADX driver): create gives a channel id
+        // (the ADX driver's other functions: create calls give handles too; no sound is made yet)
+        { static uint32_t next = 1; if (g_trace >= 1) log("CRI ADX/DTX: function %u", fn); ret32(0, next++); return out; }
+    case 0x80000100: case 0x80000101: {   // padman: the command is the first word, results in the fourth
+        uint32_t cmd = in32(0);
+        if (out.size() >= in_size) std::memcpy(out.data(), in, std::min<size_t>(in_size, out.size()));
+        uint32_t r = 1;
+        switch (cmd) {
+        case 0x01: {   // open(port, slot, pad area)
+            uint32_t port = in32(4), slot = in32(8), area = in32(16);
+            if (g_trace >= 1) log("pad: port %u slot %u at %08X", port, slot, area);
+            if (port < 2 && slot == 0) g_pad_area[port] = area;
+            break;
+        }
+        case 0x0C: r = 2; break;        // ports
+        case 0x0D: r = 1; break;        // slots
+        case 0x12: r = 0x0400; break;   // the module's version (4.0)
+        case 0x0E: if (in32(4) < 2) g_pad_area[in32(4)] = 0; break;   // close
+        }
+        ret32(12, r);
+        return out;
+    }
+    case 0x00123456: {   // the game's own sound driver (commands): the reply's first and last words are -1 once it has arrived
+        for (size_t o = 0; o + 4 <= out.size(); o += 4) ret32(o, 0);
+        ret32(0, 0xFFFFFFFF);
+        if (out.size() >= 8) ret32(out.size() - 4, 0xFFFFFFFF);
+        return out;
+    }
+    case 0x00123457: {   // the same driver's status channel: anything but -1 means answered
+        for (size_t o = 0; o + 4 <= out.size(); o += 4) ret32(o, 0);
+        return out;
+    }
+    case 0x80000900: {   // mtapman (multitap): none connected
+        if (out.size() >= in_size) std::memcpy(out.data(), in, std::min<size_t>(in_size, out.size()));
+        uint32_t cmd = fn;
+        uint32_t r = cmd == 5 ? 0x0310 : cmd == 3 ? 0 : 1;   // version 3.16; connected: no
+        ret32(4, r);
+        ret32(12, r);
+        return out;
+    }
     case 0x8000059C:   // CDVD: disk ready
         ret32(0, 2);
         return out;
     default:
         break;
     }
+    static std::map<uint64_t, int> seen;
+    if (seen[((uint64_t)sid << 32) | fn]++ < 2)
     log("IOP: RPC %08X function %u not done yet: in %u bytes [%s] out %u to %08X", sid, fn, in_size,
         hexdump(in, std::min<uint32_t>(in_size, 48)).c_str(), out_size, ee_recv);
     return out;
@@ -180,7 +262,7 @@ void handle_cmd(const uint8_t* p, uint32_t psize) {
     }
     case CMD_RPC_BIND: {
         uint32_t sid = rd32(pkt, 32);
-        if (!g_server_buf.count(sid)) g_server_buf[sid] = SRV_BUFS + 0x10000 * (uint32_t)(g_server_buf.size() % 14);
+        if (!g_server_buf.count(sid)) g_server_buf[sid] = SRV_BUFS + 0x4000 * (uint32_t)(g_server_buf.size() % 16);
         if (g_trace >= 1) log("  bind %08X", sid);
         std::vector<uint8_t> r(48);
         put32(r, 16, rd32(pkt, 16));   // rec_id
@@ -190,7 +272,7 @@ void handle_cmd(const uint8_t* p, uint32_t psize) {
         put32(r, 32, CMD_RPC_BIND);
         put32(r, 36, 0x00010000 | (sid & 0xFFFF));   // "server": any non-zero value the EE hands back
         put32(r, 40, g_server_buf[sid]);              // buff
-        put32(r, 44, g_server_buf[sid] + 0x8000);     // cbuf
+        put32(r, 44, g_server_buf[sid] + 0x2000);     // cbuf
         send(CMD_RPC_END, r);
         return;
     }
@@ -211,8 +293,10 @@ void handle_cmd(const uint8_t* p, uint32_t psize) {
         put32(r, 32, CMD_RPC_CALL);
         put32(r, 36, server);
         put32(r, 40, buf);
-        put32(r, 44, buf + 0x8000);
+        put32(r, 44, buf + 0x2000);
         send(CMD_RPC_END, r);
+        for (auto& [cid, p] : g_after_reply) send(cid, p);
+        g_after_reply.clear();
         return;
     }
     default:
@@ -255,6 +339,39 @@ int sif_set_dma(uint32_t list, int n) {
         }
     }
     return 1;
+}
+
+// padman's side: the pad's state written into the EE's pad area (a DualShock 2 in analog mode), alternating frames
+void pad_vsync() {
+    g_pad_frame++;
+    for (int port = 0; port < 2; ++port) {
+        uint32_t area = g_pad_area[port];
+        if (!area || (area & 0x1FFFFFFF) + 256 > 0x02000000) continue;
+        uint8_t f[128] = {};
+        bool on = port == 0;
+        f[0] = 0;
+        f[1] = 0x73;
+        uint16_t b = on ? g_pad_buttons : 0xFFFF;
+        f[2] = (uint8_t)b;
+        f[3] = (uint8_t)(b >> 8);
+        for (int i = 0; i < 4; ++i) f[4 + i] = on ? g_pad_axes[i] : 0x80;
+        for (int i = 8; i < 20; ++i) f[i] = 0;   // pressures
+        uint16_t modes[4] = {0x41, 0x73, 0x79, 0};
+        std::memcpy(f + 80, modes, 8);
+        std::memcpy(f + 88, &g_pad_frame, 4);
+        uint32_t len = 20;
+        std::memcpy(f + 96, &len, 4);
+        f[101] = 1;            // modeCurId: analog
+        f[102] = 3;            // model: DualShock 2
+        f[103] = 1;            // button data ready
+        f[104] = 2;            // modes
+        f[105] = 1;            // current mode offset
+        f[106] = 2;            // actuators
+        f[109] = 1;            // mode
+        f[112] = on ? 6 : 0;   // state: stable / disconnected
+        f[113] = 0;            // request state: complete
+        to_ee(area + 128 * (g_pad_frame & 1), f, sizeof f);
+    }
 }
 
 void iop_poll() {
