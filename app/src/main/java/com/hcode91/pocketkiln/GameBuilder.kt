@@ -311,7 +311,7 @@ object GameBuilder {
         if (!iso.exists()) throw Failed("The game's disc image (${iso.name}) is missing. Add the game's folder again.")
         return buildWith(ctx, cfg, gameDir, progress,
             recompile = { gen ->
-                Kiln.ps2Recompile(iso.path, gen.path, cfg.ps2Overlays, cfg.ps2Skip, cfg.ps2Hle) { phase, done, total ->
+                Kiln.ps2Recompile(iso.path, gen.path, cfg.ps2Overlays, cfg.ps2Skip) { phase, done, total ->
                     progress(if (phase == "writing") "Writing it as C" else "Reading the game's code",
                         if (phase == "writing" && total > 0) 4 + (done * 6 / total).toInt() else 2)
                 }

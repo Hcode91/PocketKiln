@@ -5,12 +5,14 @@
 #include "ee_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
-#include <deque>
 #include <vector>
 
 namespace ps2 {
+
+uint64_t g_ns_ipu = 0;
 
 // DMA glue (ee_hw.cpp)
 bool dma_ipu_pull(uint8_t* qw);          // one quadword from channel 4, if it has one
@@ -21,16 +23,23 @@ namespace {
 // ---- variable-length codes ----
 struct Vlc { const char* code; int v; };
 struct VlcTable {
-    // code -> value, looked up by length then bits (the tables are small)
-    struct E { uint32_t bits; int len, v; };
-    std::vector<E> e;
-    void add(const char* c, int v) {
-        uint32_t b = 0;
-        int n = 0;
-        for (const char* p = c; *p; ++p) if (*p == '0' || *p == '1') { b = b << 1 | (uint32_t)(*p - '0'); ++n; }
-        e.push_back({b, n, v});
+    // looked up by the next 16 bits: codes that start with five zeros (up to 16 bits long) in one table by all of
+    // them, the rest (up to 10 bits) in another by the first 10
+    struct Hit { int16_t len = 0; int16_t v = 0; };
+    Hit low[2048], high[1024];
+    VlcTable(std::initializer_list<Vlc> l) {
+        for (auto& x : l) {
+            uint32_t b = 0;
+            int n = 0;
+            for (const char* p = x.code; *p; ++p) if (*p == '0' || *p == '1') { b = b << 1 | (uint32_t)(*p - '0'); ++n; }
+            uint32_t from = b << (16 - n), to = from + (1u << (16 - n));
+            for (uint32_t w = from; w < to; ++w) {
+                if (w < 2048) low[w] = {(int16_t)n, (int16_t)x.v};
+                else high[w >> 6] = {(int16_t)n, (int16_t)x.v};
+            }
+        }
     }
-    VlcTable(std::initializer_list<Vlc> l) { for (auto& x : l) add(x.code, x.v); std::sort(e.begin(), e.end(), [](const E& a, const E& b) { return a.len < b.len; }); }
+    Hit find(uint32_t w) const { return w < 2048 ? low[w] : high[w >> 6]; }
 };
 
 // B-1 macroblock_address_increment (34: stuffing, 35: escape)
@@ -160,9 +169,27 @@ const uint8_t NONLINEAR_Q[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 
 // ---- state ----
 struct NeedData {};   // a command ran out of input: it's tried again when more comes
 
-std::deque<uint8_t> g_in;      // the input FIFO (whole quadwords; the first bits may be used up)
+// the input FIFO: whole quadwords; [rd] bytes and then g_bp bits of the first are used up. What a command reads stays
+// until the next one starts, so one that ran out can go back.
+struct In {
+    std::vector<uint8_t> b = std::vector<uint8_t>(1 << 16);
+    size_t rd = 0, wr = 0;
+    size_t size() const { return wr - rd; }
+    void clear() { rd = wr = 0; }
+    void add(const uint8_t* q) {
+        if (wr + 32 > b.size()) b.resize(b.size() * 2);   // (8 bytes beyond the end can always be read)
+        std::memcpy(&b[wr], q, 16);
+        wr += 16;
+    }
+    void tidy() { if (rd == wr) rd = wr = 0; else if (rd > 32768) { std::memmove(&b[0], &b[rd], wr - rd); wr -= rd; rd = 0; } }
+} g_in;
 uint32_t g_bp = 0;             // bits used of g_in's first quadword
-std::deque<uint8_t> g_out;     // the output FIFO
+struct Out {                   // the output FIFO
+    std::vector<uint8_t> b;
+    size_t rd = 0;
+    size_t size() const { return b.size() - rd; }
+    void clear() { b.clear(); rd = 0; }
+} g_out;
 uint32_t g_ctrl = 0;           // IPU_CTRL (the settable bits)
 uint32_t g_cmd_data = 0;
 uint32_t g_cmd = 0;
@@ -172,12 +199,10 @@ uint16_t g_vqclut[16];
 uint32_t g_th0 = 0, g_th1 = 0;
 int g_dc_pred[3] = {128, 128, 128};
 
-std::vector<uint8_t> g_pulled;   // quadwords taken from channel 4 while a command runs (kept if it starts again)
 bool fill_one() {
     uint8_t q[16];
     if (!dma_ipu_pull(q)) return false;
-    g_in.insert(g_in.end(), q, q + 16);
-    g_pulled.insert(g_pulled.end(), q, q + 16);
+    g_in.add(q);
     return true;
 }
 size_t avail_bits() { return g_in.size() * 8 - g_bp; }
@@ -185,40 +210,47 @@ void need(size_t n) {
     while (avail_bits() < n)
         if (!fill_one()) throw NeedData{};
 }
-uint32_t peek(int n) {   // up to 32 bits
+inline uint32_t look(int n) {   // up to 32 bits, that are there
+    const uint8_t* p = &g_in.b[g_in.rd + (g_bp >> 3)];
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    v = __builtin_bswap64(v) << (g_bp & 7);
+    return (uint32_t)(v >> (64 - n));
+}
+uint32_t peek(int n) {
     if (n == 0) return 0;
     need((size_t)n);
-    uint64_t v = 0;
-    size_t bit = g_bp;
-    for (int i = 0; i < n; ++i, ++bit) v = v << 1 | ((g_in[bit >> 3] >> (7 - (bit & 7))) & 1);
-    return (uint32_t)v;
+    return look(n);
 }
 void skip(int n) {
     need((size_t)n);
     g_bp += (uint32_t)n;
-    while (g_bp >= 128) { g_in.erase(g_in.begin(), g_in.begin() + 16); g_bp -= 128; }
+    g_in.rd += (g_bp >> 7) * 16;
+    g_bp &= 127;
 }
 uint32_t get(int n) { uint32_t v = peek(n); skip(n); return v; }
-int vlc(const VlcTable& t, int* len = nullptr) {
-    // the longest code here is 16 bits: compare against the next bits a length at a time
-    for (const auto& e : t.e) {
-        if (avail_bits() < (size_t)e.len) need((size_t)e.len);
-        if (peek(e.len) == e.bits) { skip(e.len); if (len) *len = e.len; return e.v; }
-    }
-    throw NeedData{};   // no code matches: treated as not enough data (a broken stream stalls rather than crashes)
+int vlc(const VlcTable& t, int* len = nullptr) {   // codes are at most 16 bits
+    size_t have = avail_bits();
+    while (have < 16 && fill_one()) have = avail_bits();
+    uint32_t w = have >= 16 ? look(16) : have ? look((int)have) << (16 - have) : 0;
+    const VlcTable::Hit h = t.find(w);
+    if (!h.len || h.len > have) throw NeedData{};   // (a broken stream stalls rather than crashes)
+    skip(h.len);
+    if (len) *len = h.len;
+    return h.v;
 }
 
 void out_bytes(const void* p, size_t n) {
     const uint8_t* b = (const uint8_t*)p;
-    g_out.insert(g_out.end(), b, b + n);
+    g_out.b.insert(g_out.b.end(), b, b + n);
 }
 void drain() {
-    uint8_t q[16];
     while (g_out.size() >= 16) {
-        std::copy(g_out.begin(), g_out.begin() + 16, q);
-        if (!dma_ipu_push(q)) break;
-        g_out.erase(g_out.begin(), g_out.begin() + 16);
+        if (!dma_ipu_push(&g_out.b[g_out.rd])) break;
+        g_out.rd += 16;
     }
+    if (g_out.rd == g_out.b.size()) g_out.clear();
+    else if (g_out.rd > 65536) { g_out.b.erase(g_out.b.begin(), g_out.b.begin() + (long)g_out.rd); g_out.rd = 0; }
 }
 
 // ---- blocks ----
@@ -230,19 +262,32 @@ void idct(const int* in, int* out) {   // the reference 8x8 inverse DCT (separab
             for (int u = 0; u < 8; ++u) g_cos[x][u] = (u ? 1.0f : 0.70710678f) * std::cos((2 * x + 1) * u * 3.14159265f / 16) / 2;
         init = true;
     }
-    float tmp[64];
-    for (int y = 0; y < 8; ++y)
-        for (int x = 0; x < 8; ++x) {
-            float s = 0;
-            for (int u = 0; u < 8; ++u) s += g_cos[x][u] * (float)in[y * 8 + u];
-            tmp[y * 8 + x] = s;
+    // rows, then columns; coefficients that are 0 (most are) add nothing
+    float tmp[8][8];
+    int rows = 0;
+    for (int y = 0; y < 8; ++y) {
+        float t[8] = {};
+        for (int u = 0; u < 8; ++u) {
+            int k = in[y * 8 + u];
+            if (!k) continue;
+            rows |= 1 << y;
+            float f = (float)k;
+            for (int x = 0; x < 8; ++x) t[x] += g_cos[x][u] * f;
         }
-    for (int x = 0; x < 8; ++x)
+        std::memcpy(tmp[y], t, sizeof t);
+    }
+    static float cosv[8][8];
+    static bool init2 = false;
+    if (!init2) { for (int y = 0; y < 8; ++y) for (int v = 0; v < 8; ++v) cosv[v][y] = g_cos[y][v]; init2 = true; }
+    float o[8][8] = {};
+    for (int v = 0; v < 8; ++v) {
+        if (!(rows >> v & 1)) continue;
         for (int y = 0; y < 8; ++y) {
-            float s = 0;
-            for (int v = 0; v < 8; ++v) s += g_cos[y][v] * tmp[v * 8 + x];
-            out[y * 8 + x] = (int)std::lround(s);
+            float c = cosv[v][y];
+            for (int x = 0; x < 8; ++x) o[y][x] += c * tmp[v][x];
         }
+    }
+    for (int i = 0; i < 64; ++i) { float f = (&o[0][0])[i]; out[i] = (int)(f + (f < 0 ? -0.5f : 0.5f)); }
 }
 
 bool mpeg1() { return (g_ctrl >> 23) & 1; }
@@ -366,22 +411,34 @@ void csc(uint32_t cmd) {
     static const int DITH[4][4] = {{-4, 0, -3, 1}, {2, -2, 3, -1}, {-3, 1, -4, 0}, {3, -1, 2, -2}};
     for (int m = 0; m < n; ++m) {
         uint8_t in[384];
-        for (int i = 0; i < 384; ++i) in[i] = (uint8_t)get(8);
+        need(384 * 8);
+        if (g_bp & 7) for (int i = 0; i < 384; ++i) in[i] = (uint8_t)get(8);
+        else { std::memcpy(in, &g_in.b[g_in.rd + (g_bp >> 3)], 384); skip(384 * 8); }
         uint32_t px[256];
-        for (int y = 0; y < 16; ++y)
+        for (int y = 0; y < 16; ++y) {
+            // the row's colours (16-bit lanes would do; floats keep the hardware's formula readable)
+            int R[16], G[16], B[16];
+            float cbv[16], crv[16];
+            const uint8_t *cbp = in + 256 + (y / 2) * 8, *crp = in + 320 + (y / 2) * 8, *yp = in + y * 16;
+            for (int x = 0; x < 16; ++x) { cbv[x] = (float)(cbp[x >> 1] - 128); crv[x] = (float)(crp[x >> 1] - 128); }
             for (int x = 0; x < 16; ++x) {
-                int Y = in[y * 16 + x], cb = in[256 + (y / 2) * 8 + x / 2] - 128, cr = in[320 + (y / 2) * 8 + x / 2] - 128;
-                float c = 1.164f * (float)(Y - 16);
-                int r = std::clamp((int)std::lround(c + 1.596f * (float)cr), 0, 255);
-                int g = std::clamp((int)std::lround(c - 0.391f * (float)cb - 0.813f * (float)cr), 0, 255);
-                int b = std::clamp((int)std::lround(c + 2.018f * (float)cb), 0, 255);
-                uint32_t a = (r < (int)g_th0 && g < (int)g_th0 && b < (int)g_th0) ? 0 : (r < (int)g_th1 && g < (int)g_th1 && b < (int)g_th1) ? 0x40 : 0x80;
+                float c = 1.164f * (float)(yp[x] - 16) + 0.5f;
+                float r = c + 1.596f * crv[x], g = c - 0.391f * cbv[x] - 0.813f * crv[x], b = c + 2.018f * cbv[x];
+                R[x] = (int)std::min(std::max(r, 0.0f), 255.0f);
+                G[x] = (int)std::min(std::max(g, 0.0f), 255.0f);
+                B[x] = (int)std::min(std::max(b, 0.0f), 255.0f);
+            }
+            const int t0 = (int)g_th0, t1 = (int)g_th1;
+            for (int x = 0; x < 16; ++x) {
+                int r = R[x], g = G[x], b = B[x], m0 = std::max(r, std::max(g, b));
+                uint32_t a = m0 < t0 ? 0 : m0 < t1 ? 0x40 : 0x80;
                 if (rgb16 && dither) {
                     int d = DITH[y & 3][x & 3];
                     r = std::clamp(r + d, 0, 255); g = std::clamp(g + d, 0, 255); b = std::clamp(b + d, 0, 255);
                 }
                 px[y * 16 + x] = (uint32_t)r | (uint32_t)g << 8 | (uint32_t)b << 16 | a << 24;
             }
+        }
         if (rgb16) {
             uint16_t o[256];
             for (int i = 0; i < 256; ++i) {
@@ -429,13 +486,17 @@ void pack(uint32_t cmd) {
 }
 
 void run_cmd() {
+    struct Timed {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~Timed() { g_ns_ipu += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(); }
+    } timed;
     uint32_t cmd = g_cmd;
     // a command that runs out of input starts again from where it began when more comes
-    std::deque<uint8_t> in0 = g_in;
+    g_in.tidy();
+    size_t rd0 = g_in.rd;
     uint32_t bp0 = g_bp;
-    size_t out0 = g_out.size();
+    size_t out0 = g_out.b.size();
     int dc0[3] = {g_dc_pred[0], g_dc_pred[1], g_dc_pred[2]};
-    g_pulled.clear();
     try {
         switch (cmd >> 28) {
         case 0:   // BCLR
@@ -470,10 +531,9 @@ void run_cmd() {
         g_ctrl &= ~(1u << 15);
         try { if (((g_bp & 7) == 0) && peek(24) == 1) g_ctrl |= 1u << 15; } catch (NeedData&) {}
     } catch (NeedData&) {
-        g_in = in0;
-        g_in.insert(g_in.end(), g_pulled.begin(), g_pulled.end());   // what came from the DMA meanwhile stays
+        g_in.rd = rd0;   // what came from the DMA meanwhile stays
         g_bp = bp0;
-        g_out.resize(out0);
+        g_out.b.resize(out0);
         std::memcpy(g_dc_pred, dc0, sizeof dc0);
         g_busy = true;
     }
@@ -530,14 +590,14 @@ void ipu_write(uint32_t a, uint32_t v) {
 }
 
 void ipu_fifo_write(const uint8_t* qw) {
-    g_in.insert(g_in.end(), qw, qw + 16);
+    g_in.add(qw);
     if (g_busy) run_cmd();
 }
 
 void ipu_fifo_read(uint8_t* qw) {
     if (g_out.size() < 16) { std::memset(qw, 0, 16); return; }
-    std::copy(g_out.begin(), g_out.begin() + 16, qw);
-    g_out.erase(g_out.begin(), g_out.begin() + 16);
+    std::memcpy(qw, &g_out.b[g_out.rd], 16);
+    g_out.rd += 16;
 }
 
 } // namespace ps2

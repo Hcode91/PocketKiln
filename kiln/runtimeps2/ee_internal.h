@@ -89,14 +89,15 @@ struct GsHost {
 };
 extern GsHost g_gs_host;
 bool gs_use_gpu();   // starts the GPU renderer; false if it can't draw here (software then)
-void gs_show_image(const uint32_t* rgba, int w, int h);   // a picture of the player's own instead of the GS's
 
 // ---- VIF / VU (vif.cpp, vu.cpp) ----
 void vif_transfer(int unit, const uint8_t* qw, size_t nqw);
 void vif_words(int unit, const uint32_t* w, size_t n);
 void hw_vsync_gs(bool start);
 void vu_run(int unit, uint32_t pc);
+void vu_code_changed(int unit);     // micro code was loaded
 extern VuRegs g_vu[2];
+extern uint64_t g_ns_vu, g_ns_ipu;   // host time in the VUs and the IPU (movies), for the speed line
 extern uint8_t* VU_MEM[2];         // data memory: 4 KB / 16 KB
 extern uint8_t* VU_CODE[2];        // micro memory: 4 KB / 16 KB
 
@@ -116,9 +117,6 @@ struct Disc {
     virtual bool find(const std::string& path, uint32_t& lba, uint32_t& size) = 0;   // "\DIR\FILE.EXT;1"
 };
 extern Disc* g_disc;
-// the functions a game's config lets the player do itself (movie.cpp): true if done (v0 and c->ret set)
-bool hle_call(Ee* c, const char* name);
-bool movie_present();   // a movie played natively: its picture shown instead of the GS's (true if so)
 Disc* open_iso(const std::string& path);
 Disc* open_dir(const std::string& dir);   // loose files (desktop tests): sectors are made up per file
 

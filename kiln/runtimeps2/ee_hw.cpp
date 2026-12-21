@@ -313,6 +313,7 @@ void hw_write(uint32_t a, uint64_t v64, int size) {
     }
     if (a >= 0x11000000 && a < 0x11010000) {
         uint8_t* p = a < 0x11004000 ? VU_CODE[0] + (a & 0xFFF) : a < 0x11008000 ? VU_MEM[0] + (a & 0xFFF) : a < 0x1100C000 ? VU_CODE[1] + (a & 0x3FFF) : VU_MEM[1] + (a & 0x3FFF);
+        if (a < 0x11004000 || (a >= 0x11008000 && a < 0x1100C000)) vu_code_changed(a >= 0x11008000);
         std::memcpy(p, &v64, size);
         return;
     }

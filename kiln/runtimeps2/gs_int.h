@@ -178,7 +178,7 @@ struct Shown { uint32_t fbp, fbw, x, y; int psm, w, h; };        // the display 
 
 // ---- the GPU renderer (gs_gl.cpp), on a thread of its own ----
 bool gpu_on();                                                   // started at the first call, if the host has GL
-void gpu_prim(int type, const Draw& d, const Pt* p);
+void gpu_prim(int type, const Draw& d, const Pt* p, bool fresh);   // fresh: [d] isn't the last one's
 void gpu_clut(uint64_t tex0, uint64_t texa, uint64_t texclut);
 void gpu_xfer_begin(const Xfer& x);
 void gpu_xfer_data(const uint8_t* p, size_t n);
@@ -187,7 +187,6 @@ void gpu_copy(int spsm, uint32_t sbp, uint32_t sbw, uint32_t sx, uint32_t sy, in
 void gpu_read(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h);   // brings it into GS_VRAM, all done before
 void gpu_state(uint32_t* clut);                                  // GS_VRAM and the CLUT as they are now (recordings)
 void gpu_show(const Shown& s);
-void gpu_show_image(const uint32_t* px, int w, int h);
 void gpu_stats(char* out, size_t n);                             // for the speed line, since the last call
 
 } // namespace ps2

@@ -375,6 +375,7 @@ void line(const Draw& d, const Pt& a, const Pt& b) {
     }
 }
 
+bool g_changed = true;      // a register primitives depend on was written since the last one
 unsigned long g_prims = 0;
 int g_copies = 0;          // times drawing moved to the buffer that's on screen (games that draw elsewhere and copy)
 uint32_t g_last_fbp = ~0u;
@@ -392,10 +393,9 @@ void kick(bool draw) {
     int need = type == 0 ? 1 : (type == 1 || type == 2 || type == 6) ? 2 : 3;
     if (g_vn < need) return;
     if (draw) {
-        uint64_t t0 = now_us();
-        struct Timed { uint64_t t0; ~Timed() { g_us_draw += now_us() - t0; } } timed{t0};
-        Draw d;
-        setup(d);
+        static Draw d;   // the registers decoded, until one changes
+        bool fresh = g_changed;
+        if (fresh) { d = Draw{}; setup(d); g_changed = false; }
         Pt p[3];
         for (int i = 0; i < need; ++i) p[i] = to_pt(d, g_vq[i]);
         g_prims++;
@@ -403,12 +403,17 @@ void kick(bool draw) {
             g_last_fbp = d.fbp;
             if (d.fbp == bits<uint32_t>(g_priv[(g_priv[0] & 2) ? 9 : 7], 0, 9) * 32) g_copies++;
         }
-        if (gpu_on()) gpu_prim(type, d, p);
-        else switch (type) {
-        case 0: pixel(d, (int)p[0].x, (int)p[0].y, (int)p[0].r, (int)p[0].g, (int)p[0].b, (int)p[0].a, (uint32_t)p[0].z, p[0].u / p[0].q, p[0].v / p[0].q, (int)p[0].f); break;
-        case 1: case 2: line(d, p[0], p[1]); break;
-        case 3: case 4: case 5: tri(d, p[0], p[1], p[2], p[2]); break;
-        case 6: sprite(d, p[0], p[1]); break;
+        if (gpu_on()) {
+            gpu_prim(type, d, p, fresh);
+        } else {
+            uint64_t t0 = now_us();
+            switch (type) {
+            case 0: pixel(d, (int)p[0].x, (int)p[0].y, (int)p[0].r, (int)p[0].g, (int)p[0].b, (int)p[0].a, (uint32_t)p[0].z, p[0].u / p[0].q, p[0].v / p[0].q, (int)p[0].f); break;
+            case 1: case 2: line(d, p[0], p[1]); break;
+            case 3: case 4: case 5: tri(d, p[0], p[1], p[2], p[2]); break;
+            case 6: sprite(d, p[0], p[1]); break;
+            }
+            g_us_draw += now_us() - t0;
         }
     }
     // what stays queued for the next primitive
@@ -482,47 +487,53 @@ void xfer_data(const uint8_t* p, size_t bytes) {
 }
 
 // ---- registers ----
+// a register that says how primitives are drawn (the vertices' own and the transfers' aren't)
+void put(uint64_t& reg, uint64_t v) {
+    if (reg == v) return;
+    reg = v;
+    g_changed = true;
+}
 void write_reg(int r, uint64_t v) {
     switch (r) {
-    case 0x00: g_prim = v; g_vn = 0; break;
+    case 0x00: put(g_prim, v); g_vn = 0; break;
     case 0x01: g_rgbaq = v; { uint32_t q = (uint32_t)(v >> 32); std::memcpy(&g_q, &q, 4); } break;
     case 0x02: g_st = v; break;
     case 0x03: g_uv = v; break;
     case 0x04: vertex(v, (uint32_t)(v >> 32) & 0xFFFFFF, (uint8_t)(v >> 56), true); break;   // XYZF2
     case 0x05: vertex(v, (uint32_t)(v >> 32), 0, true); break;                                // XYZ2
-    case 0x06: case 0x07: g_ctx[r - 6].tex0 = v; maybe_load_clut(v); break;
-    case 0x08: case 0x09: g_ctx[r - 8].clamp = v; break;
+    case 0x06: case 0x07: put(g_ctx[r - 6].tex0, v); maybe_load_clut(v); break;
+    case 0x08: case 0x09: put(g_ctx[r - 8].clamp, v); break;
     case 0x0A: g_fog = v; break;
     case 0x0C: vertex(v, (uint32_t)(v >> 32) & 0xFFFFFF, (uint8_t)(v >> 56), false); break;  // XYZF3
     case 0x0D: vertex(v, (uint32_t)(v >> 32), 0, false); break;                               // XYZ3
-    case 0x14: case 0x15: g_ctx[r - 0x14].tex1 = v; break;
+    case 0x14: case 0x15: put(g_ctx[r - 0x14].tex1, v); break;
     case 0x16: case 0x17: {   // TEX2: the CLUT fields of TEX0
         uint64_t& t0 = g_ctx[r - 0x16].tex0;
         uint64_t mask = (0x3Full << 20) | (0x7FFFFFFFFull << 37);
-        t0 = (t0 & ~mask) | (v & mask);
+        put(t0, (t0 & ~mask) | (v & mask));
         maybe_load_clut(t0);
         break;
     }
-    case 0x18: case 0x19: g_ctx[r - 0x18].xyoffset = v; break;
-    case 0x1A: g_prmodecont = v; break;
-    case 0x1B: g_prmode = v; break;
+    case 0x18: case 0x19: put(g_ctx[r - 0x18].xyoffset, v); break;
+    case 0x1A: put(g_prmodecont, v); break;
+    case 0x1B: put(g_prmode, v); break;
     case 0x1C: g_texclut = v; break;
     case 0x22: g_scanmsk = v; break;
-    case 0x34: case 0x35: g_ctx[r - 0x34].miptbp1 = v; break;
-    case 0x36: case 0x37: g_ctx[r - 0x36].miptbp2 = v; break;
-    case 0x3B: g_texa = v; break;
-    case 0x3D: g_fogcol = v; break;
+    case 0x34: case 0x35: put(g_ctx[r - 0x34].miptbp1, v); break;
+    case 0x36: case 0x37: put(g_ctx[r - 0x36].miptbp2, v); break;
+    case 0x3B: put(g_texa, v); break;
+    case 0x3D: put(g_fogcol, v); break;
     case 0x3F: break;   // TEXFLUSH
-    case 0x40: case 0x41: g_ctx[r - 0x40].scissor = v; break;
-    case 0x42: case 0x43: g_ctx[r - 0x42].alpha = v; break;
-    case 0x44: g_dimx = v; break;
-    case 0x45: g_dthe = v; break;
-    case 0x46: g_colclamp = v; break;
-    case 0x47: case 0x48: g_ctx[r - 0x47].test = v; break;
-    case 0x49: g_pabe = v; break;
-    case 0x4A: case 0x4B: g_ctx[r - 0x4A].fba = v; break;
-    case 0x4C: case 0x4D: g_ctx[r - 0x4C].frame = v; break;
-    case 0x4E: case 0x4F: g_ctx[r - 0x4E].zbuf = v; break;
+    case 0x40: case 0x41: put(g_ctx[r - 0x40].scissor, v); break;
+    case 0x42: case 0x43: put(g_ctx[r - 0x42].alpha, v); break;
+    case 0x44: put(g_dimx, v); break;
+    case 0x45: put(g_dthe, v); break;
+    case 0x46: put(g_colclamp, v); break;
+    case 0x47: case 0x48: put(g_ctx[r - 0x47].test, v); break;
+    case 0x49: put(g_pabe, v); break;
+    case 0x4A: case 0x4B: put(g_ctx[r - 0x4A].fba, v); break;
+    case 0x4C: case 0x4D: put(g_ctx[r - 0x4C].frame, v); break;
+    case 0x4E: case 0x4F: put(g_ctx[r - 0x4E].zbuf, v); break;
     case 0x50: g_bitbltbuf = v; break;
     case 0x51: g_trxpos = v; break;
     case 0x52: g_trxreg = v; break;
@@ -685,6 +696,7 @@ bool gs_replay(const char* path, int limit) {
     gs_init_tables();
     if (!VU_MEM[1]) { VU_MEM[1] = (uint8_t*)calloc(1, 0x4000); VU_CODE[1] = (uint8_t*)calloc(1, 0x4000); }
     bool ok = true;
+    g_changed = true;
     state_vars([&](void* p, size_t n) { ok = ok && std::fread(p, 1, n, f) == n; });
     if (gpu_on()) for (int i = 0; i < 2; ++i) gpu_clut(g_ctx[i].tex0, g_texa, g_texclut);
     char kind;
@@ -835,11 +847,6 @@ void gif_transfer(const uint8_t* qw, size_t nqw, int path) {
     if (g_rec && !g_rec_vif) rec('G', (uint32_t)path, qw, (uint32_t)used * 16);
 }
 
-void gs_show_image(const uint32_t* px, int w, int h) {
-    if (gpu_on()) gpu_show_image(px, w, h);
-    else if (g_gs_host.frame) g_gs_host.frame(px, w, h);
-}
-
 static void present_frame();
 void gs_present() {
     uint64_t t0 = now_us();
@@ -853,9 +860,11 @@ void gs_present() {
     uint64_t fb = g_priv[(g_priv[0] & 2) ? 9 : 7];
     if (fb != last_fb) { flips++; last_fb = fb; }
     if (++vs == 250) {
-        log("speed: %.1f game frames a second; GS each second: drawing %llu ms (%lu primitives), image uploads %llu ms, "
-            "showing %llu ms", (flips ? flips : g_copies) / 5.0, (unsigned long long)g_us_draw / 5000, (g_prims - last_prims) / 5,
-            (unsigned long long)g_us_xfer / 5000, (unsigned long long)g_us_present / 5000);
+        log("speed: %.1f game frames a second; each second: VU %llu ms, movies %llu ms, %s %llu ms (%lu primitives), "
+            "image uploads %llu ms, showing %llu ms", (flips ? flips : g_copies) / 5.0, (unsigned long long)g_ns_vu / 5000000,
+            (unsigned long long)g_ns_ipu / 5000000, gpu_on() ? "queueing drawing" : "drawing", (unsigned long long)g_us_draw / 5000,
+            (g_prims - last_prims) / 5, (unsigned long long)g_us_xfer / 5000, (unsigned long long)g_us_present / 5000);
+        g_ns_vu = g_ns_ipu = 0;
         if (gpu_on()) { char b[256]; gpu_stats(b, sizeof b); log("speed: %s", b); }
         vs = flips = g_copies = 0;
         last_prims = g_prims;
@@ -863,7 +872,6 @@ void gs_present() {
     }
 }
 static void present_frame() {
-    if (movie_present()) return;
     if (!GS_VRAM) GS_VRAM = (uint8_t*)calloc(1, 4 << 20);
     static int frame = 0;
     frame++;

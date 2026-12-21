@@ -150,6 +150,7 @@ void process(Vif& v) {
             if (!need(n)) return;
             uint32_t mask = v.unit ? 0x3FFF : 0xFFF;
             for (uint32_t k = 0; k < n; ++k) std::memcpy(VU_CODE[v.unit] + ((imm * 8 + k * 4) & mask), &q[v.pos + 1 + k], 4);
+            vu_code_changed(v.unit);
             v.pos += n;
             break;
         }
@@ -199,6 +200,7 @@ void vu1_state(std::vector<uint8_t>& b, bool save) {
     f(&g_vu[1], sizeof g_vu[1]);
     f(VU_MEM[1], 16384);
     f(VU_CODE[1], 16384);
+    vu_code_changed(1);
 }
 
 struct Recorded {   // what this makes the VU send to the GS isn't recorded: this is

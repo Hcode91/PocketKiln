@@ -101,7 +101,6 @@ void ee_jr(Ee* c, uint32_t addr);            /* jr to anything but ra: the funct
 void ee_syscall(Ee* c, uint32_t at);
 void ee_break(Ee* c, uint32_t at);
 void ee_unimpl(Ee* c, uint32_t at, const char* what);
-int ee_hle(Ee* c, const char* name);         /* a function the player may do itself: 1 if it did (v0 and ret set) */
 void ee_dyn(Ee* c, uint32_t at);             /* an instruction the game's run-time linker patched: done as it now is */
 uint32_t ee_mfc0(Ee* c, int r);
 void ee_mtc0(Ee* c, int r, uint32_t v);

@@ -1,4 +1,4 @@
-// PocketKiln - kiln-recomp-ee <game.elf> <out_dir> [entries.txt] [--pac BIN.PAC [--skip A,B]] [--hle ADDR=name,...]: recompiles a PS2 game's EE code
+// PocketKiln - kiln-recomp-ee <game.elf> <out_dir> [entries.txt] [--pac BIN.PAC [--skip A,B]]: recompiles a PS2 game's EE code
 // into C. entries.txt: more function entries (hex addresses, one a line), e.g. learned from runs. --pac: the code
 // overlays in a Yuke's BIN.PAC (SNR2, linked when the game loads them) too. Always writes ee_overlays.c (the list).
 // SPDX-License-Identifier: MIT
@@ -22,7 +22,6 @@ int main(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         if (std::string(argv[i]) == "--pac" && i + 1 < argc) pac = argv[++i];
         else if (std::string(argv[i]) == "--skip" && i + 1 < argc) skip = std::string(",") + argv[++i] + ",";
-        else if (std::string(argv[i]) == "--hle" && i + 1 < argc) opt.hle = kiln::parse_ee_hle(argv[++i]);   // ADDR=name,...
         else entries = argv[i];
     }
     if (!entries.empty()) {

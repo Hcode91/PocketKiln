@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: MIT
 #include "ee_internal.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -27,6 +28,54 @@ inline float vf(float x) {   // a VU number: no infinities or NaNs (exponent 255
 }
 inline float clampf(float x) { return vf(x); }
 
+// four at a time
+typedef float F4 __attribute__((vector_size(16)));
+typedef int32_t I4 __attribute__((vector_size(16)));
+typedef uint32_t U4 __attribute__((vector_size(16)));
+inline F4 clamp4(F4 x) {
+    I4 u = (I4)x, big = (u & 0x7F800000) == 0x7F800000;
+    return (F4)((u & ~big) | (((u & INT32_MIN) | 0x7F7FFFFF) & big));
+}
+// MAX and MIN compare the numbers' bits (sign and magnitude), so whatever they hold comes through as it is
+inline I4 order4(I4 a) { return a ^ (I4)((U4)(a >> 31) >> 1); }
+inline F4 max4(F4 a, F4 b) { I4 m = order4((I4)a) > order4((I4)b); return (F4)(((I4)a & m) | ((I4)b & ~m)); }
+inline F4 min4(F4 a, F4 b) { I4 m = order4((I4)a) < order4((I4)b); return (F4)(((I4)a & m) | ((I4)b & ~m)); }
+inline F4 splat(float f) { return F4{f, f, f, f}; }
+inline F4 get4(const EeR& r) { F4 v; std::memcpy(&v, r.f, 16); return v; }
+struct FieldMasks {
+    I4 m[16];
+    FieldMasks() { for (int d = 0; d < 16; ++d) m[d] = I4{-(d >> 3 & 1), -(d >> 2 & 1), -(d >> 1 & 1), -(d & 1)}; }
+};
+const FieldMasks g_fields;
+inline const I4& fields4(int dest) { return g_fields.m[dest & 15]; }
+inline void put4(void* out, I4 v, int dest) {   // only dest's fields
+    I4 b;
+    const I4& m = fields4(dest);
+    std::memcpy(&b, out, 16);
+    v = (v & m) | (b & ~m);
+    std::memcpy(out, &v, 16);
+}
+inline I4 geti4(const void* p) { I4 v; std::memcpy(&v, p, 16); return v; }
+
+// does any operation in the micro memory read the MAC or status flags? (most programs don't: working them out for every
+// result is then left out). Looked at again when code is loaded.
+bool g_code_new[2] = {true, true};
+bool reads_flags(int unit) {
+    static bool r[2];
+    if (unit == 0) return true;   // (the EE can read VU0's flags)
+    if (!g_code_new[unit]) return r[unit];
+    g_code_new[unit] = false;
+    r[unit] = false;
+    for (uint32_t a = 0; a < (unit ? 0x4000u : 0x1000u); a += 8) {
+        uint32_t l, u;
+        std::memcpy(&l, VU_CODE[unit] + a, 4);
+        std::memcpy(&u, VU_CODE[unit] + a + 4, 4);
+        uint32_t op = l >> 25;
+        if (!(u & 0x80000000u) && ((op >= 0x14 && op <= 0x18) || op == 0x1A || op == 0x1B)) r[unit] = true;
+    }
+    return r[unit];
+}
+
 struct Vu {
     int unit;
     VuRegs& r;
@@ -39,20 +88,35 @@ struct Vu {
     // Q 7 (or 13) after its division, P later still; until then the ones before are seen. An operation that reads a
     // register being written waits for it, and that time counts too. In macro mode everything is immediate.
     bool micro = false;
-    uint64_t now = 0;               // the cycle
-    uint64_t vf_ready[33][4] = {};  // when each field can be read (32: the accumulator, never waited for)
-    uint64_t vi_ready[16] = {};
-    struct Due { uint64_t at; uint32_t v; };
+    uint32_t now = 0;               // the cycle
+    // what's being written, as bits (4 a vector register, one an integer register): [k] ready in k + 1 more cycles
+    struct Bits {
+        uint64_t a = 0, b = 0;
+        uint32_t i = 0;
+        bool meets(const Bits& o) const { return ((a & o.a) | (b & o.b) | (i & o.i)) != 0; }
+    };
+    Bits busy[3], busy_any;
+    void pass(uint32_t n) {   // n cycles go by
+        for (; n; --n) {
+            busy[0] = busy[1]; busy[1] = busy[2]; busy[2] = Bits{};
+            if (!(busy[0].a | busy[0].b | busy[0].i | busy[1].a | busy[1].b | busy[1].i)) break;
+        }
+        busy_any = {busy[0].a | busy[1].a | busy[2].a, busy[0].b | busy[1].b | busy[2].b, busy[0].i | busy[1].i | busy[2].i};
+    }
+    uint32_t next_due = ~0u;        // when the first result on its way arrives
+    bool flags_read = true;         // some program in the micro memory looks at the MAC or status flags
+    struct Due { uint32_t at; uint32_t v; };
     struct Pipe {                   // results on their way, oldest first
         Due d[8];
         unsigned rd = 0, wr = 0;
-        void push(uint64_t at, uint32_t v) { d[wr++ & 7] = {at, v}; }
-        bool due(uint64_t t) const { return rd != wr && d[rd & 7].at <= t; }
+        void push(uint32_t at, uint32_t v) { d[wr++ & 7] = {at, v}; }
+        bool due(uint32_t t) const { return rd != wr && d[rd & 7].at <= t; }
         uint32_t pop() { return d[rd++ & 7].v; }
         bool empty() const { return rd == wr; }
+        uint32_t next() const { return rd == wr ? ~0u : d[rd & 7].at; }
         uint32_t last() const { return d[(wr - 1) & 7].v; }
     } p_mac, p_clip;
-    uint64_t q_at = 0, p_at = 0;    // when the division / EFU result arrives (0: none on its way)
+    uint32_t q_at = 0, p_at = 0;    // when the division / EFU result arrives (0: none on its way)
     float q_new = 0, p_new = 0;
     uint32_t q_st = 0;
     int old_vi = 0, old_vi_now = 0; // an integer register written by the last operation: a branch right after sees what it was
@@ -68,6 +132,7 @@ struct Vu {
         while (p_clip.due(now)) r.clip = p_clip.pop();
         if (q_at && q_at <= now) { r.q = q_new; r.status = (r.status & ~0x30u) | q_st | (q_st << 6); q_at = 0; }
         if (p_at && p_at <= now) { r.p = p_new; p_at = 0; }
+        next_due = std::min(std::min(p_mac.next(), p_clip.next()), std::min(q_at ? q_at : ~0u, p_at ? p_at : ~0u));
     }
     void flush() {
         now += 1000;
@@ -75,29 +140,32 @@ struct Vu {
     }
     void set_q(float v, uint32_t st, int cycles) {
         if (!micro) { r.q = v; r.status = (r.status & ~0x30u) | st | (st << 6); return; }
-        q_new = v; q_st = st; q_at = now + (uint64_t)cycles;
+        q_new = v; q_st = st; q_at = now + (uint32_t)cycles;
+        next_due = std::min(next_due, q_at);
     }
     void set_p(float v, int cycles) {
         if (!micro) { r.p = v; return; }
-        p_new = v; p_at = now + (uint64_t)cycles;
+        p_new = v; p_at = now + (uint32_t)cycles;
+        next_due = std::min(next_due, p_at);
     }
     void set_clip(uint32_t bits) {
         uint32_t c = ((p_clip.empty() ? r.clip : p_clip.last()) << 6 | bits) & 0xFFFFFF;
-        if (micro) p_clip.push(now + 4, c);
+        if (micro) { p_clip.push(now + 4, c); next_due = std::min(next_due, now + 4); }
         else r.clip = c;
     }
 
     EeR* q(uint32_t addr) { return (EeR*)(mem + 16 * (addr & mem_mask)); }
 
-    void set_mac(int dest, const float* v) {
-        uint32_t mac = 0, st = 0;
-        for (int i = 0; i < 4; ++i) {
-            if (!(dest & (8 >> i))) continue;
-            int bit = 3 - i;
-            if (v[i] == 0.0f) { mac |= 1u << bit; st |= 1; }
-            if (std::signbit(v[i])) { mac |= 0x10u << bit; st |= 2; }
-        }
-        if (micro) p_mac.push(now + 4, mac | st << 16);
+    void set_mac(int dest, F4 v) {
+        if (micro && !flags_read) return;
+        I4 f = fields4(dest);
+        I4 z = (v == 0.0f) & f, n = ((I4)v >> 31) & f;
+        const I4 bit = {8, 4, 2, 1};
+        z &= bit;
+        n &= bit;
+        uint32_t zb = (uint32_t)(z[0] | z[1] | z[2] | z[3]), nb = (uint32_t)(n[0] | n[1] | n[2] | n[3]);
+        uint32_t mac = zb | nb << 4, st = (zb ? 1u : 0u) | (nb ? 2u : 0u);
+        if (micro) { p_mac.push(now + 4, mac | st << 16); next_due = std::min(next_due, now + 4); }
         else apply_mac(mac | st << 16);
     }
 
@@ -113,50 +181,47 @@ struct Vu {
         int ft = (u >> 16) & 31, fs = (u >> 11) & 31, fd = (u >> 6) & 31, op = u & 63;
         const EeR& S = r.vf[fs];
         const EeR& T = r.vf[ft];
-        float o[4] = {0, 0, 0, 0};
-        auto lanes = [&](auto fn) { for (int i = 0; i < 4; ++i) o[i] = clampf(fn(i)); };
-        auto bc = [&](int b) { return T.f[b]; };
+        const F4 sv = get4(S), tv = get4(T), acc = get4(r.acc);
+        F4 o;
         target = fd;
         if (op < 0x3C) {
             int b = op & 3;
             switch (op) {
-            case 0x00: case 0x01: case 0x02: case 0x03: lanes([&](int i) { return S.f[i] + bc(b); }); break;
-            case 0x04: case 0x05: case 0x06: case 0x07: lanes([&](int i) { return S.f[i] - bc(b); }); break;
-            case 0x08: case 0x09: case 0x0A: case 0x0B: lanes([&](int i) { return r.acc.f[i] + S.f[i] * bc(b); }); break;
-            case 0x0C: case 0x0D: case 0x0E: case 0x0F: lanes([&](int i) { return r.acc.f[i] - S.f[i] * bc(b); }); break;
-            case 0x10: case 0x11: case 0x12: case 0x13: lanes([&](int i) { return std::fmax(S.f[i], bc(b)); }); goto noflags;
-            case 0x14: case 0x15: case 0x16: case 0x17: lanes([&](int i) { return std::fmin(S.f[i], bc(b)); }); goto noflags;
-            case 0x18: case 0x19: case 0x1A: case 0x1B: lanes([&](int i) { return S.f[i] * bc(b); }); break;
-            case 0x1C: lanes([&](int i) { return S.f[i] * r.q; }); break;
-            case 0x1D: lanes([&](int i) { return std::fmax(S.f[i], r.i); }); goto noflags;
-            case 0x1E: lanes([&](int i) { return S.f[i] * r.i; }); break;
-            case 0x1F: lanes([&](int i) { return std::fmin(S.f[i], r.i); }); goto noflags;
-            case 0x20: lanes([&](int i) { return S.f[i] + r.q; }); break;
-            case 0x21: lanes([&](int i) { return r.acc.f[i] + S.f[i] * r.q; }); break;
-            case 0x22: lanes([&](int i) { return S.f[i] + r.i; }); break;
-            case 0x23: lanes([&](int i) { return r.acc.f[i] + S.f[i] * r.i; }); break;
-            case 0x24: lanes([&](int i) { return S.f[i] - r.q; }); break;
-            case 0x25: lanes([&](int i) { return r.acc.f[i] - S.f[i] * r.q; }); break;
-            case 0x26: lanes([&](int i) { return S.f[i] - r.i; }); break;
-            case 0x27: lanes([&](int i) { return r.acc.f[i] - S.f[i] * r.i; }); break;
-            case 0x28: lanes([&](int i) { return S.f[i] + T.f[i]; }); break;
-            case 0x29: lanes([&](int i) { return r.acc.f[i] + S.f[i] * T.f[i]; }); break;
-            case 0x2A: lanes([&](int i) { return S.f[i] * T.f[i]; }); break;
-            case 0x2B: lanes([&](int i) { return std::fmax(S.f[i], T.f[i]); }); goto noflags;
-            case 0x2C: lanes([&](int i) { return S.f[i] - T.f[i]; }); break;
-            case 0x2D: lanes([&](int i) { return r.acc.f[i] - S.f[i] * T.f[i]; }); break;
+            case 0x00: case 0x01: case 0x02: case 0x03: o = clamp4(sv + splat(T.f[b])); break;
+            case 0x04: case 0x05: case 0x06: case 0x07: o = clamp4(sv - splat(T.f[b])); break;
+            case 0x08: case 0x09: case 0x0A: case 0x0B: o = clamp4(acc + sv * splat(T.f[b])); break;
+            case 0x0C: case 0x0D: case 0x0E: case 0x0F: o = clamp4(acc - sv * splat(T.f[b])); break;
+            case 0x10: case 0x11: case 0x12: case 0x13: o = max4(sv, splat(T.f[b])); goto noflags;
+            case 0x14: case 0x15: case 0x16: case 0x17: o = min4(sv, splat(T.f[b])); goto noflags;
+            case 0x18: case 0x19: case 0x1A: case 0x1B: o = clamp4(sv * splat(T.f[b])); break;
+            case 0x1C: o = clamp4(sv * splat(r.q)); break;
+            case 0x1D: o = max4(sv, splat(r.i)); goto noflags;
+            case 0x1E: o = clamp4(sv * splat(r.i)); break;
+            case 0x1F: o = min4(sv, splat(r.i)); goto noflags;
+            case 0x20: o = clamp4(sv + splat(r.q)); break;
+            case 0x21: o = clamp4(acc + sv * splat(r.q)); break;
+            case 0x22: o = clamp4(sv + splat(r.i)); break;
+            case 0x23: o = clamp4(acc + sv * splat(r.i)); break;
+            case 0x24: o = clamp4(sv - splat(r.q)); break;
+            case 0x25: o = clamp4(acc - sv * splat(r.q)); break;
+            case 0x26: o = clamp4(sv - splat(r.i)); break;
+            case 0x27: o = clamp4(acc - sv * splat(r.i)); break;
+            case 0x28: o = clamp4(sv + tv); break;
+            case 0x29: o = clamp4(acc + sv * tv); break;
+            case 0x2A: o = clamp4(sv * tv); break;
+            case 0x2B: o = max4(sv, tv); goto noflags;
+            case 0x2C: o = clamp4(sv - tv); break;
+            case 0x2D: o = clamp4(acc - sv * tv); break;
             case 0x2E: {   // OPMSUB: fd.xyz = acc.xyz - fs.yzx * ft.zxy
-                o[0] = clampf(r.acc.f[0] - S.f[1] * T.f[2]);
-                o[1] = clampf(r.acc.f[1] - S.f[2] * T.f[0]);
-                o[2] = clampf(r.acc.f[2] - S.f[0] * T.f[1]);
+                o = clamp4(acc - F4{S.f[1], S.f[2], S.f[0], 0} * F4{T.f[2], T.f[0], T.f[1], 0});
                 break;
             }
-            case 0x2F: lanes([&](int i) { return std::fmin(S.f[i], T.f[i]); }); goto noflags;
+            case 0x2F: o = min4(sv, tv); goto noflags;
             default: return false;
             }
             set_mac(dest, o);
         noflags:
-            std::memcpy(res.f, o, 16);
+            std::memcpy(res.f, &o, 16);
             return true;
         }
         // specials: the accumulator forms, conversions, abs, clip
@@ -164,15 +229,14 @@ struct Vu {
         int b = sp & 3;
         target = -1;   // the accumulator
         switch (sp) {
-        case 0x00: case 0x01: case 0x02: case 0x03: lanes([&](int i) { return S.f[i] + bc(b); }); break;
-        case 0x04: case 0x05: case 0x06: case 0x07: lanes([&](int i) { return S.f[i] - bc(b); }); break;
-        case 0x08: case 0x09: case 0x0A: case 0x0B: lanes([&](int i) { return r.acc.f[i] + S.f[i] * bc(b); }); break;
-        case 0x0C: case 0x0D: case 0x0E: case 0x0F: lanes([&](int i) { return r.acc.f[i] - S.f[i] * bc(b); }); break;
+        case 0x00: case 0x01: case 0x02: case 0x03: o = clamp4(sv + splat(T.f[b])); break;
+        case 0x04: case 0x05: case 0x06: case 0x07: o = clamp4(sv - splat(T.f[b])); break;
+        case 0x08: case 0x09: case 0x0A: case 0x0B: o = clamp4(acc + sv * splat(T.f[b])); break;
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: o = clamp4(acc - sv * splat(T.f[b])); break;
         case 0x10: case 0x11: case 0x12: case 0x13: {   // ITOF0/4/12/15
             static const float sc[4] = {1.0f, 1.0f / 16, 1.0f / 4096, 1.0f / 32768};
-            for (int i = 0; i < 4; ++i) o[i] = (float)S.sw[i] * sc[sp & 3];
+            for (int i = 0; i < 4; ++i) res.f[i] = (float)S.sw[i] * sc[sp & 3];
             target = ft;
-            std::memcpy(res.f, o, 16);
             return true;
         }
         case 0x14: case 0x15: case 0x16: case 0x17: {   // FTOI0/4/12/15
@@ -184,10 +248,10 @@ struct Vu {
             target = ft;
             return true;
         }
-        case 0x18: case 0x19: case 0x1A: case 0x1B: lanes([&](int i) { return S.f[i] * bc(b); }); break;
-        case 0x1C: lanes([&](int i) { return S.f[i] * r.q; }); break;
-        case 0x1D: for (int i = 0; i < 4; ++i) o[i] = std::fabs(S.f[i]); target = ft; std::memcpy(res.f, o, 16); return true;
-        case 0x1E: lanes([&](int i) { return S.f[i] * r.i; }); break;
+        case 0x18: case 0x19: case 0x1A: case 0x1B: o = clamp4(sv * splat(T.f[b])); break;
+        case 0x1C: o = clamp4(sv * splat(r.q)); break;
+        case 0x1D: o = (F4)((I4)sv & 0x7FFFFFFF); target = ft; std::memcpy(res.f, &o, 16); return true;
+        case 0x1E: o = clamp4(sv * splat(r.i)); break;
         case 0x1F: {   // CLIP: fs.xyz against +-|ft.w|
             float w = std::fabs(T.f[3]);
             uint32_t bits = 0;
@@ -200,37 +264,35 @@ struct Vu {
             set_clip(bits);
             return false;
         }
-        case 0x20: lanes([&](int i) { return S.f[i] + r.q; }); break;
-        case 0x21: lanes([&](int i) { return r.acc.f[i] + S.f[i] * r.q; }); break;
-        case 0x22: lanes([&](int i) { return S.f[i] + r.i; }); break;
-        case 0x23: lanes([&](int i) { return r.acc.f[i] + S.f[i] * r.i; }); break;
-        case 0x24: lanes([&](int i) { return S.f[i] - r.q; }); break;
-        case 0x25: lanes([&](int i) { return r.acc.f[i] - S.f[i] * r.q; }); break;
-        case 0x26: lanes([&](int i) { return S.f[i] - r.i; }); break;
-        case 0x27: lanes([&](int i) { return r.acc.f[i] - S.f[i] * r.i; }); break;
-        case 0x28: lanes([&](int i) { return S.f[i] + T.f[i]; }); break;
-        case 0x29: lanes([&](int i) { return r.acc.f[i] + S.f[i] * T.f[i]; }); break;
-        case 0x2A: lanes([&](int i) { return S.f[i] * T.f[i]; }); break;
-        case 0x2C: lanes([&](int i) { return S.f[i] - T.f[i]; }); break;
-        case 0x2D: lanes([&](int i) { return r.acc.f[i] - S.f[i] * T.f[i]; }); break;
+        case 0x20: o = clamp4(sv + splat(r.q)); break;
+        case 0x21: o = clamp4(acc + sv * splat(r.q)); break;
+        case 0x22: o = clamp4(sv + splat(r.i)); break;
+        case 0x23: o = clamp4(acc + sv * splat(r.i)); break;
+        case 0x24: o = clamp4(sv - splat(r.q)); break;
+        case 0x25: o = clamp4(acc - sv * splat(r.q)); break;
+        case 0x26: o = clamp4(sv - splat(r.i)); break;
+        case 0x27: o = clamp4(acc - sv * splat(r.i)); break;
+        case 0x28: o = clamp4(sv + tv); break;
+        case 0x29: o = clamp4(acc + sv * tv); break;
+        case 0x2A: o = clamp4(sv * tv); break;
+        case 0x2C: o = clamp4(sv - tv); break;
+        case 0x2D: o = clamp4(acc - sv * tv); break;
         case 0x2E: {   // OPMULA: acc.xyz = fs.yzx * ft.zxy
-            o[0] = clampf(S.f[1] * T.f[2]);
-            o[1] = clampf(S.f[2] * T.f[0]);
-            o[2] = clampf(S.f[0] * T.f[1]);
+            o = clamp4(F4{S.f[1], S.f[2], S.f[0], 0} * F4{T.f[2], T.f[0], T.f[1], 0});
             break;
         }
         case 0x2F: return false;   // NOP
         default: return false;
         }
         set_mac(dest, o);
-        std::memcpy(res.f, o, 16);
+        std::memcpy(res.f, &o, 16);
         return true;
     }
 
     void commit_upper(const EeR& res, int target, int dest) {
         if (target == 0) return;
         EeR* out = target < 0 ? &r.acc : &r.vf[target];
-        for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) out->w[i] = res.w[i];
+        put4(out->w, geti4(res.w), dest);
     }
 
     void vi_set(int i, uint32_t v) { if (i) r.vi[i] = v & 0xFFFF; }
@@ -263,14 +325,14 @@ struct Vu {
         int fsf = (l >> 21) & 3, ftf = (l >> 23) & 3;
         EeR& T = r.vf[ft];
         const EeR S = r.vf[fs];
-        auto store = [&](EeR* d) { if (ft) for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) T.w[i] = d->w[i]; };
+        auto store = [&](EeR* d) { if (ft) put4(T.w, geti4(d), dest); };
         switch (idx) {
-        case 0x30: if (ft) for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) T.w[i] = S.w[i]; return true;   // MOVE
+        case 0x30: if (ft) put4(T.w, geti4(S.w), dest); return true;   // MOVE
         case 0x31: if (ft) { EeR x = S; EeR m; m.w[0] = x.w[1]; m.w[1] = x.w[2]; m.w[2] = x.w[3]; m.w[3] = x.w[0]; for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) T.w[i] = m.w[i]; } return true;   // MR32
         case 0x34: store(q(r.vi[is])); vi_alu(is, r.vi[is] + 1); return true;          // LQI
-        case 0x35: { EeR* d = q(r.vi[it]); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = S.w[i]; vi_alu(it, r.vi[it] + 1); return true; }   // SQI
+        case 0x35: { put4(q(r.vi[it]), geti4(S.w), dest); vi_alu(it, r.vi[it] + 1); return true; }   // SQI
         case 0x36: vi_alu(is, r.vi[is] - 1); store(q(r.vi[is])); return true;          // LQD
-        case 0x37: { vi_alu(it, r.vi[it] - 1); EeR* d = q(r.vi[it]); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = S.w[i]; return true; }   // SQD
+        case 0x37: { vi_alu(it, r.vi[it] - 1); put4(q(r.vi[it]), geti4(S.w), dest); return true; }   // SQD
         case 0x38: {   // DIV
             float a = S.f[fsf], b = T.f[ftf];
             if (b == 0.0f) set_q(std::signbit(a) != std::signbit(b) ? -3.4028235e38f : 3.4028235e38f, a == 0.0f ? 0x10 : 0x20, 7);
@@ -305,14 +367,14 @@ struct Vu {
         uint32_t imm15 = (l & 0x7FF) | ((l >> 10) & 0x7800);
         uint32_t imm24 = l & 0xFFFFFF, imm12 = ((l >> 10) & 0x800) | (l & 0x7FF);
         switch (op) {
-        case 0x00: { EeR* d = q(r.vi[is] + imm11); if (ft) for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) r.vf[ft].w[i] = d->w[i]; return -1; }   // LQ
-        case 0x01: { EeR* d = q(r.vi[it] + imm11); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = r.vf[fs].w[i]; return -1; }   // SQ
+        case 0x00: if (ft) put4(r.vf[ft].w, geti4(q(r.vi[is] + imm11)), dest); return -1;   // LQ
+        case 0x01: put4(q(r.vi[it] + imm11), geti4(r.vf[fs].w), dest); return -1;   // SQ
         case 0x04: vi_set(it, q(r.vi[is] + imm11)->w[field(dest)]); return -1;   // ILW
         case 0x05: { EeR* d = q(r.vi[is] + imm11); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = r.vi[it]; return -1; }   // ISW
         case 0x08: vi_alu(it, r.vi[is] + imm15); return -1;   // IADDIU
         case 0x09: vi_alu(it, r.vi[is] - imm15); return -1;   // ISUBIU
         case 0x10: r.vi[1] = (r.clip & 0xFFFFFF) == imm24; return -1;   // FCEQ
-        case 0x11: p_clip.push(now + 4, imm24); return -1;                           // FCSET
+        case 0x11: p_clip.push(now + 4, imm24); next_due = std::min(next_due, now + 4); return -1;                           // FCSET
         case 0x12: r.vi[1] = (r.clip & imm24) != 0; return -1;          // FCAND
         case 0x13: r.vi[1] = ((r.clip | imm24) & 0xFFFFFF) == 0xFFFFFF; return -1;   // FCOR
         case 0x14: vi_set(it, (r.status & 0xFFF) == imm12); return -1;  // FSEQ
@@ -455,50 +517,63 @@ struct Vu {
         uint32_t pc = (start / 8) & code_mask;
         int pending_branch = -1, end_after = -1;
         // decoded operations, by place; kept while the code there is the same
-        struct Slot { uint32_t lw = 0, uw = 0; Use u; bool set = false; };
+        struct Slot {
+            uint32_t lw = 0, uw = 0;
+            bool set = false, nop_up = false;
+            uint8_t q = 0, p = 0;    // waits for the division / EFU operation before
+            Bits rd, wr;
+        };
         static Slot slots[2][0x800];
         micro = true;
         now = 1;
+        flags_read = reads_flags(unit);
+        r.vf[0].w[0] = 0; r.vf[0].w[1] = 0; r.vf[0].w[2] = 0; r.vf[0].f[3] = 1.0f;
+        r.vi[0] = 0;
+        const uint8_t* code = VU_CODE[unit];
         for (uint64_t steps = 0; steps < 50000000; ++steps) {
             uint32_t lw, uw;
-            std::memcpy(&lw, VU_CODE[unit] + pc * 8, 4);
-            std::memcpy(&uw, VU_CODE[unit] + pc * 8 + 4, 4);
-            Slot& sl = slots[unit][pc];
-            if (!sl.set || sl.lw != lw || sl.uw != uw) sl = {lw, uw, use_of(lw, uw), true};
-            const Use& u = sl.u;
+            std::memcpy(&lw, code + pc * 8, 4);
+            std::memcpy(&uw, code + pc * 8 + 4, 4);
+            Slot& u = slots[unit][pc];
+            if (u.lw != lw || u.uw != uw || !u.set) {
+                Use k = use_of(lw, uw);
+                u = Slot{};
+                u.lw = lw; u.uw = uw; u.set = true;
+                auto add = [](Bits& b, uint32_t reg, uint32_t m) { if (reg < 16) b.a |= (uint64_t)m << (reg * 4); else b.b |= (uint64_t)m << ((reg - 16) * 4); };
+                for (int i = 0; i < 3; ++i) if (k.rd[i] != 255) add(u.rd, k.rd[i], k.rdm[i]);
+                for (int i = 0; i < 2; ++i) if (k.wr[i] != 255) add(u.wr, k.wr[i], k.wrm[i]);
+                u.rd.i = (1u << k.vir[0] | 1u << k.vir[1]) & ~1u;
+                u.wr.i = (1u << k.viw) & ~1u;
+                u.q = k.q; u.p = k.p;
+                u.nop_up = (uw & 0x3F) >= 0x3C && (((uw >> 6) & 0x1F) << 2 | (uw & 3)) >= 0x2F;
+            }
             // the cycle it runs in: once what it reads is there
-            uint64_t t = now + 1;
-            for (int k = 0; k < 3 && u.rd[k] != 255; ++k)
-                for (int f = 0; f < 4; ++f) if (u.rdm[k] & (8 >> f)) t = std::max(t, vf_ready[u.rd[k]][f]);
-            t = std::max({t, vi_ready[u.vir[0]], vi_ready[u.vir[1]]});
-            if (u.q && q_at) t = std::max(t, q_at);
-            if (u.p && p_at) t = std::max(t, p_at);
+            uint32_t wait = 0;
+            if (busy_any.meets(u.rd)) wait = busy[2].meets(u.rd) ? 3 : busy[1].meets(u.rd) ? 2 : 1;
+            uint32_t t = now + 1 + wait;
+            if (u.q && q_at > t) t = q_at;
+            if (u.p && p_at > t) t = p_at;
+            pass(t - now);
             now = t;
-            arrive();
+            if (next_due <= now) arrive();
             old_vi = old_vi_now;
             old_val = old_val_now;
             old_vi_now = 0;
             int branch = -1;
             EeR res;
             int target = 0, dest = 0;
-            bool has = upper(uw, res, target, dest);
-            if (uw & 0x80000000u) {   // I bit: the lower word is a number for I
-                std::memcpy(&r.i, &lw, 4);
-            } else {
-                branch = lower(lw, pc);
-            }
+            bool has = !u.nop_up && upper(uw, res, target, dest);
+            if (uw & 0x80000000u) std::memcpy(&r.i, &lw, 4);   // I bit: the lower word is a number for I
+            else branch = lower(lw, pc);
             if (has) commit_upper(res, target, dest);
-            for (int k = 0; k < 2 && u.wr[k] != 255; ++k)
-                for (int f = 0; f < 4; ++f) if (u.wrm[k] & (8 >> f)) vf_ready[u.wr[k]][f] = now + 4;
-            if (u.viw) vi_ready[u.viw] = now + 4;
-            r.vf[0].w[0] = 0; r.vf[0].w[1] = 0; r.vf[0].w[2] = 0; r.vf[0].f[3] = 1.0f;
-            r.vi[0] = 0;
+            busy[2] = u.wr;
+            busy_any.a |= u.wr.a; busy_any.b |= u.wr.b; busy_any.i |= u.wr.i;
             if (end_after == 0) { r.tpc = pc + 1; flush(); return; }
             if (uw & 0x40000000u) end_after = 0;   // E bit: one more pair (the delay slot), then stop
-            int next = (int)(pc + 1);
-            if (pending_branch >= 0) { next = pending_branch; pending_branch = -1; }
+            uint32_t next = pc + 1;
+            if (pending_branch >= 0) { next = (uint32_t)pending_branch; pending_branch = -1; }
             if (branch >= 0) pending_branch = branch & (int)code_mask;
-            pc = (uint32_t)next & code_mask;
+            pc = next & code_mask;
         }
         flush();
         log("VU%d: a micro program ran too long (stopped at %X)", unit, pc * 8);
@@ -507,9 +582,13 @@ struct Vu {
 
 } // namespace
 
+uint64_t g_ns_vu = 0;
+void vu_code_changed(int unit) { g_code_new[unit] = true; }
 void vu_run(int unit, uint32_t pc) {
+    auto t0 = std::chrono::steady_clock::now();
     Vu v(unit);
     v.run(pc);
+    g_ns_vu += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 }
 
 } // namespace ps2

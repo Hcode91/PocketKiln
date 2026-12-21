@@ -40,17 +40,18 @@ struct State {
     int32_t sx0, sy0, sx1, sy1;
 };
 
-enum Op { DRAW, CLUT, XFER, DATA, COPY, FETCH, SHOW, IMAGE };
+enum Op { DRAW, CLUT, XFER, DATA, COPY, FETCH, SHOW };
 struct Cmd {
     Op op;
     uint32_t at = 0, n = 0;              // vertices / bytes
+    uint32_t serial = 0;                 // DRAW: the state's name (gpu_prim)
     State st;                            // DRAW
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // DRAW: the pixels it can touch
     float u0 = 0, v0 = 0, u1 = 0, v1 = 0;   // DRAW: the texels
     uint64_t r[3] = {};                  // CLUT: TEX0, TEXA, TEXCLUT
     Xfer x;                              // XFER; COPY: the destination
     int spsm = 0; uint32_t sbp = 0, sbw = 0, sx = 0, sy = 0;   // COPY: the source
-    Shown s{};                           // SHOW; IMAGE: w, h
+    Shown s{};                           // SHOW
 };
 struct Chunk {
     std::vector<Cmd> cmds;
@@ -468,8 +469,8 @@ GLuint link(const std::string& vs, const std::string& fs) {
 }
 struct Prog { GLuint p = 0; GLint size = -1, u = -1; } g_prog[4];   // bit 0: textured, bit 1: depth
 struct ShowProg { GLuint p = 0; GLint src = -1; } g_show[2];        // [1]: to the window (upside down for GL)
-GLuint g_vao = 0, g_vbo = 0, g_vao0 = 0, g_pal = 0, g_tmp = 0, g_img = 0, g_out = 0, g_out_fbo = 0;
-int g_tmp_w = 0, g_tmp_h = 0, g_img_w = 0, g_img_h = 0, g_out_w = 0, g_out_h = 0;
+GLuint g_vao = 0, g_vbo = 0, g_vao0 = 0, g_pal = 0, g_tmp = 0, g_out = 0, g_out_fbo = 0;
+int g_tmp_w = 0, g_tmp_h = 0, g_out_w = 0, g_out_h = 0;
 uint32_t g_clut[256];
 uint64_t g_clut_hash = 0;
 bool g_pal_dirty = true;
@@ -848,19 +849,6 @@ void show_buffer(const Shown& s) {
     refresh(t, (int)s.x, (int)s.y, (int)s.x + s.w - 1, (int)s.y + s.h - 1);
     show(t.tex, (float)s.x / (float)t.w, (float)s.y / (float)t.h, (float)s.w / (float)t.w, (float)s.h / (float)t.h, s.w, s.h);
 }
-void show_image(const uint32_t* px, int w, int h) {
-    glActiveTexture(GL_TEXTURE0);
-    if (!g_img || g_img_w != w || g_img_h != h) {
-        if (g_img) glDeleteTextures(1, &g_img);
-        g_img = new_tex(GL_NEAREST);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
-        g_img_w = w; g_img_h = h;
-    }
-    glBindTexture(GL_TEXTURE_2D, g_img);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    show(g_img, 0, 0, 1, 1, w, h);
-}
-
 void run(Chunk& ch) {
     uint64_t t0 = us();
     if (!ch.verts.empty()) {
@@ -879,7 +867,6 @@ void run(Chunk& ch) {
             need_memory(g_read_pages);
             break;
         case SHOW: show_buffer(c.s); break;
-        case IMAGE: show_image((const uint32_t*)(ch.data.data() + c.at), c.s.w, c.s.h); break;
         }
     }
     static int told = 0;
@@ -940,22 +927,13 @@ bool gpu_on() {
     return g_state == 1;
 }
 
-void gpu_prim(int type, const Draw& d, const Pt* p) {
+// the state for [d], but for what depends on the primitive itself (ztst, zflat)
+static State state_of(int type, const Draw& d) {
     State s;
     std::memset(&s, 0, sizeof s);
     bool z_on = d.zte;
-    if (z_on && d.ztst == 0) return;   // never
-    if (d.ate && d.atst == 0 && d.afail == 0) return;
     s.fbp = d.fbp; s.fbw = d.fbw ? d.fbw : 1; s.fpsm = d.fpsm; s.fbmsk = d.fbmsk;
     s.ztst = z_on ? d.ztst : 1;
-    if (s.ztst == 2) {   // "greater or equal" with the largest depth there is: always
-        uint32_t zmax = d.zpsm == Z32 ? 0xFFFFFFFFu : d.zpsm == Z24 ? 0xFFFFFF : 0xFFFF;
-        const Pt* z = type == 6 ? p + 1 : p;
-        int k = (type == 6 || type == 0) ? 1 : (type == 1 || type == 2) ? 2 : 3;
-        bool top = true;
-        for (int i = 0; i < k; ++i) if ((double)z[i].z < (double)zmax) top = false;
-        if (top) s.ztst = 1;
-    }
     s.zwrite = z_on && !d.zmsk;
     if (s.ztst != 1 || s.zwrite) { s.zbp = d.zbp; s.zpsm = d.zpsm; }
     s.tme = d.tme; s.fge = d.fge; s.abe = d.abe;
@@ -982,6 +960,27 @@ void gpu_prim(int type, const Draw& d, const Pt* p) {
     }
     s.sx0 = d.sx0; s.sy0 = d.sy0; s.sx1 = d.sx1; s.sy1 = d.sy1;
     s.lines = type == 1 || type == 2;
+    return s;
+}
+
+void gpu_prim(int type, const Draw& d, const Pt* p, bool fresh) {
+    if (d.zte && d.ztst == 0) return;   // never
+    if (d.ate && d.atst == 0 && d.afail == 0) return;
+    static State base;
+    static uint32_t serial = 0;   // names a state (with the primitive's own part): a draw with the same one goes on
+    static int base_type = -1, last_own = -1;
+    if (fresh || type != base_type) { base = state_of(type, d); base_type = type; last_own = -1; }
+    int ztst = (int)base.ztst;
+    bool zflat = false;
+    const bool lines = base.lines;
+    if (ztst == 2) {   // "greater or equal" with the largest depth there is: always
+        uint32_t zmax = d.zpsm == Z32 ? 0xFFFFFFFFu : d.zpsm == Z24 ? 0xFFFFFF : 0xFFFF;
+        const Pt* z = type == 6 ? p + 1 : p;
+        int k = (type == 6 || type == 0) ? 1 : (type == 1 || type == 2) ? 2 : 3;
+        bool top = true;
+        for (int i = 0; i < k; ++i) if ((double)z[i].z < (double)zmax) top = false;
+        if (top) ztst = 1;
+    }
 
     GV v[6];
     int n = 0;
@@ -1004,22 +1003,22 @@ void gpu_prim(int type, const Draw& d, const Pt* p) {
         // corners half a pixel out (the shader adds that half back): the values land on the pixels
         fx0 = (float)x0 - 0.5f; fx1 = (float)x1 + 0.5f; fy0 = (float)y0 - 0.5f; fy1 = (float)y1 + 0.5f;
         float u0 = a.u + du * (fx0 - a.x), u1 = a.u + du * (fx1 - a.x), v0 = a.v + dv * (fy0 - a.y), v1 = a.v + dv * (fy1 - a.y);
-        s.zflat = 1;
+        zflat = true;
         a.q = b.q;
         put(b, fx0, fy0, u0, v0, b, b); put(b, fx1, fy0, u1, v0, b, b); put(b, fx0, fy1, u0, v1, b, b);
         put(b, fx1, fy0, u1, v0, b, b); put(b, fx1, fy1, u1, v1, b, b); put(b, fx0, fy1, u0, v1, b, b);
     } else if (type == 0) {
         x0 = x1 = (int)p[0].x; y0 = y1 = (int)p[0].y;
         fx0 = (float)x0 - 0.5f; fx1 = (float)x0 + 0.5f; fy0 = (float)y0 - 0.5f; fy1 = (float)y0 + 0.5f;
-        s.zflat = 1;
+        zflat = true;
         put(p[0], fx0, fy0, p[0].u, p[0].v, p[0], p[0]); put(p[0], fx1, fy0, p[0].u, p[0].v, p[0], p[0]); put(p[0], fx0, fy1, p[0].u, p[0].v, p[0], p[0]);
         put(p[0], fx1, fy0, p[0].u, p[0].v, p[0], p[0]); put(p[0], fx1, fy1, p[0].u, p[0].v, p[0], p[0]); put(p[0], fx0, fy1, p[0].u, p[0].v, p[0], p[0]);
     } else {
-        int k = s.lines ? 2 : 3;
+        int k = lines ? 2 : 3;
         const Pt& last = p[k - 1];
         bool same = true;
         for (int i = 0; i < k; ++i) if (p[i].z != last.z) same = false;
-        s.zflat = same;
+        zflat = same;
         fx0 = fy0 = 1e9f; fx1 = fy1 = -1e9f;
         for (int i = 0; i < k; ++i) {
             put(p[i], p[i].x, p[i].y, p[i].u, p[i].v, d.iip ? p[i] : last, p[i]);
@@ -1038,11 +1037,27 @@ void gpu_prim(int type, const Draw& d, const Pt* p) {
             u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, w); v1 = std::max(v1, w);
         }
     }
-    if (d.tme && !g_cluts.empty() && paletted(s.psm)) queue_cluts(s.psm == T8 || s.psm == T8H ? -1 : (int)(s.csa & 15));
+    if (d.tme && !g_cluts.empty() && paletted(base.psm)) queue_cluts(base.psm == T8 || base.psm == T8H ? -1 : (int)(base.csa & 15));
+    int own = ztst << 1 | (zflat ? 1 : 0);
+    if (own != last_own) { last_own = own; ++serial; }
     Cmd* c = (g_ch && !g_ch->cmds.empty()) ? &g_ch->cmds.back() : nullptr;
-    if (!c || c->op != DRAW || g_ch->verts.size() > 60000 || std::memcmp(&c->st, &s, sizeof s) != 0) {
+    bool same = c && c->op == DRAW && g_ch->verts.size() <= 60000;
+    if (same && c->serial != serial) {   // perhaps the registers only changed and changed back
+        State s = base;
+        s.ztst = (uint32_t)ztst;
+        s.zflat = zflat;
+        if (ztst == 1 && !s.zwrite) s.zbp = s.zpsm = 0;
+        same = std::memcmp(&c->st, &s, sizeof s) == 0;
+        if (same) c->serial = serial;
+    }
+    if (!same) {
         c = &push(DRAW);
-        c->st = s;
+        State& s = c->st;
+        s = base;
+        s.ztst = (uint32_t)ztst;
+        s.zflat = zflat;
+        if (ztst == 1 && !s.zwrite) s.zbp = s.zpsm = 0;
+        c->serial = serial;
         c->at = (uint32_t)g_ch->verts.size();
         c->x0 = x0; c->y0 = y0; c->x1 = x1; c->y1 = y1;
         c->u0 = u0; c->u1 = u1; c->v0 = v0; c->v1 = v1;
@@ -1109,15 +1124,6 @@ bool gs_use_gpu() { return gpu_on(); }
 void gs_finish() { if (g_state == 1) finish(); }
 void gpu_show(const Shown& s) {
     push(SHOW).s = s;
-    g_ch->shows++;
-    submit();
-}
-void gpu_show_image(const uint32_t* px, int w, int h) {
-    Cmd& c = push(IMAGE);
-    while (g_ch->data.size() & 3) g_ch->data.push_back(0);
-    c.at = (uint32_t)g_ch->data.size();
-    c.s.w = w; c.s.h = h;
-    g_ch->data.insert(g_ch->data.end(), (const uint8_t*)px, (const uint8_t*)(px + (size_t)w * h));
     g_ch->shows++;
     submit();
 }

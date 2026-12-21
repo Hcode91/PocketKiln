@@ -156,9 +156,6 @@ void ee_break(Ee* c, uint32_t at) {
     log("break at %08X (ra %08X)", at, (uint32_t)c->r[31].d[0]);
 }
 
-// a function the game's config lets the player do itself (its "hle" list): 1 if it did, with v0 and ret set
-int ee_hle(Ee* c, const char* name) { return ps2::hle_call(c, name) ? 1 : 0; }
-
 void ee_unimpl(Ee* c, uint32_t at, const char* what) {
     fatal("instruction not done yet at %08X: %s (thread %d)", at, what, c->id);
 }
