@@ -147,7 +147,10 @@ HLE(sys_spu_image_import) {   // (sys_spu_image*, src, type): the SPU ELF at src
 
 // ================================================================ cellFs
 static std::mutex g_fs_m;
-struct FsFile { int fd = -1; DIR* dir = nullptr; std::string path; };
+struct FsFile {
+    int fd = -1; DIR* dir = nullptr; std::string path;
+    bool same_only = false;   // a disc file opened to write: each write must match what is there (see cellFsOpen)
+};
 static std::map<uint32_t, FsFile> g_files;
 static uint32_t g_next_fd = 3;
 
@@ -197,9 +200,19 @@ HLE(cellFsOpen) {   // (path, flags, fd*, arg, size)
     if (f & 0x200) fl |= O_TRUNC;
     if (f & 0x400) fl |= O_APPEND;
     if (fl & O_CREAT) mkdirs(h);
+    bool same_only = false;
     if (!writes_allowed(h, (fl & (O_WRONLY | O_RDWR | O_TRUNC)) != 0, fl)) {
-        log("cellFsOpen %s: refused a write to a protected file (%s)", g.c_str(), h.c_str());
-        return 0x80010034;   // CELL_FS_EACCES
+        // A file of the game's own folder opened to write: an installer copying the disc to the HDD, which here are the
+        // same file (the player's installed cache beside the disc data). It stays untouched: the file is opened to
+        // read, and each write is accepted only if it matches the bytes already there (a copy onto itself).
+        struct stat st;
+        if (!on_disc(h) || stat(h.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || (fl & O_APPEND)) {
+            log("cellFsOpen %s (flags %X): refused a write to a protected file (%s)", g.c_str(), f, h.c_str());
+            return 0x80010034;   // CELL_FS_EACCES
+        }
+        log("cellFsOpen %s (flags %X): the game's own file; writes are checked against it, not made", g.c_str(), f);
+        fl = O_RDONLY;
+        same_only = true;
     }
     int fd = open(h.c_str(), fl, 0644);
     if (fd < 0) {
@@ -209,7 +222,7 @@ HLE(cellFsOpen) {   // (path, flags, fd*, arg, size)
     }
     std::lock_guard<std::mutex> lk(g_fs_m);
     uint32_t id = g_next_fd++;
-    g_files[id] = {fd, nullptr, g};
+    g_files[id] = {fd, nullptr, g, same_only};
     w32(A32(2), id);
     if (g_trace) log("cellFsOpen %s -> %u", g.c_str(), id);
     else if (g.find("cache/") != std::string::npos) {   // a game's install cache (inFAMOUS): worth seeing in the log
@@ -232,9 +245,27 @@ HLE(cellFsRead) {   // (fd, buf, n, u64 *nread)
     if (A32(3)) w64(A32(3), (uint64_t)n);
     return CELL_OK;
 }
+static bool fs_same_only(uint32_t id) {
+    std::lock_guard<std::mutex> lk(g_fs_m);
+    auto it = g_files.find(id);
+    return it != g_files.end() && it->second.same_only;
+}
 HLE(cellFsWrite) {
     int fd = host_fd(A32(0));
     if (fd < 0) return CELL_EBADF;
+    if (fs_same_only(A32(0))) {   // must match what is there; then the position moves on as a write's would
+        size_t len = (size_t)A(2);
+        off_t at = lseek(fd, 0, SEEK_CUR);
+        std::vector<uint8_t> cur(len);
+        ssize_t got = pread(fd, cur.data(), len, at);
+        if (got != (ssize_t)len || memcmp(cur.data(), mem(A32(1)), len) != 0) {
+            log("cellFsWrite: a write that would change the game's own file (at %lld, %zu bytes): refused", (long long)at, len);
+            return 0x80010034;   // CELL_FS_EACCES
+        }
+        lseek(fd, (off_t)len, SEEK_CUR);
+        if (A32(3)) w64(A32(3), (uint64_t)len);
+        return CELL_OK;
+    }
     ssize_t n = write(fd, mem(A32(1)), (size_t)A(2));
     if (n < 0) return fs_err();
     if (A32(3)) w64(A32(3), (uint64_t)n);
@@ -307,7 +338,13 @@ HLE(cellFsReaddir) {   // (fd, CellFsDirent*{u8 type, u8 namlen, char name[256]}
     return CELL_OK;
 }
 constexpr uint32_t CELL_FS_EROFS = 0x80010035;   // the disc is read-only
-HLE(cellFsMkdir) { std::string h = host_path(rstr(A32(0))); if (on_disc(h)) return CELL_FS_EROFS; mkdirs(h + "/"); return CELL_OK; }
+HLE(cellFsMkdir) {
+    std::string h = host_path(rstr(A32(0)));
+    struct stat st;
+    if (on_disc(h)) return stat(h.c_str(), &st) == 0 ? CELL_EEXIST : CELL_FS_EROFS;   // one the disc has: there already
+    mkdirs(h + "/");
+    return CELL_OK;
+}
 HLE(cellFsRmdir) { std::string h = host_path(rstr(A32(0))); if (on_disc(h)) return CELL_FS_EROFS; return rmdir(h.c_str()) ? fs_err() : CELL_OK; }
 HLE(cellFsUnlink) { std::string h = host_path(rstr(A32(0))); if (on_disc(h)) return CELL_FS_EROFS; return unlink(h.c_str()) ? fs_err() : CELL_OK; }
 HLE(cellFsRename) {
