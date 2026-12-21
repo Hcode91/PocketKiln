@@ -750,9 +750,38 @@ bool recomp_ee_overlay(const std::string& name, const std::vector<uint8_t>& file
         if (r.type == 4 || r.type == 5 || r.type == 6) { opt.dynamic_sites.insert(r.off); last = std::max(last, r.off); }
     }
     auto u32 = [&](uint32_t o) -> uint32_t { return o + 4 <= file.size() ? file[o] | file[o + 1] << 8 | file[o + 2] << 16 | (uint32_t)file[o + 3] << 24 : 0; };
+    // the rebase list's instruction sites (kinds 0-2) are code too: a function after the last SNR2 relocation (one that
+    // only calls and jumps within the overlay) still has them
+    uint32_t data0 = ~0u;
+    std::vector<uint32_t> words;
+    {
+        uint32_t lo = u32(32), hi = u32(44), pos = 0;
+        for (uint32_t i = lo; lo >= 0x80 && hi <= file.size() && i < hi;) {
+            uint8_t b = file[i++];
+            uint32_t kind = b & 3, d = b & ~3u;
+            if (d == 0) {
+                if (i + 4 > hi) break;
+                uint32_t off = u32(i);
+                i += 4;
+                if (off == 0 && kind == 0) break;
+                pos = off;
+            } else {
+                pos += d;
+            }
+            if (kind <= 2 && pos < lo) last = std::max(last, pos);
+            if (kind == 3 && pos >= 0x80 && pos < lo) { data0 = std::min(data0, pos); words.push_back(pos); }
+        }
+    }
     uint32_t end = last + 4;
     while (end + 8 <= file.size() && u32(end) != 0x03E00008u) end += 4;
     end += 8;
+    // the data (its first rebased word) follows the code: small functions after the last site (getters reached only
+    // through tables of pointers) are code up to there, and those tables' entries into it are functions
+    if (data0 != ~0u && data0 > end) end = data0 & ~3u;
+    for (uint32_t w : words) {
+        uint32_t v = u32(w);
+        if (v >= 0x80 && v < end && (v & 3) == 0) img.entries.push_back(v);
+    }
     // the overlay's references to itself are linked at 0 and moved to where it's loaded by the game's linker, by the
     // list at the end of the file (header words 8 to 11): a byte a site, its low 2 bits the kind (0 LO16, 1 HI16,
     // 2 jump, 3 word) and the rest the distance from the last site; a byte of just the kind is followed by the site's
