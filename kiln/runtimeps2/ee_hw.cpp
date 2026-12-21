@@ -1,0 +1,307 @@
+// PocketKiln PS2 runtime - the EE's hardware registers: timers, the DMA controller (transfers are done at once,
+// when started), the interrupt controller, the VU memories and the GS's privileged registers.
+// SPDX-License-Identifier: MIT
+#include "ee_internal.h"
+
+#include <cstring>
+
+namespace ps2 {
+
+uint32_t g_intc_stat = 0, g_intc_mask = 0;
+uint32_t g_dmac_stat = 0;
+
+namespace {
+
+struct DmaCh { uint32_t chcr = 0, madr = 0, qwc = 0, tadr = 0, asr0 = 0, asr1 = 0, sadr = 0; };
+DmaCh g_dma[10];
+uint32_t g_dctrl = 0, g_dpcr = 0, g_dsqwc = 0, g_drbsr = 0, g_drbor = 0, g_dstadr = 0, g_denable = 0x1201;
+// timer 3's compare interrupt starts on: the kernel uses it for alarms (so the game's library doesn't add its
+// own alarm code to the kernel; SetAlarm is done here)
+uint32_t g_timer_mode[4] = {0, 0, 0, 0x100}, g_timer_comp[4], g_timer_hold[4];
+uint64_t g_timer_base[4];
+uint32_t g_hw_misc[0x2000 / 4];   // registers kept as written (by offset in 0x10000000..0x10001FFF and others)
+uint32_t g_vif_regs[2][0x80];
+uint32_t g_gif_regs[0x40];
+
+// the DMA channel for a register block
+int dma_index(uint32_t a) {
+    switch (a & 0xFFFFFC00) {
+    case 0x10008000: return 0;
+    case 0x10009000: return 1;
+    case 0x1000A000: return 2;
+    case 0x1000B000: return 3;
+    case 0x1000B400: return 4;
+    case 0x1000C000: return 5;
+    case 0x1000C400: return 6;
+    case 0x1000C800: return 7;
+    case 0x1000D000: return 8;
+    case 0x1000D400: return 9;
+    }
+    return -1;
+}
+
+uint8_t* dma_mem(uint32_t addr, bool spr) {
+    if (spr || (addr & 0x80000000u)) return EE_SPR + (addr & 0x3FF0);
+    return EE_RAM + (addr & 0x1FFFFF0);
+}
+
+uint32_t timer_count(int t) {
+    uint32_t mode = g_timer_mode[t];
+    if (!(mode & 0x80)) return (uint32_t)g_timer_base[t] & 0xFFFF;   // stopped: as written
+    static const uint32_t div[4] = {1, 16, 256, 9370};   // bus clock, /16, /256, hblank (PAL ~ 9437; close)
+    uint64_t bus = cycles() / 2;
+    uint64_t n = (bus - (g_timer_base[t] >> 16)) / div[mode & 3];
+    return (uint32_t)n & 0xFFFF;
+}
+
+void run_chain(int ch, const std::function<void(const uint8_t*, size_t)>& sink, bool tte) {
+    // TTE: the tag's upper half goes to the VIF too (as two words of commands)
+    DmaCh& d = g_dma[ch];
+    uint32_t stack[2] = {0, 0};
+    int sp = 0;
+    for (int guard = 0; guard < 1 << 20; ++guard) {
+        uint32_t tadr = d.tadr;
+        const uint8_t* tp = dma_mem(tadr, false);
+        uint64_t tag;
+        std::memcpy(&tag, tp, 8);
+        uint32_t qwc = tag & 0xFFFF, id = (tag >> 28) & 7, addr = (uint32_t)(tag >> 32) & 0x7FFFFFF0, irq = (tag >> 31) & 1;
+        bool spr = (tag >> 63) & 1;
+        if (tte) vif_words(ch, (const uint32_t*)(tp + 8), 2);
+        bool end = false;
+        uint32_t data = 0;
+        switch (id) {
+        case 0: data = addr; d.tadr += 16; end = true; break;                  // refe
+        case 1: data = tadr + 16; d.tadr = data + qwc * 16; break;               // cnt
+        case 2: data = tadr + 16; d.tadr = addr; break;                          // next
+        case 3: case 4: data = addr; d.tadr += 16; break;                        // ref / refs
+        case 5: data = tadr + 16; if (sp < 2) stack[sp++] = data + qwc * 16; d.tadr = addr; break;   // call
+        case 6: data = tadr + 16; if (sp > 0) d.tadr = stack[--sp]; else end = true; break;          // ret
+        case 7: data = tadr + 16; end = true; break;                                                  // end
+        }
+        if (qwc) sink(dma_mem(data, spr && (id == 0 || id == 3 || id == 4)), qwc);
+        if (end || (irq && (d.chcr & 0x80))) break;
+    }
+}
+
+void dma_start(int ch) {
+    DmaCh& d = g_dma[ch];
+    bool chain = ((d.chcr >> 2) & 3) == 1;
+    bool tte = (d.chcr >> 6) & 1;
+    if (g_trace >= 2) log("DMA %d: chcr %08X madr %08X qwc %X tadr %08X", ch, d.chcr, d.madr, d.qwc, d.tadr);
+    auto normal = [&](const std::function<void(const uint8_t*, size_t)>& sink) {
+        if (d.qwc) sink(dma_mem(d.madr, (d.madr & 0x80000000u) != 0), d.qwc);
+        d.madr += d.qwc * 16;
+        d.qwc = 0;
+    };
+    switch (ch) {
+    case 0: case 1: {
+        auto sink = [ch](const uint8_t* p, size_t n) { vif_transfer(ch, p, n); };
+        if (chain) {
+            if (d.qwc) normal(sink);
+            run_chain(ch, sink, tte && ch <= 1);
+        } else {
+            normal(sink);
+        }
+        break;
+    }
+    case 2: {
+        auto sink = [](const uint8_t* p, size_t n) { gif_transfer(p, n, 3); };
+        if (chain) {
+            if (d.qwc) normal(sink);
+            run_chain(ch, sink, false);
+        } else {
+            normal(sink);
+        }
+        break;
+    }
+    case 8: {   // from scratchpad: SADR -> MADR
+        if (d.qwc) std::memmove(dma_mem(d.madr, false), EE_SPR + (d.sadr & 0x3FF0), d.qwc * 16);
+        d.madr += d.qwc * 16;
+        d.sadr += d.qwc * 16;
+        d.qwc = 0;
+        break;
+    }
+    case 9: {   // to scratchpad
+        auto sink = [&d](const uint8_t* p, size_t n) {
+            for (size_t i = 0; i < n; ++i) {
+                std::memcpy(EE_SPR + (d.sadr & 0x3FF0), p + i * 16, 16);
+                d.sadr += 16;
+            }
+        };
+        if (chain) {
+            if (d.qwc) normal(sink);
+            run_chain(ch, sink, false);
+        } else {
+            normal(sink);
+        }
+        break;
+    }
+    case 3: case 4:
+        log("IPU DMA %d (qwc %X) not done yet", ch, d.qwc);
+        d.qwc = 0;
+        break;
+    default:
+        log("DMA channel %d started: not done yet", ch);
+        d.qwc = 0;
+        break;
+    }
+    d.chcr &= ~0x100u;
+    raise_dmac(ch);
+}
+
+} // namespace
+
+void hw_vsync(bool start) { hw_vsync_gs(start); }
+
+uint32_t hw_read(uint32_t a, int size) {
+    if (a >= 0x12000000 && a < 0x12002000) return (uint32_t)(gs_read_priv(a & ~7u) >> ((a & 4) * 8));
+    if (a >= 0x11000000 && a < 0x11010000) {
+        uint8_t* p = a < 0x11004000 ? VU_CODE[0] + (a & 0xFFF) : a < 0x11008000 ? VU_MEM[0] + (a & 0xFFF) : a < 0x1100C000 ? VU_CODE[1] + (a & 0x3FFF) : VU_MEM[1] + (a & 0x3FFF);
+        uint32_t v = 0;
+        std::memcpy(&v, p, size);
+        return v;
+    }
+    if (a < 0x10002000) {
+        int t = (a >> 11) & 3;
+        switch (a & 0x7F0) {
+        case 0x00: return timer_count(t);
+        case 0x10: return g_timer_mode[t];
+        case 0x20: return g_timer_comp[t];
+        case 0x30: return g_timer_hold[t];
+        }
+        return 0;
+    }
+    int ch = dma_index(a);
+    if (ch >= 0) {
+        DmaCh& d = g_dma[ch];
+        switch (a & 0xF0) {
+        case 0x00: return d.chcr;
+        case 0x10: return d.madr;
+        case 0x20: return d.qwc;
+        case 0x30: return d.tadr;
+        case 0x40: return d.asr0;
+        case 0x50: return d.asr1;
+        case 0x80: return d.sadr;
+        }
+        return 0;
+    }
+    switch (a) {
+    case 0x1000E000: return g_dctrl;
+    case 0x1000E010: return g_dmac_stat;
+    case 0x1000E020: return g_dpcr;
+    case 0x1000E030: return g_dsqwc;
+    case 0x1000E040: return g_drbsr;
+    case 0x1000E050: return g_drbor;
+    case 0x1000E060: return g_dstadr;
+    case 0x1000F000: return g_intc_stat;
+    case 0x1000F010: return g_intc_mask;
+    case 0x1000F520: return g_denable;
+    case 0x1000F200: return sif_get_reg(1);
+    case 0x1000F210: return sif_get_reg(2);
+    case 0x1000F220: return sif_get_reg(3);
+    case 0x1000F230: return sif_get_reg(4);
+    case 0x1000F240: return 0x60000000;   // SBUS_F240
+    case 0x10003020: return 0;            // GIF_STAT: idle
+    case 0x10003800: case 0x10003C00: return 0;   // VIF_STAT: idle
+    case 0x1000F130: return 0;
+    case 0x1000F430: case 0x1000F440: return 0;
+    }
+    if ((a & 0xFFFFF000) == 0x10003000) {
+        if (a >= 0x10003800) return g_vif_regs[(a >> 10) & 1][(a & 0x3FF) >> 4];
+        return g_gif_regs[(a & 0xFF) >> 4];
+    }
+    if (g_trace >= 2) log("hardware read %08X (%d)", a, size);
+    return 0;
+}
+
+void hw_write(uint32_t a, uint64_t v64, int size) {
+    uint32_t v = (uint32_t)v64;
+    if (a >= 0x12000000 && a < 0x12002000) {
+        if (size == 8) gs_write_priv(a, v64);
+        else {
+            uint64_t old = gs_read_priv(a & ~7u);
+            int sh = (a & 4) * 8;
+            gs_write_priv(a & ~7u, (old & ~(0xFFFFFFFFull << sh)) | ((uint64_t)v << sh));
+        }
+        return;
+    }
+    if (a >= 0x11000000 && a < 0x11010000) {
+        uint8_t* p = a < 0x11004000 ? VU_CODE[0] + (a & 0xFFF) : a < 0x11008000 ? VU_MEM[0] + (a & 0xFFF) : a < 0x1100C000 ? VU_CODE[1] + (a & 0x3FFF) : VU_MEM[1] + (a & 0x3FFF);
+        std::memcpy(p, &v64, size);
+        return;
+    }
+    if (a < 0x10002000) {
+        int t = (a >> 11) & 3;
+        switch (a & 0x7F0) {
+        case 0x00: g_timer_base[t] = ((cycles() / 2) << 16) | (v & 0xFFFF); break;   // restart the count from v (roughly)
+        case 0x10:
+            if ((v & 0x80) && !(g_timer_mode[t] & 0x80)) g_timer_base[t] = (cycles() / 2) << 16;
+            g_timer_mode[t] = v & ~0xC00u;
+            break;
+        case 0x20: g_timer_comp[t] = v; break;
+        case 0x30: g_timer_hold[t] = v; break;
+        }
+        return;
+    }
+    int ch = dma_index(a);
+    if (ch >= 0) {
+        DmaCh& d = g_dma[ch];
+        switch (a & 0xF0) {
+        case 0x00:
+            d.chcr = v;
+            if ((v & 0x100) && (g_dctrl & 1)) dma_start(ch);
+            break;
+        case 0x10: d.madr = v; break;
+        case 0x20: d.qwc = v & 0xFFFF; break;
+        case 0x30: d.tadr = v; break;
+        case 0x40: d.asr0 = v; break;
+        case 0x50: d.asr1 = v; break;
+        case 0x80: d.sadr = v; break;
+        }
+        return;
+    }
+    switch (a) {
+    case 0x1000E000: g_dctrl = v; return;
+    case 0x1000E010: g_dmac_stat = (g_dmac_stat & ~(v & 0xFFFF)) ^ (v & 0xFFFF0000u); return;
+    case 0x1000E020: g_dpcr = v; return;
+    case 0x1000E030: g_dsqwc = v; return;
+    case 0x1000E040: g_drbsr = v; return;
+    case 0x1000E050: g_drbor = v; return;
+    case 0x1000E060: g_dstadr = v; return;
+    case 0x1000F000: g_intc_stat &= ~v; return;
+    case 0x1000F010: g_intc_mask ^= v; return;
+    case 0x1000F590: g_denable = v; return;
+    case 0x1000F200: sif_set_reg(1, v); return;
+    case 0x1000F210: sif_set_reg(2, v); return;
+    case 0x1000F220: sif_set_reg(3, v); return;
+    case 0x1000F230: sif_set_reg(4, v); return;
+    }
+    if ((a & 0xFFFFF000) == 0x10003000) {
+        if (a >= 0x10003800) {
+            int u = (a >> 10) & 1;
+            g_vif_regs[u][(a & 0x3FF) >> 4] = v;
+            if ((a & 0x3FF) == 0x10 && (v & 1)) std::memset(g_vif_regs[u], 0, sizeof g_vif_regs[u]);   // FBRST reset
+        } else {
+            g_gif_regs[(a & 0xFF) >> 4] = v;
+        }
+        return;
+    }
+    if (g_trace >= 2) log("hardware write %08X = %08X (%d)", a, v, size);
+}
+
+void hw_write128(uint32_t a, const EeR* v) {
+    if (a == 0x10006000) { gif_transfer((const uint8_t*)v, 1, 3); return; }
+    if (a == 0x10005000) { vif_transfer(1, (const uint8_t*)v, 1); return; }
+    if (a == 0x10004000) { vif_transfer(0, (const uint8_t*)v, 1); return; }
+    if (a >= 0x11000000 && a < 0x11010000) {
+        for (int i = 0; i < 4; ++i) hw_write(a + 4 * i, v->w[i], 4);
+        return;
+    }
+    if (g_trace >= 2) log("hardware write128 %08X", a);
+}
+
+void hw_read128(uint32_t a, EeR* v) {
+    for (int i = 0; i < 4; ++i) v->w[i] = hw_read(a + 4 * i, 4);
+}
+
+} // namespace ps2

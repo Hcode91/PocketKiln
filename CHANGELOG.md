@@ -4,6 +4,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS2 (groundwork, not in the app yet): a recompiler for the Emotion Engine and a PS2 runtime.** kiln-recomp-ee
+  turns a PS2 game's MIPS R5900 code into C (all of it: the multimedia instructions, the FPU, VU0 macro
+  instructions), and the new PS2 runtime runs it: the EE kernel (threads, semaphores, interrupt handlers, alarms,
+  the game's own system calls), the SIF and an IOP done at a high level (module loading, the disc), the DMA
+  controller, the VIFs, a VU0/VU1 interpreter and a software GS. First game: WWE SmackDown vs. Raw 2007 (PAL), which
+  boots through its kernel setup and IOP start-up on the desktop and asks for its first files from the disc.
 - **PS3 games (very early): inFAMOUS.** A new PS3 section: add the game's disc folder (PS3_GAME and PS3_DISC.SFB)
   with its decrypted executable saved in it as EBOOT.elf, and PocketKiln recompiles the Cell PPU code to native
   Android code on your phone and runs it on its new PS3 player (PPU threads, LV2 system calls, the system modules,

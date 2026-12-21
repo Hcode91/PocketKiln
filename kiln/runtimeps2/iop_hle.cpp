@@ -1,0 +1,268 @@
+// PocketKiln PS2 runtime - the IOP, high-level: the SIF command protocol and the RPC servers games call (module
+// loading, IOP memory, the disc, files, pads, memory cards, sound). Nothing runs on an IOP: the EE's SifSetDma
+// system call delivers its command packets here, and replies are written into the EE's receive buffer with the
+// SIF0 DMA interrupt the EE's command library waits for.
+// SPDX-License-Identifier: MIT
+#include "ee_internal.h"
+
+#include <cstring>
+#include <deque>
+#include <map>
+
+namespace ps2 {
+
+uint8_t* IOP_RAM;
+
+namespace {
+
+constexpr uint32_t IOP_CMDBUF = 0x0001F000;   // where the EE sends commands
+constexpr uint32_t SRV_BUFS = 0x00100000;     // each server's receive buffer: 64 KB apart
+constexpr uint32_t CMD_CHANGE_SADDR = 0x80000000, CMD_SET_SREG = 0x80000001, CMD_INIT_CMD = 0x80000002, CMD_RESET = 0x80000003,
+                   CMD_RPC_END = 0x80000008, CMD_RPC_BIND = 0x80000009, CMD_RPC_CALL = 0x8000000A, CMD_RPC_RDATA = 0x8000000C;
+
+std::map<uint32_t, uint32_t> g_sregs;   // SIF registers (1-4 and the system ones 0x8000000x)
+uint32_t g_ee_buf = 0;                  // the EE's receive buffer (CHANGE_SADDR)
+std::deque<std::vector<uint8_t>> g_out;   // replies waiting for the EE
+std::map<uint32_t, uint32_t> g_server_buf;   // sid -> IOP buffer
+uint32_t g_heap = 0x00180000;             // IOP heap (AllocSysMemory through the iopheap server)
+
+uint32_t iop32(uint32_t a) { uint32_t v; std::memcpy(&v, IOP_RAM + (a & 0x1FFFFF), 4); return v; }
+uint32_t rd32(const std::vector<uint8_t>& p, size_t o) { uint32_t v = 0; if (o + 4 <= p.size()) std::memcpy(&v, p.data() + o, 4); return v; }
+void put32(std::vector<uint8_t>& p, size_t o, uint32_t v) { if (p.size() < o + 4) p.resize(o + 4); std::memcpy(p.data() + o, &v, 4); }
+
+void send(uint32_t cid, std::vector<uint8_t> pkt) {
+    pkt.resize((pkt.size() + 15) & ~15u);
+    put32(pkt, 0, (uint32_t)pkt.size() & 0xFF);   // psize, no extra data
+    put32(pkt, 4, 0);
+    put32(pkt, 8, cid);
+    g_out.push_back(std::move(pkt));
+}
+
+std::string iop_str(uint32_t a, size_t max = 256) {
+    std::string s;
+    for (size_t i = 0; i < max; ++i) {
+        char ch = (char)IOP_RAM[(a + i) & 0x1FFFFF];
+        if (!ch) break;
+        s += ch;
+    }
+    return s;
+}
+
+void to_ee(uint32_t ee_addr, const void* p, size_t n) {
+    if (!ee_addr || !n) return;
+    if ((ee_addr & 0x1FFFFFFF) >= 0x02000000) { log("IOP reply to %08X: outside RAM", ee_addr); return; }
+    std::memcpy(EE_RAM + (ee_addr & 0x1FFFFFF), p, n);
+}
+
+std::string hexdump(const uint8_t* p, size_t n) {
+    std::string s;
+    char b[8];
+    for (size_t i = 0; i < n; ++i) { std::snprintf(b, sizeof b, "%02X%s", p[i], (i & 3) == 3 ? " " : ""); s += b; }
+    return s;
+}
+
+// ---- the RPC servers ----
+
+// returns the bytes the server sends back (to the caller's receive buffer)
+std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_size, uint32_t out_size, uint32_t ee_recv) {
+    std::vector<uint8_t> out(out_size, 0);
+    auto in32 = [&](size_t o) { uint32_t v = 0; if (o + 4 <= in_size) std::memcpy(&v, in + o, 4); return v; };
+    auto ret32 = [&](size_t o, uint32_t v) { if (o + 4 <= out.size()) std::memcpy(out.data() + o, &v, 4); };
+    switch (sid) {
+    case 0x80000006: {   // LOADFILE: module loads
+        std::string path((const char*)in + 8, strnlen((const char*)in + 8, std::min<uint32_t>(252, in_size > 8 ? in_size - 8 : 0)));
+        log("IOP: load module %s (function %u)", path.c_str(), fn);
+        ret32(0, 2);   // a module id
+        ret32(4, 0);   // its start result
+        return out;
+    }
+    case 0x80000003: {   // IOP heap
+        if (fn == 1) {   // alloc(size)
+            uint32_t size = (in32(0) + 255) & ~255u;
+            ret32(0, g_heap);
+            g_heap += size;
+            if (g_heap >= 0x001F0000) g_heap = 0x00180000;
+        } else {
+            log("IOP heap: function %u (%08X)", fn, in32(0));
+            ret32(0, 0);
+        }
+        return out;
+    }
+    case 0x80000592:   // CDVD: init
+        ret32(0, 1);
+        return out;
+    case 0x80000593:   // CDVD: S-commands
+        switch (fn) {
+        case 0x01: {   // ReadClock: result, then the clock in BCD (stat, s, m, h, pad, day, month, year)
+            ret32(0, 1);
+            uint8_t clk[8] = {0, 0x00, 0x00, 0x12, 0, 0x01, 0x01, 0x07};
+            if (out.size() >= 12) std::memcpy(out.data() + 4, clk, 8);
+            return out;
+        }
+        case 0x03: ret32(0, 0x14); return out;   // GetDiskType: a PS2 DVD
+        case 0x04: ret32(0, 0); return out;      // GetError: none
+        case 0x1C: ret32(0, 0x0A); return out;   // Status: paused (ready)
+        default: ret32(0, 1); return out;        // the rest: done (media mode, tray, spindle, ...)
+        }
+    case 0x80000595: {   // CDVD: N-commands
+        if (fn == 1 || fn == 3) {   // Read / DVD read: lsn, sectors, EE buffer
+            uint32_t lsn = in32(0), n = in32(4), buf = in32(8);
+            std::vector<uint8_t> data((size_t)n * 2048);
+            bool ok = g_disc && g_disc->read(lsn, n, data.data());
+            if (g_trace >= 1 || !ok) log("CD read: sector %u x %u -> %08X%s", lsn, n, buf, ok ? "" : " (failed)");
+            to_ee(buf, data.data(), data.size());
+            ret32(0, ok ? 1 : 0);
+            return out;
+        }
+        ret32(0, 1);   // seek, standby, stop, pause, ...
+        return out;
+    }
+    case 0x80000597: {   // CDVD: search file. In: file entry (36 bytes), path (256), the EE's entry to fill
+        std::string path((const char*)in + 36, strnlen((const char*)in + 36, 256));
+        uint32_t dest = in32(292);
+        uint32_t lba = 0, size = 0;
+        bool ok = g_disc && g_disc->find(path, lba, size);
+        if (g_trace >= 1 || !ok) log("CD search %s: %s (lba %u, %u bytes) -> %08X", path.c_str(), ok ? "found" : "not found", lba, size, dest);
+        if (ok) {
+            uint8_t ent[36] = {};
+            std::memcpy(ent, &lba, 4);
+            std::memcpy(ent + 4, &size, 4);
+            std::string base = path.substr(path.find_last_of('\\') + 1);
+            std::memcpy(ent + 8, base.c_str(), std::min<size_t>(15, base.size()));
+            to_ee(dest, ent, sizeof ent);
+        }
+        ret32(0, ok ? 1 : 0);
+        return out;
+    }
+    case 0x8000059C:   // CDVD: disk ready
+        ret32(0, 2);
+        return out;
+    default:
+        break;
+    }
+    log("IOP: RPC %08X function %u not done yet: in %u bytes [%s] out %u to %08X", sid, fn, in_size,
+        hexdump(in, std::min<uint32_t>(in_size, 48)).c_str(), out_size, ee_recv);
+    return out;
+}
+
+void handle_cmd(const uint8_t* p, uint32_t psize) {
+    std::vector<uint8_t> pkt(p, p + psize);
+    uint32_t cid = rd32(pkt, 8);
+    if (g_trace >= 1) log("SIF command %08X (%u bytes)", cid, psize);
+    switch (cid) {
+    case CMD_CHANGE_SADDR:
+        g_ee_buf = rd32(pkt, 16);
+        if (g_trace >= 1) log("  the EE receives at %08X", g_ee_buf);
+        return;
+    case CMD_SET_SREG:
+        return;
+    case CMD_INIT_CMD: {
+        // opt 0: the EE's receive buffer (as CHANGE_SADDR); opt 1: the RPC layer starting, answered with
+        // SET_SREG 0 = 1
+        if (g_trace >= 1) log("  init: opt %u, %08X", rd32(pkt, 12), rd32(pkt, 16));
+        if (rd32(pkt, 12) == 0) {
+            if (psize >= 20) g_ee_buf = rd32(pkt, 16);
+            return;
+        }
+        std::vector<uint8_t> r(24);
+        put32(r, 16, 0);
+        put32(r, 20, 1);
+        send(CMD_SET_SREG, r);
+        return;
+    }
+    case CMD_RESET: {
+        std::string img((const char*)pkt.data() + 24, strnlen((const char*)pkt.data() + 24, psize > 24 ? psize - 24 : 0));
+        log("IOP reset: %s", img.c_str());
+        for (auto it = g_sregs.begin(); it != g_sregs.end();) it = it->first & 0x80000000u ? g_sregs.erase(it) : std::next(it);
+        g_ee_buf = 0;
+        g_out.clear();
+        return;
+    }
+    case CMD_RPC_BIND: {
+        uint32_t sid = rd32(pkt, 32);
+        if (!g_server_buf.count(sid)) g_server_buf[sid] = SRV_BUFS + 0x10000 * (uint32_t)(g_server_buf.size() % 14);
+        if (g_trace >= 1) log("  bind %08X", sid);
+        std::vector<uint8_t> r(48);
+        put32(r, 16, rd32(pkt, 16));   // rec_id
+        put32(r, 20, rd32(pkt, 20));   // pkt_addr
+        put32(r, 24, rd32(pkt, 24));   // rpc_id
+        put32(r, 28, rd32(pkt, 28));   // client
+        put32(r, 32, CMD_RPC_BIND);
+        put32(r, 36, 0x00010000 | (sid & 0xFFFF));   // "server": any non-zero value the EE hands back
+        put32(r, 40, g_server_buf[sid]);              // buff
+        put32(r, 44, g_server_buf[sid] + 0x8000);     // cbuf
+        send(CMD_RPC_END, r);
+        return;
+    }
+    case CMD_RPC_CALL: {
+        uint32_t fn = rd32(pkt, 32), send_size = rd32(pkt, 36), recv = rd32(pkt, 40), recv_size = rd32(pkt, 44);
+        uint32_t server = rd32(pkt, 52);
+        uint32_t sid = 0;
+        for (auto& [s, b] : g_server_buf) if ((0x00010000 | (s & 0xFFFF)) == server) sid = s;
+        uint32_t buf = g_server_buf.count(sid) ? g_server_buf[sid] : 0;
+        if (g_trace >= 1) log("  call %08X function %u (%u -> %u bytes)", sid, fn, send_size, recv_size);
+        std::vector<uint8_t> res = rpc_call(sid, fn, IOP_RAM + (buf & 0x1FFFFF), send_size, recv_size, recv);
+        if (recv && !res.empty()) to_ee(recv, res.data(), std::min<size_t>(res.size(), recv_size));
+        std::vector<uint8_t> r(48);
+        put32(r, 16, rd32(pkt, 16));
+        put32(r, 20, rd32(pkt, 20));
+        put32(r, 24, rd32(pkt, 24));
+        put32(r, 28, rd32(pkt, 28));
+        put32(r, 32, CMD_RPC_CALL);
+        put32(r, 36, server);
+        put32(r, 40, buf);
+        put32(r, 44, buf + 0x8000);
+        send(CMD_RPC_END, r);
+        return;
+    }
+    default:
+        log("SIF command %08X not done yet", cid);
+        return;
+    }
+}
+
+} // namespace
+
+void sif_init() {
+    g_sregs[2] = IOP_CMDBUF;                   // SUBADDR: the IOP's command buffer
+    g_sregs[4] = 0x10000 | 0x20000 | 0x40000;  // SMFLAG: SIF ready, commands ready, IOP booted
+}
+
+uint32_t sif_get_reg(uint32_t r) {
+    if (r == 4) return 0x10000 | 0x20000 | 0x40000;
+    auto it = g_sregs.find(r);
+    return it == g_sregs.end() ? 0 : it->second;
+}
+
+void sif_set_reg(uint32_t r, uint32_t v) {
+    if (r == 4 || r == 3) return;   // flag registers: writes clear / set bits that this IOP keeps on
+    g_sregs[r] = v;
+}
+
+int sif_set_dma(uint32_t list, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t src = r32(list + 16 * i), dst = r32(list + 16 * i + 4), size = r32(list + 16 * i + 8);
+        size = (size + 3) & ~3u;
+        dst &= 0x1FFFFF;
+        if (dst + size > 0x200000) { log("SIF DMA past the IOP's memory: %08X +%X", dst, size); continue; }
+        for (uint32_t k = 0; k < size; k += 4) {
+            uint32_t v = LW(src + k);
+            std::memcpy(IOP_RAM + dst + k, &v, 4);
+        }
+        if (dst == IOP_CMDBUF) {
+            uint32_t psize = IOP_RAM[dst];
+            handle_cmd(IOP_RAM + dst, psize ? psize : size);
+        }
+    }
+    return 1;
+}
+
+void iop_poll() {
+    if (g_out.empty() || !g_ee_buf) return;
+    std::vector<uint8_t> p = std::move(g_out.front());
+    g_out.pop_front();
+    to_ee(g_ee_buf, p.data(), p.size());
+    raise_dmac(5);
+}
+
+} // namespace ps2
