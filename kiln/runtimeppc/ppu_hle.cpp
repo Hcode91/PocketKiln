@@ -196,16 +196,6 @@ HLE(cellFsOpen) {   // (path, flags, fd*, arg, size)
     if (f & 0x80) fl |= O_EXCL;
     if (f & 0x200) fl |= O_TRUNC;
     if (f & 0x400) fl |= O_APPEND;
-    bool writing = (fl & (O_WRONLY | O_RDWR | O_TRUNC)) != 0;
-    if (writing && on_disc(h)) {   // the game writing into its own folder: to a copy of its own in the save folder
-        std::string w = app_home_write_path(g);
-        if (!w.empty()) {
-            // a new file, as on the HDD the cache lives on: the disc's copy (if the player put one there) isn't
-            // the start of it
-            h = w;
-            fl |= O_CREAT;
-        }
-    }
     if (fl & O_CREAT) mkdirs(h);
     if (!writes_allowed(h, (fl & (O_WRONLY | O_RDWR | O_TRUNC)) != 0, fl)) {
         log("cellFsOpen %s: refused a write to a protected file (%s)", g.c_str(), h.c_str());
@@ -222,6 +212,11 @@ HLE(cellFsOpen) {   // (path, flags, fd*, arg, size)
     g_files[id] = {fd, nullptr, g};
     w32(A32(2), id);
     if (g_trace) log("cellFsOpen %s -> %u", g.c_str(), id);
+    else if (g.find("cache/") != std::string::npos) {   // a game's install cache (inFAMOUS): worth seeing in the log
+        struct stat st{};
+        fstat(fd, &st);
+        log("cellFsOpen %s (%lld bytes)", g.c_str(), (long long)st.st_size);
+    }
     return CELL_OK;
 }
 static int host_fd(uint32_t id) {
@@ -312,33 +307,12 @@ HLE(cellFsReaddir) {   // (fd, CellFsDirent*{u8 type, u8 namlen, char name[256]}
     return CELL_OK;
 }
 constexpr uint32_t CELL_FS_EROFS = 0x80010035;   // the disc is read-only
-HLE(cellFsMkdir) {
-    std::string g = rstr(A32(0)), h = host_path(g);
-    if (on_disc(h)) {
-        std::string w = app_home_write_path(g);
-        if (w.empty()) return CELL_FS_EROFS;
-        h = w;
-    }
-    mkdirs(h + "/");
-    return CELL_OK;
-}
+HLE(cellFsMkdir) { std::string h = host_path(rstr(A32(0))); if (on_disc(h)) return CELL_FS_EROFS; mkdirs(h + "/"); return CELL_OK; }
 HLE(cellFsRmdir) { std::string h = host_path(rstr(A32(0))); if (on_disc(h)) return CELL_FS_EROFS; return rmdir(h.c_str()) ? fs_err() : CELL_OK; }
-HLE(cellFsUnlink) {
-    std::string g = rstr(A32(0)), h = host_path(g);
-    if (on_disc(h)) {
-        // a file of the game's own folder: its written copy goes; the disc's stays (it can't be removed), and a
-        // new file written there takes its place
-        std::string w = app_home_write_path(g);
-        if (w.empty()) return CELL_FS_EROFS;
-        unlink(w.c_str());
-        return CELL_OK;
-    }
-    return unlink(h.c_str()) ? fs_err() : CELL_OK;
-}
+HLE(cellFsUnlink) { std::string h = host_path(rstr(A32(0))); if (on_disc(h)) return CELL_FS_EROFS; return unlink(h.c_str()) ? fs_err() : CELL_OK; }
 HLE(cellFsRename) {
-    std::string ga = rstr(A32(0)), gb = rstr(A32(1)), a = host_path(ga), b = host_path(gb);
-    if (on_disc(b)) { b = app_home_write_path(gb); if (b.empty()) return CELL_FS_EROFS; mkdirs(b); }
-    if (on_disc(a)) return CELL_FS_EROFS;
+    std::string a = host_path(rstr(A32(0))), b = host_path(rstr(A32(1)));
+    if (on_disc(a) || on_disc(b)) return CELL_FS_EROFS;
     return rename(a.c_str(), b.c_str()) ? fs_err() : CELL_OK;
 }
 HLE(cellFsFsync) { int fd = host_fd(A32(0)); if (fd >= 0) fsync(fd); return CELL_OK; }
