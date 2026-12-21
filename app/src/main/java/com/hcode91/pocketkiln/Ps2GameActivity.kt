@@ -92,6 +92,13 @@ class Ps2GameActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() { super.onPause(); if (started) nativePause(true) }
     override fun onResume() { super.onResume(); if (started) nativePause(false) }
 
+    /** Leaving the game ends it: its threads would go on in this process, and the next game started in it would run on
+     *  top of the old one (and over its log). */
+    override fun onDestroy() {
+        super.onDestroy()
+        if (isFinishing) android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
     // ---------------------------------------------------------------- controllers
     private fun sendPad() {
         val s = IntArray(4) { if (padSticks[it] != 128) padSticks[it] else touchSticks[it] }

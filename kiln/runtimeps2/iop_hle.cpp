@@ -38,6 +38,7 @@ struct DtxSlot {
     uint32_t ee = 0, iop_sj = 0;                    // the slot's EE address; the IOP stream it feeds
     std::deque<std::array<uint8_t, 16>> held;       // chunks not played yet (as the EE sent them)
     double budget = 0;                              // bytes that may be given back
+    size_t drop = 0;                                // the first of them that go back unplayed: their output was closed
 };
 std::map<uint32_t, DtxSlot> g_dtx_slot;   // by id (function 0x400 gave it)
 struct Rna { std::vector<uint32_t> sjs; bool on = false; uint32_t rate = 48000; };
@@ -212,6 +213,14 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
             // a stream slot opened {EE stream, IOP stream, lane, the slot's EE address}: DTX 0's replies name the slot
             if (fn == 0x400 && in_size >= 16) { DtxSlot& sl = g_dtx_slot[id]; sl = DtxSlot{}; sl.ee = in32(12); sl.iop_sj = in32(4); }
             if (fn == 0x401 && in_size >= 4) g_dtx_slot.erase(in32(0));   // closed
+            if (fn == 0x409 && in_size >= 4) {   // an output closed: what it hadn't played goes back to the EE. (Left here it
+                // took up room in the EE's buffer, and the next movie's sound, so the movie, never started)
+                if (auto it = g_rna.find(in32(0)); it != g_rna.end()) {
+                    for (auto& [sid, sl] : g_dtx_slot)
+                        for (uint32_t sj : it->second.sjs) if (sj == sl.iop_sj) sl.drop = sl.held.size();
+                    g_rna.erase(it);
+                }
+            }
             if (fn == 0x408 && in_size >= 8) {   // an output {channels, -, the IOP stream of each channel}
                 Rna& r = g_rna[id];
                 r = Rna{};
@@ -401,14 +410,15 @@ void dtx_received(const Dtx& d, uint32_t iop) {
             for (auto& [rid, rr] : g_rna)
                 for (uint32_t sj : rr.sjs) if (sj == sl.iop_sj) r = &rr;
             bool playing = r ? r->on : true;   // a slot feeding no known output: played at once
-            if (!playing) { sl.budget = 0; continue; }
-            sl.budget += r ? dt * r->rate * 2 : 1e12;
+            if (!playing) sl.budget = 0;
+            else sl.budget += r ? dt * r->rate * 2 : 1e12;
             while (!sl.held.empty() && m < cap) {
                 std::array<uint8_t, 16> e = sl.held.front();
                 uint32_t size;
                 std::memcpy(&size, e.data() + 12, 4);
-                if (sl.budget < size) break;
-                sl.budget -= size;
+                if (sl.drop) sl.drop--;
+                else if (!playing || sl.budget < size) break;
+                else sl.budget -= size;
                 sl.held.pop_front();
                 e[0] = 0;
                 e[1] = 0;
