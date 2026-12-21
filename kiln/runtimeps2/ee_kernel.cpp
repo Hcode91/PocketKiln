@@ -120,6 +120,15 @@ bool deliver() {
         if (now > g_next_vstart + std::chrono::milliseconds(200)) g_next_vstart = now;   // fell far behind: don't run a backlog
         raise_intc(2);
         ran = true;
+        if (g_trace >= 1 && g_vsync_count % 500 == 0) {   // the threads' states, now and then
+            std::string h;
+            for (auto& [id, t] : g_threads) {
+                char b[64];
+                snprintf(b, sizeof b, " %d:%s%d/p%d/w%d", id, t->status == TS_RUN ? "run" : t->status == TS_READY ? "ready" : t->status == TS_WAIT ? (t->wait == WAIT_SEMA ? "sema" : "sleep") : "other", t->wait == WAIT_SEMA ? t->wait_sema : t->status, t->prio, t->wakeups);
+                h += b;
+            }
+            log("threads:%s", h.c_str());
+        }
     }
     if (g_vblank_in && now >= g_next_vend) {
         g_vblank_in = false;
@@ -543,7 +552,7 @@ void syscall(Ee* c, int n) {
         auto it = g_threads.find((int)A(0));
         if (it == g_threads.end()) { ret(-1); return; }
         GThread* t = it->second;
-        if (t->status == TS_SUSPEND) make_ready(t);
+        if (t->status == TS_SUSPEND) { t->status = TS_READY; make_ready(t); }   // (make_ready keeps a suspension)
         else if (t->status == TS_WAITSUSPEND) t->status = TS_WAIT;
         ret(A(0));
         if (n > 0) maybe_preempt();
