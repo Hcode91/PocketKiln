@@ -6,6 +6,7 @@
 #include "ee_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -57,7 +58,7 @@ const Layout L_CT32 = mk(64, 32, 8, 8, 32, &bt32[0][0], 8), L_Z32 = mk(64, 32, 8
              L_CT16 = mk(64, 64, 16, 8, 16, &bt16[0][0], 4), L_CT16S = mk(64, 64, 16, 8, 16, &bt16s[0][0], 4),
              L_Z16 = mk(64, 64, 16, 8, 16, &btz16[0][0], 4), L_Z16S = mk(64, 64, 16, 8, 16, &btz16s[0][0], 4),
              L_T8 = mk(128, 64, 16, 16, 8, &bt32[0][0], 8), L_T4 = mk(128, 128, 32, 16, 4, &bt16[0][0], 4);
-inline const Layout& layout(int psm) {
+inline const Layout& layout_of(int psm) {
     switch (psm) {
     case CT32: case CT24: case T8H: case T4HL: case T4HH: return L_CT32;
     case Z32: case Z24: return L_Z32;
@@ -70,6 +71,14 @@ inline const Layout& layout(int psm) {
     default: return L_CT32;
     }
 }
+
+// by format (PSM is 6 bits)
+struct LayoutTable {
+    const Layout* l[64];
+    LayoutTable() { for (int i = 0; i < 64; ++i) l[i] = &layout_of(i); }
+};
+const LayoutTable g_layouts;
+inline const Layout& layout(int psm) { return *g_layouts.l[psm & 63]; }
 
 // the element's index in the memory, in units of the format's element size
 inline uint32_t elem(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
@@ -228,7 +237,19 @@ uint32_t sample(const Tex& t, float u, float v) {   // u, v in texels
     v -= 0.5f;
     int u0 = (int)std::floor(u), v0 = (int)std::floor(v);
     float fu = u - u0, fv = v - v0;
-    uint32_t c00 = texel(t, u0, v0), c10 = texel(t, u0 + 1, v0), c01 = texel(t, u0, v0 + 1), c11 = texel(t, u0 + 1, v0 + 1);
+    if (fu == 0 && fv == 0) return texel(t, u0, v0);   // on a texel's centre: that texel alone (the weights are 1, 0)
+    uint32_t c00, c10, c01, c11;
+    if (t.psm == CT32 && u0 >= 0 && v0 >= 0 && (uint32_t)u0 + 1 < t.w && (uint32_t)v0 + 1 < t.h &&
+        (t.wms < 2 || (t.wms == 2 && (uint32_t)u0 >= t.minu && (uint32_t)u0 + 1 <= t.maxu)) &&
+        (t.wmt < 2 || (t.wmt == 2 && (uint32_t)v0 >= t.minv && (uint32_t)v0 + 1 <= t.maxv))) {
+        // the four inside a 32-bit texture, none wrapped or clamped: straight from memory (what texel() would read)
+        uint32_t tbw = t.tbw ? t.tbw : 1;
+        auto at = [&](uint32_t x, uint32_t y) { uint32_t v; std::memcpy(&v, VRAM + elem(CT32, t.tbp, tbw, x, y) * 4, 4); return v; };
+        c00 = at((uint32_t)u0, (uint32_t)v0); c10 = at((uint32_t)u0 + 1, (uint32_t)v0);
+        c01 = at((uint32_t)u0, (uint32_t)v0 + 1); c11 = at((uint32_t)u0 + 1, (uint32_t)v0 + 1);
+    } else {
+        c00 = texel(t, u0, v0); c10 = texel(t, u0 + 1, v0); c01 = texel(t, u0, v0 + 1); c11 = texel(t, u0 + 1, v0 + 1);
+    }
     uint32_t out = 0;
     for (int k = 0; k < 32; k += 8) {
         float a = (float)((c00 >> k) & 255) * (1 - fu) + (float)((c10 >> k) & 255) * fu;
@@ -486,6 +507,25 @@ void sprite(const Draw& d, Pt a, Pt b) {
     y0 = std::max(y0, d.sy0); y1 = std::min(y1, d.sy1);
     float du = (b.x - a.x) != 0 ? (b.u - a.u) / (b.x - a.x) : 0, dv = (b.y - a.y) != 0 ? (b.v - a.v) / (b.y - a.y) : 0;
     bool persp = d.tme && !d.fst;
+    // a flat fill (clears): nothing read back, the same colour and depth everywhere - as pixel() would write them
+    bool fmt_ok = d.fpsm == CT32 || d.fpsm == CT24 || d.fpsm == CT16 || d.fpsm == CT16S;
+    if (!d.tme && !d.fge && !d.abe && !d.ate && !d.date && d.fbmsk == 0 && fmt_ok && (!d.zte || d.ztst == 1)) {
+        int r = (int)b.r, g = (int)b.g, bl = (int)b.b;
+        if (d.colclamp) { r = clamp8(r); g = clamp8(g); bl = clamp8(bl); } else { r &= 255; g &= 255; bl &= 255; }
+        uint32_t aa = ((uint32_t)(int)b.a & 255) | (d.fba ? 0x80u : 0u);
+        uint32_t col = (uint32_t)r | (uint32_t)g << 8 | (uint32_t)bl << 16 | aa << 24;
+        if (d.fpsm == CT16 || d.fpsm == CT16S) col = c32to16(col);
+        uint32_t fbw = d.fbw ? d.fbw : 1, zf = d.zpsm;
+        bool wz = d.zte && !d.zmsk;
+        uint32_t z = (uint32_t)b.z, zmax = zf == Z32 ? 0xFFFFFFFFu : zf == Z24 ? 0xFFFFFF : 0xFFFF;
+        if (z > zmax) z = zmax;
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x) {
+                if (wz) write_px((int)zf, d.zbp, fbw, (uint32_t)x, (uint32_t)y, z);
+                write_px((int)d.fpsm, d.fbp, fbw, (uint32_t)x, (uint32_t)y, col);
+            }
+        return;
+    }
     for (int y = y0; y <= y1; ++y)
         for (int x = x0; x <= x1; ++x) {
             float u = a.u + du * ((float)x - a.x), v = a.v + dv * ((float)y - a.y);
@@ -508,6 +548,11 @@ void line(const Draw& d, const Pt& a, const Pt& b) {
 }
 
 unsigned long g_prims = 0;
+// speed: host time spent drawing, uploading images and presenting (microseconds), shown in the log every 5 seconds
+uint64_t g_us_draw = 0, g_us_xfer = 0, g_us_present = 0;
+inline uint64_t now_us() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 void kick(bool draw) {
     Vtx v;
@@ -517,6 +562,8 @@ void kick(bool draw) {
     int need = type == 0 ? 1 : (type == 1 || type == 2 || type == 6) ? 2 : 3;
     if (g_vn < need) return;
     if (draw) {
+        uint64_t t0 = now_us();
+        struct Timed { uint64_t t0; ~Timed() { g_us_draw += now_us() - t0; } } timed{t0};
         Draw d;
         setup(d);
         Pt p[3];
@@ -828,7 +875,7 @@ size_t gif_packet(const uint8_t* qw, size_t nqw, int path) {
         }
         default: {  // IMAGE
             size_t n = std::min<size_t>((size_t)p.left, nqw - i);
-            xfer_data(q, n * 16);
+            { uint64_t t0 = now_us(); xfer_data(q, n * 16); g_us_xfer += now_us() - t0; }
             p.left -= (int)n;
             i += n;
             break;
@@ -849,7 +896,26 @@ void gif_transfer(const uint8_t* qw, size_t nqw, int path) {
     gif_packet(qw, nqw, path);
 }
 
+static void present_frame();
 void gs_present() {
+    uint64_t t0 = now_us();
+    present_frame();
+    g_us_present += now_us() - t0;
+    // every 5 seconds (250 PAL vsyncs): the game's own frame rate (its display buffer flips) and where host time went
+    static int vs = 0, flips = 0;
+    static uint64_t last_fb = ~0ull, last_prims = 0;
+    uint64_t fb = g_priv[(g_priv[0] & 2) ? 9 : 7];
+    if (fb != last_fb) { flips++; last_fb = fb; }
+    if (++vs == 250) {
+        log("speed: %.1f game frames a second; GS each second: drawing %llu ms (%lu primitives), image uploads %llu ms, "
+            "showing %llu ms", flips / 5.0, (unsigned long long)g_us_draw / 5000, (g_prims - last_prims) / 5,
+            (unsigned long long)g_us_xfer / 5000, (unsigned long long)g_us_present / 5000);
+        vs = flips = 0;
+        last_prims = g_prims;
+        g_us_draw = g_us_xfer = g_us_present = 0;
+    }
+}
+static void present_frame() {
     if (!VRAM) VRAM = (uint8_t*)calloc(1, 4 << 20);
     static int frame = 0;
     frame++;
