@@ -99,7 +99,7 @@ void dir_entry(uint8_t* e, const std::string& name, const fs::path& host) {
 }
 
 // open files (descriptors are their index)
-struct McFile { FILE* f = nullptr; fs::path host; };
+struct McFile { FILE* f = nullptr; fs::path host; size_t rd = 0, wr = 0; };
 McFile g_files[16];
 
 // getDir: what's left of the last listing (flags != 0 carries on)
@@ -188,7 +188,7 @@ void mc_rpc(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_
             if (fs::exists(h, ec)) { result(-4); return; }
             fs::create_directory(h, ec);
             result(ec ? -5 : 0);
-            if (g_trace >= 1) log("memory card 1: made %s", path.c_str());
+            log("memory card 1: made %s%s", path.c_str(), ec ? ": failed" : "");
             return;
         }
         bool exists = fs::is_regular_file(h, ec);
@@ -198,15 +198,16 @@ void mc_rpc(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_
         if (fd < 0) { result(-7); return; }   // too many open
         const char* mode = (flags & 3) == 1 ? "rb" : ((flags & 0x400) || !exists) ? "w+b" : "r+b";
         FILE* f = std::fopen(h.string().c_str(), mode);
-        if (!f) { result(-5); return; }
+        if (!f) { log("memory card 1: couldn't open %s", h.string().c_str()); result(-5); return; }
         g_files[fd] = {f, h};
-        if (g_trace >= 1) log("memory card 1: opened %s (flags %X) as %d", path.c_str(), flags, fd);
+        log("memory card 1: opened %s (flags %X)", path.c_str(), flags);
         result(fd);
         return;
     }
     case 0x03: {   // close {fd}
         uint32_t fd = in32(0);
         if (fd >= 16 || !g_files[fd].f) { result(-4); return; }
+        log("memory card 1: closed %s (%zu bytes read, %zu written)", g_files[fd].host.filename().string().c_str(), g_files[fd].rd, g_files[fd].wr);
         std::fclose(g_files[fd].f);
         g_files[fd] = {};
         result(0);
@@ -223,14 +224,16 @@ void mc_rpc(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_
             // unaligned pieces)
             if (end) { ee_w32(end, 0); ee_w32(end + 4, 0); }
         } else {
-            // the first bytes up to a 16-byte boundary come in the request (+32, their count at +20); the buffer
-            // address is where the rest starts
-            uint32_t head = std::min<uint32_t>({in32(20), 16, size});
+            // the first bytes up to a 16-byte boundary come in the request (+32, their count at +20), on top of the
+            // size, which counts only what follows them in the (aligned) buffer; the result counts both
+            uint32_t head = std::min<uint32_t>(in32(20), 16);
             n = std::fwrite(in + 32, 1, head, g_files[fd].f);
-            if (n == head && size > head) n += std::fwrite(ram(buf), 1, size - head, g_files[fd].f);
+            if (n == head && size) n += std::fwrite(ram(buf), 1, size, g_files[fd].f);
+            size += head;
             std::fflush(g_files[fd].f);
         }
-        if (g_trace >= 1) log("memory card 1: %s %u bytes of %d (%zu done)", fn == 0x05 ? "read" : "wrote", size, (int)fd, n);
+        (fn == 0x05 ? g_files[fd].rd : g_files[fd].wr) += n;
+        if (n != size) log("memory card 1: %s only %zu of %u bytes of %s", fn == 0x05 ? "read" : "wrote", n, size, g_files[fd].host.filename().string().c_str());
         result((int32_t)n);
         return;
     }

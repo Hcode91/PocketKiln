@@ -53,6 +53,7 @@ void hw_read128(uint32_t a, EeR* v);
 void hw_vsync(bool start);
 void timers_poll();         // the GS's CSR on a vertical blank
 extern uint32_t g_intc_stat, g_intc_mask;
+extern uint32_t g_pend_intc, g_pend_dmac;   // raised, their handlers not run yet
 extern uint32_t g_dmac_stat;       // D_STAT: low 16 bits channel interrupts, high 16 masks
 
 // ---- GS (gs.cpp) ----
@@ -100,6 +101,9 @@ struct Disc {
     virtual bool find(const std::string& path, uint32_t& lba, uint32_t& size) = 0;   // "\DIR\FILE.EXT;1"
 };
 extern Disc* g_disc;
+// the functions a game's config lets the player do itself (movie.cpp): true if done (v0 and c->ret set)
+bool hle_call(Ee* c, const char* name);
+bool movie_present();   // a movie played natively: its picture shown instead of the GS's (true if so)
 Disc* open_iso(const std::string& path);
 Disc* open_dir(const std::string& dir);   // loose files (desktop tests): sectors are made up per file
 

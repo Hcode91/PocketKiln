@@ -352,13 +352,13 @@ void hw_write(uint32_t a, uint64_t v64, int size) {
     }
     switch (a) {
     case 0x1000E000: g_dctrl = v; return;
-    case 0x1000E010: g_dmac_stat = (g_dmac_stat & ~(v & 0xFFFF)) ^ (v & 0xFFFF0000u); return;
+    case 0x1000E010: g_pend_dmac &= ~(v & 0x3FF); g_dmac_stat = (g_dmac_stat & ~(v & 0xFFFF)) ^ (v & 0xFFFF0000u); return;
     case 0x1000E020: g_dpcr = v; return;
     case 0x1000E030: g_dsqwc = v; return;
     case 0x1000E040: g_drbsr = v; return;
     case 0x1000E050: g_drbor = v; return;
     case 0x1000E060: g_dstadr = v; return;
-    case 0x1000F000: g_intc_stat &= ~v; return;
+    case 0x1000F000: g_intc_stat &= ~v; g_pend_intc &= ~v; return;
     case 0x1000F010: g_intc_mask ^= v; return;
     case 0x1000F590: g_denable = v; return;
     case 0x1000F200: sif_set_reg(1, v); return;

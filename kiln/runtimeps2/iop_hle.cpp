@@ -516,6 +516,7 @@ void pad_vsync() {
 
 void iop_poll() {
     if (g_out.empty() || !g_ee_buf) return;
+    if (g_pend_dmac & (1u << 5)) return;   // the last packet is still in the buffer, not read yet
     std::vector<uint8_t> p = std::move(g_out.front());
     g_out.pop_front();
     to_ee(g_ee_buf, p.data(), p.size());

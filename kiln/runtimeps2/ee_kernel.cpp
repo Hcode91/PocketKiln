@@ -272,23 +272,31 @@ void raise_dmac(int ch) {
     g_pend_dmac |= 1u << ch;
 }
 
+// A line that is masked (or has no handler yet) keeps its interrupt: like the hardware's status bit, it fires once
+// the line is enabled, unless the game acknowledges it in I_STAT / D_STAT first.
 bool run_pending() {
     bool ran = false;
-    while (g_pend_intc || g_pend_dmac) {
-        uint32_t pi = g_pend_intc, pd = g_pend_dmac;
-        g_pend_intc = g_pend_dmac = 0;
+    for (;;) {
+        bool any = false;
         for (int line = 0; line < 15; ++line) {
-            if (!(pi & (1u << line)) || !(g_intc_mask & (1u << line))) continue;
+            if (!(g_pend_intc & (1u << line)) || !(g_intc_mask & (1u << line))) continue;
             auto it = g_intc_handlers.find(line);
-            if (it != g_intc_handlers.end()) { run_handlers(it->second, line); ran = true; }
+            if (it == g_intc_handlers.end() || it->second.empty()) continue;
+            g_pend_intc &= ~(1u << line);
+            run_handlers(it->second, line);
+            any = true;
         }
         for (int ch = 0; ch < 10; ++ch) {
-            if (!(pd & (1u << ch)) || !(g_dmac_stat & (1u << (16 + ch)))) continue;
+            if (!(g_pend_dmac & (1u << ch)) || !(g_dmac_stat & (1u << (16 + ch)))) continue;
             auto it = g_dmac_handlers.find(ch);
-            if (it != g_dmac_handlers.end()) { run_handlers(it->second, ch); ran = true; }
+            if (it == g_dmac_handlers.end() || it->second.empty()) continue;
+            g_pend_dmac &= ~(1u << ch);
+            run_handlers(it->second, ch);
+            any = true;
         }
+        if (!any) return ran;
+        ran = true;
     }
-    return ran;
 }
 
 void tick(Ee* c) {
