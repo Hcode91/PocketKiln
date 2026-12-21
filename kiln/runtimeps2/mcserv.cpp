@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 #include "ee_internal.h"
 
+#include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <chrono>
@@ -97,6 +98,10 @@ void dir_entry(uint8_t* e, const std::string& name, const fs::path& host) {
     std::strncpy((char*)e + 32, name.c_str(), 31);
 }
 
+// open files (descriptors are their index)
+struct McFile { FILE* f = nullptr; fs::path host; };
+McFile g_files[16];
+
 // getDir: what's left of the last listing (flags != 0 carries on)
 std::vector<std::pair<std::string, fs::path>> g_list;
 size_t g_list_at = 0;
@@ -108,6 +113,11 @@ void mc_rpc(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_
     auto in32 = [&](size_t o) { uint32_t v = 0; if (o + 4 <= in_size) std::memcpy(&v, in + o, 4); return v; };
     auto result = [&](int32_t r) { if (out.size() >= 4) std::memcpy(out.data(), &r, 4); };
     std::fill(out.begin(), out.end(), 0);
+    if (g_trace >= 1) {
+        std::string h;
+        for (size_t o = 0; o < std::min<size_t>(in_size, 64); o += 4) { char b[12]; snprintf(b, sizeof b, "%08X ", in32(o)); h += b; }
+        log("mcserv: function %X (%u bytes in, %zu out): [%s]", fn, in_size, out.size(), h.c_str());
+    }
     switch (fn) {
     case 0xFE:   // init: result, mcserv's version, mcman's version
         result(0);
@@ -165,6 +175,75 @@ void mc_rpc(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_
         result(n);
         return;
     }
+    case 0x02: {   // open {port, slot, flags, -, -, name}: a descriptor; flags 0x40 makes a directory (libmc's mkdir)
+        int port = (int)in32(0);
+        if (port != 0) { result(MC_NO_CARD); return; }
+        uint32_t flags = in32(8);
+        std::string name((const char*)in + 20, strnlen((const char*)in + 20, std::min<size_t>(1024, in_size > 20 ? in_size - 20 : 0)));
+        std::string path = card_path(port, name);
+        fs::path h = host_path(port, path);
+        std::error_code ec;
+        if (!fs::is_directory(h.parent_path(), ec)) { result(-4); return; }   // its directory isn't there
+        if (flags & 0x40) {   // a directory
+            if (fs::exists(h, ec)) { result(-4); return; }
+            fs::create_directory(h, ec);
+            result(ec ? -5 : 0);
+            if (g_trace >= 1) log("memory card 1: made %s", path.c_str());
+            return;
+        }
+        bool exists = fs::is_regular_file(h, ec);
+        if (!exists && !(flags & 0x200)) { result(-4); return; }   // not there, not to be created
+        int fd = -1;
+        for (int i = 0; i < 16; ++i) if (!g_files[i].f) { fd = i; break; }
+        if (fd < 0) { result(-7); return; }   // too many open
+        const char* mode = (flags & 3) == 1 ? "rb" : ((flags & 0x400) || !exists) ? "w+b" : "r+b";
+        FILE* f = std::fopen(h.string().c_str(), mode);
+        if (!f) { result(-5); return; }
+        g_files[fd] = {f, h};
+        if (g_trace >= 1) log("memory card 1: opened %s (flags %X) as %d", path.c_str(), flags, fd);
+        result(fd);
+        return;
+    }
+    case 0x03: {   // close {fd}
+        uint32_t fd = in32(0);
+        if (fd >= 16 || !g_files[fd].f) { result(-4); return; }
+        std::fclose(g_files[fd].f);
+        g_files[fd] = {};
+        result(0);
+        return;
+    }
+    case 0x05: case 0x06: {   // read / write {fd, -, -, size, -, -, EE buffer, end parameter}: bytes moved
+        uint32_t fd = in32(0), size = in32(12), buf = in32(24) & 0x1FFFFFFF, end = in32(28) & 0x1FFFFFFF;
+        if (fd >= 16 || !g_files[fd].f) { result(-4); return; }
+        if (buf + (uint64_t)size > 0x2000000) { result(-5); return; }
+        size_t n;
+        if (fn == 0x05) {
+            n = std::fread(ram(buf), 1, size, g_files[fd].f);
+            // the data went straight into the buffer: nothing for libmc to copy afterwards (the end parameter's two
+            // unaligned pieces)
+            if (end) { ee_w32(end, 0); ee_w32(end + 4, 0); }
+        } else {
+            // the first bytes up to a 16-byte boundary come in the request (+32, their count at +20); the buffer
+            // address is where the rest starts
+            uint32_t head = std::min<uint32_t>({in32(20), 16, size});
+            n = std::fwrite(in + 32, 1, head, g_files[fd].f);
+            if (n == head && size > head) n += std::fwrite(ram(buf), 1, size - head, g_files[fd].f);
+            std::fflush(g_files[fd].f);
+        }
+        if (g_trace >= 1) log("memory card 1: %s %u bytes of %d (%zu done)", fn == 0x05 ? "read" : "wrote", size, (int)fd, n);
+        result((int32_t)n);
+        return;
+    }
+    case 0x04: {   // seek {fd, -, -, origin (0 start, 1 current, 2 end), offset}: the new position
+        uint32_t fd = in32(0);
+        if (fd >= 16 || !g_files[fd].f) { result(-4); return; }
+        int origin = (int)in32(12);
+        long off = (int32_t)in32(16);
+        if (std::fseek(g_files[fd].f, off, origin == 1 ? SEEK_CUR : origin == 2 ? SEEK_END : SEEK_SET) != 0) { result(-5); return; }
+        result((int32_t)std::ftell(g_files[fd].f));
+        return;
+    }
+    case 0x0A: result(0); return;   // flush
     case 0x12: {   // getEntSpace {port, slot, -, -, -, name}: free entries in a directory
         int port = (int)in32(0);
         if (port != 0) { result(MC_NO_CARD); return; }
