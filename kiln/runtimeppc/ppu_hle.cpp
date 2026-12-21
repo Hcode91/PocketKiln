@@ -200,16 +200,8 @@ HLE(cellFsOpen) {   // (path, flags, fd*, arg, size)
     if (writing && on_disc(h)) {   // the game writing into its own folder: to a copy of its own in the save folder
         std::string w = app_home_write_path(g);
         if (!w.empty()) {
-            if (!(fl & O_TRUNC) && access(w.c_str(), F_OK) != 0 && access(h.c_str(), F_OK) == 0) {
-                // changing a file that's on the disc: start from the disc's copy
-                mkdirs(w);
-                int in = open(h.c_str(), O_RDONLY), out = open(w.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                char buf[1 << 16];
-                ssize_t n;
-                while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)n) != n) break;
-                if (in >= 0) close(in);
-                if (out >= 0) close(out);
-            }
+            // a new file, as on the HDD the cache lives on: the disc's copy (if the player put one there) isn't
+            // the start of it
             h = w;
             fl |= O_CREAT;
         }
