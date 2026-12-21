@@ -548,6 +548,9 @@ void vertex(uint64_t xyz, uint32_t z, uint8_t f, bool draw) {
 }
 
 // ---- transfers ----
+int psm_bits(int psm);
+std::vector<uint8_t> g_readback;   // local -> host: the pixels waiting to be read
+size_t g_readback_at = 0;
 void xfer_start(uint64_t dir) {
     uint32_t xdir = dir & 3;
     g_x.on = false;
@@ -563,10 +566,22 @@ void xfer_start(uint64_t dir) {
                 uint32_t v = read_px((int)spsm, sbp, sbw ? sbw : 1, (ssax + x) & 2047, (ssay + y) & 2047);
                 write_px((int)dpsm, dbp, dbw ? dbw : 1, (dsax + x) & 2047, (dsay + y) & 2047, v);
             }
-    } else if (xdir == 1) {
-        log("GS: local -> host transfer not done yet");
+    } else if (xdir == 1) {   // local -> host: packed as it would be sent, read by the next VIF1 transfer to memory
+        int bpp = psm_bits((int)spsm);
+        g_readback.assign(((size_t)w * h * bpp + 7) / 8, 0);
+        size_t bit = 0;
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x, bit += bpp) {
+                uint32_t v = read_px((int)spsm, sbp, sbw ? sbw : 1, (ssax + x) & 2047, (ssay + y) & 2047);
+                for (int k = 0; k < bpp; k += 4) {
+                    size_t b = bit + k;
+                    g_readback[b >> 3] |= (uint8_t)(((v >> k) & 15) << (b & 4));
+                }
+            }
+        g_readback_at = 0;
     }
 }
+
 
 int psm_bits(int psm) {
     switch (psm) {
@@ -666,6 +681,14 @@ struct GifPath {
 GifPath g_path[4];
 
 } // namespace
+
+size_t gs_readback(uint8_t* dst, size_t n) {
+    size_t k = std::min(n, g_readback.size() - std::min(g_readback.size(), g_readback_at));
+    if (k) std::memcpy(dst, g_readback.data() + g_readback_at, k);
+    if (k < n) std::memset(dst + k, 0, n - k);
+    g_readback_at += n;
+    return k;
+}
 
 void gs_init_tables() {
     // 4-bit columns: rows 0-3 / 4-7 of a block, the rest the same plus 256 (the third and fourth columns)
@@ -824,8 +847,9 @@ void gs_present() {
     uint32_t dw = bits<uint32_t>(display, 32, 12) + 1, dh = bits<uint32_t>(display, 44, 11) + 1;
     int w = (int)(dw / magh), h = (int)(dh / magv);
     if (w <= 0 || h <= 0 || w > 1024 || h > 1024) return;
-    // interlaced frame mode shows half the lines a field: read the whole buffer
-    if ((g_priv[2] & 1) && !(g_priv[2] & 2) && h < 300) h *= 2;
+    // interlaced, frame mode (FFMD 1): each field is a whole picture (every line of it), so the buffer is half the
+    // display's height; field mode reads alternate lines of a full-height buffer
+    if ((g_priv[2] & 1) && (g_priv[2] & 2) && h > 300) h /= 2;
     std::vector<uint32_t> img((size_t)w * h);
     int fmt = psm == 0 ? CT32 : psm == 1 ? CT24 : psm == 2 ? CT16 : CT16S;
     for (int y = 0; y < h; ++y)

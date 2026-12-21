@@ -14,6 +14,7 @@ namespace {
 
 struct DmaCh { uint32_t chcr = 0, madr = 0, qwc = 0, tadr = 0, asr0 = 0, asr1 = 0, sadr = 0; };
 DmaCh g_dma[10];
+bool g_ipu4_chain = false, g_ipu4_end = false;   // channel 4 (to the IPU): chain mode, its last tag read
 uint32_t g_dctrl = 1, g_dpcr = 0, g_dsqwc = 0, g_drbsr = 0, g_drbor = 0, g_dstadr = 0, g_denable = 0x1201;
 // timer 3's compare interrupt starts on: the kernel uses it for alarms (so the game's library doesn't add its
 // own alarm code to the kernel; SetAlarm is done here)
@@ -108,7 +109,15 @@ void dma_start(int ch) {
         d.qwc = 0;
     };
     switch (ch) {
-    case 0: case 1: {
+    case 1:
+        if (!(d.chcr & 1)) {   // VIF1 to memory: what the GS sends back (a local -> host transfer)
+            if (d.qwc) gs_readback(dma_mem(d.madr, (d.madr & 0x80000000u) != 0), d.qwc * 16);
+            d.madr += d.qwc * 16;
+            d.qwc = 0;
+            break;
+        }
+        [[fallthrough]];
+    case 0: {
         auto sink = [ch](const uint8_t* p, size_t n) { vif_transfer(ch, p, n); };
         if (chain) {
             if (d.qwc) normal(sink);
@@ -150,10 +159,10 @@ void dma_start(int ch) {
         }
         break;
     }
-    case 3: case 4:
-        log("IPU DMA %d (qwc %X) not done yet", ch, d.qwc);
-        d.qwc = 0;
-        break;
+    case 3: case 4:   // from / to the IPU: they run as it takes and gives data, and finish then
+        if (ch == 4) g_ipu4_chain = chain, g_ipu4_end = false;
+        ipu_dma_kick();
+        return;
     default:
         log("DMA channel %d started: not done yet", ch);
         d.qwc = 0;
@@ -163,7 +172,49 @@ void dma_start(int ch) {
     raise_dmac(ch);
 }
 
+void dma_finish(int ch) {
+    g_dma[ch].chcr &= ~0x100u;
+    raise_dmac(ch);
+}
+
 } // namespace
+
+// channel 4 (to the IPU): one quadword as the IPU asks for it; normal or chain mode
+bool dma_ipu_pull(uint8_t* qw) {
+    DmaCh& d = g_dma[4];
+    if (!(d.chcr & 0x100)) return false;
+    while (d.qwc == 0) {
+        if (!g_ipu4_chain || g_ipu4_end) { dma_finish(4); return false; }
+        uint64_t tag;
+        std::memcpy(&tag, dma_mem(d.tadr, false), 8);
+        uint32_t qwc = tag & 0xFFFF, id = (tag >> 28) & 7, addr = (uint32_t)(tag >> 32) & 0x7FFFFFF0;
+        d.chcr = (d.chcr & 0xFFFF) | (uint32_t)(tag & 0xFFFF0000u);
+        switch (id) {
+        case 0: d.madr = addr; d.tadr += 16; g_ipu4_end = true; break;          // refe
+        case 1: d.madr = d.tadr + 16; d.tadr = d.madr + qwc * 16; break;        // cnt
+        case 2: d.madr = d.tadr + 16; d.tadr = addr; break;                      // next
+        case 3: case 4: d.madr = addr; d.tadr += 16; break;                      // ref
+        default: d.madr = d.tadr + 16; g_ipu4_end = true; break;                 // end (and call/ret, not used here)
+        }
+        d.qwc = qwc;
+        if (((tag >> 31) & 1) && (d.chcr & 0x80)) g_ipu4_end = true;
+    }
+    std::memcpy(qw, dma_mem(d.madr, (d.madr & 0x80000000u) != 0), 16);
+    d.madr += 16;
+    d.qwc--;
+    if (d.qwc == 0 && (!g_ipu4_chain || g_ipu4_end)) dma_finish(4);
+    return true;
+}
+
+// channel 3 (from the IPU): one quadword into memory while it runs
+bool dma_ipu_push(const uint8_t* qw) {
+    DmaCh& d = g_dma[3];
+    if (!(d.chcr & 0x100) || d.qwc == 0) return false;
+    std::memcpy(dma_mem(d.madr, (d.madr & 0x80000000u) != 0), qw, 16);
+    d.madr += 16;
+    if (--d.qwc == 0) dma_finish(3);
+    return true;
+}
 
 void hw_vsync(bool start) { hw_vsync_gs(start); }
 
@@ -195,6 +246,7 @@ uint32_t hw_read(uint32_t a, int size) {
         std::memcpy(&v, p, size);
         return v;
     }
+    if (a >= 0x10002000 && a < 0x10002040) return (uint32_t)(ipu_read(a & ~7u) >> ((a & 4) * 8));
     if (a < 0x10002000) {
         int t = (a >> 11) & 3;
         switch (a & 0x7F0) {
@@ -264,6 +316,7 @@ void hw_write(uint32_t a, uint64_t v64, int size) {
         std::memcpy(p, &v64, size);
         return;
     }
+    if (a >= 0x10002000 && a < 0x10002040) { if (!(a & 4)) ipu_write(a, v); return; }
     if (a < 0x10002000) {
         int t = (a >> 11) & 3;
         switch (a & 0x7F0) {
@@ -327,6 +380,7 @@ void hw_write(uint32_t a, uint64_t v64, int size) {
 }
 
 void hw_write128(uint32_t a, const EeR* v) {
+    if (a == 0x10007010) { ipu_fifo_write((const uint8_t*)v); return; }
     if (a == 0x10006000) { gif_transfer((const uint8_t*)v, 1, 3); return; }
     if (a == 0x10005000) { vif_transfer(1, (const uint8_t*)v, 1); return; }
     if (a == 0x10004000) { vif_transfer(0, (const uint8_t*)v, 1); return; }
@@ -338,6 +392,7 @@ void hw_write128(uint32_t a, const EeR* v) {
 }
 
 void hw_read128(uint32_t a, EeR* v) {
+    if (a == 0x10007000) { ipu_fifo_read((uint8_t*)v); return; }
     for (int i = 0; i < 4; ++i) v->w[i] = hw_read(a + 4 * i, 4);
 }
 

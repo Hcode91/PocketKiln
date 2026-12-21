@@ -59,6 +59,16 @@ extern uint32_t g_dmac_stat;       // D_STAT: low 16 bits channel interrupts, hi
 void gs_write_priv(uint32_t a, uint64_t v);
 uint64_t gs_read_priv(uint32_t a);
 void gif_transfer(const uint8_t* qw, size_t nqw, int path);
+size_t gs_readback(uint8_t* dst, size_t n);
+// ---- memory cards (mcserv.cpp) ----
+extern std::string g_save_dir;   // where card 1's folder (mc0) is kept
+void mc_rpc(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_t>& out);
+// ---- IPU (ipu.cpp) ----
+uint64_t ipu_read(uint32_t a);
+void ipu_write(uint32_t a, uint32_t v);
+void ipu_fifo_write(const uint8_t* qw);
+void ipu_fifo_read(uint8_t* qw);
+void ipu_dma_kick();   // local -> host pixels into memory
 void gs_present();                 // at each vertical blank: show the display buffer
 struct GsHost {
     std::function<void(const uint32_t* rgba, int w, int h)> frame;   // a finished frame (RGBA8)

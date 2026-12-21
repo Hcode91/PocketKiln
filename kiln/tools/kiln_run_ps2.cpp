@@ -14,6 +14,7 @@ extern "C" const EeOverlay* const ee_overlays[];
 int main(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: kiln-run-ps2 <game.elf> <disc.iso | folder>\n"); return 2; }
     if (const char* t = getenv("KILN_PS2_TRACE")) ps2::g_trace = atoi(t);
+    if (const char* m = getenv("KILN_PS2_SAVE")) ps2::g_save_dir = m;   // memory card 1 is <this>/mc0
 
     // frames: KILN_PS2_SHOTS=dir saves every KILN_PS2_SHOT_EVERY-th (default 25) as PPM; KILN_PS2_QUIT=n stops
     static std::string shots = getenv("KILN_PS2_SHOTS") ? getenv("KILN_PS2_SHOTS") : "";

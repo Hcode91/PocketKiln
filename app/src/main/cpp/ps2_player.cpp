@@ -62,6 +62,7 @@ Java_com_hcode91_pocketkiln_Ps2GameActivity_nativeStart(JNIEnv* env, jobject, js
         auto overlays = (const EeOverlay* const*)dlsym(h, "ee_overlays");
         if (!table || !count) { std::fprintf(stderr, "[ps2 host] the game's library has no function table\n"); return; }
         ps2::g_gs_host.frame = present;
+        ps2::g_save_dir = save;
         std::fprintf(stderr, "[ps2 host] %u functions; starting from %s\n", *count, disc.c_str());
         std::string err = ps2::boot("", disc, table, *count, overlays);
         std::fprintf(stderr, "[ps2 host] the game ended%s%s\n", err.empty() ? "" : ": ", err.c_str());

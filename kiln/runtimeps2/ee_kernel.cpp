@@ -337,7 +337,10 @@ void syscall(Ee* c, int n) {
     }
     if (g_trace >= 1 && an != 0x7A && an != 0x76 && an != 0x2F && an != 0x7C) log("syscall %s%02X (%08X, %08X, %08X, %08X) thread %d", n < 0 ? "-" : "", an, A(0), A(1), A(2), A(3), c->id);
     switch (an) {
-    case 0x02: ret(0); return;                                        // SetGsCrt(interlace, mode, field)
+    case 0x02:                                                        // SetGsCrt(interlace, mode, ffmd): SMODE2
+        gs_write_priv(0x12000020, (c->r[4].d[0] & 1) | (c->r[6].d[0] & 1) << 1);
+        ret(0);
+        return;
     case 0x04: log("Exit(%d)", (int)A(0)); std::fflush(stderr); std::_Exit(0);
     case 0x06: case 0x07: fatal("LoadExecPS2 / ExecPS2: %s", A(0) ? cstr(A(0)).c_str() : "?");
     case 0x10: case 0x12: {                                           // AddIntcHandler / AddDmacHandler(cause, fn, next, arg)

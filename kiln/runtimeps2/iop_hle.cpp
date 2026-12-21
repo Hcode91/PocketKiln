@@ -206,6 +206,9 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
         for (size_t o = 0; o + 4 <= out.size(); o += 4) ret32(o, 0);
         return out;
     }
+    case 0x80000400:   // mcserv: memory cards (mcserv.cpp)
+        mc_rpc(fn, in, in_size, out);
+        return out;
     case 0x80000900: {   // mtapman (multitap): none connected
         if (out.size() >= in_size) std::memcpy(out.data(), in, std::min<size_t>(in_size, out.size()));
         uint32_t cmd = fn;
@@ -356,20 +359,26 @@ void pad_vsync() {
         f[3] = (uint8_t)(b >> 8);
         for (int i = 0; i < 4; ++i) f[4 + i] = on ? g_pad_axes[i] : 0x80;
         for (int i = 8; i < 20; ++i) f[i] = 0;   // pressures
+        // the pad area as SCE's libpad 4.0 reads it (offsets checked against its padInfoMode / padGetState)
         uint16_t modes[4] = {0x41, 0x73, 0x79, 0};
-        std::memcpy(f + 80, modes, 8);
-        std::memcpy(f + 88, &g_pad_frame, 4);
-        uint32_t len = 20;
-        std::memcpy(f + 96, &len, 4);
-        f[101] = 1;            // modeCurId: analog
-        f[102] = 3;            // model: DualShock 2
-        f[103] = 1;            // button data ready
-        f[104] = 2;            // modes
-        f[105] = 1;            // current mode offset
-        f[106] = 2;            // actuators
-        f[109] = 1;            // mode
-        f[112] = on ? 6 : 0;   // state: stable / disconnected
-        f[113] = 0;            // request state: complete
+        std::memcpy(f + 0x50, modes, 8);
+        std::memcpy(f + 0x58, &g_pad_frame, 4);
+        uint32_t len = 32;
+        std::memcpy(f + 0x60, &len, 4);
+        f[0x64] = 0;             // has mode info (1: none)
+        f[0x65] = 0x73;          // current mode: analog
+        f[0x66] = 3;             // model: DualShock 2
+        f[0x67] = 1;             // button data ready
+        f[0x68] = 3;             // modes
+        f[0x69] = 1;             // current mode's place in the table
+        f[0x6A] = 2;             // actuators
+        f[0x70] = on ? 6 : 0;    // state: stable / disconnected
+        f[0x71] = 0;             // request state: done
+        f[0x72] = on ? 1 : 0;    // connected
+        for (int i = 0; i < 12; ++i) {   // button pressures: right, left, up, down, triangle, circle, cross, square, L1, R1, L2, R2
+            static const int bit[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};
+            f[8 + i] = on && !(b >> bit[i] & 1) ? 0xFF : 0;
+        }
         to_ee(area + 128 * (g_pad_frame & 1), f, sizeof f);
     }
 }
