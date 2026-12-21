@@ -34,6 +34,59 @@ struct Vu {
     uint32_t mem_mask;   // in quadwords
     Vu(int u) : unit(u), r(g_vu[u]), mem(VU_MEM[u]), mem_mask(u ? 0x3FF : 0xFF) {}
 
+    // ---- the pipelines (micro programs) ----
+    // Results take time, and programs are written around it: the flags of an operation can be read 4 cycles after it,
+    // Q 7 (or 13) after its division, P later still; until then the ones before are seen. An operation that reads a
+    // register being written waits for it, and that time counts too. In macro mode everything is immediate.
+    bool micro = false;
+    uint64_t now = 0;               // the cycle
+    uint64_t vf_ready[33][4] = {};  // when each field can be read (32: the accumulator, never waited for)
+    uint64_t vi_ready[16] = {};
+    struct Due { uint64_t at; uint32_t v; };
+    struct Pipe {                   // results on their way, oldest first
+        Due d[8];
+        unsigned rd = 0, wr = 0;
+        void push(uint64_t at, uint32_t v) { d[wr++ & 7] = {at, v}; }
+        bool due(uint64_t t) const { return rd != wr && d[rd & 7].at <= t; }
+        uint32_t pop() { return d[rd++ & 7].v; }
+        bool empty() const { return rd == wr; }
+        uint32_t last() const { return d[(wr - 1) & 7].v; }
+    } p_mac, p_clip;
+    uint64_t q_at = 0, p_at = 0;    // when the division / EFU result arrives (0: none on its way)
+    float q_new = 0, p_new = 0;
+    uint32_t q_st = 0;
+    int old_vi = 0, old_vi_now = 0; // an integer register written by the last operation: a branch right after sees what it was
+    uint32_t old_val = 0, old_val_now = 0;
+
+    void apply_mac(uint32_t v) {
+        r.mac = v & 0xFFFF;
+        uint32_t st = v >> 16;
+        r.status = (r.status & ~0xFu) | st | (st << 6);
+    }
+    void arrive() {
+        while (p_mac.due(now)) apply_mac(p_mac.pop());
+        while (p_clip.due(now)) r.clip = p_clip.pop();
+        if (q_at && q_at <= now) { r.q = q_new; r.status = (r.status & ~0x30u) | q_st | (q_st << 6); q_at = 0; }
+        if (p_at && p_at <= now) { r.p = p_new; p_at = 0; }
+    }
+    void flush() {
+        now += 1000;
+        arrive();
+    }
+    void set_q(float v, uint32_t st, int cycles) {
+        if (!micro) { r.q = v; r.status = (r.status & ~0x30u) | st | (st << 6); return; }
+        q_new = v; q_st = st; q_at = now + (uint64_t)cycles;
+    }
+    void set_p(float v, int cycles) {
+        if (!micro) { r.p = v; return; }
+        p_new = v; p_at = now + (uint64_t)cycles;
+    }
+    void set_clip(uint32_t bits) {
+        uint32_t c = ((p_clip.empty() ? r.clip : p_clip.last()) << 6 | bits) & 0xFFFFFF;
+        if (micro) p_clip.push(now + 4, c);
+        else r.clip = c;
+    }
+
     EeR* q(uint32_t addr) { return (EeR*)(mem + 16 * (addr & mem_mask)); }
 
     void set_mac(int dest, const float* v) {
@@ -44,8 +97,8 @@ struct Vu {
             if (v[i] == 0.0f) { mac |= 1u << bit; st |= 1; }
             if (std::signbit(v[i])) { mac |= 0x10u << bit; st |= 2; }
         }
-        r.mac = mac;
-        r.status = (r.status & ~0xFu) | st | (st << 6);
+        if (micro) p_mac.push(now + 4, mac | st << 16);
+        else apply_mac(mac | st << 16);
     }
 
     // writes a vector result to fd's fields in dest (fd 0 is read-only)
@@ -144,7 +197,7 @@ struct Vu {
             if (S.f[1] < -w) bits |= 8;
             if (S.f[2] > w) bits |= 16;
             if (S.f[2] < -w) bits |= 32;
-            r.clip = ((r.clip << 6) | bits) & 0xFFFFFF;
+            set_clip(bits);
             return false;
         }
         case 0x20: lanes([&](int i) { return S.f[i] + r.q; }); break;
@@ -181,6 +234,13 @@ struct Vu {
     }
 
     void vi_set(int i, uint32_t v) { if (i) r.vi[i] = v & 0xFFFF; }
+    void vi_alu(int i, uint32_t v) {   // by the integer unit: a branch in the next operation doesn't see it yet
+        if (!i) return;
+        old_vi_now = i;
+        old_val_now = r.vi[i];
+        r.vi[i] = v & 0xFFFF;
+    }
+    uint32_t vi_br(int i) const { return micro && i && i == old_vi ? old_val : r.vi[i]; }
     static int field(int dest) { return dest & 8 ? 0 : dest & 4 ? 1 : dest & 2 ? 2 : 3; }
 
     float rnext() {
@@ -207,21 +267,21 @@ struct Vu {
         switch (idx) {
         case 0x30: if (ft) for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) T.w[i] = S.w[i]; return true;   // MOVE
         case 0x31: if (ft) { EeR x = S; EeR m; m.w[0] = x.w[1]; m.w[1] = x.w[2]; m.w[2] = x.w[3]; m.w[3] = x.w[0]; for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) T.w[i] = m.w[i]; } return true;   // MR32
-        case 0x34: store(q(r.vi[is])); vi_set(is, r.vi[is] + 1); return true;          // LQI
-        case 0x35: { EeR* d = q(r.vi[it]); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = S.w[i]; vi_set(it, r.vi[it] + 1); return true; }   // SQI
-        case 0x36: vi_set(is, r.vi[is] - 1); store(q(r.vi[is])); return true;          // LQD
-        case 0x37: { vi_set(it, r.vi[it] - 1); EeR* d = q(r.vi[it]); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = S.w[i]; return true; }   // SQD
+        case 0x34: store(q(r.vi[is])); vi_alu(is, r.vi[is] + 1); return true;          // LQI
+        case 0x35: { EeR* d = q(r.vi[it]); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = S.w[i]; vi_alu(it, r.vi[it] + 1); return true; }   // SQI
+        case 0x36: vi_alu(is, r.vi[is] - 1); store(q(r.vi[is])); return true;          // LQD
+        case 0x37: { vi_alu(it, r.vi[it] - 1); EeR* d = q(r.vi[it]); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = S.w[i]; return true; }   // SQD
         case 0x38: {   // DIV
             float a = S.f[fsf], b = T.f[ftf];
-            if (b == 0.0f) { r.q = std::signbit(a) != std::signbit(b) ? -3.4028235e38f : 3.4028235e38f; r.status |= a == 0.0f ? 0x10 : 0x20; }
-            else r.q = clampf(a / b);
+            if (b == 0.0f) set_q(std::signbit(a) != std::signbit(b) ? -3.4028235e38f : 3.4028235e38f, a == 0.0f ? 0x10 : 0x20, 7);
+            else set_q(clampf(a / b), 0, 7);
             return true;
         }
-        case 0x39: r.q = std::sqrt(std::fabs(T.f[ftf])); return true;   // SQRT
+        case 0x39: set_q(std::sqrt(std::fabs(T.f[ftf])), T.f[ftf] < 0 ? 0x10 : 0, 7); return true;   // SQRT
         case 0x3A: {   // RSQRT
             float b = std::sqrt(std::fabs(T.f[ftf]));
-            if (b == 0.0f) { r.q = std::signbit(S.f[fsf]) ? -3.4028235e38f : 3.4028235e38f; r.status |= 0x20; }
-            else r.q = clampf(S.f[fsf] / b);
+            if (b == 0.0f) set_q(std::signbit(S.f[fsf]) ? -3.4028235e38f : 3.4028235e38f, 0x20, 13);
+            else set_q(clampf(S.f[fsf] / b), 0, 13);
             return true;
         }
         case 0x3B: return true;   // WAITQ
@@ -249,10 +309,10 @@ struct Vu {
         case 0x01: { EeR* d = q(r.vi[it] + imm11); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = r.vf[fs].w[i]; return -1; }   // SQ
         case 0x04: vi_set(it, q(r.vi[is] + imm11)->w[field(dest)]); return -1;   // ILW
         case 0x05: { EeR* d = q(r.vi[is] + imm11); for (int i = 0; i < 4; ++i) if (dest & (8 >> i)) d->w[i] = r.vi[it]; return -1; }   // ISW
-        case 0x08: vi_set(it, r.vi[is] + imm15); return -1;   // IADDIU
-        case 0x09: vi_set(it, r.vi[is] - imm15); return -1;   // ISUBIU
+        case 0x08: vi_alu(it, r.vi[is] + imm15); return -1;   // IADDIU
+        case 0x09: vi_alu(it, r.vi[is] - imm15); return -1;   // ISUBIU
         case 0x10: r.vi[1] = (r.clip & 0xFFFFFF) == imm24; return -1;   // FCEQ
-        case 0x11: r.clip = imm24; return -1;                           // FCSET
+        case 0x11: p_clip.push(now + 4, imm24); return -1;                           // FCSET
         case 0x12: r.vi[1] = (r.clip & imm24) != 0; return -1;          // FCAND
         case 0x13: r.vi[1] = ((r.clip | imm24) & 0xFFFFFF) == 0xFFFFFF; return -1;   // FCOR
         case 0x14: vi_set(it, (r.status & 0xFFF) == imm12); return -1;  // FSEQ
@@ -267,22 +327,22 @@ struct Vu {
         case 0x21: vi_set(it, (pc + 2) * 8 / 8); return (int)(pc + 1 + imm11);   // BAL (vi = return address in instructions)
         case 0x24: return (int)r.vi[is];                                // JR (vi holds an instruction index)
         case 0x25: { int t = (int)r.vi[is]; vi_set(it, pc + 2); return t; }   // JALR
-        case 0x28: return r.vi[it] == r.vi[is] ? (int)(pc + 1 + imm11) : -1;
-        case 0x29: return r.vi[it] != r.vi[is] ? (int)(pc + 1 + imm11) : -1;
-        case 0x2C: return (int16_t)r.vi[is] < 0 ? (int)(pc + 1 + imm11) : -1;
-        case 0x2D: return (int16_t)r.vi[is] > 0 ? (int)(pc + 1 + imm11) : -1;
-        case 0x2E: return (int16_t)r.vi[is] <= 0 ? (int)(pc + 1 + imm11) : -1;
-        case 0x2F: return (int16_t)r.vi[is] >= 0 ? (int)(pc + 1 + imm11) : -1;
+        case 0x28: return vi_br(it) == vi_br(is) ? (int)(pc + 1 + imm11) : -1;
+        case 0x29: return vi_br(it) != vi_br(is) ? (int)(pc + 1 + imm11) : -1;
+        case 0x2C: return (int16_t)vi_br(is) < 0 ? (int)(pc + 1 + imm11) : -1;
+        case 0x2D: return (int16_t)vi_br(is) > 0 ? (int)(pc + 1 + imm11) : -1;
+        case 0x2E: return (int16_t)vi_br(is) <= 0 ? (int)(pc + 1 + imm11) : -1;
+        case 0x2F: return (int16_t)vi_br(is) >= 0 ? (int)(pc + 1 + imm11) : -1;
         case 0x40: break;
         default: log("VU%d: lower op %02X at %X not done yet", unit, op, pc * 8); return -1;
         }
         int fn = l & 63, id = (l >> 6) & 15;
         switch (fn) {
-        case 0x30: vi_set(id, r.vi[is] + r.vi[it]); return -1;   // IADD
-        case 0x31: vi_set(id, r.vi[is] - r.vi[it]); return -1;   // ISUB
-        case 0x32: vi_set(it, r.vi[is] + (((int32_t)(l << 21)) >> 27)); return -1;   // IADDI (imm5 at bits 10..6)
-        case 0x34: vi_set(id, r.vi[is] & r.vi[it]); return -1;   // IAND
-        case 0x35: vi_set(id, r.vi[is] | r.vi[it]); return -1;   // IOR
+        case 0x30: vi_alu(id, r.vi[is] + r.vi[it]); return -1;   // IADD
+        case 0x31: vi_alu(id, r.vi[is] - r.vi[it]); return -1;   // ISUB
+        case 0x32: vi_alu(it, r.vi[is] + (((int32_t)(l << 21)) >> 27)); return -1;   // IADDI (imm5 at bits 10..6)
+        case 0x34: vi_alu(id, r.vi[is] & r.vi[it]); return -1;   // IAND
+        case 0x35: vi_alu(id, r.vi[is] | r.vi[it]); return -1;   // IOR
         default: break;
         }
         if (fn < 0x3C) { log("VU%d: lower function %02X at %X not done yet", unit, fn, pc * 8); return -1; }
@@ -301,32 +361,123 @@ struct Vu {
         auto len2 = [&] { return S.f[0] * S.f[0] + S.f[1] * S.f[1] + S.f[2] * S.f[2]; };
         float x = S.f[(l >> 21) & 3];
         switch (idx) {
-        case 0x70: r.p = len2(); return -1;                                    // ESADD
-        case 0x71: { float v = len2(); r.p = v ? 1.0f / v : 3.4028235e38f; return -1; }   // ERSADD
-        case 0x72: r.p = std::sqrt(len2()); return -1;                          // ELENG
-        case 0x73: { float v = std::sqrt(len2()); r.p = v ? 1.0f / v : 3.4028235e38f; return -1; }   // ERLENG
-        case 0x74: r.p = std::atan2(S.f[1], S.f[0]); return -1;                 // EATANxy
-        case 0x75: r.p = std::atan2(S.f[2], S.f[0]); return -1;                 // EATANxz
-        case 0x76: r.p = S.f[0] + S.f[1] + S.f[2] + S.f[3]; return -1;          // ESUM
-        case 0x78: r.p = std::sqrt(std::fabs(x)); return -1;                    // ESQRT
-        case 0x79: { float v = std::sqrt(std::fabs(x)); r.p = v ? 1.0f / v : 3.4028235e38f; return -1; }   // ERSQRT
-        case 0x7A: r.p = x ? 1.0f / x : 3.4028235e38f; return -1;               // ERCPR
-        case 0x7C: r.p = std::sin(x); return -1;                                // ESIN
-        case 0x7D: r.p = std::atan(x); return -1;                               // EATAN
-        case 0x7E: r.p = std::exp(-x); return -1;                               // EEXP
+        case 0x70: set_p(len2(), 11); return -1;                                    // ESADD
+        case 0x71: { float v = len2(); set_p(v ? 1.0f / v : 3.4028235e38f, 18); return -1; }   // ERSADD
+        case 0x72: set_p(std::sqrt(len2()), 18); return -1;                          // ELENG
+        case 0x73: { float v = std::sqrt(len2()); set_p(v ? 1.0f / v : 3.4028235e38f, 24); return -1; }   // ERLENG
+        case 0x74: set_p(std::atan2(S.f[1], S.f[0]), 54); return -1;                 // EATANxy
+        case 0x75: set_p(std::atan2(S.f[2], S.f[0]), 54); return -1;                 // EATANxz
+        case 0x76: set_p(S.f[0] + S.f[1] + S.f[2] + S.f[3], 12); return -1;          // ESUM
+        case 0x78: set_p(std::sqrt(std::fabs(x)), 12); return -1;                    // ESQRT
+        case 0x79: { float v = std::sqrt(std::fabs(x)); set_p(v ? 1.0f / v : 3.4028235e38f, 18); return -1; }   // ERSQRT
+        case 0x7A: set_p(x ? 1.0f / x : 3.4028235e38f, 12); return -1;               // ERCPR
+        case 0x7C: set_p(std::sin(x), 29); return -1;                                // ESIN
+        case 0x7D: set_p(std::atan(x), 54); return -1;                               // EATAN
+        case 0x7E: set_p(std::exp(-x), 44); return -1;                               // EEXP
         }
         log("VU%d: lower special %02X at %X not done yet", unit, idx, pc * 8);
         return -1;
+    }
+
+    // what an operation reads and writes, for the waits
+    struct Use {
+        uint8_t rd[3], rdm[3];   // vector registers read (255: none) and their fields
+        uint8_t wr[2], wrm[2];   // written, 4 cycles on
+        uint8_t vir[2], viw;     // integer registers read; one loaded from memory
+        uint8_t q, p;            // 1: starts a division / EFU operation or waits for the last one
+    };
+    static Use use_of(uint32_t lw, uint32_t uw) {
+        Use u{{255, 255, 255}, {0, 0, 0}, {255, 255}, {0, 0}, {0, 0}, 0, 0, 0};
+        int n = 0, w = 0;
+        auto rd = [&](uint32_t r, uint32_t m) { if (r && m) { for (int k = 0; k < n; ++k) if (u.rd[k] == r) { u.rdm[k] |= (uint8_t)m; return; } if (n < 3) { u.rd[n] = (uint8_t)r; u.rdm[n++] = (uint8_t)m; } } };
+        auto wr = [&](uint32_t r, uint32_t m) { if (r && w < 2) { u.wr[w] = (uint8_t)r; u.wrm[w++] = (uint8_t)m; } };
+        {
+            uint32_t dest = (uw >> 21) & 15, ft = (uw >> 16) & 31, fs = (uw >> 11) & 31, fd = (uw >> 6) & 31, op = uw & 63;
+            uint32_t bc = 8u >> (uw & 3);
+            if (op < 0x3C) {
+                if (op == 0x2E) { rd(fs, 14); rd(ft, 14); }
+                else {
+                    rd(fs, dest);
+                    if (op < 0x1C) rd(ft, bc);
+                    else if (op >= 0x28) rd(ft, dest);
+                }
+                wr(fd, dest);
+            } else {
+                uint32_t sp = ((uw >> 6) & 0x1F) << 2 | (uw & 3);
+                if (sp == 0x2F) {}
+                else if (sp == 0x1F) { rd(fs, 14); rd(ft, 1); }
+                else if (sp == 0x2E) { rd(fs, 14); rd(ft, 14); }
+                else {
+                    rd(fs, dest);
+                    if (sp < 0x10 || (sp >= 0x18 && sp < 0x1C)) rd(ft, bc);
+                    else if (sp >= 0x28) rd(ft, dest);
+                    if ((sp >= 0x10 && sp < 0x18) || sp == 0x1D) wr(ft, dest);
+                }
+            }
+        }
+        if (uw & 0x80000000u) return u;
+        uint32_t op = lw >> 25, dest = (lw >> 21) & 15, ft = (lw >> 16) & 31, fs = (lw >> 11) & 31, it = ft & 15, is = fs & 15;
+        switch (op) {
+        case 0x00: wr(ft, dest); u.vir[0] = (uint8_t)is; break;
+        case 0x01: rd(fs, dest); u.vir[0] = (uint8_t)it; break;
+        case 0x04: u.vir[0] = (uint8_t)is; u.viw = (uint8_t)it; break;
+        case 0x40: {
+            uint32_t fn = lw & 63, idx = ((lw >> 6) & 0x1F) << 2 | (lw & 3);
+            if (fn < 0x3C) { u.vir[0] = (uint8_t)is; if (fn != 0x32) u.vir[1] = (uint8_t)it; break; }
+            uint32_t fsf = 8u >> ((lw >> 21) & 3), ftf = 8u >> ((lw >> 23) & 3);
+            switch (idx) {
+            case 0x30: rd(fs, dest); wr(ft, dest); break;
+            case 0x31: rd(fs, 15); wr(ft, dest); break;
+            case 0x34: case 0x36: u.vir[0] = (uint8_t)is; wr(ft, dest); break;
+            case 0x35: case 0x37: u.vir[0] = (uint8_t)it; rd(fs, dest); break;
+            case 0x38: case 0x3A: rd(fs, fsf); rd(ft, ftf); u.q = 1; break;
+            case 0x39: rd(ft, ftf); u.q = 1; break;
+            case 0x3B: u.q = 1; break;
+            case 0x3C: rd(fs, fsf); break;
+            case 0x3D: u.vir[0] = (uint8_t)is; wr(ft, dest); break;
+            case 0x3E: u.vir[0] = (uint8_t)is; u.viw = (uint8_t)it; break;
+            case 0x3F: u.vir[0] = (uint8_t)is; u.vir[1] = (uint8_t)it; break;
+            case 0x40: case 0x41: case 0x64: wr(ft, dest); break;
+            case 0x42: case 0x43: rd(fs, fsf); break;
+            case 0x6C: u.vir[0] = (uint8_t)is; break;
+            case 0x7B: u.p = 1; break;
+            default: if (idx >= 0x70 && idx < 0x7F) { rd(fs, idx < 0x74 ? 14 : idx < 0x78 ? 15 : fsf); u.p = 1; } break;
+            }
+            break;
+        }
+        default: u.vir[0] = (uint8_t)is; u.vir[1] = (uint8_t)it; break;
+        }
+        return u;
     }
 
     void run(uint32_t start) {
         uint32_t code_mask = unit ? 0x7FF : 0x1FF;   // in instruction pairs
         uint32_t pc = (start / 8) & code_mask;
         int pending_branch = -1, end_after = -1;
+        // decoded operations, by place; kept while the code there is the same
+        struct Slot { uint32_t lw = 0, uw = 0; Use u; bool set = false; };
+        static Slot slots[2][0x800];
+        micro = true;
+        now = 1;
         for (uint64_t steps = 0; steps < 50000000; ++steps) {
             uint32_t lw, uw;
             std::memcpy(&lw, VU_CODE[unit] + pc * 8, 4);
             std::memcpy(&uw, VU_CODE[unit] + pc * 8 + 4, 4);
+            Slot& sl = slots[unit][pc];
+            if (!sl.set || sl.lw != lw || sl.uw != uw) sl = {lw, uw, use_of(lw, uw), true};
+            const Use& u = sl.u;
+            // the cycle it runs in: once what it reads is there
+            uint64_t t = now + 1;
+            for (int k = 0; k < 3 && u.rd[k] != 255; ++k)
+                for (int f = 0; f < 4; ++f) if (u.rdm[k] & (8 >> f)) t = std::max(t, vf_ready[u.rd[k]][f]);
+            t = std::max({t, vi_ready[u.vir[0]], vi_ready[u.vir[1]]});
+            if (u.q && q_at) t = std::max(t, q_at);
+            if (u.p && p_at) t = std::max(t, p_at);
+            now = t;
+            arrive();
+            old_vi = old_vi_now;
+            old_val = old_val_now;
+            old_vi_now = 0;
             int branch = -1;
             EeR res;
             int target = 0, dest = 0;
@@ -337,15 +488,19 @@ struct Vu {
                 branch = lower(lw, pc);
             }
             if (has) commit_upper(res, target, dest);
+            for (int k = 0; k < 2 && u.wr[k] != 255; ++k)
+                for (int f = 0; f < 4; ++f) if (u.wrm[k] & (8 >> f)) vf_ready[u.wr[k]][f] = now + 4;
+            if (u.viw) vi_ready[u.viw] = now + 4;
             r.vf[0].w[0] = 0; r.vf[0].w[1] = 0; r.vf[0].w[2] = 0; r.vf[0].f[3] = 1.0f;
             r.vi[0] = 0;
-            if (end_after == 0) { r.tpc = pc + 1; return; }
+            if (end_after == 0) { r.tpc = pc + 1; flush(); return; }
             if (uw & 0x40000000u) end_after = 0;   // E bit: one more pair (the delay slot), then stop
             int next = (int)(pc + 1);
             if (pending_branch >= 0) { next = pending_branch; pending_branch = -1; }
             if (branch >= 0) pending_branch = branch & (int)code_mask;
             pc = (uint32_t)next & code_mask;
         }
+        flush();
         log("VU%d: a micro program ran too long (stopped at %X)", unit, pc * 8);
     }
 };
