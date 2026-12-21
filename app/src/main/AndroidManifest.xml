@@ -136,6 +136,16 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density"
             android:hardwareAccelerated="true"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+        <!-- desktop HTML5 games packaged with Electron, in a web view, in a process of their own -->
+        <activity
+            android:name=".ElectronWebActivity"
+            android:exported="false"
+            android:process=":web"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:hardwareAccelerated="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
         <!-- Wii U HTML5 games (Nintendo Web Framework), in a web view with a stand-in for the console's web framework,
              in a process of their own -->
         <activity

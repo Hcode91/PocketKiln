@@ -91,7 +91,7 @@ class MainActivity : Activity() {
         val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
         return variants(cfg).firstOrNull { it.id == id } ?: cfg
     }
-    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "vita" -> "PS Vita"; "ps3" -> "PS3"; "android" -> "OUYA / Android"; "j2me" -> "J2ME (Java phones)"; else -> "Windows PC" }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "web" -> "PC HTML5 games"; "vita" -> "PS Vita"; "ps3" -> "PS3"; "android" -> "OUYA / Android"; "j2me" -> "J2ME (Java phones)"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -241,6 +241,8 @@ class MainActivity : Activity() {
             cfg.isRgss -> if (gameFolder(cfg)?.let { File(it, cfg.exe).exists() } == true) State.READY else State.NOT_ADDED
             // a Wii U web game runs from its own folder in the Wii U web player in the app: nothing to build
             cfg.isWiiuWeb -> if (gameFolder(cfg)?.let { File(it, cfg.exe).exists() } == true) State.READY else State.NOT_ADDED
+            // an Electron game runs out of its app.asar (kept in the app when it came in an AppImage): nothing to build
+            cfg.isElectron -> if (electronAsar(cfg) != null) State.READY else State.NOT_ADDED
             BuildManager.isBuilding(cfg.id) -> State.BUILDING
             GameBuilder.unfinished(this, cfg.id, gameDir(cfg.id)) != null -> State.PAUSED
             gameLibrary(cfg) != null -> State.READY
@@ -1255,6 +1257,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
+        p.addView(row(R.drawable.ic_pc, "PC HTML5 games (Electron)", "${count("web")} · from your game's folder (its Linux .AppImage or Windows install)", "web"))
         p.addView(row(R.drawable.ic_console, "PS3", "${count("ps3")} · from your game's disc folder (with a decrypted EBOOT.elf)", "ps3"))
         p.addView(row(R.drawable.ic_console, "PS Vita", "${count("vita")} · from your game's folder (decrypted eboot.elf)", "vita"))
         p.addView(row(R.drawable.ic_phone, "J2ME (Java phones)", "${count("j2me")} · from your game's .jar", "j2me"))
@@ -1761,6 +1764,28 @@ class MainActivity : Activity() {
             val wrong = mutableListOf<Pair<GameConfig, String>>()
             for (dir in candidates) {
                 for (cfg in catalog.filter { !it.fromFile }) {
+                    if (cfg.isElectron) {
+                        // its Windows folder (resources/app.asar, played from there) or its Linux AppImage (whose
+                        // app.asar is taken out into the app now: the AppImage is a compressed image)
+                        val inPlace = findPath(dir, cfg.exe)
+                        val image = if (inPlace == null && cfg.exePattern.isNotEmpty())
+                            dir.listFiles().firstOrNull { f -> f.isFile && Regex(cfg.exePattern, RegexOption.IGNORE_CASE).matches(f.name ?: "") } else null
+                        if (inPlace == null && image == null) continue
+                        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+                        if (image != null) {
+                            val ok = runCatching { extractAsar(cfg, image.uri) }.onFailure { e ->
+                                ui.post { setIdle(); AlertDialog.Builder(this).setTitle("Can't read ${image.name}")
+                                    .setMessage("${e.message}").setPositiveButton("OK", null).show() }
+                            }.isSuccess
+                            if (!ok) return@execute
+                        } else {
+                            File(gameDir(cfg.id), "app.asar").delete()
+                        }
+                        prefs.edit().putString("tree_${cfg.id}", dir.uri.toString())
+                            .putString("path_${cfg.id}", treePath(tree, dir) ?: "").apply()
+                        found += cfg
+                        continue
+                    }
                     val exe = findPath(dir, cfg.exe) ?: continue
                     post("Checking ${cfg.exe.substringAfterLast('/')}…")
                     val dest = File(gameDir(cfg.id), cfg.exe).apply { parentFile?.mkdirs() }
@@ -2593,6 +2618,7 @@ class MainActivity : Activity() {
         if (cfg.isOhr) { playOhr(cfg); return }
         if (cfg.isRgss) { playRgss(cfg); return }
         if (cfg.isWiiuWeb) { playWiiu(cfg); return }
+        if (cfg.isElectron) { playElectron(cfg); return }
         if (cfg.isJ2me) { playJ2me(cfg); return }
         val lib = gameLibrary(cfg) ?: return
         if (cfg.isIphone) {
@@ -2809,6 +2835,40 @@ class MainActivity : Activity() {
             startActivity(Intent(this, RgssGameActivity::class.java)
                 .putExtra(RgssGameActivity.EXTRA_GAME_ID, cfg.id)
                 .putExtra(RgssGameActivity.EXTRA_GAME_FOLDER, folder.path))
+        }
+    }
+
+    /** An Electron game's app.asar: taken out of its AppImage into the app, or in its Windows folder. */
+    private fun electronAsar(cfg: GameConfig): File? =
+        File(gameDir(cfg.id), "app.asar").takeIf { it.isFile } ?: gameFolder(cfg)?.let { File(it, cfg.exe) }?.takeIf { it.isFile }
+
+    /** Takes app.asar out of an Electron game's Linux AppImage (on the io thread) into the game's folder in the app. */
+    private fun extractAsar(cfg: GameConfig, uri: Uri) {
+        val pfd = contentResolver.openFileDescriptor(uri, "r") ?: throw java.io.IOException("can't open it")
+        pfd.use {
+            java.io.FileInputStream(it.fileDescriptor).channel.use { ch ->
+                val fs = SquashFs(ch, SquashFs.appImageOffset(ch))
+                val out = File(gameDir(cfg.id), "app.asar")
+                if (!fs.extract("resources/app.asar", out) { done, total ->
+                        if (total > 0) post("Taking the game out of its AppImage… ${done * 100 / total}%")
+                    }) throw java.io.IOException("it has no resources/app.asar (is it an Electron game's AppImage?)")
+            }
+        }
+    }
+
+    /** Starts an Electron game in the web player in the app, in the ":web" process, out of its app.asar. */
+    private fun playElectron(cfg: GameConfig) {
+        val asar = electronAsar(cfg) ?: run {
+            AlertDialog.Builder(this).setTitle("Game not found")
+                .setMessage("${name(cfg)} isn't where it was when it was added. Add the game's folder again.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        playInProcess(cfg, ElectronWebActivity.RUNNING_FILE, ":web") {
+            startActivity(Intent(this, ElectronWebActivity::class.java)
+                .putExtra(ElectronWebActivity.EXTRA_GAME_ID, cfg.id)
+                .putExtra(ElectronWebActivity.EXTRA_ASAR, asar.path)
+                .putExtra(ElectronWebActivity.EXTRA_SAVE_DIR, saveDir(cfg).path))
         }
     }
 

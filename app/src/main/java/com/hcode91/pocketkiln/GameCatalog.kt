@@ -82,6 +82,11 @@ data class GameConfig(
     val spuImages: List<String> = emptyList(),
     /** OHRRPGCE games: the key each controller button presses in the game ("A" to "ENTER": Android KEYCODE_ names). */
     val padKeys: Map<String, String> = emptyMap(),
+    /** Electron (desktop HTML5) games: the keyboard shortcuts on the key bar, as [["label", "key"], ...] (DOM key names). */
+    val webKeys: org.json.JSONArray = org.json.JSONArray(),
+    /** Electron games: the file the game comes as, when its name has its version in it (a regex, matched without case):
+     *  the Linux AppImage. Its app.asar is taken out of it when the game is added. */
+    val exePattern: String = "",
     /** Windows games read from the keyboard: the key each "pad" layout button (and d-pad direction) presses
      *  ("A" to "g", "UP" to "w": names as for fps_buttons), alongside the controller state. */
     val padWinKeys: Map<String, Int> = emptyMap(),
@@ -160,10 +165,12 @@ data class GameConfig(
     val isRgss get() = platform == "rgss"
     /** A Wii U HTML5 game (Nintendo Web Framework): runs from its own folder in the Wii U web player in the app. */
     val isWiiuWeb get() = platform == "wiiu-nwf"
+    /** A desktop HTML5 game packaged with Electron: runs out of its app.asar in the web player in the app. */
+    val isElectron get() = platform == "electron"
     /** Runs as it is on a player in the app: nothing to build, no PC options or mods. */
-    val isPlayerGame get() = isGodot || isOhr || isRgss || isWiiuWeb
-    /** The library section it's listed in: "pc", "pc64", "iphone", "wiiu", "vita" or "ps3". */
-    val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; isPs3 -> "ps3"; else -> "pc" }
+    val isPlayerGame get() = isGodot || isOhr || isRgss || isWiiuWeb || isElectron
+    /** The library section it's listed in: "pc", "pc64", "iphone", "wiiu", "vita", "ps3" or "web". */
+    val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; isPs3 -> "ps3"; isElectron -> "web"; else -> "pc" }
 }
 
 /** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position. */
@@ -282,6 +289,8 @@ object GameCatalog {
             levelSelectJson = j.optJSONObject("level_select")?.toString() ?: "",
             gamepad = j.optJSONObject("gamepad")?.let { o -> o.keys().asSequence().associate { it.lowercase() to o.getString(it) } } ?: emptyMap(),
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
+            webKeys = j.optJSONArray("web_keys") ?: org.json.JSONArray(),
+            exePattern = j.optString("exe_pattern"),
             padWinKeys = j.optJSONObject("pad_win_keys")?.let { o ->
                 o.keys().asSequence().associateWith { FpsControls.keyCode(o.getString(it)) }.filterValues { it in 1..0xFF }
             } ?: emptyMap(),

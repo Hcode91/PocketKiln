@@ -51,6 +51,10 @@ update). Wii U web games were written for the Nintendo Web Framework; PocketKiln
 a web view with a stand-in for the framework, written for PocketKiln: the GamePad's buttons, touch screen,
 gyroscope, microphone and camera map to the phone's, and both screens are shown together.
 
+**PC HTML5 games (Electron)** (new, first test): PokéPath TD, from its Linux `.AppImage` (or its Windows install
+folder). The game's own HTML5 runs out of its `app.asar` in a web view, with touches turned into a mouse (presses,
+drags, hover), its keyboard shortcuts on a small key bar and Back as Escape; its saves are kept in PocketKiln.
+
 **64-bit Windows games** (new in 0.8.0, first test): NO-SKIN (Steam), a GameMaker game. Its 64-bit
 runner is recompiled from x86-64 and runs on a new 64-bit runtime (Win32, Direct3D 11 on GLES 3 with a
 shader-model-4 → GLSL ES translator, WASAPI, XInput). The game's own code (`data.win`) still runs in

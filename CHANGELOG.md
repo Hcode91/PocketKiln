@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PC HTML5 games (Electron): PokéPath TD.** A new section for desktop games written in HTML5 and packaged with
+  Electron. Add the folder with PokéPath TD's Linux .AppImage (PocketKiln takes the game's app.asar out of it) or its
+  Windows install folder, and it runs as it is in a web view: taps and drags act as the mouse (with hover), Back is
+  Escape, a key bar (the keyboard button, top right) has the game's shortcuts, and its saves are kept in PocketKiln
+  (Back Up Saves has them).
 - **PS2 (groundwork, not in the app yet): a recompiler for the Emotion Engine and a PS2 runtime.** kiln-recomp-ee
   turns a PS2 game's MIPS R5900 code into C (all of it: the multimedia instructions, the FPU, VU0 macro
   instructions), and the new PS2 runtime runs it: the EE kernel (threads, semaphores, interrupt handlers, alarms,

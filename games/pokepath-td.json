@@ -1,0 +1,17 @@
+{
+  "id": "pokepath-td",
+  "title": "PokéPath TD",
+  "platform": "electron",
+  "exe": "resources/app.asar",
+  "exe_pattern": "pokepath.*\\.appimage",
+  "sha1": "",
+  "version": "the game's Linux version (PokePath_TD_*.AppImage, from its itch.io page), or the folder the Windows version installed to (with resources/app.asar in it); any version is accepted",
+  "notes": "A fan-made tower defense game written in HTML5 and packaged with Electron for Windows, Mac and Linux; there's no Android version. It runs as it is in PocketKiln's web player: nothing is compiled. Add the folder with its .AppImage (PocketKiln takes the game out of it, about 190 MB) or its Windows install folder. Its saves are kept in PocketKiln (Back Up Saves works as for other games); the game's own Export / Import in its menu works too.",
+  "web_keys": [["Esc", "Escape"], ["Wave", " "], ["Speed", "Shift"], ["Ranges", "x"], ["Profile", "q"], ["Map", "w"], ["Box", "e"], ["Shop", "s"], ["Damage", "z"]],
+  "controls": [
+    {"do": "Tap", "does": "Click: the game's buttons, choosing a Pokémon's deploy button, then a spot on the route to place it"},
+    {"do": "Drag", "does": "Drag with the mouse (moving Pokémon in the box and team, panning big maps)"},
+    {"do": "Back", "does": "Escape: closes what's open, or opens the menu"},
+    {"do": "Keyboard button (top right)", "does": "Shows the game's keyboard shortcuts: Wave (Space: next wave / pause), Speed (Shift), Ranges (X), Profile (Q), Map (W), Box (E), Shop (S), Damage (Z)"}
+  ]
+}
