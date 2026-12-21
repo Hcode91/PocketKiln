@@ -5,7 +5,7 @@
   "exe": "SYSTEM.CNF",
   "sha1": "",
   "version": "your own disc image (.iso) of the PAL (Europe / Australia) release, SLES-54489",
-  "notes": "The PS2 version, recompiled from its disc image: the Emotion Engine's code (the game and its 22 code overlays) to native Android code, run on PocketKiln's PS2 player. Early test: it shows the loading screen, the memory card checks (card 1 is kept in the game's save folder) and the legal screen; there's no sound yet. The first build compiles a lot of code and takes a while.",
+  "notes": "The PS2 version, recompiled from its disc image: the Emotion Engine's code (the game and its 22 code overlays) to native Android code, run on PocketKiln's PS2 player. Early test: it boots through the memory card checks (card 1 is kept in the game's save folder), plays the logo and intro movies and reaches the title screen and main menu; matches aren't tested yet and there's no sound yet. Movies need a steady 50 frames a second to keep moving. The first build compiles a lot of code and takes a while.",
   "ps2": {
     "boot": "SLES_544.89",
     "overlays": "BIN\\BIN.PAC",
