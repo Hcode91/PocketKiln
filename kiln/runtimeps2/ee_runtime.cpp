@@ -66,7 +66,14 @@ static EeFunc find_in(const EeTableEntry* t, unsigned n, uint32_t addr) {
 // an overlay is where its header (the start of its file, as loaded) is
 static bool overlay_at(const EeOverlay* o, uint32_t base) {
     if (base + o->size > 0x02000000u) return false;
-    return std::memcmp(EE_RAM + base, o->head, sizeof o->head) == 0;
+    // the loader rebases the header's own pointers (words 1, 3, 5, 6, 7) once it has run: either form matches
+    for (size_t i = 0; i < sizeof o->head / sizeof o->head[0]; ++i) {
+        uint32_t want = o->head[i], have;
+        std::memcpy(&have, EE_RAM + base + 4 * i, 4);
+        bool ptr = i == 1 || i == 3 || i >= 5;
+        if (have != want && !(ptr && have == want + base)) return false;
+    }
+    return true;
 }
 
 EeFunc lookup(uint32_t addr) {
@@ -95,6 +102,15 @@ EeFunc lookup(uint32_t addr) {
 
 static void missing(Ee* c, uint32_t addr, const char* how) {
     log("EE code to recompile: %08X (%s, ra %08X, thread %d)", addr, how, (uint32_t)c->r[31].d[0], c->id);
+    uint32_t a = addr & 0x1FFFFFFF;
+    for (uint32_t b = a & ~15u, lim = a > 0x400000 ? a - 0x400000 : 0; a < 0x02000000u && b > lim; b -= 16)
+        if (std::memcmp(EE_RAM + b, "SNR2", 4) == 0) {
+            log("the nearest SNR2 header before it is at %08X (+%X); no overlay of the build matches it", b, a - b);
+            break;
+        }
+    if (const char* d = std::getenv("KILN_PS2_DUMP")) {   // the EE's memory, for working out what was loaded
+        if (FILE* f = std::fopen(d, "wb")) { std::fwrite(EE_RAM, 1, 0x02000000u, f); std::fclose(f); }
+    }
     fatal("the game ran code that wasn't recompiled (%08X)", addr);
 }
 

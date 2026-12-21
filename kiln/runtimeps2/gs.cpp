@@ -813,7 +813,9 @@ void gs_present() {
     frame++;
     uint64_t pmode = g_priv[0];
     int circ = (pmode & 2) ? 1 : (pmode & 1) ? 0 : -1;
-    if (g_trace >= 1 && frame % 50 == 0) log("frame %d: %lu primitives so far, PMODE %llX", frame, g_prims, (unsigned long long)pmode);
+    if (g_trace >= 1 && frame % 50 == 0)
+        log("frame %d: %lu primitives so far, PMODE %llX DISPFB %llX/%llX FRAME %llX", frame, g_prims, (unsigned long long)pmode,
+            (unsigned long long)g_priv[7], (unsigned long long)g_priv[9], (unsigned long long)g_ctx[0].frame);
     if (circ < 0 || !g_gs_host.frame) return;
     uint64_t dispfb = g_priv[circ ? 9 : 7], display = g_priv[circ ? 10 : 8];
     uint32_t fbp = bits<uint32_t>(dispfb, 0, 9) * 32, fbw = bits<uint32_t>(dispfb, 9, 6), psm = bits<uint32_t>(dispfb, 15, 5);

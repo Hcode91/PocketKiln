@@ -753,24 +753,27 @@ bool recomp_ee_overlay(const std::string& name, const std::vector<uint8_t>& file
     uint32_t end = last + 4;
     while (end + 8 <= file.size() && u32(end) != 0x03E00008u) end += 4;
     end += 8;
-    // the overlay's references to itself are linked at 0 and moved to where it's loaded by the game's linker (a list
-    // of its own, not decoded here): every lui that could be the top of an address in the overlay, and the
-    // instructions that add the bottom half to that register, are read from memory as they run (a lui that's just a
-    // number reads the same number)
-    for (uint32_t a = 0x80; a + 4 <= end; a += 4) {
-        uint32_t w = u32(a);
-        if ((w >> 26) != 0x0F || ((w & 0xFFFF) << 16) >= file.size() + 0x10000) continue;
-        opt.dynamic_sites.insert(a);
-        uint32_t r = (w >> 16) & 31;
-        for (uint32_t b = a + 4, k = 0; k < 48 && b + 4 <= end; b += 4, ++k) {
-            uint32_t x = u32(b), op = x >> 26, rs = (x >> 21) & 31, rt = (x >> 16) & 31;
-            bool imm_user = op == 0x09 || op == 0x19 || op == 0x0D || (op >= 0x1E && op <= 0x3F && op != 0x2F && op != 0x33);
-            if (imm_user && rs == r) opt.dynamic_sites.insert(b);
-            // the register taken over by something else: its address is done with
-            bool writes_rt = op == 0x0F || (op >= 0x08 && op <= 0x0E) || op == 0x19 || (op >= 0x20 && op <= 0x27) || op == 0x37 || op == 0x1E;
-            if (writes_rt && rt == r && !(imm_user && rs == r && (op == 0x09 || op == 0x19 || op == 0x0D))) break;
-            if (op == 0 && ((x >> 11) & 31) == r && (x & 63) != 8) break;
-            if (x == 0x03E00008u) break;
+    // the overlay's references to itself are linked at 0 and moved to where it's loaded by the game's linker, by the
+    // list at the end of the file (header words 8 to 11): a byte a site, its low 2 bits the kind (0 LO16, 1 HI16,
+    // 2 jump, 3 word) and the rest the distance from the last site; a byte of just the kind is followed by the site's
+    // offset as a word (offset 0 of kind 0 ends it). Its LO16 and HI16 sites are read from memory as they run.
+    {
+        uint32_t lo = u32(32), hi = u32(44);
+        if (lo < 0x80 || hi > file.size() || hi <= lo) { err = name + ": no rebase list"; return false; }
+        uint32_t pos = 0;
+        for (uint32_t i = lo; i < hi;) {
+            uint8_t b = file[i++];
+            uint32_t kind = b & 3, d = b & ~3u;
+            if (d == 0) {
+                if (i + 4 > hi) break;
+                uint32_t off = u32(i);
+                i += 4;
+                if (off == 0 && kind == 0) break;
+                pos = off;
+            } else {
+                pos += d;
+            }
+            if (kind <= 1 && pos >= 0x80 && pos < end) opt.dynamic_sites.insert(pos);
         }
     }
     for (auto& sy : sn.syms) if (sy.value >= 0x80 && sy.value < end) img.entries.push_back(sy.value);
