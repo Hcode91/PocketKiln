@@ -47,35 +47,43 @@ const uint8_t ct8[16][16] = {
     {193, 197, 209, 213, 225, 229, 241, 245, 195, 199, 211, 215, 227, 231, 243, 247}, {201, 205, 217, 221, 233, 237, 249, 253, 203, 207, 219, 223, 235, 239, 251, 255}};
 uint16_t ct4[16][32];   // built from the 8-bit columns' pattern (see init)
 
-struct Layout { int pw, ph, bw, bh, bpp; const uint8_t* bt; int btw; };
-Layout layout(int psm) {
+// a format's page and block shapes (all powers of two: shifts and masks below)
+struct Layout { int pw, ph, bw, bh, bpp; const uint8_t* bt; int btw; int pws, phs, bws, bhs; };
+constexpr int lg2(int v) { return v <= 1 ? 0 : 1 + lg2(v / 2); }
+constexpr Layout mk(int pw, int ph, int bw, int bh, int bpp, const uint8_t* bt, int btw) {
+    return {pw, ph, bw, bh, bpp, bt, btw, lg2(pw), lg2(ph), lg2(bw), lg2(bh)};
+}
+const Layout L_CT32 = mk(64, 32, 8, 8, 32, &bt32[0][0], 8), L_Z32 = mk(64, 32, 8, 8, 32, &btz32[0][0], 8),
+             L_CT16 = mk(64, 64, 16, 8, 16, &bt16[0][0], 4), L_CT16S = mk(64, 64, 16, 8, 16, &bt16s[0][0], 4),
+             L_Z16 = mk(64, 64, 16, 8, 16, &btz16[0][0], 4), L_Z16S = mk(64, 64, 16, 8, 16, &btz16s[0][0], 4),
+             L_T8 = mk(128, 64, 16, 16, 8, &bt32[0][0], 8), L_T4 = mk(128, 128, 32, 16, 4, &bt16[0][0], 4);
+inline const Layout& layout(int psm) {
     switch (psm) {
-    case CT32: case CT24: case T8H: case T4HL: case T4HH: return {64, 32, 8, 8, 32, &bt32[0][0], 8};
-    case Z32: case Z24: return {64, 32, 8, 8, 32, &btz32[0][0], 8};
-    case CT16: return {64, 64, 16, 8, 16, &bt16[0][0], 4};
-    case CT16S: return {64, 64, 16, 8, 16, &bt16s[0][0], 4};
-    case Z16: return {64, 64, 16, 8, 16, &btz16[0][0], 4};
-    case Z16S: return {64, 64, 16, 8, 16, &btz16s[0][0], 4};
-    case T8: return {128, 64, 16, 16, 8, &bt32[0][0], 8};
-    case T4: return {128, 128, 32, 16, 4, &bt16[0][0], 4};
-    default: return {64, 32, 8, 8, 32, &bt32[0][0], 8};
+    case CT32: case CT24: case T8H: case T4HL: case T4HH: return L_CT32;
+    case Z32: case Z24: return L_Z32;
+    case CT16: return L_CT16;
+    case CT16S: return L_CT16S;
+    case Z16: return L_Z16;
+    case Z16S: return L_Z16S;
+    case T8: return L_T8;
+    case T4: return L_T4;
+    default: return L_CT32;
     }
 }
 
 // the element's index in the memory, in units of the format's element size
 inline uint32_t elem(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
-    Layout l = layout(psm);
-    uint32_t per_row = std::max<uint32_t>(1, bw * 64 / (uint32_t)l.pw);
-    uint32_t page = (y / l.ph) * per_row + x / l.pw;
-    uint32_t bx = (x % l.pw) / l.bw, by = (y % l.ph) / l.bh;
+    const Layout& l = layout(psm);
+    uint32_t per_row = std::max<uint32_t>(1, (bw * 64) >> l.pws);
+    uint32_t page = (y >> l.phs) * per_row + (x >> l.pws);
+    uint32_t bx = (x & (l.pw - 1)) >> l.bws, by = (y & (l.ph - 1)) >> l.bhs;
     uint32_t blk = (bp + page * 32 + l.bt[by * l.btw + bx]) & 0x3FFF;
-    uint32_t cx = x % l.bw, cy = y % l.bh;
-    uint32_t col;
+    uint32_t cx = x & (l.bw - 1), cy = y & (l.bh - 1);
     switch (l.bpp) {
-    case 32: col = ct32[cy][cx]; return blk * 64 + col;
-    case 16: col = ct16[cy][cx]; return blk * 128 + col;
-    case 8: col = ct8[cy][cx]; return blk * 256 + col;
-    default: col = ct4[cy][cx]; return blk * 512 + col;
+    case 32: return blk * 64 + ct32[cy][cx];
+    case 16: return blk * 128 + ct16[cy][cx];
+    case 8: return blk * 256 + ct8[cy][cx];
+    default: return blk * 512 + ct4[cy][cx];
     }
 }
 
@@ -596,6 +604,17 @@ int psm_bits(int psm) {
 void xfer_data(const uint8_t* p, size_t bytes) {
     if (!g_x.on) return;
     int bpp = psm_bits(g_x.psm);
+    if (g_x.pend_bits == 0 && (bpp == 32 || bpp == 16 || bpp == 8)) {   // whole pixels: no bits left over between them
+        size_t step = (size_t)bpp / 8, i = 0;
+        for (; i + step <= bytes; i += step) {
+            uint32_t v = 0;
+            std::memcpy(&v, p + i, step);
+            write_px(g_x.psm, g_x.bp, g_x.bw, g_x.x & 2047, g_x.y & 2047, v);
+            if (++g_x.x >= g_x.x0 + g_x.w) { g_x.x = g_x.x0; if (++g_x.y >= g_x.y0 + g_x.h) { g_x.on = false; return; } }
+        }
+        p += i;
+        bytes -= i;
+    }
     for (size_t i = 0; i < bytes; ++i) {
         g_x.pend |= (uint64_t)p[i] << g_x.pend_bits;
         g_x.pend_bits += 8;
