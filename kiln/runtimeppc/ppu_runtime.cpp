@@ -545,11 +545,24 @@ std::shared_ptr<KEventQueue> event_queue_by_key(uint64_t key) {
     return it == g_eq_keys.end() ? nullptr : it->second.lock();
 }
 
+// where a write into the game's own folder (/app_home, or a path relative to it) goes instead of the disc
+std::string app_home_write_path(const std::string& path) {
+    std::string guest = path.empty() || path[0] != '/' ? "/app_home/" + path : path;
+    if (guest.compare(0, 10, "/app_home/") != 0) return "";
+    return g_proc.save_root + "/app_home/" + guest.substr(10);
+}
+
 std::string host_path(const std::string& path) {
     std::string guest = path.empty() || path[0] != '/' ? "/app_home/" + path : path;   // relative: the game's folder
     auto starts = [&](const char* p) { return guest.compare(0, strlen(p), p) == 0; };
     if (starts("/dev_bdvd/")) return g_proc.root + "/" + guest.substr(10);
-    if (starts("/app_home/")) return g_proc.root + "/PS3_GAME/USRDIR/" + guest.substr(10);
+    if (starts("/app_home/")) {
+        // what the game wrote into its own folder (an HDD install's cache, say) is kept apart, in the save folder,
+        // and read from there first
+        std::string w = g_proc.save_root + "/app_home/" + guest.substr(10);
+        if (access(w.c_str(), F_OK) == 0) return w;
+        return g_proc.root + "/PS3_GAME/USRDIR/" + guest.substr(10);
+    }
     if (starts("/host_root/")) return g_proc.root + "/PS3_GAME/USRDIR/" + guest.substr(11);
     if (starts("/dev_hdd0/") || starts("/dev_hdd1/")) {
         std::string h = g_proc.save_root + "/" + guest.substr(1);

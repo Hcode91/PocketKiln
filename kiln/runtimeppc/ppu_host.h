@@ -187,6 +187,7 @@ struct Process {
 };
 extern Process g_proc;
 std::string host_path(const std::string& guest);   // "/dev_bdvd/PS3_GAME/USRDIR/x" -> host path
+std::string app_home_write_path(const std::string& guest);   // a write into /app_home: its place in the save folder ("" otherwise)
 
 uint64_t now_us();
 }  // namespace ps3
