@@ -25,6 +25,10 @@ std::map<uint32_t, uint32_t> g_sregs;   // SIF registers (1-4 and the system one
 uint32_t g_ee_buf = 0;                  // the EE's receive buffer (CHANGE_SADDR)
 std::deque<std::vector<uint8_t>> g_out;   // replies waiting for the EE
 std::map<uint32_t, uint32_t> g_server_buf;
+// CRI's DTX channels: the EE sends a buffer (its last 64 bytes a status block, sequence number in the last word) to
+// the IOP buffer, then waits for the IOP to send one back with a higher number
+struct Dtx { uint32_t id, ee, size; };
+std::map<uint32_t, Dtx> g_dtx;   // by IOP buffer
 uint32_t g_pad_area[2];   // the EE's pad areas (two 128-byte frames each), as opened
 uint32_t g_pad_frame = 0;
 std::vector<std::pair<uint32_t, std::vector<uint8_t>>> g_after_reply;   // commands that follow the RPC's end   // sid -> IOP buffer
@@ -176,7 +180,19 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
     }
     case 0x90000200:   // CRI's DTX (EE <-> IOP transfer channels for the ADX driver): create gives a channel id
         // (the ADX driver's other functions: create calls give handles too; no sound is made yet)
-        { static uint32_t next = 1; if (g_trace >= 1) log("CRI ADX/DTX: function %u", fn); ret32(0, next++); return out; }
+        {
+            static uint32_t next = 1;
+            if (g_trace >= 1) {
+                std::string h;
+                for (size_t o = 0; o < std::min<size_t>(in_size, 32); o += 4) { char b[12]; snprintf(b, sizeof b, "%08X ", in32(o)); h += b; }
+                log("CRI ADX/DTX: function %u in %u [%s] out %u", fn, in_size, h.c_str(), out_size);
+            }
+            if (fn == 2 && in_size >= 16) {   // DTX create {id, EE buffer, IOP buffer, size}
+                g_dtx[in32(8) & 0x1FFFFF] = Dtx{in32(0), in32(4) & 0x1FFFFFFF, in32(12)};
+            }
+            ret32(0, next++);
+            return out;
+        }
     case 0x80000100: case 0x80000101: {   // padman: the command is the first word, results in the fourth
         uint32_t cmd = in32(0);
         if (out.size() >= in_size) std::memcpy(out.data(), in, std::min<size_t>(in_size, out.size()));
@@ -326,6 +342,36 @@ void sif_set_reg(uint32_t r, uint32_t v) {
     g_sregs[r] = v;
 }
 
+// the IOP's side of a DTX exchange (no sound is made yet): stream data sent to the IOP is taken at once (its
+// chunks go back to the EE stream's free lane); commands are taken and nothing is reported back
+void dtx_received(const Dtx& d, uint32_t iop) {
+    uint8_t* b = IOP_RAM + iop;
+    uint32_t seq;
+    std::memcpy(&seq, b + d.size - 4, 4);
+    std::vector<uint8_t> reply(d.size, 0);
+    if (d.id == 0) {   // stream data: {count, -, -, -, entries of 16 bytes: kind, lane, -, -, stream, chunk (address, size)}
+        uint32_t n;
+        std::memcpy(&n, b, 4);
+        n = std::min<uint32_t>(n, (d.size - 0x50) / 16);
+        std::memcpy(reply.data(), b, 0x10 + 16 * n);
+        for (uint32_t i = 0; i < n; ++i) reply[0x10 + 16 * i + 1] = 0;   // back to the free lane
+    }
+    if (g_trace >= 1) {
+        uint32_t n0; std::memcpy(&n0, b, 4);
+        if (n0 && n0 < 128) {
+            std::string h;
+            for (uint32_t i = 0; i < std::min<uint32_t>(n0, 6); ++i) {
+                uint32_t e[4]; std::memcpy(e, b + 0x10 + 16 * i, 16);
+                char t[48]; snprintf(t, sizeof t, " [%08X %08X %08X %08X]", e[0], e[1], e[2], e[3]); h += t;
+            }
+            log("DTX %u: sequence %u, %u entries%s", d.id, seq, n0, h.c_str());
+        }
+    }
+    uint32_t ack = seq + 1;
+    std::memcpy(reply.data() + d.size - 4, &ack, 4);
+    to_ee(d.ee, reply.data(), reply.size());
+}
+
 int sif_set_dma(uint32_t list, int n) {
     for (int i = 0; i < n; ++i) {
         uint32_t src = r32(list + 16 * i), dst = r32(list + 16 * i + 4), size = r32(list + 16 * i + 8);
@@ -336,6 +382,15 @@ int sif_set_dma(uint32_t list, int n) {
             uint32_t v = LW(src + k);
             std::memcpy(IOP_RAM + dst + k, &v, 4);
         }
+        if (dst != IOP_CMDBUF && g_trace >= 1) {
+            static int shown = 0;
+            if (shown++ < 400) {
+                std::string h;
+                for (uint32_t k = 0; k < std::min<uint32_t>(size, 48); k += 4) { char b[12]; snprintf(b, sizeof b, "%08X ", LW(src + k)); h += b; }
+                log("SIF DMA %08X -> IOP %06X +%X [%s]", src, dst, size, h.c_str());
+            }
+        }
+        if (auto it = g_dtx.find(dst); it != g_dtx.end() && size >= 0x40) dtx_received(it->second, dst);
         if (dst == IOP_CMDBUF) {
             uint32_t psize = IOP_RAM[dst];
             handle_cmd(IOP_RAM + dst, psize ? psize : size);
