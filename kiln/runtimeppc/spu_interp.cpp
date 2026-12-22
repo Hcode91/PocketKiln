@@ -43,6 +43,9 @@ static void spu_stats(uint64_t add) {
     uint64_t br = g_rec_branches.load();
     log("SPU: %.1f million interpreted instructions and %.1f million recompiled branches a second (all SPUs), %.1f frames a second",
         (t - last_insns) / secs / 1e6, (br - last_br) / secs / 1e6, (f - last_flips) / secs);
+    static int told = 0;
+    static const bool always = getenv("KILN_PS3_THREADS") != nullptr;   // (desktop: the report with every speed line)
+    if (always || (f == last_flips && f > 0 && told < 3)) { ++told; ps3::stuck_report(); }
     last_insns = t; last_flips = f; last_br = br;
 }
 // desktop: KILN_SPU_PROF logs where interpreted SPU time goes (4 KB pages of local store; recompiled code isn't counted)

@@ -139,7 +139,13 @@ extern "C" void ppu_trace_enter(PPU* c, uint32_t addr) {
     t->ftrace_n.store(n + 1, std::memory_order_release);
 }
 
-extern "C" void ppu_syscall(PPU* c) { c->r[3] = lv2_syscall(c, (uint32_t)c->r[11]); }
+extern "C" void ppu_syscall(PPU* c) {
+    Thread* t = cur();
+    uint32_t was = 0, was_arg = 0;
+    if (t) { was = t->in_sys.exchange((uint32_t)c->r[11]); was_arg = t->in_arg.exchange((uint32_t)c->r[3]); }
+    c->r[3] = lv2_syscall(c, (uint32_t)c->r[11]);
+    if (t) { t->in_sys = was; t->in_arg = was_arg; }
+}
 
 extern "C" void ppu_trap(PPU* c, uint32_t at) {
     log("trap at %08X (r3 %llX, LR %08llX)", at, (unsigned long long)c->r[3], (unsigned long long)c->lr);
@@ -217,6 +223,21 @@ static std::map<uint32_t, std::shared_ptr<Thread>> g_threads;
 static std::atomic<uint32_t> g_next_tid{0x01000000};
 
 Thread* cur() { return t_cur; }
+
+// The game has shown no frame for a while: each thread and what it is in (a system call or an import it hasn't come
+// back from is what it waits on), so a log from a phone says where a game stuck.
+void stuck_report() {
+    std::lock_guard<std::mutex> g(g_threads_m);
+    log("no frames for 10 seconds; the threads:");
+    for (auto& [id, t] : g_threads) {
+        if (t->finished) continue;
+        uint32_t sys = t->in_sys.load(), h = t->in_hle.load(), a = t->in_arg.load();
+        if (!sys && !h && !t->c.pc) continue;   // the runtime's own threads
+        std::string in = sys ? "in system call " + std::to_string(sys) : h ? "in " + hle_name(h - 1) : std::string("running its own code");
+        log("  thread %X '%s': %s (first argument %08X), last function %08X, return address %08llX", id, t->name.c_str(), in.c_str(), a,
+            (uint32_t)t->c.pc, (unsigned long long)t->c.lr);
+    }
+}
 
 void dump_threads(const char* why) {
     std::lock_guard<std::mutex> g(g_threads_m);

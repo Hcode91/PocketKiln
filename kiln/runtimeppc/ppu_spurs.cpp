@@ -1,3 +1,4 @@
+#include <atomic>
 // PocketKiln PS3 runtime - SPURS: the shared CellSpurs block in main memory, a kernel on each SPU (host thread)
 // that picks a workload and runs its policy module at local store 0xA00, and the PPU-side calls that add
 // workloads and set their ready counts. Policy modules run on the SPU interpreter.
@@ -141,6 +142,24 @@ static void spu_kernel(SpuThread* tp) {
         }
         if (code == STOP_EXIT) return false;   // back to the kernel loop
         log("SPU %d: stop %04X at %05X in workload %u", t.num, code, core.pc - 4, t.cur_wid);
+        // what it was running and where that came from, for the first few (code that isn't code: was it loaded wrong, or
+        // was it right and the SPU went astray?)
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1) < 6 && t.cur_wid < 16) {
+            uint32_t info = sp.ea + SP_WKLINFO + 0x20 * t.cur_wid;
+            uint32_t arg = (uint32_t)r64(info + 8), at = (core.pc - 4) & (LS_SIZE - 4);
+            log("  SPU %d: r0 %08X r1 %08X r2 %08X r3 %08X r4 %08X r5 %08X; at %05X: %08X %08X %08X %08X; at 0: %08X %08X %08X %08X", t.num, VW(core.r[0], 0),
+                VW(core.r[1], 0), VW(core.r[2], 0), VW(core.r[3], 0), VW(core.r[4], 0), VW(core.r[5], 0), at, core.ls32(at), core.ls32(at + 4), core.ls32(at + 8),
+                core.ls32(at + 12), core.ls32(0), core.ls32(4), core.ls32(8), core.ls32(12));
+            for (uint32_t k = 0; k < 64; k += 16)
+                log("  SPU %d: workload's data %08X: %08X %08X %08X %08X", t.num, arg + k, r32(arg + k), r32(arg + k + 4), r32(arg + k + 8), r32(arg + k + 12));
+            for (uint32_t k = 0; k < 8 && k < core.ngets; ++k) {
+                const auto& g = core.gets[(core.ngets - 1 - k) % 32];
+                if (!g.size) continue;
+                log("  SPU %d: %X bytes from %08X to %05X: there now %08X %08X %08X, in the memory %08X %08X %08X", t.num, g.size, g.ea, g.lsa, core.ls32(g.lsa),
+                    core.ls32(g.lsa + 4), core.ls32(g.lsa + 8), r32(g.ea), r32(g.ea + 4), r32(g.ea + 8));
+            }
+        }
         return false;
     };
     c.on_wrch = [&](SpuCore&, uint32_t ch, uint32_t v) -> bool {

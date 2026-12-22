@@ -60,7 +60,15 @@ void hle_dispatch(PPU* c, uint32_t code) {
     }
     if (g_trace) log("%s(%llX, %llX, %llX, %llX)", s->name.c_str(), (unsigned long long)c->r[3], (unsigned long long)c->r[4],
                      (unsigned long long)c->r[5], (unsigned long long)c->r[6]);
+    Thread* t = cur();
+    uint32_t was = 0, was_arg = 0;
+    if (t) { was = t->in_hle.exchange(i + 1); was_arg = t->in_arg.exchange((uint32_t)c->r[3]); }
     c->r[3] = s->fn(c);
+    if (t) { t->in_hle = was; t->in_arg = was_arg; }
+}
+std::string hle_name(uint32_t slot) {
+    std::lock_guard<std::mutex> g(g_hle_m);
+    return slot < g_slots.size() ? g_slots[slot].name : std::string("?");
 }
 
 #define A(i) (c->r[3 + (i)])

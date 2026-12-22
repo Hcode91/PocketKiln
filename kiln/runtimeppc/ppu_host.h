@@ -80,6 +80,8 @@ struct Thread {
     struct TraceEntry { uint32_t addr, r3; };
     TraceEntry ftrace[256]{};   // the last function entries (KILN_PS3_FTRACE)
     std::atomic<uint32_t> ftrace_n{0};   // has it waited on anything yet (see thread_start)
+    // what it is inside of right now, for the report when the game stops showing frames (stuck_report)
+    std::atomic<uint32_t> in_hle{0}, in_sys{0}, in_arg{0};   // an import's slot + 1; a system call's number; its first argument
 };
 Thread* cur();   // the calling thread
 uint32_t thread_create(uint32_t entry_opd, uint64_t arg, uint32_t prio, uint32_t stack_size, bool joinable,
@@ -87,6 +89,8 @@ uint32_t thread_create(uint32_t entry_opd, uint64_t arg, uint32_t prio, uint32_t
 void thread_start(uint32_t id);
 // the calling thread is about to block: a creator of lower priority waiting for it to settle may go on
 void thread_blocking();
+void stuck_report();   // each thread and what it is waiting in, to the log
+std::string hle_name(uint32_t slot);
 void dump_threads(const char* why);   // each thread: name and its last function entries
 [[noreturn]] void thread_exit(uint64_t value);
 uint32_t thread_join(uint32_t id, uint64_t* value);

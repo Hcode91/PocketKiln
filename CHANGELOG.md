@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS3: the log says where a game stuck.** When a game shows no frame for 10 seconds, each of its threads is listed
+  with the system call or import it hasn't come back from; and an SPU that stops on something that isn't code (inFAMOUS
+  on a phone, in its batch job list, after the install check) lists its registers, the workload's data and where the
+  code it ran was loaded from, against what the memory holds there now.
 - **PS2: two things that made the GPU stop and finish its work several times a frame are gone (SmackDown vs. Raw 2007's
   entrances).** The game looks at 4x4 pixels of the depth buffer for each light, to see whether it is hidden: that is
   now answered from a copy of the depth buffer taken without waiting at the same point of the frame before, so a
