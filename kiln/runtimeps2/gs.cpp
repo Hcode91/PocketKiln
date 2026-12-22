@@ -464,13 +464,15 @@ void xfer_start(uint64_t dir) {
                 write_px((int)dpsm, dbp, dbw ? dbw : 1, (dsax + x) & 2047, (dsay + y) & 2047, v);
             }
     } else if (xdir == 1) {   // local -> host: packed as it would be sent, read by the next VIF1 transfer to memory
-        if (gpu_on()) gpu_read((int)spsm, sbp, sbw ? sbw : 1, ssax, ssay, w, h);
+        uint32_t few[64];
+        const bool direct = gpu_on() && gpu_read_small((int)spsm, sbp, sbw ? sbw : 1, ssax, ssay, w, h, few);
+        if (gpu_on() && !direct) gpu_read((int)spsm, sbp, sbw ? sbw : 1, ssax, ssay, w, h);
         int bpp = psm_bits((int)spsm);
         g_readback.assign(((size_t)w * h * bpp + 7) / 8, 0);
         size_t bit = 0;
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x, bit += bpp) {
-                uint32_t v = read_px((int)spsm, sbp, sbw ? sbw : 1, (ssax + x) & 2047, (ssay + y) & 2047);
+                uint32_t v = direct ? few[y * w + x] : read_px((int)spsm, sbp, sbw ? sbw : 1, (ssax + x) & 2047, (ssay + y) & 2047);
                 for (int k = 0; k < bpp; k += 4) {
                     size_t b = bit + k;
                     g_readback[b >> 3] |= (uint8_t)(((v >> k) & 15) << (b & 4));
@@ -871,7 +873,7 @@ void gs_present() {
             (unsigned long long)g_ns_ipu / 5000000, gpu_on() ? "queueing drawing" : "drawing", (unsigned long long)g_us_draw / 5000,
             (g_prims - last_prims) / 5, (unsigned long long)g_us_xfer / 5000, (unsigned long long)g_us_present / 5000);
         g_ns_vu = g_ns_ipu = 0;
-        if (gpu_on()) { char b[800]; gpu_stats(b, sizeof b); log("speed: %s; the game waited for the drawing thread %llu ms (%llu times for its results)", b, (unsigned long long)(g_us_wait.exchange(0) / 5000), (unsigned long long)(g_n_sync.exchange(0) / 5)); }
+        if (gpu_on()) { char b[1100]; gpu_stats(b, sizeof b); log("speed: %s; the game waited for the drawing thread %llu ms (%llu times for its results)", b, (unsigned long long)(g_us_wait.exchange(0) / 5000), (unsigned long long)(g_n_sync.exchange(0) / 5)); }
         vs = flips = drew = g_copies = 0;
         last_prims = g_prims;
         g_us_draw = g_us_xfer = g_us_present = 0;

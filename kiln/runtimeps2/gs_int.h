@@ -184,6 +184,7 @@ void gpu_xfer_begin(const Xfer& x);
 void gpu_xfer_data(const uint8_t* p, size_t n);
 void gpu_copy(int spsm, uint32_t sbp, uint32_t sbw, uint32_t sx, uint32_t sy, int dpsm, uint32_t dbp, uint32_t dbw,
               uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
+bool gpu_read_small(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t* out);   // up to 64 pixels of a depth buffer, without waiting
 void gpu_read(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h);   // brings it into GS_VRAM, all done before
 void gpu_state(uint32_t* clut);                                  // GS_VRAM and the CLUT as they are now (recordings)
 void gpu_show(const Shown& s);

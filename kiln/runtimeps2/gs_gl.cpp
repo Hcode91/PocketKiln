@@ -40,7 +40,7 @@ struct State {
     int32_t sx0, sy0, sx1, sy1;
 };
 
-enum Op { DRAW, CLUT, XFER, DATA, COPY, FETCH, SHOW };
+enum Op { DRAW, CLUT, XFER, DATA, COPY, FETCH, SHOW, ZHINT };   // ZHINT: see gpu_read_small
 struct Cmd {
     Op op;
     uint32_t at = 0, n = 0;              // vertices / bytes
@@ -76,7 +76,7 @@ std::vector<ClutLoad> g_cluts;
 // what makes the GPU finish one batch of drawing and start another (costly on a phone's GPU, which draws a batch
 // tile by tile and has to store and reload the whole buffer in between): drawing to a different buffer, drawing
 // from a copy of the buffer being drawn to, and memory loaded into a buffer that is being drawn to
-std::atomic<uint64_t> g_st_spared{0}, g_st_zlate{0};
+std::atomic<uint64_t> g_st_spared{0}, g_st_zlate{0}, g_st_same_show{0};
 std::atomic<uint64_t> g_st_big{0}, g_st_passes{0}, g_st_selfcopy{0}, g_st_pagein{0};
 GLuint g_pass_fbo = 0;   // the framebuffer the last draw went to (0: something else was done since)
 std::atomic<uint64_t> g_st_busy{0}, g_st_draws{0}, g_st_reads{0}, g_st_read_us{0}, g_st_tex{0}, g_st_tex_us{0}, g_st_wait{0}, g_st_same{0}, g_st_shows{0}, g_st_show_us{0};
@@ -230,6 +230,11 @@ void page_in(const Target& t, int px, int py, uint32_t* d) {
         }
 }
 
+// what the read-backs were for, in the speed line: the game's own reads, textures, transfers, a buffer's pages, other
+enum Why { W_GAME, W_TEX, W_XFER, W_BUF, W_OTHER };
+int g_why = W_OTHER;
+std::atomic<uint64_t> g_st_why[5];
+void give_copies();
 // read back everything [owner] has that GS_VRAM lacks, among the pages asked for
 void read_back(Target* t, const std::vector<int>& pages) {
     bool want[PAGES] = {};
@@ -260,6 +265,7 @@ void read_back(Target* t, const std::vector<int>& pages) {
                     want[t->page(px, py)] = false;
                 }
         g_st_reads++;
+        g_st_why[g_why]++;
         g_st_read_us += us() - t0;
     }
     for (int p : pages) if (g_page[p].owner == t) { g_page[p].owner = nullptr; g_page[p].cut = false; }
@@ -304,6 +310,7 @@ void refresh(Target& t, int x0, int y0, int x1, int y1) {
             if (int p = t.page(px, py); !t.valid[p]) pg.push_back(p);
     if (pg.empty()) return;
     if (late_holds_fwd(t.tex)) flush_late_fwd();   // late draws read this texture as it is
+    g_why = W_BUF;
     need_memory(pg);
     uint32_t b[64 * 64];
     glActiveTexture(GL_TEXTURE3);
@@ -707,6 +714,7 @@ Bound texture_for(const Cmd& c, const Target* ct, const Target* zt) {
             return {g_tmp, ox, oy, kind};
         }
     }
+    g_why = W_TEX;
     if (o) need_memory(pg);
     uint32_t w = s.tw, h = s.th;
     if (s.wms >= 2) w = std::min<uint32_t>(1024, s.wms == 2 ? s.maxu + 1 : (s.minu | s.maxu) + 1);
@@ -1034,6 +1042,7 @@ void xfer_begin(const Xfer& x) {
             for (int p : g_x_pages) { if (!kept[p]) rest.push_back(p); kept[p] = false; }
         }
     }
+    g_why = W_XFER;
     need_memory(some ? rest : g_x_pages);
     written(g_x_pages);
 }
@@ -1043,6 +1052,7 @@ void copy(const Cmd& c) {
     const Xfer& x = c.x;
     if (!x.w || !x.h) return;
     rect_pages(c.spsm, c.sbp, c.sbw, (int)c.sx, (int)c.sy, (int)(c.sx + x.w) - 1, (int)(c.sy + x.h) - 1, sp);
+    g_why = W_OTHER;
     need_memory(sp);
     xfer_begin(x);
     g_x.on = false;
@@ -1059,6 +1069,7 @@ void clut(const Cmd& c) {
     else rect_pages(psm, cbp, std::max<uint32_t>(1, bits<uint32_t>(c.r[2], 0, 6)), (int)bits<uint32_t>(c.r[2], 6, 6) * 16, (int)bits<uint32_t>(c.r[2], 12, 10),
                     (int)bits<uint32_t>(c.r[2], 6, 6) * 16 + 255, (int)bits<uint32_t>(c.r[2], 12, 10), pg);
     if (late_clash(pg, false)) flush_late_fwd();
+    g_why = W_OTHER;
     need_memory(pg);
     clut_load(c.r[0], c.r[1], c.r[2], g_clut);
     uint64_t h = 1469598103934665603ull;
@@ -1114,6 +1125,18 @@ void show(GLuint tex, float x, float y, float sw, float sh, int w, int h) {
 void show_buffer(const Shown& s) {
     if (s.x + (uint32_t)s.w > s.fbw * 64 || s.y + (uint32_t)s.h > 2048) return;
     Target& t = target(s.fbp, s.fbw, fam_of(s.psm), (int)s.y + s.h);
+    give_copies();
+    // The same picture as the last one shown (a game that takes several screen refreshes for a frame) isn't sent to the
+    // window again, but for one in ten (a window that came back from behind another needs its picture).
+    static std::vector<int> pg;
+    rect_pages(s.psm, s.fbp, s.fbw, (int)s.x, (int)s.y, (int)s.x + s.w - 1, (int)s.y + s.h - 1, pg);
+    uint64_t ver = t.draws;
+    for (int p : pg) ver = ver * 31 + g_page[p].ver;
+    static Shown last_s;
+    static uint64_t last_ver = 0;
+    static int skipped = 0;
+    if (ver == last_ver && std::memcmp(&s, &last_s, sizeof s) == 0 && skipped < 9) { ++skipped; g_st_same_show++; return; }
+    last_ver = ver; last_s = s; skipped = 0;
     refresh(t, (int)s.x, (int)s.y, (int)s.x + s.w - 1, (int)s.y + s.h - 1);
     show(t.tex, (float)s.x / (float)t.w, (float)s.y / (float)t.h, (float)s.w / (float)t.w, (float)s.h / (float)t.h, s.w, s.h);
 }
@@ -1155,10 +1178,36 @@ size_t replaced(const Chunk& ch, size_t i) {
 // phone is most of a frame's time. Such a read is answered from a copy of the depth buffer taken, without waiting, at
 // the same read the frame before: a light shows or hides a frame late. (Lights off the screen read whatever lies past
 // the depth buffer, which can be a colour buffer: the same goes for those.)
-struct ZSnap { GLuint pbo = 0; GLsync fence = nullptr; Target* t = nullptr; int w = 0, h = 0; uint64_t taken = 0, order = 0; };
+struct ZSnap { GLuint pbo = 0; GLsync fence = nullptr; Target* t = nullptr; int w = 0, h = 0; uint64_t taken = 0, order = 0; bool given = false; };
+// The newest copy of a depth buffer that has arrived, for the game's thread: it answers such a read itself
+// (gpu_read_small) and no longer waits for this thread to get through what it has queued.
+struct Mirror { uint32_t bp = 0, bw = 0; Fam fam = F32; int w = 0, h = 0; uint64_t taken = 0, order = 0; std::vector<uint32_t> px; };
+Mirror g_mir;
+std::mutex g_mir_m;
+std::atomic<uint64_t> g_st_zdirect{0};
 ZSnap g_zs[4];
 uint64_t g_zs_order = 0;
-bool depth_read_from_a_copy(const Cmd& c, const std::vector<int>& pages) {
+void give_copies() {
+    for (ZSnap& z : g_zs) {
+        if (!z.fence || z.given || !is_z(z.t->fam) || z.order <= g_mir.order) continue;
+        GLenum r = glClientWaitSync(z.fence, 0, 0);
+        if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) continue;
+        z.given = true;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, z.pbo);
+        const uint32_t* q = (const uint32_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)z.w * z.h * 16, GL_MAP_READ_BIT);
+        if (q) {
+            static std::vector<uint32_t> px;
+            px.resize((size_t)z.w * z.h);
+            for (size_t i = 0; i < px.size(); ++i) px[i] = q[i * 4];
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+            std::lock_guard<std::mutex> lk(g_mir_m);
+            g_mir.px.swap(px);
+            g_mir.bp = z.t->bp; g_mir.bw = z.t->bw; g_mir.fam = z.t->fam; g_mir.w = z.w; g_mir.h = z.h; g_mir.taken = z.taken; g_mir.order = z.order;
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
+}
+bool depth_read_from_a_copy(const Cmd& c, const std::vector<int>& pages, bool only_copy) {   // only_copy: the game's thread answered it
     if (c.x.psm != Z32 && c.x.psm != Z24 && c.x.psm != Z16 && c.x.psm != Z16S) return false;
     if (c.x.w * c.x.h > 64) return false;
     Target* t = nullptr;
@@ -1201,10 +1250,12 @@ bool depth_read_from_a_copy(const Cmd& c, const std::vector<int>& pages) {
             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             into->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             glFlush();
-            into->t = t; into->w = t->w; into->h = t->h; into->taken = now; into->order = ++g_zs_order;
+            into->t = t; into->w = t->w; into->h = t->h; into->taken = now; into->order = ++g_zs_order; into->given = false;
             t->copy_draws = t->draws; t->copy_at = now;
         }
     }
+    give_copies();
+    if (only_copy) return true;
     if (!have) return false;
     glBindBuffer(GL_PIXEL_PACK_BUFFER, have->pbo);
     const uint32_t* q = (const uint32_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)t->w * t->h * bpp, GL_MAP_READ_BIT);
@@ -1249,7 +1300,13 @@ void run(Chunk& ch) {
         case FETCH:
             rect_pages(c.x.psm, c.x.bp, c.x.bw, (int)c.x.x0, (int)c.x.y0, (int)(c.x.x0 + c.x.w) - 1, (int)(c.x.y0 + c.x.h) - 1, g_read_pages);
             if (late_clash(g_read_pages, false)) flush_late();
-            if (!depth_read_from_a_copy(c, g_read_pages)) need_memory(g_read_pages);
+            g_why = W_GAME;
+            if (!depth_read_from_a_copy(c, g_read_pages, false)) need_memory(g_read_pages);
+            break;
+        case ZHINT:
+            rect_pages(c.x.psm, c.x.bp, c.x.bw, (int)c.x.x0, (int)c.x.y0, (int)(c.x.x0 + c.x.w) - 1, (int)(c.x.y0 + c.x.h) - 1, g_read_pages);
+            if (late_clash(g_read_pages, false)) flush_late();
+            depth_read_from_a_copy(c, g_read_pages, true);
             break;
         case SHOW: show_buffer(c.s); break;
         }
@@ -1507,6 +1564,29 @@ void gpu_read(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_
     c.x = Xfer{true, psm, bp, bw, x, y, w, h, x, y, 0, 0};
     finish();
 }
+// A read of a few pixels of a depth buffer, answered here on the game's thread from the newest copy the drawing thread
+// has (see depth_read_from_a_copy): false if there is none to answer from. The drawing thread is told, so that it takes
+// the next copy at this point of the frame.
+bool gpu_read_small(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t* out) {
+    if (!w || !h || w * h > 64 || (psm != Z32 && psm != Z24 && psm != Z16 && psm != Z16S)) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_mir_m);
+        const Mirror& m = g_mir;
+        if (m.px.empty() || m.bp != bp || m.bw != bw || x + w > (uint32_t)m.w || y + h > (uint32_t)m.h) return false;
+        if (us() - m.taken > 400000) return false;
+        uint32_t mask;
+        if (m.fam == FZ32 && psm == Z32) mask = 0xFFFFFFFFu;
+        else if (m.fam == FZ32 && psm == Z24) mask = 0xFFFFFFu;
+        else if ((m.fam == FZ16 && psm == Z16) || (m.fam == FZ16S && psm == Z16S)) mask = 0xFFFFu;
+        else return false;
+        for (uint32_t j = 0; j < h; ++j)
+            for (uint32_t i = 0; i < w; ++i) out[j * w + i] = m.px[(size_t)(y + j) * m.w + x + i] & mask;
+    }
+    Cmd& c = push(ZHINT);
+    c.x = Xfer{true, psm, bp, bw, x, y, w, h, x, y, 0, 0};
+    g_st_zdirect++;
+    return true;
+}
 void gpu_state(uint32_t* clut) {
     queue_cluts();
     gpu_read(CT32, 0, 16, 0, 0, 1024, 1024);   // all 4 MB
@@ -1520,12 +1600,13 @@ void gpu_show(const Shown& s) {
     submit();
 }
 void gpu_stats(char* out, size_t n) {
-    std::snprintf(out, n, "GPU side busy %llu ms (%llu draws; %llu textures made, %llu ms, %llu sent again unchanged; %llu read back, %llu ms, %llu more answered from a copy made the frame before and %llu spared by a transfer; "
-                  "%llu pictures to the window, %llu ms; %llu batches (%llu on a screen-sized buffer), %llu draws kept for later and drawn in %llu goes, %llu drawn from a copy of their own buffer, %llu pages loaded); game waited %llu ms",
+    std::snprintf(out, n, "GPU side busy %llu ms (%llu draws; %llu textures made, %llu ms, %llu sent again unchanged; %llu read back (%llu for the game, %llu for textures, %llu for transfers, %llu for buffers, %llu other), %llu ms, %llu more answered from a copy made the frame before (%llu of them by the game's thread) and %llu spared by a transfer; "
+                  "%llu pictures to the window, %llu ms, %llu more unchanged and not sent; %llu batches (%llu on a screen-sized buffer), %llu draws kept for later and drawn in %llu goes, %llu drawn from a copy of their own buffer, %llu pages loaded); game waited %llu ms",
                   (unsigned long long)g_st_busy.exchange(0) / 5000, (unsigned long long)g_st_draws.exchange(0) / 5, (unsigned long long)g_st_tex.exchange(0) / 5,
                   (unsigned long long)g_st_tex_us.exchange(0) / 5000, (unsigned long long)g_st_same.exchange(0) / 5, (unsigned long long)g_st_reads.exchange(0) / 5,
-                  (unsigned long long)g_st_read_us.exchange(0) / 5000, (unsigned long long)g_st_zlate.exchange(0) / 5, (unsigned long long)g_st_spared.exchange(0) / 5, (unsigned long long)g_st_shows.exchange(0) / 5,
-                  (unsigned long long)g_st_show_us.exchange(0) / 5000, (unsigned long long)g_st_passes.exchange(0) / 5, (unsigned long long)g_st_big.exchange(0) / 5, (unsigned long long)g_st_late.exchange(0) / 5, (unsigned long long)g_st_flush.exchange(0) / 5,
+                  (unsigned long long)g_st_why[0].exchange(0) / 5, (unsigned long long)g_st_why[1].exchange(0) / 5, (unsigned long long)g_st_why[2].exchange(0) / 5, (unsigned long long)g_st_why[3].exchange(0) / 5, (unsigned long long)g_st_why[4].exchange(0) / 5,
+                  (unsigned long long)g_st_read_us.exchange(0) / 5000, (unsigned long long)(g_st_zlate.exchange(0) + g_st_zdirect.load()) / 5, (unsigned long long)g_st_zdirect.exchange(0) / 5, (unsigned long long)g_st_spared.exchange(0) / 5, (unsigned long long)g_st_shows.exchange(0) / 5,
+                  (unsigned long long)g_st_show_us.exchange(0) / 5000, (unsigned long long)g_st_same_show.exchange(0) / 5, (unsigned long long)g_st_passes.exchange(0) / 5, (unsigned long long)g_st_big.exchange(0) / 5, (unsigned long long)g_st_late.exchange(0) / 5, (unsigned long long)g_st_flush.exchange(0) / 5,
                   (unsigned long long)g_st_selfcopy.exchange(0) / 5, (unsigned long long)g_st_pagein.exchange(0) / 5, (unsigned long long)g_st_wait.exchange(0) / 5000);
 }
 

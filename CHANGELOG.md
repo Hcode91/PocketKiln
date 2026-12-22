@@ -4,6 +4,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS2: the game's thread no longer waits for the drawing thread at each small depth read, and an unchanged picture
+  isn't sent to the window again.** The copy of the depth buffer made the frame before is handed to the game's thread,
+  which answers its 4x4-pixel reads itself (SmackDown vs. Raw 2007's entrances had it waiting 500-800 ms of each second
+  for the drawing thread to work through its queue). A game that takes several screen refreshes for a frame had the same
+  picture sent to the window each refresh: now one in ten of those is. The speed line says what the remaining read-backs
+  were for.
 - **PS3: the log says where a game stuck.** When a game shows no frame for 10 seconds, each of its threads is listed
   with the system call or import it hasn't come back from; and an SPU that stops on something that isn't code (inFAMOUS
   on a phone, in its batch job list, after the install check) lists its registers, the workload's data and where the
