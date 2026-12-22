@@ -4,6 +4,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS2: two things that made the GPU stop and finish its work several times a frame are gone (SmackDown vs. Raw 2007's
+  entrances).** The game looks at 4x4 pixels of the depth buffer for each light, to see whether it is hidden: that is
+  now answered from a copy of the depth buffer taken without waiting at the same point of the frame before, so a
+  light shows or hides one frame late. And it keeps a texture in the memory its crowd figures are drawn in, sending
+  again the strips they went over: a transfer that replaces everything a buffer drew in a page no longer has the page
+  read back first. The speed line in the log counts both. The pictures of all eleven test recordings are unchanged.
 - **Groundwork for Delphi programs (GameMaker 8.1's runner; no game listed yet).** The analyser no longer takes the
   type information, strings and tables that Delphi keeps between its routines for code (Power Star Frenzy: Star
   Archives went from 499 MB of generated C to 43 MB), and the recompiler knows Delphi's ways: try/finally's

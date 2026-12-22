@@ -76,6 +76,7 @@ std::vector<ClutLoad> g_cluts;
 // what makes the GPU finish one batch of drawing and start another (costly on a phone's GPU, which draws a batch
 // tile by tile and has to store and reload the whole buffer in between): drawing to a different buffer, drawing
 // from a copy of the buffer being drawn to, and memory loaded into a buffer that is being drawn to
+std::atomic<uint64_t> g_st_spared{0}, g_st_zlate{0};
 std::atomic<uint64_t> g_st_big{0}, g_st_passes{0}, g_st_selfcopy{0}, g_st_pagein{0};
 GLuint g_pass_fbo = 0;   // the framebuffer the last draw went to (0: something else was done since)
 std::atomic<uint64_t> g_st_busy{0}, g_st_draws{0}, g_st_reads{0}, g_st_read_us{0}, g_st_tex{0}, g_st_tex_us{0}, g_st_wait{0}, g_st_same{0}, g_st_shows{0}, g_st_show_us{0};
@@ -140,12 +141,16 @@ struct Target {
     int w, h;
     GLuint tex = 0, fbo = 0;
     bool valid[PAGES] = {};   // by page of the memory: the texture has its current contents
+    uint64_t draws = 0;       // counts the draws on it
+    uint64_t copy_draws = ~0ull, copy_at = 0;   // when a copy of it was last asked for (depth_read_from_a_copy)
     int page(int px, int py) const { return (int)((bp / 32 + (uint32_t)py * bw + (uint32_t)px) & (PAGES - 1)); }
 };
 std::vector<std::unique_ptr<Target>> g_targets;
 // owner: GS_VRAM is out of date, this target has it. The top byte of each 32-bit word is followed on its own: games keep
 // 4 and 8-bit textures there, under a 24-bit depth buffer or frame, which leaves it alone.
-struct Page { Target* owner = nullptr; uint64_t ver = 1, ver_top = 1; bool top = false; };   // top: the owner's top bytes are newer too
+// dx0..dy1: the part of the page (within it) the owner has drawn on since it took the page: GS_VRAM is still current
+// for the rest
+struct Page { Target* owner = nullptr; uint64_t ver = 1, ver_top = 1; bool top = false; uint8_t dx0 = 0, dy0 = 0, dx1 = 63, dy1 = 63; bool cut = false; };   // cut: a transfer replaced a part of what was drawn;   // top: the owner's top bytes are newer too
 Page g_page[PAGES];
 uint64_t g_clock = 1;
 std::map<uint64_t, GLuint> g_fbos;
@@ -205,8 +210,12 @@ Target& target(uint32_t bp, uint32_t bw, Fam fam, int need_h) {
 void page_out(const Target& t, int px, int py, const uint32_t* s, int stride) {
     int psm = fam_psm(t.fam);
     bool c16 = t.fam == F16 || t.fam == F16S;
-    for (int y = 0; y < t.ph; ++y)
-        for (int x = 0; x < 64; ++x) {
+    // (after a transfer replaced a part of what was drawn, only the rest of it is the target's)
+    const Page& g = g_page[t.page(px, py)];
+    int ax = 0, bx = 63, ay = 0, by = t.ph - 1;
+    if (g.cut) { ax = g.dx0; bx = g.dx1; ay = g.dy0; by = std::min<int>(g.dy1, t.ph - 1); }
+    for (int y = ay; y <= by; ++y)
+        for (int x = ax; x <= bx; ++x) {
             uint32_t v = s[y * stride + x];
             write_px(psm, t.bp, t.bw, (uint32_t)(px * 64 + x), (uint32_t)(py * t.ph + y), c16 ? c32to16(v) : v);
         }
@@ -253,7 +262,7 @@ void read_back(Target* t, const std::vector<int>& pages) {
         g_st_reads++;
         g_st_read_us += us() - t0;
     }
-    for (int p : pages) if (g_page[p].owner == t) g_page[p].owner = nullptr;
+    for (int p : pages) if (g_page[p].owner == t) { g_page[p].owner = nullptr; g_page[p].cut = false; }
 }
 void need_memory(const std::vector<int>& pages) {
     for (int p : pages) while (g_page[p].owner) read_back(g_page[p].owner, pages);
@@ -313,15 +322,25 @@ void refresh(Target& t, int x0, int y0, int x1, int y1) {
         }
 }
 void drawn(Target& t, int x0, int y0, int x1, int y1, bool top) {   // top: the words' top bytes too
+    t.draws++;
     int px1 = std::min(x1 >> 6, (int)t.bw - 1), py1 = std::min(y1, t.h - 1) / t.ph;
     ++g_clock;
     for (int py = y0 / t.ph; py <= py1; ++py)
         for (int px = x0 >> 6; px <= px1; ++px) {
             int p = t.page(px, py);
             Page& g = g_page[p];
+            uint8_t lx0 = (uint8_t)(std::max(x0, px * 64) - px * 64), lx1 = (uint8_t)(std::min(x1, px * 64 + 63) - px * 64);
+            uint8_t ly0 = (uint8_t)(std::max(y0, py * t.ph) - py * t.ph), ly1 = (uint8_t)(std::min(y1, py * t.ph + t.ph - 1) - py * t.ph);
             if (g.owner != &t) {
                 for (auto& o : g_targets) o->valid[p] = false;
                 g.top = false;
+                g.dx0 = lx0; g.dy0 = ly0; g.dx1 = lx1; g.dy1 = ly1;
+                g.cut = false;
+            } else if (!t.valid[p]) {
+                // (not reached: a draw brings its pages up to date first, which hands such a page back to the memory)
+                g.dx0 = 0; g.dy0 = 0; g.dx1 = 63; g.dy1 = (uint8_t)(t.ph - 1); g.cut = false;
+            } else {
+                g.dx0 = std::min(g.dx0, lx0); g.dy0 = std::min(g.dy0, ly0); g.dx1 = std::max(g.dx1, lx1); g.dy1 = std::max(g.dy1, ly1);
             }
             g.owner = &t;
             g.ver = g_clock;
@@ -985,7 +1004,37 @@ void xfer_begin(const Xfer& x) {
             for (uint32_t px = (x.x0 + (uint32_t)l.pw - 1) >> l.pws; (px + 1) << l.pws <= x.x0 + x.w; ++px)
                 g_page[(x.bp / 32 + py * per_row + px) & (PAGES - 1)].owner = nullptr;
     }
-    need_memory(g_x_pages);
+    // Nor do pages it replaces the drawn-on part of: the memory is current for the rest already. (SmackDown vs. Raw
+    // 2007 keeps a texture in the memory its crowd figures are drawn in, and sends again the strips they went over:
+    // reading the page back first made the GPU finish everything it had been given, several times a frame.)
+    static std::vector<int> rest;
+    rest.clear();
+    bool some = false;
+    if (x.psm == CT32 && (x.bp & 31) == 0 && x.bw && x.x0 + x.w <= 2048 && x.y0 + x.h <= 2048) {
+        static bool kept[PAGES];
+        for (uint32_t py = x.y0 >> 5; py <= (x.y0 + x.h - 1) >> 5; ++py)
+            for (uint32_t px = x.x0 >> 6; px <= (x.x0 + x.w - 1) >> 6; ++px) {
+                int p = (int)((x.bp / 32 + py * x.bw + px) & (PAGES - 1));
+                Page& g = g_page[p];
+                if (!g.owner || g.owner->fam != F32 || (g.owner->bp & 31)) continue;
+                int lx0 = (int)std::max(x.x0, px * 64) - (int)(px * 64), lx1 = (int)std::min(x.x0 + x.w - 1, px * 64 + 63) - (int)(px * 64);
+                int ly0 = (int)std::max(x.y0, py * 32) - (int)(py * 32), ly1 = (int)std::min(x.y0 + x.h - 1, py * 32 + 31) - (int)(py * 32);
+                bool tall = ly0 <= g.dy0 && ly1 >= g.dy1, wide = lx0 <= g.dx0 && lx1 >= g.dx1;
+                if (tall && wide) { g.owner = nullptr; g.cut = false; g_st_spared++; continue; }
+                // a strip off one side of it (textures are sent in strips): the rest is still the target's
+                bool cut = true;
+                if (tall && lx0 <= g.dx0 && lx1 >= g.dx0) g.dx0 = (uint8_t)(lx1 + 1);
+                else if (tall && lx1 >= g.dx1 && lx0 <= g.dx1) g.dx1 = (uint8_t)(lx0 - 1);
+                else if (wide && ly0 <= g.dy0 && ly1 >= g.dy0) g.dy0 = (uint8_t)(ly1 + 1);
+                else if (wide && ly1 >= g.dy1 && ly0 <= g.dy1) g.dy1 = (uint8_t)(ly0 - 1);
+                else cut = false;
+                if (cut) { g.cut = true; kept[p] = true; some = true; g_st_spared++; }
+            }
+        if (some) {
+            for (int p : g_x_pages) { if (!kept[p]) rest.push_back(p); kept[p] = false; }
+        }
+    }
+    need_memory(some ? rest : g_x_pages);
     written(g_x_pages);
 }
 
@@ -1101,6 +1150,84 @@ size_t replaced(const Chunk& ch, size_t i) {
     return end;
 }
 
+// A game reading a few pixels of the depth buffer (SmackDown vs. Raw 2007 looks whether each of its lights is hidden,
+// 4x4 pixels at a time, several times a frame) made the GPU finish everything it had been given each time, which on a
+// phone is most of a frame's time. Such a read is answered from a copy of the depth buffer taken, without waiting, at
+// the same read the frame before: a light shows or hides a frame late. (Lights off the screen read whatever lies past
+// the depth buffer, which can be a colour buffer: the same goes for those.)
+struct ZSnap { GLuint pbo = 0; GLsync fence = nullptr; Target* t = nullptr; int w = 0, h = 0; uint64_t taken = 0, order = 0; };
+ZSnap g_zs[4];
+uint64_t g_zs_order = 0;
+bool depth_read_from_a_copy(const Cmd& c, const std::vector<int>& pages) {
+    if (c.x.psm != Z32 && c.x.psm != Z24 && c.x.psm != Z16 && c.x.psm != Z16S) return false;
+    if (c.x.w * c.x.h > 64) return false;
+    Target* t = nullptr;
+    for (int p : pages)
+        if (Target* o = g_page[p].owner) {
+            if ((t && o != t) || g_page[p].cut) return false;
+            t = o;
+        }
+    if (!t) return false;
+    uint64_t now = us();
+    // the newest copy that has arrived
+    ZSnap* have = nullptr;
+    for (ZSnap& z : g_zs) {
+        if (!z.fence || z.t != t || z.w != t->w || z.h != t->h) continue;
+        GLenum r = glClientWaitSync(z.fence, 0, 0);
+        if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) continue;
+        if (!have || z.order > have->order) have = &z;
+    }
+    if (have && now - have->taken > 400000) have = nullptr;   // from another scene by now
+    // a copy of it as it is now, for the next time
+    const int bpp = is_z(t->fam) ? 16 : 4;
+    if (t->copy_draws != t->draws && now - t->copy_at > 8000) {
+        ZSnap* into = nullptr;
+        for (ZSnap& z : g_zs) {
+            if (&z == have) continue;
+            bool free_ = !z.fence;
+            if (!free_) { GLenum r = glClientWaitSync(z.fence, 0, 0); free_ = r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED; }
+            if (free_ && (!into || z.order < into->order)) into = &z;
+        }
+        if (into) {
+            if (into->fence) glDeleteSync(into->fence);
+            if (!into->pbo) glGenBuffers(1, &into->pbo);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, into->pbo);
+            if (into->w != t->w || into->h != t->h) glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)t->w * t->h * 16, nullptr, GL_STREAM_READ);   // (room for either kind)
+            g_pass_fbo = 0;
+            glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            if (is_z(t->fam)) glReadPixels(0, 0, t->w, t->h, GL_RGBA_INTEGER, GL_UNSIGNED_INT, nullptr);
+            else glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            into->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            glFlush();
+            into->t = t; into->w = t->w; into->h = t->h; into->taken = now; into->order = ++g_zs_order;
+            t->copy_draws = t->draws; t->copy_at = now;
+        }
+    }
+    if (!have) return false;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, have->pbo);
+    const uint32_t* q = (const uint32_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)t->w * t->h * bpp, GL_MAP_READ_BIT);
+    if (!q) { glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); return false; }
+    static bool want[PAGES];
+    for (int p : pages) if (g_page[p].owner == t) want[p] = true;
+    uint32_t b[64 * 64];
+    for (int py = 0; py * t->ph < t->h; ++py)
+        for (int px = 0; px < (int)t->bw; ++px) {
+            int p = t->page(px, py);
+            if (!want[p]) continue;
+            want[p] = false;
+            for (int y = 0; y < t->ph; ++y)
+                for (int x = 0; x < 64; ++x) b[y * 64 + x] = q[((size_t)(py * t->ph + y) * t->w + px * 64 + x) * (size_t)(bpp / 4)];
+            page_out(*t, px, py, b, 64);   // (the page stays the target's: the memory only holds what the game asked for)
+        }
+    for (int p : pages) want[p] = false;
+    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    g_st_zlate++;
+    return true;
+}
+
 void run(Chunk& ch) {
     uint64_t t0 = us();
     if (!ch.verts.empty()) {
@@ -1122,7 +1249,7 @@ void run(Chunk& ch) {
         case FETCH:
             rect_pages(c.x.psm, c.x.bp, c.x.bw, (int)c.x.x0, (int)c.x.y0, (int)(c.x.x0 + c.x.w) - 1, (int)(c.x.y0 + c.x.h) - 1, g_read_pages);
             if (late_clash(g_read_pages, false)) flush_late();
-            need_memory(g_read_pages);
+            if (!depth_read_from_a_copy(c, g_read_pages)) need_memory(g_read_pages);
             break;
         case SHOW: show_buffer(c.s); break;
         }
@@ -1393,11 +1520,11 @@ void gpu_show(const Shown& s) {
     submit();
 }
 void gpu_stats(char* out, size_t n) {
-    std::snprintf(out, n, "GPU side busy %llu ms (%llu draws; %llu textures made, %llu ms, %llu sent again unchanged; %llu read back, %llu ms; "
+    std::snprintf(out, n, "GPU side busy %llu ms (%llu draws; %llu textures made, %llu ms, %llu sent again unchanged; %llu read back, %llu ms, %llu more answered from a copy made the frame before and %llu spared by a transfer; "
                   "%llu pictures to the window, %llu ms; %llu batches (%llu on a screen-sized buffer), %llu draws kept for later and drawn in %llu goes, %llu drawn from a copy of their own buffer, %llu pages loaded); game waited %llu ms",
                   (unsigned long long)g_st_busy.exchange(0) / 5000, (unsigned long long)g_st_draws.exchange(0) / 5, (unsigned long long)g_st_tex.exchange(0) / 5,
                   (unsigned long long)g_st_tex_us.exchange(0) / 5000, (unsigned long long)g_st_same.exchange(0) / 5, (unsigned long long)g_st_reads.exchange(0) / 5,
-                  (unsigned long long)g_st_read_us.exchange(0) / 5000, (unsigned long long)g_st_shows.exchange(0) / 5,
+                  (unsigned long long)g_st_read_us.exchange(0) / 5000, (unsigned long long)g_st_zlate.exchange(0) / 5, (unsigned long long)g_st_spared.exchange(0) / 5, (unsigned long long)g_st_shows.exchange(0) / 5,
                   (unsigned long long)g_st_show_us.exchange(0) / 5000, (unsigned long long)g_st_passes.exchange(0) / 5, (unsigned long long)g_st_big.exchange(0) / 5, (unsigned long long)g_st_late.exchange(0) / 5, (unsigned long long)g_st_flush.exchange(0) / 5,
                   (unsigned long long)g_st_selfcopy.exchange(0) / 5, (unsigned long long)g_st_pagein.exchange(0) / 5, (unsigned long long)g_st_wait.exchange(0) / 5000);
 }
