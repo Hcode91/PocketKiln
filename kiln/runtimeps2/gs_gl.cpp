@@ -22,6 +22,7 @@
 #include <thread>
 
 namespace ps2 {
+void vk_probe();   // vk_probe.cpp
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -587,6 +588,7 @@ bool gl_setup() {
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     log("GS: drawing on the GPU (%s)", (const char*)glGetString(GL_RENDERER));
+    vk_probe();
     return true;
 }
 

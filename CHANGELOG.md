@@ -4,6 +4,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS2: the log says what the phone's Vulkan driver can do** (its name and version, and the extensions a Vulkan
+  version of the GS renderer would use to read the pixel it draws over). The first step of that renderer: which way
+  it is written depends on the answer.
 - **PS3: an SPU's atomic update of a line of memory can no longer wipe out a PPU thread's update there (inFAMOUS
   stopping after its install check on a phone).** The phone's log showed the SPUs' code loaded right, the SPUs running
   off to address 0 in the batch job list, and the main thread waiting on them for good. GETLLAR / PUTLLC and the PPU's
