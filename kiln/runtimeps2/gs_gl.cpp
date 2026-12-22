@@ -73,7 +73,7 @@ uint64_t g_clut_key[3] = {~0ull, ~0ull, ~0ull};   // the CLUT load last asked fo
 // some they never use, from wherever the register happens to point (the frame buffer, which would be read back)
 struct ClutLoad { uint64_t r[3]; };
 std::vector<ClutLoad> g_cluts;
-std::atomic<uint64_t> g_st_busy{0}, g_st_draws{0}, g_st_reads{0}, g_st_read_us{0}, g_st_tex{0}, g_st_tex_us{0}, g_st_wait{0};
+std::atomic<uint64_t> g_st_busy{0}, g_st_draws{0}, g_st_reads{0}, g_st_read_us{0}, g_st_tex{0}, g_st_tex_us{0}, g_st_wait{0}, g_st_same{0}, g_st_shows{0}, g_st_show_us{0};
 
 void submit() {
     if (!g_ch || g_ch->cmds.empty()) return;
@@ -481,7 +481,7 @@ GLuint link(const std::string& vs, const std::string& fs) {
 }
 struct Prog { GLuint p = 0; GLint size = -1, u = -1; } g_prog[4];   // bit 0: textured, bit 1: depth
 struct ShowProg { GLuint p = 0; GLint src = -1; } g_show[2];        // [1]: to the window (upside down for GL)
-GLuint g_vao = 0, g_vbo = 0, g_vao0 = 0, g_pal = 0, g_tmp = 0, g_out = 0, g_out_fbo = 0;
+GLuint g_vao = 0, g_vbo = 0, g_vao0 = 0, g_pal = 0, g_tmp = 0, g_out = 0, g_out_fbo = 0, g_smooth = 0;
 int g_tmp_w = 0, g_tmp_h = 0, g_out_w = 0, g_out_h = 0;
 uint32_t g_clut[256];
 uint64_t g_clut_hash = 0;
@@ -537,6 +537,11 @@ bool gl_setup() {
     glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, s));
     g_pal = new_tex(GL_NEAREST);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 1);
+    glGenSamplers(1, &g_smooth);   // for the picture on the window
+    glSamplerParameteri(g_smooth, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(g_smooth, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glSamplerParameteri(g_smooth, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(g_smooth, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glDisable(GL_DITHER);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
@@ -551,7 +556,7 @@ struct TexKey {
     uint64_t clut;
     bool operator<(const TexKey& o) const { return std::memcmp(this, &o, sizeof *this) < 0; }
 };
-struct TexEntry { GLuint tex = 0; uint64_t ver = 0, used = 0; size_t bytes = 0; std::vector<int> stale; };
+struct TexEntry { GLuint tex = 0; uint64_t ver = 0, used = 0, hash = 0; size_t bytes = 0; std::vector<int> stale; };
 std::map<TexKey, TexEntry> g_texs;
 size_t g_tex_bytes = 0;
 
@@ -669,6 +674,16 @@ Bound texture_for(const Cmd& c, const Target* ct, const Target* zt) {
         e.stale.clear();
         for (int p : all) if (stale(p)) e.stale.push_back(p);   // not used by this draw, so not read back
         decode(s, w, h, px);
+        // games that keep textures in a small part of the memory send them again for each frame: the same pixels
+        // needn't go to the GPU again
+        uint64_t hash = 0x9E3779B97F4A7C15ull;
+        for (uint32_t v : px) hash = (hash ^ v) * 0xFF51AFD7ED558CCDull, hash ^= hash >> 29;
+        if (e.tex && e.hash == hash) {
+            e.ver = ++g_clock;
+            g_st_same++;
+            return {e.tex, 0, 0, 0};
+        }
+        e.hash = hash;
         glActiveTexture(GL_TEXTURE0);
         if (!e.tex) {
             e.tex = new_tex(GL_NEAREST);
@@ -818,19 +833,20 @@ void show(GLuint tex, float x, float y, float sw, float sh, int w, int h) {
     glDisable(GL_SCISSOR_TEST);
     glActiveTexture(GL_TEXTURE0);
     if (g_gs_host.gl && g_gs_host.gl->begin && !g_gs_host.frame) {
+        uint64_t t0 = us();
         if (!g_gs_host.gl->begin(&ww, &wh)) return;
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, ww, wh);
         glUseProgram(g_show[1].p);
         glUniform4f(g_show[1].src, x, y, sw, sh);
         glBindTexture(GL_TEXTURE_2D, tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glBindSampler(0, g_smooth);
         glBindVertexArray(g_vao0);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glBindSampler(0, 0);
         g_gs_host.gl->end();
+        g_st_shows++;
+        g_st_show_us += us() - t0;
         return;
     }
     if (!g_gs_host.frame) return;
@@ -1175,10 +1191,12 @@ void gpu_show(const Shown& s) {
     submit();
 }
 void gpu_stats(char* out, size_t n) {
-    std::snprintf(out, n, "GPU side busy %llu ms (%llu draws; %llu textures made, %llu ms; %llu read back, %llu ms); game waited %llu ms",
+    std::snprintf(out, n, "GPU side busy %llu ms (%llu draws; %llu textures made, %llu ms, %llu sent again unchanged; %llu read back, %llu ms; "
+                  "%llu pictures to the window, %llu ms); game waited %llu ms",
                   (unsigned long long)g_st_busy.exchange(0) / 5000, (unsigned long long)g_st_draws.exchange(0) / 5, (unsigned long long)g_st_tex.exchange(0) / 5,
-                  (unsigned long long)g_st_tex_us.exchange(0) / 5000, (unsigned long long)g_st_reads.exchange(0) / 5, (unsigned long long)g_st_read_us.exchange(0) / 5000,
-                  (unsigned long long)g_st_wait.exchange(0) / 5000);
+                  (unsigned long long)g_st_tex_us.exchange(0) / 5000, (unsigned long long)g_st_same.exchange(0) / 5, (unsigned long long)g_st_reads.exchange(0) / 5,
+                  (unsigned long long)g_st_read_us.exchange(0) / 5000, (unsigned long long)g_st_shows.exchange(0) / 5,
+                  (unsigned long long)g_st_show_us.exchange(0) / 5000, (unsigned long long)g_st_wait.exchange(0) / 5000);
 }
 
 } // namespace ps2

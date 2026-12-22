@@ -36,11 +36,14 @@ std::atomic<bool> g_paused{false};
 // ---- OpenGL ES for the GPU renderer (called on its thread) ----
 // The window can come and go (the activity's surface): a pbuffer stands in while there's none. The surface follows
 // g_win at the start of each frame; when the activity loses its surface it waits (a little) for the renderer to let go.
+// While there is a window it stays the current surface: changing surfaces for every picture makes the driver finish
+// everything it has been given each time.
 EGLDisplay g_dpy = EGL_NO_DISPLAY;
 EGLConfig g_cfg = nullptr;
 EGLContext g_ctx = EGL_NO_CONTEXT;
 EGLSurface g_pb = EGL_NO_SURFACE, g_ws = EGL_NO_SURFACE;
 ANativeWindow* g_ws_win = nullptr;   // the window g_ws draws to
+bool g_ws_current = false;           // g_ws is the current surface (else the pbuffer)
 std::condition_variable g_win_cv;
 
 bool gl_init() {
@@ -61,6 +64,7 @@ bool gl_init() {
 void gl_drop_window() {   // (g_win_m held)
     if (g_ws == EGL_NO_SURFACE) return;
     eglMakeCurrent(g_dpy, g_pb, g_pb, g_ctx);
+    g_ws_current = false;
     eglDestroySurface(g_dpy, g_ws);
     g_ws = EGL_NO_SURFACE;
     g_ws_win = nullptr;
@@ -76,21 +80,24 @@ bool gl_begin(int* w, int* h) {
         if (g_ws == EGL_NO_SURFACE) return false;
         g_ws_win = g_win;
     }
-    if (!eglMakeCurrent(g_dpy, g_ws, g_ws, g_ctx)) { gl_drop_window(); return false; }
-    eglSwapInterval(g_dpy, 0);   // the game paces itself
+    if (!g_ws_current) {
+        if (!eglMakeCurrent(g_dpy, g_ws, g_ws, g_ctx)) { gl_drop_window(); return false; }
+        g_ws_current = true;
+        eglSwapInterval(g_dpy, 0);   // the game paces itself
+    }
     EGLint ww = 0, wh = 0;
     eglQuerySurface(g_dpy, g_ws, EGL_WIDTH, &ww);
     eglQuerySurface(g_dpy, g_ws, EGL_HEIGHT, &wh);
     *w = ww; *h = wh;
     if (ww > 0 && wh > 0) return true;
     eglMakeCurrent(g_dpy, g_pb, g_pb, g_ctx);
+    g_ws_current = false;
     return false;
 }
 
 void gl_end() {
     std::lock_guard<std::mutex> g(g_win_m);
     if (g_ws != EGL_NO_SURFACE && !eglSwapBuffers(g_dpy, g_ws)) gl_drop_window();
-    if (g_ws != EGL_NO_SURFACE) eglMakeCurrent(g_dpy, g_pb, g_pb, g_ctx);   // off the window between frames
 }
 
 const ps2::GsGl g_android_gl = {gl_init, gl_begin, gl_end};
