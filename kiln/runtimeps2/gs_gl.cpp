@@ -420,12 +420,21 @@ void main() {
     vCol = aCol; vTex = aTex.xyz; vFog = aTex.w; vZ = aZ; vZi = aZi;
 }
 )";
-// U: the state (see draw()); colours are whole numbers 0..255 throughout
+// U: the state's numbers (see draw_now()); colours are whole numbers 0..255 throughout. What decides which work a
+// draw needs (the capitals: texture function, tests, blending, formats) is fixed when the program is made, one program
+// per combination met (program_for), so a pixel does only its draw's work, and reads what's under it only when the
+// draw uses that (NEED_RAW). With everything in uniforms instead, every pixel of every draw went through all the
+// choices and always read both buffers back: on a Snapdragon 8 Gen 2 the GPU then spent two thirds of each second of
+// a SmackDown vs. Raw 2007 entrance drawing, at 16 pictures a second.
 const char* FS = R"(
 precision highp float; precision highp int; precision highp sampler2D; precision highp usampler2D;
 uniform ivec4 U[12];
 in vec4 vCol; in vec3 vTex; in float vFog; in float vZ; flat in uint vZi;
+#ifdef NEED_RAW
 layout(location=0) inout highp vec4 oC;
+#else
+layout(location=0) out highp vec4 oC;
+#endif
 #ifdef USE_Z
 layout(location=1) inout highp uvec4 oZ;
 #endif
@@ -437,87 +446,176 @@ int wrap(int c, int size, int mode, int mn, int mx) {
     if (mode == 2) return clamp(c, mn, mx);
     return (c & mn) | mx;
 }
-// U[6]: w, h, wms, wmt; U[7]: minu, maxu, minv, maxv; U[8]: from a target: x, y, kind, csa; U[9]: ta0, ta1, aem, bilinear
+// U[6]: w, h; U[7]: minu, maxu, minv, maxv; U[8]: from a target: x, y, -, csa; U[9]: ta0, ta1, aem
 ivec4 texel(int u, int v) {
-    u = wrap(u, U[6].x, U[6].z, U[7].x, U[7].y);
-    v = wrap(v, U[6].y, U[6].w, U[7].z, U[7].w);
+    u = wrap(u, U[6].x, WMS, U[7].x, U[7].y);
+    v = wrap(v, U[6].y, WMT, U[7].z, U[7].w);
     ivec4 t = ivec4(texelFetch(uTex, ivec2(u, v) + U[8].xy, 0) * 255.0 + 0.5);
-    int kind = U[8].z;
-    if (kind == 0) return t;
-    if (kind == 1) { t.a = (U[9].z != 0 && t.rgb == ivec3(0)) ? 0 : U[9].x; return t; }                        // 24-bit
-    if (kind == 2) { t.a = t.a >= 128 ? U[9].y : (U[9].z != 0 && t.rgb == ivec3(0)) ? 0 : U[9].x; return t; }  // 16-bit
-    int i = kind == 3 ? t.a : U[8].w * 16 + (kind == 4 ? (t.a & 15) : (t.a >> 4));                              // T8H, T4HL, T4HH
+#if KIND == 0
+    return t;
+#elif KIND == 1
+    t.a = (U[9].z != 0 && t.rgb == ivec3(0)) ? 0 : U[9].x; return t;                        // 24-bit
+#elif KIND == 2
+    t.a = t.a >= 128 ? U[9].y : (U[9].z != 0 && t.rgb == ivec3(0)) ? 0 : U[9].x; return t;  // 16-bit
+#else
+    int i = KIND == 3 ? t.a : U[8].w * 16 + (KIND == 4 ? (t.a & 15) : (t.a >> 4));          // T8H, T4HL, T4HH
     return ivec4(texelFetch(uPal, ivec2(i, 0), 0) * 255.0 + 0.5);
+#endif
 }
 ivec4 tex(vec2 uv) {
-    if (U[9].w == 0) { ivec2 i = ivec2(floor(uv + 0.002)); return texel(i.x, i.y); }
+#if BILIN == 0
+    ivec2 i = ivec2(floor(uv + 0.002)); return texel(i.x, i.y);
+#else
     uv -= 0.5;
     ivec2 i = ivec2(floor(uv));
     vec2 f = uv - vec2(i);
     vec4 a = mix(vec4(texel(i.x, i.y)), vec4(texel(i.x + 1, i.y)), f.x);
     vec4 b = mix(vec4(texel(i.x, i.y + 1)), vec4(texel(i.x + 1, i.y + 1)), f.x);
     return ivec4(mix(a, b, f.y) + 0.5);
+#endif
 }
 #endif
 uint pack16(ivec4 c) { return uint(c.r >> 3) | uint(c.g >> 3) << 5 | uint(c.b >> 3) << 10 | uint(c.a >> 7) << 15; }
 void main() {
     ivec4 c = ivec4(vCol + 0.004);
-    // U[0]: tfx, tcc, fst, fge; U[1]: fog colour, frame kind (0: 32, 1: 24, 2: 16 bits)
+    // U[1]: fog colour
 #ifdef TME
-    vec2 uv = U[0].z != 0 ? vTex.xy : vTex.xy / vTex.z;
-    ivec4 t = tex(uv);
-    if (U[0].x == 0) { c.rgb = min(c.rgb * t.rgb >> 7, 255); if (U[0].y != 0) c.a = min(c.a * t.a >> 7, 255); }
-    else if (U[0].x == 1) { c.rgb = t.rgb; if (U[0].y != 0) c.a = t.a; }
-    else { c.rgb = min((c.rgb * t.rgb >> 7) + c.a, 255); if (U[0].y != 0) c.a = U[0].x == 2 ? min(c.a + t.a, 255) : t.a; }
+#if FST != 0
+    vec2 uv = vTex.xy;
+#else
+    vec2 uv = vTex.xy / vTex.z;
 #endif
-    if (U[0].w != 0) { int f = int(vFog + 0.004); c.rgb = (c.rgb * f + U[1].rgb * (255 - f)) >> 8; }
-    // U[2]: ate, atst, aref, afail
-    bool wrgb = true, wa = true, wz = U[4].z != 0;
-    if (U[2].x != 0) {
-        int m = U[2].y, r = U[2].z;
-        bool ok = m == 1 || (m == 2 && c.a < r) || (m == 3 && c.a <= r) || (m == 4 && c.a == r) || (m == 5 && c.a >= r) || (m == 6 && c.a > r) || (m == 7 && c.a != r);
+    ivec4 t = tex(uv);
+#if TFX == 0
+    c.rgb = min(c.rgb * t.rgb >> 7, 255);
+#if TCC != 0
+    c.a = min(c.a * t.a >> 7, 255);
+#endif
+#elif TFX == 1
+    c.rgb = t.rgb;
+#if TCC != 0
+    c.a = t.a;
+#endif
+#else
+    c.rgb = min((c.rgb * t.rgb >> 7) + c.a, 255);
+#if TCC != 0
+    c.a = TFX == 2 ? min(c.a + t.a, 255) : t.a;
+#endif
+#endif
+#endif
+#if FGE != 0
+    { int f = int(vFog + 0.004); c.rgb = (c.rgb * f + U[1].rgb * (255 - f)) >> 8; }
+#endif
+    // the alpha test (U[2].z: aref) and what failing it leaves unwritten
+    bool wrgb = true, wa = true, wz = ZWR != 0;
+#if ATE != 0
+    {
+        int r = U[2].z;
+        bool ok = ATST == 1 || (ATST == 2 && c.a < r) || (ATST == 3 && c.a <= r) || (ATST == 4 && c.a == r) || (ATST == 5 && c.a >= r) || (ATST == 6 && c.a > r) || (ATST == 7 && c.a != r);
         if (!ok) {
-            if (U[2].w == 0) discard;
-            if (U[2].w == 1) wz = false;
-            else if (U[2].w == 2) { wrgb = false; wa = false; }
-            else { wa = false; wz = false; }
+#if AFAIL == 0
+            discard;
+#elif AFAIL == 1
+            wz = false;
+#elif AFAIL == 2
+            wrgb = false; wa = false;
+#else
+            wa = false; wz = false;
+#endif
         }
     }
+#endif
+#ifdef NEED_RAW
     ivec4 raw = ivec4(oC * 255.0 + 0.5), dst = raw;
-    int fk = U[1].w;
-    if (fk == 1) dst.a = 128;
-    // U[3]: date, datm, pabe, fba; U[4]: ztst, z max kind, z write, z flat
-    if (U[3].x != 0 && (raw.a >> 7) != U[3].y) discard;
+#if FK == 1
+    dst.a = 128;
+#endif
+#else
+    const ivec4 raw = ivec4(0), dst = ivec4(0);   // (not used: NEED_RAW is set for every draw that does)
+#endif
+#if DATE != 0
+    if ((raw.a >> 7) != DATM) discard;
+#endif
 #ifdef USE_Z
-    uint z = U[4].w != 0 ? vZi : uint(clamp(vZ, 0.0, 4294967040.0));
-    uint zm = U[4].y == 0 ? 0xFFFFFFFFu : U[4].y == 1 ? 0xFFFFFFu : 0xFFFFu;
+#if ZFLAT != 0
+    uint z = vZi;
+#else
+    uint z = uint(clamp(vZ, 0.0, 4294967040.0));
+#endif
+#if ZK == 0
+    const uint zm = 0xFFFFFFFFu;
+#elif ZK == 1
+    const uint zm = 0xFFFFFFu;
+#else
+    const uint zm = 0xFFFFu;
+#endif
     z = min(z, zm);
-    uint zd = oZ.r & zm;
-    if (U[4].x == 0 || (U[4].x == 2 && z < zd) || (U[4].x == 3 && z <= zd)) discard;
+#if ZTST == 0
+    discard;
+#elif ZTST == 2
+    if (z < (oZ.r & zm)) discard;
+#elif ZTST == 3
+    if (z <= (oZ.r & zm)) discard;
+#endif
+#if ZWR == 0
+    // tested but not written. A program that never writes oZ at all loses the depth under its pixels on some drivers
+    // (Mesa: wrestlers lost their second pass), so the write stays in the program, behind a uniform that is 0
+    if (U[4].z != 0) oZ = uvec4((oZ.r & ~zm) | z, 0u, 0u, 1u);
+#elif ZK == 0
+    if (wz) oZ = uvec4(z, 0u, 0u, 1u);
+#else
     if (wz) oZ = uvec4((oZ.r & ~zm) | z, 0u, 0u, 1u);
 #endif
-    // U[5]: blend a, b, c, d (a = -1: off); U[10]: fix, colclamp, frame mask
-    if (U[5].x >= 0 && (U[3].z == 0 || c.a >= 128)) {
-        ivec3 A = U[5].x == 0 ? c.rgb : U[5].x == 1 ? dst.rgb : ivec3(0);
-        ivec3 B = U[5].y == 0 ? c.rgb : U[5].y == 1 ? dst.rgb : ivec3(0);
-        int C = U[5].z == 0 ? c.a : U[5].z == 1 ? dst.a : U[10].x;
-        ivec3 D = U[5].w == 0 ? c.rgb : U[5].w == 1 ? dst.rgb : ivec3(0);
+#endif
+    // BA..BD: blend a, b, c, d (BA = -1: off); U[10]: fix, -, frame mask
+#if BA >= 0
+#if PABE != 0
+    if (c.a >= 128)
+#endif
+    {
+        ivec3 A = BA == 0 ? c.rgb : BA == 1 ? dst.rgb : ivec3(0);
+        ivec3 B = BB == 0 ? c.rgb : BB == 1 ? dst.rgb : ivec3(0);
+        int C = BC == 0 ? c.a : BC == 1 ? dst.a : U[10].x;
+        ivec3 D = BD == 0 ? c.rgb : BD == 1 ? dst.rgb : ivec3(0);
         c.rgb = ((A - B) * C >> 7) + D;
     }
-    c.rgb = U[10].y != 0 ? clamp(c.rgb, 0, 255) : c.rgb & 255;
-    if (U[3].w != 0) c.a |= 128;
+#endif
+#if COLCLAMP != 0
+    c.rgb = clamp(c.rgb, 0, 255);
+#else
+    c.rgb = c.rgb & 255;
+#endif
+#if FBA != 0
+    c.a |= 128;
+#endif
+#if ATE != 0 && AFAIL >= 2
     if (!wa) c.a = dst.a;
+#if AFAIL == 2
     if (!wrgb) c = raw;   // (neither)
-    ivec4 m = ivec4(U[10].z, U[10].z >> 8, U[10].z >> 16, U[10].z >> 24) & 255;
-    if (fk == 2) {
-        uint n = pack16(c), o = pack16(raw), mm = pack16(m);
+#endif
+#endif
+#if FK == 2
+    {
+        uint n = pack16(c);
+#if MASKED != 0
+        ivec4 m = ivec4(U[10].z, U[10].z >> 8, U[10].z >> 16, U[10].z >> 24) & 255;
+        uint o = pack16(raw), mm = pack16(m);
         n = (n & ~mm) | (o & mm);
+#endif
         c = ivec4(int(n & 31u) << 3, int((n >> 5) & 31u) << 3, int((n >> 10) & 31u) << 3, (n >> 15) != 0u ? 128 : 0);
-    } else {
-        c = (c & ~m) | (raw & m);
-        if (fk == 1) c.a = raw.a;
     }
-    oC = vec4(c) / 255.0;
+#else
+#if MASKED != 0
+    {
+        ivec4 m = ivec4(U[10].z, U[10].z >> 8, U[10].z >> 16, U[10].z >> 24) & 255;
+        c = (c & ~m) | (raw & m);
+    }
+#endif
+#if FK == 1 && defined(NEED_RAW)
+    c.a = raw.a;
+#endif
+#endif
+    oC = vec4(c) / 255.0;   // (a 24-bit frame's alpha is kept by the colour mask when it isn't read: draw_now)
 }
 )";
 const char* SHOW_VS = R"(
@@ -528,6 +626,28 @@ const char* SHOW_FS = R"(
 precision highp float; uniform highp sampler2D uTex; in vec2 vUv; out vec4 o;
 void main() { o = vec4(texture(uTex, vUv).rgb, 1.0); }
 )";
+
+struct Prog { GLuint p = 0; GLint size = -1, u = -1; };
+// One program per combination of what a draw needs (see FS), made when first met.
+struct Kind {
+    int tme, use_z, tfx, tcc, fst, fge, fk, ate, atst, afail, date, datm, pabe, fba, ztst, zk, zwr, zflat, ba, bb, bc, bd,
+        wms, wmt, kind, bilin, colclamp, masked;
+    bool need_raw() const {
+        return date || masked || (ate && afail >= 2) || (ba >= 0 && (ba == 1 || bb == 1 || bc == 1 || bd == 1));
+    }
+    uint64_t key() const {
+        uint64_t k = 0;
+        auto put = [&k](int v, int bits) { k = k << bits | (uint64_t)(v & ((1 << bits) - 1)); };
+        put(tme, 1); put(use_z, 1); put(tfx, 2); put(tcc, 1); put(fst, 1); put(fge, 1); put(fk, 2); put(ate, 1); put(atst, 3);
+        put(afail, 2); put(date, 1); put(datm, 1); put(pabe, 1); put(fba, 1); put(ztst, 2); put(zk, 2); put(zwr, 1);
+        put(zflat, 1); put(ba + 1, 2); put(bb, 2); put(bc, 2); put(bd, 2); put(wms, 2); put(wmt, 2); put(kind, 3);
+        put(bilin, 1); put(colclamp, 1); put(masked, 1);
+        return k;
+    }
+};
+std::unordered_map<uint64_t, Prog> g_progs;
+std::atomic<size_t> g_prog_count{0};
+std::atomic<uint64_t> g_st_progs{0}, g_st_prog_us{0};   // programs made since the last speed line, and the time that took
 
 GLuint compile(GLenum type, const std::string& src) {
     GLuint s = glCreateShader(type);
@@ -563,7 +683,36 @@ GLuint link(const std::string& vs, const std::string& fs) {
     }
     return p;
 }
-struct Prog { GLuint p = 0; GLint size = -1, u = -1; } g_prog[4];   // bit 0: textured, bit 1: depth
+
+const Prog& program_for(const Kind& k) {
+    auto [it, fresh] = g_progs.try_emplace(k.key());
+    Prog& p = it->second;
+    if (!fresh) return p;
+    auto t0 = std::chrono::steady_clock::now();
+    std::string def = "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require\n";
+    auto num = [&def](const char* name, int v) { def += "#define " + std::string(name) + " " + (v < 0 ? "(" + std::to_string(v) + ")" : std::to_string(v)) + "\n"; };
+    if (k.tme) def += "#define TME\n";
+    if (k.use_z) def += "#define USE_Z\n";
+    if (k.need_raw()) def += "#define NEED_RAW\n";
+    num("TFX", k.tfx); num("TCC", k.tcc); num("FST", k.fst); num("FGE", k.fge); num("FK", k.fk); num("ATE", k.ate);
+    num("ATST", k.atst); num("AFAIL", k.afail); num("DATE", k.date); num("DATM", k.datm); num("PABE", k.pabe);
+    num("FBA", k.fba); num("ZTST", k.ztst); num("ZK", k.zk); num("ZWR", k.zwr); num("ZFLAT", k.zflat); num("BA", k.ba);
+    num("BB", k.bb); num("BC", k.bc); num("BD", k.bd); num("WMS", k.wms); num("WMT", k.wmt); num("KIND", k.kind);
+    num("BILIN", k.bilin); num("COLCLAMP", k.colclamp); num("MASKED", k.masked);
+    p.p = link("#version 300 es\n" + std::string(VS), def + FS);
+    if (!p.p) { log("GS: the program for a kind of draw (%llX) couldn't be made: those draws are left out", (unsigned long long)k.key()); return p; }
+    p.size = glGetUniformLocation(p.p, "uSize");
+    p.u = glGetUniformLocation(p.p, "U");
+    glUseProgram(p.p);
+    if (k.tme) {
+        glUniform1i(glGetUniformLocation(p.p, "uTex"), 0);
+        glUniform1i(glGetUniformLocation(p.p, "uPal"), 1);
+    }
+    g_st_progs++;
+    g_prog_count = g_progs.size();
+    g_st_prog_us += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    return p;
+}
 struct ShowProg { GLuint p = 0; GLint src = -1; } g_show[2];        // [1]: to the window (upside down for GL)
 GLuint g_vao = 0, g_vbo = 0, g_vao0 = 0, g_pal = 0, g_tmp = 0, g_out = 0, g_out_fbo = 0, g_smooth = 0;
 int g_tmp_w = 0, g_tmp_h = 0, g_out_w = 0, g_out_h = 0;
@@ -580,6 +729,134 @@ GLuint new_tex(GLenum filter) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     return t;
+}
+
+// What each way of drawing costs on this GPU, measured once at the start (about half a second) and written to the log
+// as one line: the same 46 megapixels (200 times a 512x448 buffer) drawn by the programs of four kinds of draw, by a
+// plain program with a real depth buffer, and the cost of going from buffer to buffer. It says where the time of a
+// heavy scene goes on a phone, which a desktop can't show.
+const char* PLAIN_VS = R"(
+layout(location=0) in vec2 aPos; layout(location=3) in vec4 aCol; layout(location=4) in vec4 aTex;
+uniform vec2 uSize; out vec4 vCol; out vec2 vUv;
+void main() { gl_Position = vec4((aPos + 0.5) / uSize * 2.0 - 1.0, 0.0, 1.0); vCol = aCol; vUv = aTex.xy / 256.0; }
+)";
+const char* PLAIN_FS = R"(
+precision highp float; uniform sampler2D uTex; in vec4 vCol; in vec2 vUv; out vec4 o;
+void main() { vec4 t = texture(uTex, vUv); if (t.a < 0.01) discard; o = t * vCol * 2.0; }
+)";
+void gpu_check() {
+    if (!g_q_on) { log("GS: GPU check: this GPU has no timer, nothing measured"); return; }
+    const int W = 512, H = 448;
+    GLuint col[2], zed[2], fbo[3], rb, tex, vao, vbo, q;
+    for (int i = 0; i < 2; ++i) {
+        col[i] = new_tex(GL_NEAREST); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+        zed[i] = new_tex(GL_NEAREST); glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, W, H);
+    }
+    tex = new_tex(GL_NEAREST);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 256);
+    { std::vector<uint32_t> px(256 * 256); for (size_t i = 0; i < px.size(); ++i) px[i] = 0x80000000u | (uint32_t)(i * 2654435761u >> 8); glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, px.data()); }
+    glGenRenderbuffers(1, &rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, W, H);
+    glGenFramebuffers(3, fbo);
+    const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    bool ok = true;
+    for (int i = 0; i < 3; ++i) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, col[i == 2 ? 0 : i], 0);
+        if (i < 2) { glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, zed[i], 0); glDrawBuffers(2, bufs); }
+        else glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
+        ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    // the vertices: one quad over the whole buffer, then the same area as 64x56 quads of 8x8 pixels
+    std::vector<GV> v;
+    auto quad = [&v](float x0, float y0, float x1, float y1) {
+        const float p[6][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y0}, {x1, y1}, {x0, y1}};
+        for (auto& c : p) v.push_back(GV{c[0], c[1], 1000.0f, 1000u, {128, 128, 128, 100}, c[0] * 0.5f, c[1] * 0.5f, 1.0f, 255.0f});
+    };
+    quad(0, 0, W, H);
+    for (int y = 0; y < H; y += 8) for (int x = 0; x < W; x += 8) quad((float)x, (float)y, (float)x + 8, (float)y + 8);
+    quad(0, 0, 8, 8);
+    const GLint small_at = 6, small_n = (W / 8) * (H / 8) * 6, tiny_at = small_at + small_n;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(v.size() * sizeof(GV)), v.data(), GL_STATIC_DRAW);
+    for (GLuint i = 0; i < 5; ++i) glEnableVertexAttribArray(i);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, x));
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, z));
+    glVertexAttribIPointer(2, 1, GL_UNSIGNED_INT, sizeof(GV), (void*)offsetof(GV, zi));
+    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(GV), (void*)offsetof(GV, c));
+    glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, s));
+    GLuint plain = link(std::string("#version 300 es\n") + PLAIN_VS, std::string("#version 300 es\n") + PLAIN_FS);
+    if (!ok || !plain) log("GS: GPU check: its buffers or program couldn't be made");
+    // four kinds of draw as SmackDown vs. Raw's 3D has them: smooth 32-bit texture, alpha test, 24-bit depth
+    Kind all{}; all.tme = all.use_z = all.tcc = all.bilin = all.ate = all.zwr = 1; all.atst = 6; all.ztst = 2; all.zk = 1;
+    all.ba = 0; all.bb = 1; all.bc = 0; all.bd = 1;              // blended: reads the colour and the depth under it
+    Kind zonly = all; zonly.ba = -1;                             // not blended: reads the depth only
+    Kind none = zonly; none.use_z = 0; none.ztst = 1; none.zwr = 0;   // no depth either: reads nothing
+    q_gen(1, &q);
+    glViewport(0, 0, W, H);
+    glDisable(GL_SCISSOR_TEST);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g_pal);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, tex);
+    auto use = [&](const Kind& k) {
+        const Prog& p = program_for(k);
+        glUseProgram(p.p);
+        glUniform2f(p.size, (float)W, (float)H);
+        const int u[12][4] = {{}, {}, {0, 0, 10, 0}, {}, {}, {}, {256, 256, 0, 0}, {}, {}, {128, 128, 0, 0}, {128, 0, 0, 0}, {}};
+        glUniform4iv(p.u, 12, &u[0][0]);
+    };
+    auto timed = [&](auto&& draw) {
+        glFinish();
+        q_begin(GL_TIME_ELAPSED_EXT, q);
+        draw();
+        q_end(GL_TIME_ELAPSED_EXT);
+        glFinish();
+        GLuint64 ns = 0;
+        q_get64(q, GL_QUERY_RESULT_EXT, &ns);
+        return (double)ns / 1e6;
+    };
+    auto big = [&] { for (int i = 0; i < 200; ++i) glDrawArrays(GL_TRIANGLES, 0, 6); };
+    auto small = [&] { for (int i = 0; i < 40; ++i) glDrawArrays(GL_TRIANGLES, small_at, small_n); };   // a fifth of it
+    double t[9] = {};
+    if (ok && plain) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+        use(none); big();   // (the first use of everything, not timed)
+        use(all); t[0] = timed(big); t[1] = timed(small);
+        use(zonly); t[2] = timed(big);
+        use(none); t[3] = timed(big); t[4] = timed(small);
+        // buffer to buffer: 200 times a draw of 8x8 pixels in one, then the other
+        use(zonly);
+        t[5] = timed([&] { for (int i = 0; i < 200; ++i) { glBindFramebuffer(GL_FRAMEBUFFER, fbo[i & 1]); glDrawArrays(GL_TRIANGLES, tiny_at, 6); } });
+        // a plain program with the GPU's own depth test and blending
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[2]);
+        glUseProgram(plain);
+        glUniform2f(glGetUniformLocation(plain, "uSize"), (float)W, (float)H);
+        glUniform1i(glGetUniformLocation(plain, "uTex"), 0);
+        glEnable(GL_DEPTH_TEST); glDepthFunc(GL_GEQUAL); glDepthMask(GL_TRUE);
+        glClearDepthf(0.0f); glClear(GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        big();
+        t[6] = timed(big); t[7] = timed(small);
+        glDepthFunc(GL_GREATER);   // now every pixel fails the test
+        t[8] = timed(big);
+        glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glClearDepthf(1.0f);
+    }
+    log("GS: GPU check, ms for 46 megapixels: blended with depth (reads both under each pixel) %.1f, the same in 8x8 quads %.1f, "
+        "depth only %.1f, reading nothing %.1f, the same in 8x8 quads %.1f; a plain program with a real depth buffer %.1f, in 8x8 quads %.1f, "
+        "all rejected by it %.1f; 200 changes of buffer with a small draw each %.1f ms",
+        t[0], t[1] * 5, t[2], t[3], t[4] * 5, t[6], t[7] * 5, t[8], t[5]);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    g_pass_fbo = 0;
+    glBindVertexArray(g_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    glUseProgram(0);
+    if (plain) glDeleteProgram(plain);
+    glDeleteFramebuffers(3, fbo); glDeleteRenderbuffers(1, &rb); glDeleteTextures(2, col); glDeleteTextures(2, zed); glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &vbo); glDeleteVertexArrays(1, &vao);
+    g_st_progs = 0; g_st_prog_us = 0;
 }
 
 bool gl_setup() {
@@ -600,18 +877,12 @@ bool gl_setup() {
         log("GS: this GPU has no framebuffer fetch: drawing in software");
         return false;
     }
-    const std::string head = "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require\n";
-    for (int i = 0; i < 4; ++i) {
-        std::string def = head + ((i & 1) ? "#define TME\n" : "") + ((i & 2) ? "#define USE_Z\n" : "");
-        g_prog[i].p = link("#version 300 es\n" + std::string(VS), def + FS);
-        if (!g_prog[i].p) return false;
-        g_prog[i].size = glGetUniformLocation(g_prog[i].p, "uSize");
-        g_prog[i].u = glGetUniformLocation(g_prog[i].p, "U");
-        glUseProgram(g_prog[i].p);
-        if (i & 1) {
-            glUniform1i(glGetUniformLocation(g_prog[i].p, "uTex"), 0);
-            glUniform1i(glGetUniformLocation(g_prog[i].p, "uPal"), 1);
-        }
+    {   // the plainest and the fullest draw, to know now whether this GPU takes the programs at all
+        Kind plain{}; plain.ba = -1; plain.ztst = 1;
+        Kind full{}; full.tme = full.use_z = full.tcc = full.fge = full.ate = full.date = full.pabe = full.zwr = full.bilin = full.masked = 1;
+        full.atst = 5; full.afail = 2; full.ztst = 2; full.zk = 1; full.ba = 0; full.bb = 1; full.bc = 0; full.bd = 1; full.kind = 3; full.fk = 2;
+        if (!program_for(plain).p || !program_for(full).p) return false;
+        g_st_progs = 0; g_st_prog_us = 0;
     }
     for (int i = 0; i < 2; ++i) {
         g_show[i].p = link(std::string("#version 300 es\n#define FLIP ") + (i ? "-1.0" : "1.0") + "\n" + SHOW_VS, std::string("#version 300 es\n") + SHOW_FS);
@@ -644,6 +915,7 @@ bool gl_setup() {
     glDisable(GL_CULL_FACE);
     log("GS: drawing on the GPU (%s)", (const char*)glGetString(GL_RENDERER));
     vk_probe();
+    gpu_check();
     return true;
 }
 
@@ -1021,11 +1293,22 @@ void draw_now(const Cmd& c, const Bound* pre, GLuint vao, uint32_t at) {
     glViewport(0, 0, ct.w, H);
     glEnable(GL_SCISSOR_TEST);
     glScissor(c.x0, c.y0, x1 - c.x0 + 1, c.y1 - c.y0 + 1);
-    const Prog& p = g_prog[(s.tme ? 1 : 0) | (use_z ? 2 : 0)];
-    glUseProgram(p.p);
-    glUniform2f(p.size, (float)ct.w, (float)H);
     int fk = s.fpsm == CT24 ? 1 : (s.fpsm == CT16 || s.fpsm == CT16S) ? 2 : 0;
     int zk = s.zpsm == Z32 ? 0 : s.zpsm == Z24 ? 1 : 2;
+    // what the program depends on, with what a draw doesn't use set to nothing so it shares a program
+    Kind k{};
+    k.tme = s.tme != 0; k.use_z = use_z; k.fge = s.fge != 0; k.fk = fk; k.fba = s.fba != 0; k.colclamp = s.colclamp != 0; k.masked = s.fbmsk != 0;
+    if (s.tme) { k.tfx = (int)s.tfx & 3; k.tcc = s.tcc != 0; k.fst = s.fst != 0; k.wms = (int)s.wms & 3; k.wmt = (int)s.wmt & 3; k.kind = b.kind; k.bilin = s.bilinear != 0; }
+    if (s.ate && s.atst != 1) { k.ate = 1; k.atst = (int)s.atst & 7; k.afail = (int)s.afail & 3; }
+    if (s.date) { k.date = 1; k.datm = s.datm != 0; }
+    if (use_z) { k.ztst = (int)s.ztst & 3; k.zk = zk; k.zwr = s.zwrite != 0; k.zflat = s.zflat != 0; } else k.ztst = 1;
+    if (s.abe) { k.ba = (int)s.a & 3; k.bb = (int)s.b & 3; k.bc = (int)s.c & 3; k.bd = (int)s.d & 3; k.pabe = s.pabe != 0; } else k.ba = -1;
+    const Prog& p = program_for(k);
+    if (!p.p) return;
+    glUseProgram(p.p);
+    glUniform2f(p.size, (float)ct.w, (float)H);
+    // a 24-bit frame keeps its alpha: by the colour mask, unless the program reads the frame anyway and puts it back
+    bool keep_alpha = fk == 1 && !k.need_raw();
     const int u[12][4] = {
         {(int)s.tfx, (int)s.tcc, (int)s.fst, (int)s.fge},
         {(int)(s.fogcol & 255), (int)((s.fogcol >> 8) & 255), (int)((s.fogcol >> 16) & 255), fk},
@@ -1047,7 +1330,9 @@ void draw_now(const Cmd& c, const Bound* pre, GLuint vao, uint32_t at) {
         glBindTexture(GL_TEXTURE_2D, b.tex);
     }
     glBindVertexArray(vao);
+    if (keep_alpha) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
     glDrawArrays(s.lines ? GL_LINES : GL_TRIANGLES, (GLint)at, (GLsizei)c.n);
+    if (keep_alpha) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     g_st_draws++;
     if (zt && s.zwrite) drawn(*zt, c.x0, c.y0, x1, c.y1, s.zpsm != Z24);
     if (s.fbmsk != 0xFFFFFFFFu) drawn(ct, c.x0, c.y0, x1, c.y1, s.fpsm != CT24 && s.fbmsk < 0xFF000000u);
@@ -1720,7 +2005,7 @@ void gpu_show(const Shown& s) {
 }
 void gpu_stats(char* out, size_t n) {
     std::snprintf(out, n, "GPU side busy %llu ms (%llu draws covering %llu megapixels; %llu textures made, %llu ms, %llu sent again unchanged; %llu read back (%llu for the game, %llu for textures, %llu for transfers, %llu for buffers, %llu other), %llu ms, %llu more answered from a copy made the frame before (%llu of them by the game's thread) and %llu spared by a transfer; "
-                  "%llu pictures to the window, %llu ms, %llu more unchanged and not sent; %llu batches (%llu on a screen-sized buffer), %llu draws kept for later and drawn in %llu goes, %llu drawn from a copy of their own buffer, %llu pages loaded); the GPU's own time: %llu ms on screen-sized buffers, %llu ms on small ones, %llu ms showing, %llu ms copying (%llu stretches not timed); game waited %llu ms",
+                  "%llu pictures to the window, %llu ms, %llu more unchanged and not sent; %llu batches (%llu on a screen-sized buffer), %llu draws kept for later and drawn in %llu goes, %llu drawn from a copy of their own buffer, %llu pages loaded); the GPU's own time: %llu ms on screen-sized buffers, %llu ms on small ones, %llu ms showing, %llu ms copying (%llu stretches not timed); %llu programs made for new kinds of draw in these 5 seconds, %llu ms, %zu so far; game waited %llu ms",
                   (unsigned long long)g_st_busy.exchange(0) / 5000, (unsigned long long)g_st_draws.exchange(0) / 5, (unsigned long long)g_st_px.exchange(0) / 5000000, (unsigned long long)g_st_tex.exchange(0) / 5,
                   (unsigned long long)g_st_tex_us.exchange(0) / 5000, (unsigned long long)g_st_same.exchange(0) / 5, (unsigned long long)g_st_reads.exchange(0) / 5,
                   (unsigned long long)g_st_why[0].exchange(0) / 5, (unsigned long long)g_st_why[1].exchange(0) / 5, (unsigned long long)g_st_why[2].exchange(0) / 5, (unsigned long long)g_st_why[3].exchange(0) / 5, (unsigned long long)g_st_why[4].exchange(0) / 5,
@@ -1728,7 +2013,9 @@ void gpu_stats(char* out, size_t n) {
                   (unsigned long long)g_st_show_us.exchange(0) / 5000, (unsigned long long)g_st_same_show.exchange(0) / 5, (unsigned long long)g_st_passes.exchange(0) / 5, (unsigned long long)g_st_big.exchange(0) / 5, (unsigned long long)g_st_late.exchange(0) / 5, (unsigned long long)g_st_flush.exchange(0) / 5,
                   (unsigned long long)g_st_selfcopy.exchange(0) / 5, (unsigned long long)g_st_pagein.exchange(0) / 5,
                   (unsigned long long)g_st_gpu_ns[0].exchange(0) / 5000000, (unsigned long long)g_st_gpu_ns[1].exchange(0) / 5000000, (unsigned long long)g_st_gpu_ns[2].exchange(0) / 5000000,
-                  (unsigned long long)g_st_gpu_ns[3].exchange(0) / 5000000, (unsigned long long)g_st_gpu_missed.exchange(0) / 5, (unsigned long long)g_st_wait.exchange(0) / 5000);
+                  (unsigned long long)g_st_gpu_ns[3].exchange(0) / 5000000, (unsigned long long)g_st_gpu_missed.exchange(0) / 5,
+                  (unsigned long long)g_st_progs.exchange(0), (unsigned long long)g_st_prog_us.exchange(0) / 1000, (size_t)g_prog_count.load(),
+                  (unsigned long long)g_st_wait.exchange(0) / 5000);
 }
 
 } // namespace ps2

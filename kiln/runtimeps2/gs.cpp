@@ -873,7 +873,7 @@ void gs_present() {
             (unsigned long long)g_ns_ipu / 5000000, gpu_on() ? "queueing drawing" : "drawing", (unsigned long long)g_us_draw / 5000,
             (g_prims - last_prims) / 5, (unsigned long long)g_us_xfer / 5000, (unsigned long long)g_us_present / 5000);
         g_ns_vu = g_ns_ipu = 0;
-        if (gpu_on()) { char b[1400]; gpu_stats(b, sizeof b); log("speed: %s; the game waited for the drawing thread %llu ms (%llu times for its results)", b, (unsigned long long)(g_us_wait.exchange(0) / 5000), (unsigned long long)(g_n_sync.exchange(0) / 5)); }
+        if (gpu_on()) { char b[1600]; gpu_stats(b, sizeof b); log("speed: %s; the game waited for the drawing thread %llu ms (%llu times for its results)", b, (unsigned long long)(g_us_wait.exchange(0) / 5000), (unsigned long long)(g_n_sync.exchange(0) / 5)); }
         vs = flips = drew = g_copies = 0;
         last_prims = g_prims;
         g_us_draw = g_us_xfer = g_us_present = 0;
