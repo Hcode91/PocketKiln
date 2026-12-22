@@ -2195,8 +2195,9 @@ static void init_default_states(Device* d) {
     for (auto& m : d->transforms) { memset(m, 0, 64); m[0] = m[5] = m[10] = m[15] = 1; }
 }
 
-static void D3D9_CreateDevice(KCpu* c) {
-    uint32_t pp = A(5), out = A(6);
+// (IDirect3D9Ex::CreateDeviceEx has a display mode before [out]: n arguments)
+static void create_device(KCpu* c, uint32_t out, int n) {
+    uint32_t pp = A(5);
     Device* d = new Device();
     for (int k = 0; k < 14; ++k) d->pp[k] = rd32(pp + 4 * k);
     uint32_t w = d->pp[0] ? d->pp[0] : 640, h = d->pp[1] ? d->pp[1] : 480;
@@ -2205,7 +2206,7 @@ static void D3D9_CreateDevice(KCpu* c) {
     // Without D3DCREATE_FPU_PRESERVE, Direct3D 9 switches the calling thread's x87 FPU to single precision,
     // round to nearest. The game's float maths was written (and tuned) under that mode.
     if (!(A(4) & 0x2u)) c->fcw = (uint16_t)(c->fcw & ~0xF00u);
-    if (!kplat::gl_init((int)w, (int)h)) { ret(c, 7, D3DERR_NOTAVAILABLE); return; }
+    if (!kplat::gl_init((int)w, (int)h)) { ret(c, n, D3DERR_NOTAVAILABLE); return; }
     if (g_want_render_thread) kgt::start([] { kplat::gl_release(); return true; }, [] { return kplat::gl_acquire(); });
     log("GL: %s / %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
     preload_shader_cache();
@@ -2254,8 +2255,10 @@ static void D3D9_CreateDevice(KCpu* c) {
     glGenBuffers(1, &d->blit_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, d->blit_vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
-    ret(c, 7, 0);
+    ret(c, n, 0);
 }
+static void D3D9_CreateDevice(KCpu* c) { create_device(c, A(6), 7); }
+static void D3D9_CreateDeviceEx(KCpu* c) { create_device(c, A(7), 8); }
 
 // ------------------------------------------------------------------ IDirect3DDevice9
 #define DEV Device* d = H<Device>(A(0))
@@ -2277,7 +2280,7 @@ static void Dev_GetCreationParameters(KCpu* c) {
     (void)d;
     ret(c, 2, 0);
 }
-static void Dev_Reset(KCpu* c) {
+static void reset_device(KCpu* c, int n) {
     DEV;
     uint32_t pp = A(1);
     log("Device Reset %ux%u", rd32(pp), rd32(pp + 4));
@@ -2296,8 +2299,10 @@ static void Dev_Reset(KCpu* c) {
     d->viewport[0] = d->viewport[1] = 0; d->viewport[2] = d->pp[0]; d->viewport[3] = d->pp[1];
     init_default_states(d);
     if (!d->pp[8]) window_fit_mode(d->pp[7] ? d->pp[7] : d->focus_wnd, (int)d->pp[0], (int)d->pp[1]);   // full screen
-    ret(c, 2, 0);
+    ret(c, n, 0);
 }
+static void Dev_Reset(KCpu* c) { reset_device(c, 2); }
+static void Dev_ResetEx(KCpu* c) { reset_device(c, 3); }   // (and a display mode)
 
 // Debug: KILN_CAMDUMP=f1,f2,... logs the view/projection matrices and snapshots guest memory
 // (image + heap) to camdump_<f>.bin at those presented frames.
@@ -2544,7 +2549,7 @@ static void debug_poke() {   // debug: KILN_POKE=addr=value,... written before e
         if (*q == ',') ++q;
     }
 }
-static void Dev_Present(KCpu* c) {
+static void present(KCpu* c, int n) {
     DEV;
     debug_poke();
     if (const char* t = kiln_switch("KILN_FPTRAP")) {   // debug: trap the first invalid float operation after frame n
@@ -2556,8 +2561,10 @@ static void Dev_Present(KCpu* c) {
 #endif
     }
     present(d);
-    ret(c, 5, 0);
+    ret(c, n, 0);
 }
+static void Dev_Present(KCpu* c) { present(c, 5); }
+static void Dev_PresentEx(KCpu* c) { present(c, 6); }   // (and flags)
 static void Dev_GetBackBuffer(KCpu* c) {
     DEV;
     com_addref_obj(d->backbuffer->obj);
@@ -2644,6 +2651,50 @@ static void Dev_CreateOffscreenPlainSurface(KCpu* c) {
     wr32(A(5), s->obj);
     ret(c, 7, 0);
 }
+// ---- Direct3D 9Ex (Windows Vista's): what GameMaker: Studio's runner asks for. The same device with a few more
+// methods; the shared handles and usages the Ex forms add aren't used.
+static void Dev_CreateRenderTargetEx(KCpu* c) {
+    Surf* s = make_rt_surface(A(1), A(2), A(3), false);
+    wr32(A(7), s->obj);
+    ret(c, 10, 0);
+}
+static void Dev_CreateDepthStencilSurfaceEx(KCpu* c) {
+    Surf* s = make_rt_surface(A(1), A(2), A(3), true);
+    wr32(A(7), s->obj);
+    ret(c, 10, 0);
+}
+static void Dev_CreateOffscreenPlainSurfaceEx(KCpu* c) {
+    Surf* s = new Surf();
+    s->w = A(1); s->h = A(2); s->fmt = A(3); s->pool = A(4);
+    s->obj = com_new(c_surf, s);
+    wr32(A(5), s->obj);
+    ret(c, 8, 0);
+}
+static void mode_ex(uint32_t p, uint32_t w, uint32_t h) {   // D3DDISPLAYMODEEX (its Size stays as given)
+    wr32(p + 4, w); wr32(p + 8, h); wr32(p + 12, 60); wr32(p + 16, F_X8R8G8B8); wr32(p + 20, 1 /* progressive */);
+}
+static void Dev_GetDisplayModeEx(KCpu* c) {   // (this, swap chain, mode*, rotation*)
+    DEV;
+    if (A(2)) mode_ex(A(2), d->pp[0], d->pp[1]);
+    if (A(3)) wr32(A(3), 1);
+    ret(c, 4, 0);
+}
+static void Dev_GetMaximumFrameLatency(KCpu* c) { if (A(1)) wr32(A(1), 3); ret(c, 2, 0); }
+static void Dev_GetGPUThreadPriority(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, 0); }
+static void D3D9_GetAdapterModeCountEx(KCpu* c) { ret(c, 3, mode_count()); }
+static void D3D9_EnumAdapterModesEx(KCpu* c) {   // (this, adapter, filter*, mode, mode*)
+    uint32_t m = A(3), p = A(4);
+    if (m >= mode_count()) { ret(c, 5, D3DERR_INVALIDCALL); return; }
+    mode_ex(p, m < 8 ? k_modes[m][0] : g_fill_w, m < 8 ? k_modes[m][1] : g_fill_h);
+    ret(c, 5, 0);
+}
+static void D3D9_GetAdapterDisplayModeEx(KCpu* c) {   // (this, adapter, mode*, rotation*)
+    if (A(2)) mode_ex(A(2), 1920, 1080);
+    if (A(3)) wr32(A(3), 1);
+    ret(c, 4, 0);
+}
+static void D3D9_GetAdapterLUID(KCpu* c) { if (A(2)) { wr32(A(2), 1); wr32(A(2) + 4, 0); } ret(c, 3, 0); }
+static void Direct3DCreate9Ex(KCpu* c);
 
 static void Dev_SetRenderTarget(KCpu* c) {
     DEV;
@@ -3874,6 +3925,12 @@ uint32_t dxvk9_create_texture(uint32_t dev, int kind, uint32_t w, uint32_t h, ui
 void dxvk9_texture_info(uint32_t tex, uint32_t* w, uint32_t* h, uint32_t* levels, uint32_t* fmt);
 void dxvk9_fill_texture_rgba(uint32_t tex, int face, int level, const uint8_t* rgba, uint32_t w, uint32_t h);
 
+static void Direct3DCreate9Ex(KCpu* c) {   // (sdk version, IDirect3D9Ex**)
+    if (dxvk9_enabled()) { if (A(1)) wr32(A(1), 0); ret(c, 2, D3DERR_NOTAVAILABLE); return; }
+    log("Direct3DCreate9Ex(%u)", A(0));
+    wr32(A(1), com_new(c_d3d9, nullptr));
+    ret(c, 2, 0);
+}
 static void Direct3DCreate9(KCpu* c) {
     // the game's renderer can be DXVK (rt_dxvk9.cpp): its Direct3D 9 objects are then DXVK's, carried across
     if (dxvk9_enabled()) { ret(c, 1, dxvk9_create(A(0))); return; }
@@ -3913,6 +3970,7 @@ HostFn d3d9_builtin(const char* method) {
 
 void register_d3d9() {
     reg_import("d3d9.dll", "Direct3DCreate9", Direct3DCreate9);
+    reg_import("d3d9.dll", "Direct3DCreate9Ex", Direct3DCreate9Ex);
     c_d3d9.methods = iunknown();
     std::vector<ComMethod> m9 = {
         {"RegisterSoftwareDevice", 2, nullptr}, {"GetAdapterCount", 1, D3D9_GetAdapterCount},
@@ -3921,7 +3979,11 @@ void register_d3d9() {
         {"CheckDeviceType", 6, D3D9_CheckDeviceType}, {"CheckDeviceFormat", 7, D3D9_CheckDeviceFormat},
         {"CheckDeviceMultiSampleType", 7, D3D9_CheckDeviceMultiSampleType}, {"CheckDepthStencilMatch", 6, D3D9_CheckDepthStencilMatch},
         {"CheckDeviceFormatConversion", 5, nullptr}, {"GetDeviceCaps", 4, D3D9_GetDeviceCaps},
-        {"GetAdapterMonitor", 2, D3D9_GetAdapterMonitor}, {"CreateDevice", 7, D3D9_CreateDevice}};
+        {"GetAdapterMonitor", 2, D3D9_GetAdapterMonitor}, {"CreateDevice", 7, D3D9_CreateDevice},
+        // IDirect3D9Ex
+        {"GetAdapterModeCountEx", 3, D3D9_GetAdapterModeCountEx}, {"EnumAdapterModesEx", 5, D3D9_EnumAdapterModesEx},
+        {"GetAdapterDisplayModeEx", 4, D3D9_GetAdapterDisplayModeEx}, {"CreateDeviceEx", 8, D3D9_CreateDeviceEx},
+        {"GetAdapterLUID", 3, D3D9_GetAdapterLUID}};
     c_d3d9.methods.insert(c_d3d9.methods.end(), m9.begin(), m9.end());
 
     c_dev.methods = iunknown();
@@ -3972,7 +4034,15 @@ void register_d3d9() {
         {"GetPixelShaderConstantF", 4, Dev_GetPixelShaderConstantF}, {"SetPixelShaderConstantI", 4, Dev_SetPixelShaderConstantI},
         {"GetPixelShaderConstantI", 4, nullptr}, {"SetPixelShaderConstantB", 4, Dev_SetPixelShaderConstantB},
         {"GetPixelShaderConstantB", 4, nullptr}, {"DrawRectPatch", 4, nullptr}, {"DrawTriPatch", 4, nullptr},
-        {"DeletePatch", 2, nullptr}, {"CreateQuery", 3, Dev_CreateQuery}};
+        {"DeletePatch", 2, nullptr}, {"CreateQuery", 3, Dev_CreateQuery},
+        // IDirect3DDevice9Ex
+        {"SetConvolutionMonoKernel", 5, nullptr}, {"ComposeRects", 9, nullptr}, {"PresentEx", 6, Dev_PresentEx},
+        {"GetGPUThreadPriority", 2, Dev_GetGPUThreadPriority}, {"SetGPUThreadPriority", 2, nullptr}, {"WaitForVBlank", 2, nullptr},
+        {"CheckResourceResidency", 3, nullptr}, {"SetMaximumFrameLatency", 2, nullptr},
+        {"GetMaximumFrameLatency", 2, Dev_GetMaximumFrameLatency}, {"CheckDeviceState", 2, nullptr},
+        {"CreateRenderTargetEx", 10, Dev_CreateRenderTargetEx}, {"CreateOffscreenPlainSurfaceEx", 8, Dev_CreateOffscreenPlainSurfaceEx},
+        {"CreateDepthStencilSurfaceEx", 10, Dev_CreateDepthStencilSurfaceEx}, {"ResetEx", 3, Dev_ResetEx},
+        {"GetDisplayModeEx", 4, Dev_GetDisplayModeEx}};
     c_dev.methods.insert(c_dev.methods.end(), md.begin(), md.end());
 
     c_tex.methods = basetex();

@@ -1,0 +1,97 @@
+{
+  "id": "power-star-frenzy-demo",
+  "title": "Power Star Frenzy (v0.2.4 Supernova Demo)",
+  "platform": "win32-x86",
+  "exe": "Power Star Frenzy v0.2.4 Supernova Demo.exe",
+  "sha1": "edb332ece92588c2fdbbfa47e30218a5719726a2",
+  "version": "v0.2.4 Supernova Demo (2019), the last version: the folder from its zip, with data.win and the Music folder beside the .exe",
+  "requires": [
+    "data.win"
+  ],
+  "data_sha1": "1880d421e602a9c98d817346dcbd9981835448a9",
+  "notes": "Random.NICK's free fan game (2019, cancelled; this is its last demo). A GameMaker: Studio 1.4 game: a 32-bit runner (Direct3D 9Ex, shaders compiled from HLSL when it starts, sound through OpenAL Soft on DirectSound, music streamed from the Music folder) and data.win (bytecode 16). The runner is recompiled; data.win runs in the runner's own interpreter. On the desktop runner it plays from the first screens through the title and menus into the levels, with sound, and keeps its settings and saves. The first screens ask for Enter (the Pause button) and Space (the Reserve button).",
+  "extra_entries": [
+    "0x006B3054",
+    "0x006B308F",
+    "0x006C39CC",
+    "0x006C3A48"
+  ],
+  "extra_entries_note": "the C runtime's maths functions (fmod, atan2) jump through tables in its data to these places, which the recompiler doesn't find by itself",
+  "user_folders_outside_game": true,
+  "user_folders_note": "GameMaker's runner moves anything written inside the game's own folder into its save folder: with the save folder itself inside the game's folder, settings and saves were written to a doubled path and never read back",
+  "touch_layout": "pad",
+  "pad_buttons": [
+    {
+      "label": "Jump",
+      "button": "A",
+      "icon": "jump"
+    },
+    {
+      "label": "Run",
+      "button": "X",
+      "icon": "bolt"
+    },
+    {
+      "label": "Spin jump",
+      "button": "B",
+      "icon": "swap"
+    },
+    {
+      "label": "Reserve item",
+      "button": "Y",
+      "icon": "grab"
+    },
+    {
+      "label": "Pause",
+      "button": "START",
+      "icon": "pause"
+    },
+    {
+      "label": "Bubble",
+      "button": "BACK"
+    }
+  ],
+  "pad_win_keys": {
+    "UP": "0x26",
+    "DOWN": "0x28",
+    "LEFT": "0x25",
+    "RIGHT": "0x27",
+    "A": "x",
+    "X": "z",
+    "B": "c",
+    "Y": "space",
+    "START": "enter",
+    "BACK": "v"
+  },
+  "pad_note": "The game's own default keys (its Controls screen): arrow keys move, X jump and confirm, Z run and back, C spin jump, Space reserve item, Enter pause, V bubble (co-op). The buttons press those keys.",
+  "controls": [
+    {
+      "do": "D-pad (left thumb)",
+      "does": "Move, crouch, climb; and move through the menus"
+    },
+    {
+      "do": "Jump",
+      "does": "Jump; confirm in menus"
+    },
+    {
+      "do": "Run",
+      "does": "Run and pick things up (hold); back in menus"
+    },
+    {
+      "do": "Spin jump",
+      "does": "Spin jump"
+    },
+    {
+      "do": "Reserve item",
+      "does": "Drop the reserve item; \"use defaults\" on the first screen"
+    },
+    {
+      "do": "Pause",
+      "does": "Pause; Enter on the first screens and the title"
+    },
+    {
+      "do": "Bubble",
+      "does": "Co-op: put yourself in a bubble"
+    }
+  ]
+}

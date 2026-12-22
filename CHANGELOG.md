@@ -4,6 +4,14 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **Power Star Frenzy (v0.2.4 Supernova Demo)**, a free GameMaker: Studio 1.4 fan game, under Windows PC games. Add the
+  folder from its zip (the .exe with data.win and the Music folder). Its 32-bit runner is recompiled; on the desktop
+  runner it plays from the first screens through the menus into the levels with sound and music, and keeps its settings
+  and saves. Touch controls press the game's own keys: d-pad, Jump, Run, Spin jump, Reserve item, Pause, Bubble. New in
+  the runtime for it: Direct3D 9Ex (the same device with the Ex methods), DirectSound's device list as OpenAL Soft
+  expects it (a device with a GUID, or it plays nothing), and user folders outside the game's folder
+  (`user_folders_outside_game`) so GameMaker's runner finds its saves again.
+
 - **PC HTML5 games (Electron): PokéPath TD.** A new section for desktop games written in HTML5 and packaged with
   Electron. Add the folder with PokéPath TD's Linux .AppImage (PocketKiln takes the game's app.asar out of it) or its
   Windows install folder, and it runs as it is in a web view: taps and drags act as the mouse (with hover), Back is

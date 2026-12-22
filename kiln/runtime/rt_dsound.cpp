@@ -280,15 +280,24 @@ static void DSB_Release(KCpu* c) {
 // Recording (a microphone, for voice chat): there's none. Create says so (DSERR_NODRIVER), enumerating lists nothing.
 static void DirectSoundCaptureCreate(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 3, 0x88780078u); }
 static void DirectSoundCaptureEnumerate(KCpu* c) { ret(c, 2, 0); }
-// DirectSoundEnumerateA (callback, context): the one output, the primary driver (no GUID); callback(guid,
-// description, module, context). Miles (The Witcher) lists them before it opens one.
+// DirectSoundEnumerateA (callback, context): the one output, as Windows lists it: first as the primary driver (no
+// GUID), then as a device with a GUID of its own; callback(guid, description, module, context), which says whether to
+// go on. Miles (The Witcher) lists them before it opens one; OpenAL Soft (inside GameMaker's runner) only takes the
+// ones with a GUID, and plays nothing if there are none.
 static void DirectSoundEnumerateA(KCpu* c) {
     if (A(0)) {
-        uint32_t desc = galloc(32), mod = galloc(4);
+        static const uint8_t k_guid[16] = {0x4B, 0x49, 0x4C, 0x4E, 0x53, 0x4E, 0x44, 0x31, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+        uint32_t desc = galloc(32), mod = galloc(16), guid = galloc(16);
         gputs(desc, "Primary Sound Driver");
         gputs(mod, "");
-        call_guest(c, A(0), {0, desc, mod, A(1)});
-        gfree(desc); gfree(mod);
+        uint32_t go = call_guest(c, A(0), {0, desc, mod, A(1)});
+        if (go) {
+            memcpy(KMEM + guid, k_guid, 16);
+            gputs(desc, "Speakers");
+            gputs(mod, "kiln.drv");
+            call_guest(c, A(0), {guid, desc, mod, A(1)});
+        }
+        gfree(desc); gfree(mod); gfree(guid);
     }
     ret(c, 2, 0);
 }

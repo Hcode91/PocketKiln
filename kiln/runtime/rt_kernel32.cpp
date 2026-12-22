@@ -1672,6 +1672,8 @@ static void FindNextFileW(KCpu* c) {
 }
 static std::string full_win(const std::string& n) {
     std::string rel = win_rel(n), full = "C:\\Game";
+    // the user folders of a game that has them outside its own folder (C:\Users\...) keep their own name
+    if (user_folders_outside() && rel.size() >= 6 && to_lower(rel.substr(0, 6)) == "users/") full = "C:";
     if (!rel.empty()) { full += "\\"; for (char ch : rel) full += ch == '/' ? '\\' : ch; }
     // as Windows does, a path given with a trailing separator keeps it (games compare folder prefixes)
     if (!n.empty() && (n.back() == '\\' || n.back() == '/') && full.back() != '\\') full += '\\';

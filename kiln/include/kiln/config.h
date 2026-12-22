@@ -68,6 +68,11 @@ struct GameConfig {
     // "ws2_sockets": true: ws2_32's sockets are real, for a game whose own networking (even single player: GTR2 runs
     // a local session) uses ws2_32. Without it they fail, which in-game advert clients (SWAT 4's) need.
     bool ws2_sockets = false;
+    // "user_folders_outside_game": true: Windows' user folders (My Documents, AppData...) are reported under C:\Users
+    // instead of inside the game's own folder. GameMaker's runner takes a path inside the game's folder for one of the
+    // game's own files and moves what's written there into its save folder, so a save folder inside the game's folder
+    // was written to a second copy of its path, and never read back.
+    bool user_folders_outside_game = false;
     // "show_sends_size": true: ShowWindow sends WM_SIZE when it shows, maximizes or restores the window, as Windows
     // does. For games that size their interface there (The Witcher); off by default so other games see no change.
     bool show_sends_size = false;

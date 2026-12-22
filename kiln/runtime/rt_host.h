@@ -79,6 +79,8 @@ uint32_t gstrdup(const std::string& s);
 // ---------- host functions callable from the guest ----------
 using HostFn = void (*)(KCpu*);
 uint32_t reg_thunk(const std::string& name, HostFn fn); // returns guest thunk address
+void user_folders_outside_game(bool on);   // rt_more.cpp: where Windows' user folders are reported
+bool user_folders_outside();
 void reg_import(const char* dll, const char* name, HostFn fn);
 // A Windows function that only needs an answer: pops [nargs] arguments (stdcall) and returns [value]
 void reg_import_stub(const char* dll, const char* name, int nargs, uint32_t value);

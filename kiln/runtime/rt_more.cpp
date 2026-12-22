@@ -18,6 +18,10 @@
 
 namespace krt {
 
+static bool g_user_outside = false;   // the game's config: "user_folders_outside_game"
+void user_folders_outside_game(bool on) { g_user_outside = on; }
+bool user_folders_outside() { return g_user_outside; }
+
 extern uint32_t g_fill_w, g_fill_h;
 
 #define A(n) arg(c, n)
@@ -89,11 +93,12 @@ void FatalAppExitA(KCpu* c) { fatal("the game stopped: %s", A(1) ? gstr(A(1)).c_
 
 // ------------------------------------------------------------------ shell32 / shlwapi
 std::string user_folder(uint32_t csidl) {
+    const std::string root = g_user_outside ? "C:\\Users\\Player" : "C:\\Game\\UserData";
     switch (csidl & 0xFF) {
-    case 0x05: return "C:\\Game\\UserData\\Documents";   // My Documents
-    case 0x1A: return "C:\\Game\\UserData\\AppData";     // Application Data
-    case 0x1C: return "C:\\Game\\UserData\\LocalAppData";
-    default: return "C:\\Game\\UserData";
+    case 0x05: return root + "\\Documents";   // My Documents
+    case 0x1A: return root + (g_user_outside ? "\\AppData\\Roaming" : "\\AppData");     // Application Data
+    case 0x1C: return root + (g_user_outside ? "\\AppData\\Local" : "\\LocalAppData");
+    default: return root;
     }
 }
 void SHGetFolderPathW(KCpu* c) {   // (hwnd, csidl, token, flags, path)
@@ -158,6 +163,32 @@ void EnumDisplaySettingsA(KCpu* c) {
         wr32(dm + 104, 32); wr32(dm + 108, mw); wr32(dm + 112, mh); wr32(dm + 116, 0); wr32(dm + 120, 60);
     }
     ret(c, 3, 1);
+}
+static void enum_display_w(KCpu* c, int nargs) {   // the same, in a DEVMODEW (its names are twice as wide)
+    uint32_t w = g_fill_w ? g_fill_w : 1280, h = g_fill_h ? g_fill_h : 720;
+    static const uint32_t modes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1600, 900}, {1920, 1080}};
+    uint32_t n = A(1), dm = A(2);
+    uint32_t mw, mh;
+    if (n == 0xFFFFFFFFu || n == 0xFFFFFFFEu || n == 7) { mw = w; mh = h; }
+    else if (n < 7) { mw = modes[n][0]; mh = modes[n][1]; }
+    else { ret(c, nargs, 0); return; }
+    if (dm) {
+        wr16(dm + 64, 0x401); wr16(dm + 66, 0); wr16(dm + 68, 220); wr16(dm + 70, 0);
+        wr32(dm + 72, 0x5C0000);   // DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+        wr32(dm + 168, 32); wr32(dm + 172, mw); wr32(dm + 176, mh); wr32(dm + 180, 0); wr32(dm + 184, 60);
+    }
+    ret(c, nargs, 1);
+}
+void EnumDisplaySettingsW(KCpu* c) { enum_display_w(c, 3); }
+void EnumDisplaySettingsExW(KCpu* c) { enum_display_w(c, 4); }   // (and flags)
+void GetMonitorInfoAny(KCpu* c) {   // (monitor, MONITORINFO*): the one screen
+    if (uint32_t mi = A(1)) {
+        Rect r{0, 0, (int32_t)(g_fill_w ? g_fill_w : 1280), (int32_t)(g_fill_h ? g_fill_h : 720)};
+        wr_rect(mi + 4, r);
+        wr_rect(mi + 20, r);
+        wr32(mi + 36, 1);   // MONITORINFOF_PRIMARY
+    }
+    ret(c, 2, 1);
 }
 void GetClipBox(KCpu* c) {   // (dc, rect): SIMPLEREGION of the screen
     if (A(1)) wr_rect(A(1), {0, 0, (int32_t)(g_fill_w ? g_fill_w : 1280), (int32_t)(g_fill_h ? g_fill_h : 720)});
@@ -584,6 +615,30 @@ void register_more() {
     reg_import("user32.dll", "GetDoubleClickTime", GetDoubleClickTime);
     reg_import("user32.dll", "EnumDisplaySettingsA", EnumDisplaySettingsA);
     reg_import("gdi32.dll", "GetClipBox", GetClipBox);
+    reg_import("user32.dll", "EnumDisplaySettingsW", EnumDisplaySettingsW);
+    reg_import("user32.dll", "EnumDisplaySettingsExW", EnumDisplaySettingsExW);
+    reg_import("user32.dll", "GetMonitorInfoW", GetMonitorInfoAny);
+    reg_import("user32.dll", "GetMonitorInfoA", GetMonitorInfoAny);
+    // what a GameMaker: Studio runner imports and does without here: (name, arguments, value)
+    static const struct { const char* d; const char* n; int a; uint32_t v; } gm_stubs[] = {
+        {"comctl32.dll", "InitCommonControlsEx", 1, 1}, {"kernel32.dll", "GetConsoleWindow", 0, 0},
+        {"kernel32.dll", "RtlCaptureStackBackTrace", 4, 0}, {"user32.dll", "GetRawInputDeviceInfoA", 4, 0xFFFFFFFFu},
+        {"user32.dll", "ChangeDisplaySettingsW", 2, 0},
+        {"user32.dll", "EnumDisplayDevicesA", 4, 0}, {"user32.dll", "IsDialogMessageW", 2, 0}, {"user32.dll", "LoadImageW", 6, 0x20003},
+        {"user32.dll", "GetDlgItemTextW", 4, 0}, {"user32.dll", "SetDlgItemTextW", 3, 1}, {"user32.dll", "CallNextHookEx", 4, 0},
+        {"comdlg32.dll", "GetSaveFileNameW", 1, 0}, {"comdlg32.dll", "GetOpenFileNameW", 1, 0},
+        {"winmm.dll", "mciSendStringA", 4, 277 /* MCIERR_INTERNAL */}, {"ws2_32.dll", "WSAAddressToStringA", 5, 0xFFFFFFFFu},
+        {"d3dx9_43.dll", "D3DXCreateTextureFromFileW", 3, 0x80004005u},
+        {"dwmapi.dll", "DwmEnableMMCSS", 1, 0}, {"dwmapi.dll", "DwmFlush", 0, 0}, {"dwmapi.dll", "DwmIsCompositionEnabled", 1, 0x80004005u},
+        {"dwmapi.dll", "DwmGetCompositionTimingInfo", 2, 0x80004005u},
+        // no internet: every request fails at once
+        {"wininet.dll", "InternetOpenA", 5, 0}, {"wininet.dll", "HttpEndRequestW", 4, 0}, {"wininet.dll", "InternetWriteFile", 4, 0},
+        {"wininet.dll", "HttpQueryInfoA", 5, 0}, {"wininet.dll", "InternetReadFile", 4, 0}, {"wininet.dll", "InternetCloseHandle", 1, 1},
+        {"wininet.dll", "InternetCrackUrlA", 4, 0}, {"wininet.dll", "InternetCanonicalizeUrlA", 4, 0},
+        {"wininet.dll", "HttpSendRequestA", 5, 0}, {"wininet.dll", "InternetGetConnectedState", 2, 0},
+        {"wininet.dll", "InternetConnectA", 8, 0}, {"wininet.dll", "HttpOpenRequestA", 8, 0},
+    };
+    for (auto& g : gm_stubs) reg_import_stub(g.d, g.n, g.a, g.v);
     reg_import("msvcrt.dll", "_getdrives", getdrives);
     reg_import("msvcrt.dll", "_stat", crt_stat);
     reg_import("user32.dll", "ToAscii", ToAscii);

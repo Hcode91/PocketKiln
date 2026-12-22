@@ -116,6 +116,7 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
         if (const J* l = o->get("original_files")) for (auto& x : l->a) if (x.t == J::STR) out.online_original_files.push_back(x.s);
     if (const J* o = root.get("online")) out.online = o->t == J::BOOL && o->b;
     if (const J* o = root.get("ws2_sockets")) out.ws2_sockets = o->t == J::BOOL && o->b;
+    if (const J* o = root.get("user_folders_outside_game")) out.user_folders_outside_game = o->t == J::BOOL && o->b;
     if (const J* o = root.get("show_sends_size")) out.show_sends_size = o->t == J::BOOL && o->b;
     if (const J* o = root.get("no_dinput_pad")) out.no_dinput_pad = o->t == J::BOOL && o->b;
     if (const J* g = root.get("gui")) {
