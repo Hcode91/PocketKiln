@@ -3526,6 +3526,21 @@ static void CommDlgExtendedError_(KCpu* c) { ret(c, 0, 0); }
 
 } // namespace
 
+// A character of the built-in font for the rest of the runtime (rt_vcl.cpp: glyphs a program asks Windows to draw
+// for its own font textures). [height] as a LOGFONT's. The coverage is w * h bytes, 0..255; (xoff, yoff) is its
+// top left from the pen position on the baseline (yoff negative above it).
+bool builtin_glyph(int height, bool bold, uint32_t cp, BuiltinGlyph* out) {
+    Font f;
+    f.height = height;
+    f.weight = bold ? 700 : 400;
+    FontFace* fc = face_for(f);
+    Glyph& g = glyph(fc, cp);
+    out->w = g.w; out->h = g.h; out->xoff = g.xoff; out->yoff = g.yoff; out->advance = g.adv;
+    out->coverage = g.a.empty() ? nullptr : g.a.data();
+    out->ascent = fc->ascent; out->descent = fc->descent;
+    return true;
+}
+
 // ================================================================== for DirectDraw (rt_ddraw.cpp)
 void gui_set_fullscreen(bool (*src)(uint32_t* screen, int w, int h)) { g_fullscreen_src = src; g_screen_dirty = true; }
 void gui_set_screen_bpp(int bpp) { g_screen_bpp = bpp; }
@@ -3559,13 +3574,12 @@ void gui_surface_dc_release(uint32_t hdc) {
 }
 
 // ================================================================== setup
-void register_gui(int screen_w, int screen_h) {
-    g_sw = screen_w; g_sh = screen_h;
-    user32_screen_size(g_sw, g_sh);
-    g_proc_def = reg_thunk("user32.dll!DefWindowProcA (gui)", DefWindowProcA_);
-    g_proc_dlg = reg_thunk("user32.dll!DefDlgProcA (gui)", DefDlgProcA_);
-    g_proc_ctl = reg_thunk("gui: built-in controls", CtlProc_);
-    g_proc_builtin_dlg = reg_thunk("gui: built-in dialogs", BuiltinDlgProc_);
+// gdi32 on its own (device contexts, bitmaps, drawing and the stock objects), without this file's windows: for a
+// program that draws its game with Direct3D but makes its pictures with GDI bitmaps (Delphi's TBitmap: GameMaker 8)
+static bool g_gdi_ready = false;
+static void register_gdi() {
+    if (g_gdi_ready) return;
+    g_gdi_ready = true;
     // stock objects
     auto brush = [](int style, uint32_t rgb) { Obj o; o.kind = K_BRUSH; o.brush.style = style; o.brush.color = rgb; o.stock = true; return obj_new(o); };
     auto pen = [](int style, uint32_t rgb) { Obj o; o.kind = K_PEN; o.pen.style = style; o.pen.color = rgb; o.stock = true; return obj_new(o); };
@@ -3574,8 +3588,40 @@ void register_gui(int screen_w, int screen_h) {
     g_stock[4] = brush(0, 0); g_stock[5] = brush(1, 0); g_stock[6] = pen(0, 0xFFFFFF); g_stock[7] = pen(0, 0); g_stock[8] = pen(5, 0);
     g_stock[10] = font(-13, 400); g_stock[11] = font(-13, 400); g_stock[12] = font(-13, 400); g_stock[13] = font(16, 700);
     g_stock[14] = font(-13, 400); g_stock[16] = font(-13, 400); g_stock[17] = font(-11, 400); g_stock[18] = brush(0, 0xFFFFFF); g_stock[19] = pen(0, 0);
-    g_ctl_font = font(-11, 400);
     { Obj o; o.kind = K_BMP; o.bmp = bmp_make(1, 1, 1, true); o.stock = true; g_default_bitmap = obj_new(o); }
+#define G(n) reg_import("gdi32.dll", #n, n##_)
+    G(CreatePolygonRgn); G(FillRgn); G(FrameRgn); G(GetClipRgn); G(MaskBlt); G(GetTextAlign); G(GetTextExtentExPointA);
+    G(GetStockObject); G(CreateFontA); G(CreateFontIndirectA); G(GetDeviceCaps); G(GetObjectA); G(DeleteObject);
+    G(CreateCompatibleDC); G(DeleteDC); G(SelectObject); G(GetCurrentObject); G(CreateDIBSection); G(CreateBitmap);
+    G(CreateCompatibleBitmap); G(CreateDIBitmap); G(SetDIBits); G(GetDIBits); G(StretchDIBits); G(SetDIBitsToDevice);
+    G(SetTextColor); G(SetBkColor); G(GetTextColor); G(GetBkColor); G(SetBkMode); G(GetBkMode); G(SetROP2);
+    G(SetStretchBltMode); G(SetMapMode); G(GetMapMode); G(SetTextAlign); G(SetViewportOrgEx); G(SetBrushOrgEx);
+    G(CreatePen); G(CreatePenIndirect); G(CreateSolidBrush); G(CreateHatchBrush); G(CreatePatternBrush); G(CreateBrushIndirect);
+    G(MoveToEx); G(LineTo); G(Polyline); G(Rectangle); G(Ellipse); G(BitBlt); G(StretchBlt); G(PatBlt); G(SetPixel); G(GetPixel);
+    G(CreateRectRgn); G(CreateRectRgnIndirect); G(SetRectRgn); G(CombineRgn); G(OffsetRgn); G(PtInRegion); G(GetRgnBox);
+    G(SelectClipRgn); G(IntersectClipRect); G(ExcludeClipRect); G(GetClipBox); G(TextOutA); G(ExtTextOutA);
+    G(GetTextExtentPoint32A); G(GetTextMetricsA); G(GetTextFaceA); G(GdiFlush);
+    reg_import("gdi32.dll", "GetTextExtentPointA", GetTextExtentPoint32A_);
+    reg_import("gdi32.dll", "SetPixelV", SetPixel_);
+    reg_import("gdi32.dll", "GetObject", GetObjectA_);
+#undef G
+    reg_import("msimg32.dll", "TransparentBlt", TransparentBlt_);
+}
+void register_gdi_only() {
+    register_gdi();
+    reg_import("gdi32.dll", "GetObjectW", GetObjectA_);   // (the same for bitmaps, pens and brushes)
+    log("gdi: bitmaps and drawing in memory");
+}
+
+void register_gui(int screen_w, int screen_h) {
+    g_sw = screen_w; g_sh = screen_h;
+    user32_screen_size(g_sw, g_sh);
+    g_proc_def = reg_thunk("user32.dll!DefWindowProcA (gui)", DefWindowProcA_);
+    g_proc_dlg = reg_thunk("user32.dll!DefDlgProcA (gui)", DefDlgProcA_);
+    g_proc_ctl = reg_thunk("gui: built-in controls", CtlProc_);
+    g_proc_builtin_dlg = reg_thunk("gui: built-in dialogs", BuiltinDlgProc_);
+    register_gdi();
+    g_ctl_font = obj_new([] { Obj o; o.kind = K_FONT; o.font.height = -11; o.font.weight = 400; o.stock = true; return o; }());
     g_last_tick = g_last_full = std::chrono::steady_clock::now();
 #define U(n) reg_import("user32.dll", #n, n##_)
     U(RegisterClassA); U(RegisterClassExA); U(CreateWindowExA); U(DestroyWindow); U(ShowWindow); U(UpdateWindow); U(BringWindowToTop);
@@ -3602,23 +3648,6 @@ void register_gui(int screen_w, int screen_h) {
     reg_import("winmm.dll", "mciSendCommandA", mciSendCommandA_);
     U(IsChild); U(GetWindowPlacement); U(SetWindowPlacement); U(LoadBitmapA); U(GetTabbedTextExtentA);
 #undef U
-#define G(n) reg_import("gdi32.dll", #n, n##_)
-    G(CreatePolygonRgn); G(FillRgn); G(FrameRgn); G(GetClipRgn); G(MaskBlt); G(GetTextAlign); G(GetTextExtentExPointA);
-    G(GetStockObject); G(CreateFontA); G(CreateFontIndirectA); G(GetDeviceCaps); G(GetObjectA); G(DeleteObject);
-    G(CreateCompatibleDC); G(DeleteDC); G(SelectObject); G(GetCurrentObject); G(CreateDIBSection); G(CreateBitmap);
-    G(CreateCompatibleBitmap); G(CreateDIBitmap); G(SetDIBits); G(GetDIBits); G(StretchDIBits); G(SetDIBitsToDevice);
-    G(SetTextColor); G(SetBkColor); G(GetTextColor); G(GetBkColor); G(SetBkMode); G(GetBkMode); G(SetROP2);
-    G(SetStretchBltMode); G(SetMapMode); G(GetMapMode); G(SetTextAlign); G(SetViewportOrgEx); G(SetBrushOrgEx);
-    G(CreatePen); G(CreatePenIndirect); G(CreateSolidBrush); G(CreateHatchBrush); G(CreatePatternBrush); G(CreateBrushIndirect);
-    G(MoveToEx); G(LineTo); G(Polyline); G(Rectangle); G(Ellipse); G(BitBlt); G(StretchBlt); G(PatBlt); G(SetPixel); G(GetPixel);
-    G(CreateRectRgn); G(CreateRectRgnIndirect); G(SetRectRgn); G(CombineRgn); G(OffsetRgn); G(PtInRegion); G(GetRgnBox);
-    G(SelectClipRgn); G(IntersectClipRect); G(ExcludeClipRect); G(GetClipBox); G(TextOutA); G(ExtTextOutA);
-    G(GetTextExtentPoint32A); G(GetTextMetricsA); G(GetTextFaceA); G(GdiFlush);
-    reg_import("gdi32.dll", "GetTextExtentPointA", GetTextExtentPoint32A_);
-    reg_import("gdi32.dll", "SetPixelV", SetPixel_);
-    reg_import("gdi32.dll", "GetObject", GetObjectA_);
-#undef G
-    reg_import("msimg32.dll", "TransparentBlt", TransparentBlt_);
     reg_import("winmm.dll", "PlaySoundA", PlaySoundA_);
     reg_import("winmm.dll", "PlaySound", PlaySoundA_);
     reg_import("comdlg32.dll", "GetOpenFileNameA", GetOpenFileNameA_);

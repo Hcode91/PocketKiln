@@ -531,6 +531,7 @@ std::string FuncEmitter::emit_x87(const Insn& i) {
         if (m != ZYDIS_MNEMONIC_FIST) s += "kfpop(c);";
         return s;
     }
+    case ZYDIS_MNEMONIC_FBSTP: return "kfbstp(c,ea);";
     case ZYDIS_MNEMONIC_FLDZ: return "kfpush(c,0.0);";
     case ZYDIS_MNEMONIC_FLD1: return "kfpush(c,1.0);";
     case ZYDIS_MNEMONIC_FLDPI: return "kfpush(c,3.14159265358979323846);";
@@ -828,6 +829,14 @@ std::string FuncEmitter::emit_insn(const Insn& i, bool& term) {
     if (m == ZYDIS_MNEMONIC_RET) {
         term = true;
         uint32_t n = nv >= 1 ? (uint32_t)i.o[0].imm.value.u : 0;
+        // Delphi's interface method stubs: "push target; ...; xchg [esp], eax; ret" is a jump to the target
+        if (!n && delphi_) {
+            auto pv = insns_.find(i.va - 3);
+            if (pv != insns_.end() && pv->second.d.mnemonic == ZYDIS_MNEMONIC_XCHG && pv->second.d.length == 3 &&
+                pv->second.o[0].type == ZYDIS_OPERAND_TYPE_MEMORY && pv->second.o[0].mem.base == ZYDIS_REGISTER_ESP &&
+                pv->second.o[0].mem.index == ZYDIS_REGISTER_NONE && pv->second.o[0].mem.disp.value == 0)
+                return fmt("{uint32_t t=kpop(c);%skiln_jump(c,t);return;}", fi_ ? "KFSAVE();" : "");
+        }
         if (!n && !resume_.empty()) {
             // Delphi's try/finally: this "ret" may be the jump to the address pushed before the finally code
             std::string sw = "switch(rd32(c->esp)){";

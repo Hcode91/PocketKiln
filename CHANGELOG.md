@@ -4,6 +4,21 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS3: an SPU's atomic update of a line of memory can no longer wipe out a PPU thread's update there (inFAMOUS
+  stopping after its install check on a phone).** The phone's log showed the SPUs' code loaded right, the SPUs running
+  off to address 0 in the batch job list, and the main thread waiting on them for good. GETLLAR / PUTLLC and the PPU's
+  stwcx. / stdcx. now exclude each other for the line they touch, and PUTLLC writes only the bytes the SPU changed.
+  With five SPU threads really running at once the old compare-then-copy could run in the middle of a PPU update and
+  lose it; a desktop with two cores hardly ever hit that. Not yet confirmed on the phone.
+- **Delphi (VCL) programs: the form that is shown is the active window, and gets the keys.** A VCL program's first
+  window is its hidden application window, which is where key presses and the "you are active" messages went;
+  GameMaker 8's runner forgets every key each step while its form isn't active. Forms now become active when shown
+  and hand that back when they go, as on Windows. Power Star Frenzy: Star Archives takes its keys with this (its
+  control setup, title screen and map run on desktop; not listed yet).
+- **waveOut plays.** Buffers a program queues with waveOutWrite go through the mixer and come back the way the
+  program asked (callback function, event, window or thread message); before, they were only marked done. Creative's
+  software OpenAL plays through it (Star Archives' music and sounds). PostThreadMessageA's messages go to the thread
+  named, not to whichever thread asks first.
 - **PS2: the game's thread no longer waits for the drawing thread at each small depth read, and an unchanged picture
   isn't sent to the window again.** The copy of the depth buffer made the frame before is handed to the game's thread,
   which answers its 4x4-pixel reads itself (SmackDown vs. Raw 2007's entrances had it waiting 500-800 ms of each second

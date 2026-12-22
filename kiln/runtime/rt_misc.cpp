@@ -5,6 +5,8 @@
 #include "rt_d3d9.h"   // com_addref_obj
 #include "platform.h"
 
+#include <deque>
+#include <condition_variable>
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -709,15 +711,135 @@ static void mmioGetInfo(KCpu* c) {   // the MMIOINFO: no buffer of its own here
     ret(c, 3, 0);
 }
 
-static void waveOutOpen(KCpu* c) {
-    uint32_t flags = A(5);
-    log("waveOutOpen(device %d, flags %X)", (int)A(1), flags);
-    if (!(flags & 1) && A(0)) wr32(A(0), 0x00070001);   // not just a query: the handle
+// ---- waveOut: PCM buffers the program queues, played through the mixer ----
+// One output (programs open one: Creative's software OpenAL, which GameMaker sound libraries sit on, plays everything
+// through it). A buffer that has been played is marked done and the program is told the way it asked to be: its
+// callback function (called on a thread of the runtime's, as Windows calls it on one of its own), an event, a window
+// or a thread message.
+namespace {
+struct WaveBuf { uint32_t hdr, data, len, pos; };
+struct WaveOut {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<WaveBuf> q;
+    std::deque<uint32_t> done;
+    int ch = 2, rate = 44100, bits = 16;
+    uint32_t cb = 0, inst = 0, cbtype = 0;
+    double frac = 0;
+    uint64_t played = 0;   // bytes
+    bool open = false, paused = false, teller = false;
+} g_wo;
+const uint32_t WO_HANDLE = 0x00070001;
+}
+static void wo_mix(float* lr, int frames) {
+    WaveOut& w = g_wo;
+    std::lock_guard<std::mutex> lk(w.m);
+    if (!w.open || w.paused) return;
+    const int bps = w.bits / 8 * w.ch;
+    const double step = w.rate / 44100.0;
+    bool finished = false;
+    for (int f = 0; f < frames && !w.q.empty(); ++f) {
+        WaveBuf& b = w.q.front();
+        if (b.pos + (uint32_t)bps <= b.len) {
+            const uint8_t* p = KMEM + b.data + b.pos;
+            float l, r;
+            if (w.bits == 8) { l = (p[0] - 128) / 128.0f; r = w.ch > 1 ? (p[1] - 128) / 128.0f : l; }
+            else { int16_t a, bb; memcpy(&a, p, 2); if (w.ch > 1) memcpy(&bb, p + 2, 2); else bb = a; l = a / 32768.0f; r = bb / 32768.0f; }
+            lr[2 * f] += l; lr[2 * f + 1] += r;
+        }
+        w.frac += step;
+        while (w.frac >= 1.0 && !w.q.empty()) {
+            w.frac -= 1.0;
+            WaveBuf& c = w.q.front();
+            c.pos += (uint32_t)bps;
+            w.played += (uint64_t)bps;
+            if (c.pos + (uint32_t)bps > c.len) {
+                wr32(c.hdr + 16, (rd32(c.hdr + 16) | 1u) & ~0x10u);   // WHDR_DONE, no longer WHDR_INQUEUE
+                w.done.push_back(c.hdr);
+                w.q.pop_front();
+                finished = true;
+            }
+        }
+    }
+    if (finished) w.cv.notify_all();
+}
+// the thread that tells the program (a guest thread: it runs the program's callback)
+static void wo_teller(KCpu* c) {
+    WaveOut& w = g_wo;
+    for (;;) {
+        uint32_t hdr = 0, cb, inst, type;
+        {
+            std::unique_lock<std::mutex> lk(w.m);
+            w.cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return !w.done.empty(); });
+            if (w.done.empty()) continue;
+            hdr = w.done.front();
+            w.done.pop_front();
+            cb = w.cb; inst = w.inst; type = w.cbtype;
+        }
+        if (type == 0x30000 && cb) call_guest(c, cb, {WO_HANDLE, 0x3BD /* WOM_DONE */, inst, hdr, 0});
+        else if (type == 0x50000 && cb) { if (uint32_t f = resolve_import("kernel32.dll", "SetEvent")) call_guest(c, f, {cb}); }
+        else if (type == 0x10000 && cb) post_window_message(cb, 0x3BD, WO_HANDLE, hdr);
+        else if (type == 0x20000 && cb) { if (uint32_t f = resolve_import("user32.dll", "PostThreadMessageA")) call_guest(c, f, {cb, 0x3BD, WO_HANDLE, hdr}); }
+    }
+}
+static void waveOutOpen(KCpu* c) {   // (handle*, device, format*, callback, instance, flags)
+    uint32_t flags = A(5), fmt = A(2);
+    int tag = fmt ? rd16(fmt) : 0, ch = fmt ? rd16(fmt + 2) : 0, rate = fmt ? (int)rd32(fmt + 4) : 0, bits = fmt ? rd16(fmt + 14) : 0;
+    log("waveOutOpen(device %d, flags %X): format %d, %d channels, %d Hz, %d bits", (int)A(1), flags, tag, ch, rate, bits);
+    if (tag != 1 || ch < 1 || ch > 2 || rate < 4000 || (bits != 8 && bits != 16)) { ret(c, 6, 32); return; }   // WAVERR_BADFORMAT
+    if (flags & 1) { ret(c, 6, 0); return; }   // WAVE_FORMAT_QUERY
+    WaveOut& w = g_wo;
+    bool start_teller = false;
+    {
+        std::lock_guard<std::mutex> lk(w.m);
+        w.q.clear(); w.done.clear();
+        w.ch = ch; w.rate = rate; w.bits = bits;
+        w.cb = A(3); w.inst = A(4); w.cbtype = flags & 0x70000;
+        w.frac = 0; w.played = 0; w.paused = false; w.open = true;
+        if (!w.teller) { w.teller = true; start_teller = true; }
+    }
+    if (A(0)) wr32(A(0), WO_HANDLE);
+    if (start_teller) {
+        reg_import("kiln.dll", "waveout_teller", wo_teller);
+        uint32_t tid = 0;
+        create_thread(resolve_import("kiln.dll", "waveout_teller"), 0, false, &tid);
+        audio_add_source(wo_mix);
+    }
     ret(c, 6, 0);
 }
 static void waveOutPrepareHeader(KCpu* c) { if (A(1)) wr32(A(1) + 16, rd32(A(1) + 16) | 2u); ret(c, 3, 0); }     // WHDR_PREPARED
 static void waveOutUnprepareHeader(KCpu* c) { if (A(1)) wr32(A(1) + 16, rd32(A(1) + 16) & ~2u); ret(c, 3, 0); }
-static void waveOutWrite(KCpu* c) { if (A(1)) wr32(A(1) + 16, rd32(A(1) + 16) | 1u); ret(c, 3, 0); }             // WHDR_DONE
+static void waveOutWrite(KCpu* c) {   // (handle, WAVEHDR*, size): {data, length, recorded, user, flags, loops, next, reserved}
+    uint32_t h = A(1);
+    WaveOut& w = g_wo;
+    std::lock_guard<std::mutex> lk(w.m);
+    if (!h || !w.open) { ret(c, 3, 5); return; }   // MMSYSERR_INVALHANDLE
+    wr32(h + 16, (rd32(h + 16) & ~1u) | 0x10u);    // not done, in the queue
+    w.q.push_back({h, rd32(h), rd32(h + 4), 0});
+    ret(c, 3, 0);
+}
+static void waveOutReset(KCpu* c) {   // everything queued comes back as done
+    WaveOut& w = g_wo;
+    std::lock_guard<std::mutex> lk(w.m);
+    for (WaveBuf& b : w.q) { wr32(b.hdr + 16, (rd32(b.hdr + 16) | 1u) & ~0x10u); w.done.push_back(b.hdr); }
+    w.q.clear();
+    w.played = 0; w.paused = false;
+    w.cv.notify_all();
+    ret(c, 1, 0);
+}
+static void waveOutClose(KCpu* c) { std::lock_guard<std::mutex> lk(g_wo.m); g_wo.open = false; g_wo.q.clear(); ret(c, 1, 0); }
+static void waveOutPause(KCpu* c) { std::lock_guard<std::mutex> lk(g_wo.m); g_wo.paused = true; ret(c, 1, 0); }
+static void waveOutRestart(KCpu* c) { std::lock_guard<std::mutex> lk(g_wo.m); g_wo.paused = false; ret(c, 1, 0); }
+static void waveOutGetPosition(KCpu* c) {   // (handle, MMTIME*, size): in the unit asked for where that is bytes or samples
+    uint32_t t = A(1);
+    std::lock_guard<std::mutex> lk(g_wo.m);
+    if (t) {
+        uint32_t bps = (uint32_t)(g_wo.bits / 8 * g_wo.ch);
+        if (rd32(t) == 2) wr32(t + 4, (uint32_t)(g_wo.played / (bps ? bps : 1)));   // TIME_SAMPLES
+        else { wr32(t, 4); wr32(t + 4, (uint32_t)g_wo.played); }                    // TIME_BYTES
+    }
+    ret(c, 3, 0);
+}
 static void DirectInput8Create(KCpu* c) { wr32(A(3), com_new(g_di8, nullptr)); ret(c, 5, 0); }
 
 static void unknown_qi(KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 3, 0x80004002u); }
@@ -1223,9 +1345,19 @@ void register_misc_more() {
     for (auto& s : stubs) reg_import_stub(s.d, s.n, s.a, s.v);
 }
 
+// msvcr80 / msvcr90's pointer encoding, which later C run-time libraries do with Windows' own functions: a DLL built
+// for one of those that is bound to a game's newer msvcr (a "module_aliases" entry) still asks for these by name
+static void crt_same_pointer(KCpu* c) { ret_cdecl(c, arg(c, 0)); }
+static void crt_encoded_null(KCpu* c) { ret_cdecl(c, 0); }
 void register_more();   // rt_more.cpp
 
 void register_misc() {
+    for (const char* d : {"msvcr80.dll", "msvcr90.dll"}) {
+        reg_import(d, "_encode_pointer", crt_same_pointer);
+        reg_import(d, "_decode_pointer", crt_same_pointer);
+        reg_import(d, "_encoded_null", crt_encoded_null);
+        reg_data_import(d, "_adjust_fdiv", 4);
+    }
     register_more();
     reg_import("imm32.dll", "ImmDisableIME", ImmDisableIME);
     reg_import("advapi32.dll", "RegQueryValueExW", RegQueryValueExW2);
@@ -1286,6 +1418,11 @@ void register_misc() {
     reg_import("winmm.dll", "waveOutPrepareHeader", waveOutPrepareHeader);
     reg_import("winmm.dll", "waveOutUnprepareHeader", waveOutUnprepareHeader);
     reg_import("winmm.dll", "waveOutWrite", waveOutWrite);
+    reg_import("winmm.dll", "waveOutReset", waveOutReset);
+    reg_import("winmm.dll", "waveOutClose", waveOutClose);
+    reg_import("winmm.dll", "waveOutPause", waveOutPause);
+    reg_import("winmm.dll", "waveOutRestart", waveOutRestart);
+    reg_import("winmm.dll", "waveOutGetPosition", waveOutGetPosition);
 
     g_di8.methods = {{"QueryInterface", 3, unknown_qi}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
                      {"CreateDevice", 4, DI_CreateDevice}, {"EnumDevices", 5, DI_EnumDevices}, {"GetDeviceStatus", 2, nullptr},

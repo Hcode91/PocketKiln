@@ -2242,8 +2242,8 @@ static void create_device(KCpu* c, uint32_t out, int n) {
     // blit program for Present
     std::string err;
     GLuint v = compile(GL_VERTEX_SHADER,
-                       "#version 300 es\nlayout(location=0) in vec2 p;\nout vec2 uv;\nuniform vec4 r;\n"
-                       "void main(){ uv = vec2(p.x, 1.0-p.y); gl_Position = vec4(r.xy + p*r.zw, 0.0, 1.0); }\n", err);
+                       "#version 300 es\nlayout(location=0) in vec2 p;\nout vec2 uv;\nuniform vec4 r;\nuniform vec4 s;\n"
+                       "void main(){ uv = s.xy + vec2(p.x, 1.0-p.y) * s.zw; gl_Position = vec4(r.xy + p*r.zw, 0.0, 1.0); }\n", err);
     GLuint f = compile(GL_FRAGMENT_SHADER,
                        "#version 300 es\nprecision mediump float;\nin vec2 uv;\nuniform sampler2D t;\nuniform sampler2D g;\nuniform int ramp;\nout vec4 o;\n"
                        "void main(){ vec3 c = texture(t, uv).rgb;\n"
@@ -2456,6 +2456,8 @@ double g_last_present_secs = 0;
 std::atomic<int> g_bb_w{0}, g_bb_h{0};  // back buffer size, for mapping screen taps
 std::atomic<uint32_t> g_presents{0};     // frames shown so far
 
+static float g_present_src[4] = {0, 0, 0, 0};   // left, top, right, bottom (none: all of the back buffer)
+static bool g_d3d8 = false;                     // the program asked for Direct3D 8
 static void present(Device* d) {
     double present_t0 = now_seconds();
     on_gl([f = d->frame] {   // a GL error during the frame (a draw the driver refused): the first few, so a log shows them
@@ -2481,6 +2483,15 @@ static void present(Device* d) {
     glClear(GL_COLOR_BUFFER_BIT);
     float bw = (float)d->backbuffer->w, bh = (float)d->backbuffer->h;
     g_bb_w = d->backbuffer->w; g_bb_h = d->backbuffer->h;
+    // the part of the back buffer that is shown (Present's source rectangle, kept for Direct3D 8: GameMaker 8 makes
+    // a back buffer the size of the screen and shows the part its room takes)
+    float su = 0, sv = 0, sw_ = 1, sh_ = 1;
+    if (g_present_src[2] > g_present_src[0] && g_present_src[3] > g_present_src[1]) {
+        su = g_present_src[0] / bw; sv = g_present_src[1] / bh;
+        sw_ = (g_present_src[2] - g_present_src[0]) / bw; sh_ = (g_present_src[3] - g_present_src[1]) / bh;
+        bw = (float)(g_present_src[2] - g_present_src[0]); bh = (float)(g_present_src[3] - g_present_src[1]);
+        g_bb_w = (uint32_t)bw; g_bb_h = (uint32_t)bh;
+    }
     g_presents++;
     float sx = sw / bw, sy = sh / bh, s = std::min(sx, sy);
     float w = bw * s / sw * 2, h = bh * s / sh * 2;
@@ -2491,6 +2502,7 @@ static void present(Device* d) {
         loc_ramp = glGetUniformLocation(d->blit_prog, "ramp"); loc_g = glGetUniformLocation(d->blit_prog, "g");
     }
     glUniform4f(loc_r, -w / 2, -h / 2, w, h);
+    { static GLint loc_s = -2; if (loc_s == -2) loc_s = glGetUniformLocation(d->blit_prog, "s"); glUniform4f(loc_s, su, sv, sw_, sh_); }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, d->backbuffer->gl_tex);
     glBindSampler(0, 0);
@@ -2559,6 +2571,10 @@ static void present(KCpu* c, int n) {
 #else
         (void)on; (void)t;
 #endif
+    }
+    if (g_d3d8) {
+        if (A(1)) for (int k = 0; k < 4; ++k) g_present_src[k] = (float)(int32_t)rd32(A(1) + 4 * k);
+        else g_present_src[2] = g_present_src[3] = 0;
     }
     present(d);
     ret(c, n, 0);

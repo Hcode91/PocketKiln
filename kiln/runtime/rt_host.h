@@ -196,6 +196,8 @@ uint32_t steam_client_interface(uint32_t app);
 void steam_post(int id, const void* data, size_t size);   // rt_misc.cpp: a callback for SteamAPI_RunCallbacks   // rt_steam.cpp: the stand-in ISteamClient
 void register_d3d9();
 void register_vcl();    // rt_vcl.cpp: Delphi programs
+struct BuiltinGlyph { int w, h, xoff, yoff; float advance; const uint8_t* coverage; int ascent, descent; };
+bool builtin_glyph(int height, bool bold, uint32_t codepoint, BuiltinGlyph* out);   // rt_gui.cpp: the built-in font (Arimo)
 void register_d3d10();
 void d3d10_capture(const char* dir);   // the app's "Capture a frame" (rt_d3d10.cpp)   // rt_d3d10.cpp: Direct3D 10 and DXGI
 void register_audio_input();
@@ -203,6 +205,7 @@ void register_fmod3();   // rt_fmod3.cpp
 void register_xaudio2();   // rt_xaudio2.cpp
 void register_glu();   // rt_glu.cpp
 void register_gui(int screen_w, int screen_h);
+void register_gdi_only();   // rt_gui.cpp: gdi32 without the windows
 // rt_gui.cpp, for DirectDraw (rt_ddraw.cpp)
 void gui_set_fullscreen(bool (*src)(uint32_t* screen, int w, int h));
 void gui_set_screen_size(int w, int h);

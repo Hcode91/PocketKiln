@@ -4,6 +4,7 @@
 // Environment:
 //   KILN_SHOT_DIR     folder for screenshots (default ./shots)
 //   KILN_SHOT_EVERY   screenshot every N frames (default 60, 0 = off)
+//   KILN_KEYS_AT      "seconds:vk:down,..." keys by the clock (a game waiting for a key shows no frames)
 //   KILN_SKIP_DRAW    1 = only draw the frames that get screenshotted (runs much faster)
 //   KILN_MAX_FRAMES   exit after N frames (default 0 = never)
 //   KILN_QUIT_FRAME   ask the game to quit at that frame, as the Quit button does on the phone
@@ -246,7 +247,28 @@ void poll() {
 }
 Pad pad() { return g_pad; }
 Mouse mouse_take() { Mouse m = g_mouse; g_mouse.dx = g_mouse.dy = g_mouse.wheel = 0; g_mouse.abs = false; return m; }
-bool key_down(int vk) { return vk >= 0 && vk < 256 && g_keys[vk]; }
+// KILN_KEYS_AT="seconds:vk:down,...": keys by the clock (from the first frames on), in order, for a game that waits for a key without showing frames
+// (KILN_INPUT goes by frames shown)
+static void timed_keys() {
+    struct T { double at; int vk, down; };
+    static std::vector<T> ev;
+    static size_t next = 0;
+    static double t0 = -1;
+    if (t0 < 0) {
+        if (g_frame < 2) return;   // the clock starts with the game's first frames
+        t0 = now();
+        if (const char* s = getenv("KILN_KEYS_AT"))
+            for (const char* p = s; *p;) {
+                double at = 0; int vk = 0, down = 0;
+                if (sscanf(p, "%lf:%d:%d", &at, &vk, &down) == 3) ev.push_back({at, vk, down});
+                p = strchr(p, ',');
+                if (!p) break;
+                ++p;
+            }
+    }
+    while (next < ev.size() && now() - t0 >= ev[next].at) { g_keys[ev[next].vk & 255] = ev[next].down != 0; ++next; }
+}
+bool key_down(int vk) { timed_keys(); return vk >= 0 && vk < 256 && g_keys[vk]; }
 void* native_window() { return nullptr; }
 bool take_shot_request() { bool s = g_shot_now; g_shot_now = false; return s; }
 uint32_t text_take() {

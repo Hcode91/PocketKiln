@@ -22,7 +22,7 @@ namespace krt {
 // A queued message, and the thread it's for: as on Windows, a window's messages go to the thread that made the
 // window, and a thread message to the thread that posted it (an unset thread: whichever thread asks first). With one
 // queue for all, a game's other threads waiting in GetMessage (SWAT 4 has one) took the game window's key presses.
-struct Msg { uint32_t hwnd, msg, wp, lp; std::thread::id to{}; };
+struct Msg { uint32_t hwnd, msg, wp, lp; std::thread::id to{}; uint32_t tid = 0; };   // tid: for the thread with this Windows id (PostThreadMessage)
 static std::map<std::string, uint32_t> g_classes;   // class name (lower) -> wndproc
 static uint32_t g_hwnd = 0x00010010;
 static uint32_t g_wndproc = 0;
@@ -45,8 +45,10 @@ static void queue_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
 // this thread's next message (or one for no thread in particular); call with g_msg_mu held
 static std::deque<Msg>::iterator next_msg() {
     const std::thread::id me = std::this_thread::get_id(), none{};
+    KCpu* cur = cpu_current();
+    const uint32_t my_tid = cur ? cur->thread_id : 1;
     for (auto it = g_msgs.begin(); it != g_msgs.end(); ++it)
-        if (it->to == me || it->to == none) return it;
+        if (it->to == me || (it->to == none && (!it->tid || it->tid == my_tid))) return it;
     return g_msgs.end();
 }
 static bool g_quit = false;
@@ -54,6 +56,10 @@ static bool g_prev_keys[256];
 static int g_win_w = 640, g_win_h = 480;
 
 uint32_t main_hwnd() { return g_hwnd; }
+// the window key presses are queued for, when it isn't the first one (a VCL program's form: see rt_vcl.cpp)
+static uint32_t g_key_hwnd = 0;
+void set_key_window(uint32_t h) { g_key_hwnd = h; }
+static uint32_t key_hwnd() { return g_key_hwnd ? g_key_hwnd : g_hwnd; }
 void user32_screen_size(int w, int h) { g_win_w = w; g_win_h = h; }   // rt_gui.cpp: the cursor moves over its screen
 void post_window_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     std::lock_guard<std::mutex> lk(g_msg_mu);
@@ -171,7 +177,7 @@ static void pump_input() {
         if (d != g_prev_keys[vk]) {
             g_prev_keys[vk] = d;
             std::lock_guard<std::mutex> lk(g_msg_mu);
-            queue_msg(g_hwnd, d ? 0x0100u : 0x0101u, (uint32_t)vk, d ? 1u : 0xC0000001u);
+            queue_msg(key_hwnd(), d ? 0x0100u : 0x0101u, (uint32_t)vk, d ? 1u : 0xC0000001u);
         }
     }
     // typed text (a character from the phone's keyboard) as its WM_CHAR; a key tapped (Enter, Backspace) as the key,
@@ -180,10 +186,10 @@ static void pump_input() {
         std::lock_guard<std::mutex> lk(g_msg_mu);
         if (ch & kplat::TEXT_KEY) {
             uint32_t vk = ch & 0xFF;
-            queue_msg(g_hwnd, 0x0100, vk, 1);
-            queue_msg(g_hwnd, 0x0101, vk, 0xC0000001u);
+            queue_msg(key_hwnd(), 0x0100, vk, 1);
+            queue_msg(key_hwnd(), 0x0101, vk, 0xC0000001u);
         } else {
-            queue_msg(g_hwnd, 0x0102, ch < 0x10000 ? ch : '?', 1);
+            queue_msg(key_hwnd(), 0x0102, ch < 0x10000 ? ch : '?', 1);
         }
     }
 }
@@ -932,7 +938,11 @@ static void PostMessageAny(KCpu* c) {
 }
 static void PostThreadMessageA(KCpu* c) {
     std::lock_guard<std::mutex> lk(g_msg_mu);
-    g_msgs.push_back({0, A(1), A(2), A(3)});   // for a thread named by its Windows id: whichever thread asks
+    // for the thread with that Windows id: a sound library's own thread waits for its buffers this way, and the main
+    // thread's message loop used to take them
+    Msg m{0, A(1), A(2), A(3)};
+    m.tid = A(0);
+    g_msgs.push_back(m);
     ret(c, 4, 1);
 }
 static void DispatchMessageAny(KCpu* c) {

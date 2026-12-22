@@ -379,6 +379,20 @@ static inline int64_t kfistq(KCpu* c) {
     if (((c->sti_ok >> t) & 1) && (double)c->sti[t] == v) return c->sti[t];
     return kfist64(c, v);
 }
+/* fbstp: st(0), rounded to a whole number, as 18 packed decimal digits and a sign byte; then popped */
+static inline void kfbstp(KCpu* c, uint32_t ea) {
+    double v = kfround(c, *kst(c, 0));
+    uint8_t b[10] = {0};
+    if (v < 0 || (v == 0 && signbit(v))) { b[9] = 0x80; v = -v; }
+    if (!(v < 1e18)) {   /* too big, or not a number: the "indefinite" value */
+        b[7] = 0xC0; b[8] = 0xFF; b[9] = 0xFF;
+    } else {
+        uint64_t n = (uint64_t)v;
+        for (int i = 0; i < 9; ++i) { b[i] = (uint8_t)((n % 10) | ((n / 10 % 10) << 4)); n /= 100; }
+    }
+    memcpy(KMEM + ea, b, 10);
+    kfpop(c);
+}
 static inline void kfxam(KCpu* c) {
     double v = *kst(c, 0);
     c->fsw &= ~0x4700;

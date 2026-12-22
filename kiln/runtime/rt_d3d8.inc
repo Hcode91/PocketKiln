@@ -314,6 +314,7 @@ static void Direct3DCreate8(KCpu* c) {   // (sdk version)
         once = true;
         if (c_d3d9.vtbl || c_dev.vtbl || c_tex.vtbl || c_surf.vtbl) { log("Direct3D 8 asked for after Direct3D 9 was used"); ret(c, 1, 0); return; }
         d8_method_tables();
+        g_d3d8 = true;
     }
     ret(c, 1, com_new(c_d3d9, nullptr));
 }

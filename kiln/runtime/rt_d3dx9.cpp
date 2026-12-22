@@ -277,7 +277,9 @@ static void D3DX_load_common(KCpu* c, uint32_t dev, uint32_t data, uint32_t size
         int w = 0, h = 0, n = 0;
         stbi_uc* img = stbi_load_from_memory(p, (int)size, &w, &h, &n, 4);
         if (!img) {
-            log("D3DX: could not decode image (%u bytes): %s", size, stbi_failure_reason());
+            char hex[3 * 24 + 1] = "";
+            for (uint32_t k = 0; k < size && k < 24; ++k) snprintf(hex + 3 * k, 4, "%02X ", p[k]);
+            log("D3DX: could not decode image (%u bytes): %s; it starts %s", size, stbi_failure_reason(), hex);
             wr32(out, 0);
             c->eax = 0x88760B59u; // D3DXERR_INVALIDDATA
             return;

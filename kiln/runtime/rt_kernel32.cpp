@@ -1310,6 +1310,7 @@ static void MultiByteToWideChar(KCpu* c) {
 static void WideCharToMultiByte(KCpu* c) {
     uint32_t src = A(2), dst = A(4), dn = A(5);
     int32_t sn = (int32_t)A(3);
+    if (!src || (dn && !dst)) { set_last_error(87 /* ERROR_INVALID_PARAMETER */); ret(c, 8, 0); return; }   // as Windows: no string, no result
     std::u16string w = sn < 0 ? gwstr(src) + std::u16string(1, u'\0') : std::u16string((const char16_t*)(KMEM + src), (size_t)sn);
     uint32_t need = (uint32_t)w.size();
     if (A(7)) wr32(A(7), 0);

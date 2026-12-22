@@ -7,6 +7,7 @@
 //  - stand-ins for the parts of the VCL the runner links but a game doesn't need on a phone: printing, metafiles,
 //    image lists, scroll bars, menus, the clipboard, the registry's management calls
 // SPDX-License-Identifier: MIT
+#include <strings.h>
 #include "rt_host.h"
 
 #include <algorithm>
@@ -22,6 +23,8 @@ namespace krt {
 
 uint32_t resource_find(uint32_t module, uint32_t name, uint32_t type);   // rt_kernel32.cpp: HRSRC (0 if missing)
 uint32_t resource_data(uint32_t module, uint32_t hrsrc, uint32_t* size);
+uint32_t main_hwnd();   // rt_user32.cpp
+void set_key_window(uint32_t h);
 
 #define A(n) arg(c, n)
 
@@ -225,17 +228,58 @@ void GetRgnBox(KCpu* c) {
     if (A(1)) for (int i = 0; i < 4; ++i) wr32(A(1) + 4 * i, 0);
     ret(c, 2, 1);   // NULLREGION
 }
-// A plain 8x16 fixed cell: nothing drawn through GDI reaches the screen here, but the VCL measures its fonts
+// Fonts. Nothing drawn through GDI reaches the screen here, but the VCL measures its fonts, and GameMaker's runner
+// has Windows draw each character of the game's fonts (GetGlyphOutline) to make its font textures. They come from
+// the built-in font (Arimo, with Arial's metrics), at the size and weight of the font the program made and
+// selected last.
+struct MadeFont { int height; bool bold; };
+std::vector<MadeFont> g_fonts;
+std::mutex g_fonts_mu;
+uint32_t g_font_now = 0;   // the one selected last (0: the default)
+uint32_t g_select_object = 0;
+constexpr uint32_t FONT_BASE = 0x00530000;
+void CreateFontIndirectW(KCpu* c) {   // (LOGFONTW*)
+    std::lock_guard<std::mutex> lk(g_fonts_mu);
+    if (g_fonts.size() >= 4096) { ret(c, 1, FONT_BASE); return; }
+    g_fonts.push_back({(int32_t)rd32(A(0)), (int32_t)rd32(A(0) + 16) >= 600});
+    ret(c, 1, FONT_BASE + (uint32_t)g_fonts.size() - 1);
+}
+MadeFont font_now() {
+    std::lock_guard<std::mutex> lk(g_fonts_mu);
+    uint32_t k = g_font_now - FONT_BASE;
+    return g_font_now && k < g_fonts.size() ? g_fonts[k] : MadeFont{-13, false};
+}
+void SelectObject(KCpu* c) {   // (dc, object)
+    uint32_t a0 = A(0), a1 = A(1);
+    if (a1 >= FONT_BASE && a1 < FONT_BASE + 4096) {
+        uint32_t was = g_font_now ? g_font_now : FONT_BASE;
+        g_font_now = a1;
+        ret(c, 2, was);
+        return;
+    }
+    ret(c, 2, call_guest(c, g_select_object, {a0, a1}));
+}
+float text_width(uint32_t str, uint32_t n) {
+    MadeFont f = font_now();
+    float w = 0;
+    BuiltinGlyph g;
+    for (uint32_t i = 0; i < n; ++i) { builtin_glyph(f.height, f.bold, rd16(str + 2 * i), &g); w += g.advance; }
+    return w;
+}
 void GetTextMetricsW(KCpu* c) {
     uint32_t p = A(1);
     if (!p) { ret(c, 2, 0); return; }
+    MadeFont f = font_now();
+    BuiltinGlyph g, m;
+    builtin_glyph(f.height, f.bold, 'x', &g);
+    builtin_glyph(f.height, f.bold, 'W', &m);
     memset(KMEM + p, 0, 60);
-    wr32(p, 16);        // tmHeight
-    wr32(p + 4, 13);    // tmAscent
-    wr32(p + 8, 3);     // tmDescent
-    wr32(p + 20, 7);    // tmAveCharWidth
-    wr32(p + 24, 14);   // tmMaxCharWidth
-    wr32(p + 28, 400);  // tmWeight
+    wr32(p, (uint32_t)(g.ascent + g.descent));   // tmHeight
+    wr32(p + 4, (uint32_t)g.ascent);             // tmAscent
+    wr32(p + 8, (uint32_t)g.descent);            // tmDescent
+    wr32(p + 20, (uint32_t)(int)(g.advance + 0.5f));   // tmAveCharWidth
+    wr32(p + 24, (uint32_t)(int)(m.advance + 1.5f));   // tmMaxCharWidth
+    wr32(p + 28, f.bold ? 700 : 400);            // tmWeight
     wr32(p + 36, 96);   // tmDigitizedAspectX
     wr32(p + 40, 96);   // tmDigitizedAspectY
     wr16(p + 44, 32);   // tmFirstChar
@@ -246,8 +290,43 @@ void GetTextMetricsW(KCpu* c) {
     ret(c, 2, 1);
 }
 void GetTextExtentPointW(KCpu* c) {   // (hdc, string, count, SIZE*)
-    if (A(3)) { wr32(A(3), 7 * A(2)); wr32(A(3) + 4, 16); }
+    if (A(3)) {
+        MadeFont f = font_now();
+        BuiltinGlyph g;
+        builtin_glyph(f.height, f.bold, 'x', &g);
+        wr32(A(3), (uint32_t)(int)(text_width(A(1), A(2)) + 0.5f));
+        wr32(A(3) + 4, (uint32_t)(g.ascent + g.descent));
+    }
     ret(c, 4, 1);
+}
+// (dc, character, format, GLYPHMETRICS*, buffer size, buffer, MAT2*): the character's picture, top row first, each
+// row padded to four bytes. Formats: 0 the measurements only, 1 one bit a pixel, 4 / 5 / 6 a byte a pixel in 5, 17
+// or 65 levels. Returns the bytes the picture takes (0 for a character with nothing to draw).
+void GetGlyphOutlineW(KCpu* c) {
+    uint32_t ch = A(1), fmt = A(2), gm = A(3), size = A(4), buf = A(5);
+    if (fmt != 0 && fmt != 1 && fmt != 4 && fmt != 5 && fmt != 6) { ret(c, 7, 0xFFFFFFFFu); return; }
+    MadeFont f = font_now();
+    BuiltinGlyph g;
+    builtin_glyph(f.height, f.bold, ch, &g);
+    if (gm) {
+        wr32(gm, (uint32_t)(g.w > 0 ? g.w : 1)); wr32(gm + 4, (uint32_t)(g.h > 0 ? g.h : 1));
+        wr32(gm + 8, (uint32_t)g.xoff); wr32(gm + 12, (uint32_t)-g.yoff);
+        wr16(gm + 16, (uint16_t)(int)(g.advance + 0.5f)); wr16(gm + 18, 0);
+    }
+    if (fmt == 0 || !g.coverage) { ret(c, 7, 0); return; }
+    uint32_t pitch = fmt == 1 ? (((uint32_t)g.w + 31) / 32) * 4 : ((uint32_t)g.w + 3) & ~3u;
+    uint32_t need = pitch * (uint32_t)g.h;
+    if (!buf || !size) { ret(c, 7, need); return; }
+    if (size < need) { ret(c, 7, 0xFFFFFFFFu); return; }
+    memset(KMEM + buf, 0, need);
+    int levels = fmt == 4 ? 4 : fmt == 5 ? 16 : 64;
+    for (int y = 0; y < g.h; ++y)
+        for (int x = 0; x < g.w; ++x) {
+            uint8_t a = g.coverage[y * g.w + x];
+            if (fmt == 1) { if (a >= 128) KMEM[buf + (uint32_t)y * pitch + (uint32_t)(x >> 3)] |= (uint8_t)(0x80 >> (x & 7)); }
+            else wr8(buf + (uint32_t)y * pitch + (uint32_t)x, (uint8_t)((a * levels + 127) / 255));
+        }
+    ret(c, 7, need);
 }
 
 // ------------------------------------------------------------------ OLE strings and variants
@@ -321,7 +400,9 @@ void KillTimer(KCpu* c) {   // (window, id)
         if (g_timers[k].hwnd == A(0) && g_timers[k].id == A(1)) { g_timers.erase(g_timers.begin() + (long)k); found = true; break; }
     ret(c, 2, found);
 }
+void answer_message_boxes();
 void post_due_timers() {
+    answer_message_boxes();
     std::vector<WinTimer> due;
     {
         std::lock_guard<std::mutex> lk(g_timers_mu);
@@ -332,6 +413,84 @@ void post_due_timers() {
     for (const WinTimer& t : due) post_window_message(t.hwnd, 0x0113 /* WM_TIMER */, t.id, t.proc);
 }
 uint32_t g_peek_w = 0, g_peek_a = 0, g_get_w = 0, g_get_a = 0;
+// ------------------------------------------------------------------ which form is the active one
+// The first window of a VCL program is the application's hidden one; its forms are windows that one owns. On Windows
+// a form becomes the active window when it is shown, and when it goes the one shown before it is active again: the
+// form is told with WM_ACTIVATE (TCustomForm.Active follows it), and the keyboard's messages go to it. GameMaker 8's
+// runner forgets every key each step while its form isn't the active one.
+std::vector<uint32_t> g_forms;   // the forms' windows
+std::vector<uint32_t> g_shown;   // those shown, the active one last
+std::mutex g_forms_mu;
+static bool is_form(uint32_t h) { return std::find(g_forms.begin(), g_forms.end(), h) != g_forms.end(); }
+static void form_shown(uint32_t h, bool activate) {
+    uint32_t was = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_forms_mu);
+        if (!is_form(h)) return;
+        was = g_shown.empty() ? 0 : g_shown.back();
+        if (was == h) return;
+        auto it = std::find(g_shown.begin(), g_shown.end(), h);
+        if (it != g_shown.end()) { if (!activate) return; g_shown.erase(it); }
+        if (activate || g_shown.empty()) g_shown.push_back(h);
+        else { g_shown.insert(g_shown.end() - 1, h); return; }
+    }
+    if (was) post_window_message(was, 0x0006 /* WM_ACTIVATE */, 0, h);
+    post_window_message(h, 0x0006, 1, was);
+    post_window_message(h, 0x0007 /* WM_SETFOCUS */, was, 0);
+    set_key_window(h);
+}
+static void form_gone(uint32_t h, bool destroyed) {
+    uint32_t next = 0;
+    bool was_active = false;
+    {
+        std::lock_guard<std::mutex> lk(g_forms_mu);
+        auto it = std::find(g_shown.begin(), g_shown.end(), h);
+        if (it != g_shown.end()) {
+            was_active = it + 1 == g_shown.end();
+            g_shown.erase(it);
+            next = g_shown.empty() ? 0 : g_shown.back();
+        }
+        if (destroyed) g_forms.erase(std::remove(g_forms.begin(), g_forms.end(), h), g_forms.end());
+    }
+    if (!was_active) return;
+    if (!destroyed) post_window_message(h, 0x0006, 0, next);
+    if (next) { post_window_message(next, 0x0006, 1, h); post_window_message(next, 0x0007, h, 0); }
+    set_key_window(next);
+}
+uint32_t g_show_window = 0, g_set_window_pos = 0, g_destroy_window = 0, g_active_window[3], g_set_active[3];
+void ShowWindow(KCpu* c) {   // (window, how)
+    uint32_t h = A(0), how = A(1);
+    uint32_t r = call_guest(c, g_show_window, {h, how});
+    if (how == 0) form_gone(h, false);
+    else form_shown(h, how != 4 && how != 7 && how != 8);   // (not SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE, SW_SHOWNA)
+    ret(c, 2, r);
+}
+void SetWindowPos(KCpu* c) {   // (window, after, x, y, cx, cy, flags)
+    uint32_t a[7];
+    for (int k = 0; k < 7; ++k) a[k] = A(k);
+    uint32_t r = call_guest(c, g_set_window_pos, {a[0], a[1], a[2], a[3], a[4], a[5], a[6]});
+    if (a[6] & 0x80) form_gone(a[0], false);                    // SWP_HIDEWINDOW
+    else if (a[6] & 0x40) form_shown(a[0], !(a[6] & 0x10));     // SWP_SHOWWINDOW (SWP_NOACTIVATE)
+    ret(c, 7, r);
+}
+void DestroyWindow(KCpu* c) {
+    uint32_t h = A(0);
+    form_gone(h, true);
+    ret(c, 1, call_guest(c, g_destroy_window, {h}));
+}
+template <int N> void active_window(KCpu* c) {   // GetActiveWindow, GetForegroundWindow, GetFocus
+    uint32_t h;
+    { std::lock_guard<std::mutex> lk(g_forms_mu); h = g_shown.empty() ? 0 : g_shown.back(); }
+    ret(c, 0, h ? h : call_guest(c, g_active_window[N], {}));
+}
+template <int N> void set_active(KCpu* c) {   // SetActiveWindow, SetForegroundWindow, SetFocus
+    uint32_t h = A(0);
+    uint32_t r = call_guest(c, g_set_active[N], {h});
+    bool shown;
+    { std::lock_guard<std::mutex> lk(g_forms_mu); shown = std::find(g_shown.begin(), g_shown.end(), h) != g_shown.end(); }
+    if (shown) form_shown(h, true);
+    ret(c, 1, r);
+}
 void peek(KCpu* c, uint32_t fn) {   // (MSG*, window, first, last, remove)
     post_due_timers();
     uint32_t a0 = A(0), a1 = A(1), a2 = A(2), a3 = A(3), a4 = A(4);
@@ -379,6 +538,54 @@ void DrawTextW(KCpu* c) {   // (dc, text, count, rect, format)
 void SetWindowTextW(KCpu* c) {
     log_text("window text", A(1), -1);
     ret(c, 2, 1);
+}
+
+// ------------------------------------------------------------------ message boxes
+// GameMaker's show_message is a VCL form (TMessageForm) with an OK button, shown until the button is pressed. The
+// forms aren't drawn here, so the message goes to the log (above) and a box with one button is answered after a
+// moment, as Enter would: a key press sent to the button.
+struct SeenWindow { uint32_t hwnd, parent; std::string cls; double made; bool pressed; };
+std::vector<SeenWindow> g_seen;
+std::mutex g_seen_mu;
+uint32_t g_create_window_w = 0;
+void CreateWindowExW(KCpu* c) {   // (ex style, class, name, style, x, y, w, h, parent, menu, instance, param)
+    uint32_t a[12];
+    for (int k = 0; k < 12; ++k) a[k] = A(k);
+    std::string cls = a[1] > 0xFFFF ? gwstr_utf8(a[1], 80) : std::string();
+    uint32_t h = call_guest(c, g_create_window_w, {a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]});
+    if (h && !(a[3] & 0x40000000u) && !cls.empty() && strcasecmp(cls.c_str(), "TApplication") != 0 && strcasecmp(cls.c_str(), "TPUtilWindow") != 0) {
+        std::lock_guard<std::mutex> lk(g_forms_mu);
+        g_forms.push_back(h);
+    }
+    if (h && (cls == "TMessageForm" || cls == "TButton")) {
+        std::lock_guard<std::mutex> lk(g_seen_mu);
+        if (g_seen.size() > 64) g_seen.erase(g_seen.begin(), g_seen.begin() + 32);
+        g_seen.push_back({h, a[8], cls, now_seconds(), false});
+    }
+    ret(c, 12, h);
+}
+void answer_message_boxes() {
+    std::vector<uint32_t> press;
+    {
+        std::lock_guard<std::mutex> lk(g_seen_mu);
+        double now = now_seconds();
+        for (SeenWindow& b : g_seen) {
+            if (b.cls != "TButton" || b.pressed || now - b.made < 1.0) continue;
+            bool on_box = false;
+            int buttons = 0;
+            for (const SeenWindow& o : g_seen) {
+                if (o.hwnd == b.parent && o.cls == "TMessageForm") on_box = true;
+                if (o.cls == "TButton" && o.parent == b.parent) ++buttons;
+            }
+            b.pressed = true;
+            if (on_box && buttons == 1) press.push_back(b.hwnd);
+        }
+    }
+    for (uint32_t h : press) {
+        log("message box: answered (its one button pressed)");
+        post_window_message(h, 0x0100 /* WM_KEYDOWN */, 13, 0x001C0001);
+        post_window_message(h, 0x0101 /* WM_KEYUP */, 13, 0xC01C0001u);
+    }
 }
 
 // ------------------------------------------------------------------ forms
@@ -498,10 +705,13 @@ void forms_without_web_browsers() {
 } // namespace
 
 void register_vcl() {
+    register_gdi_only();   // TBitmap and TCanvas work on real bitmaps
     forms_without_web_browsers();
     g_draw_text_w = resolve_import("user32.dll", "DrawTextW");
     reg_import("user32.dll", "DrawTextW", DrawTextW);
     reg_import("user32.dll", "SetWindowTextW", SetWindowTextW);
+    g_create_window_w = resolve_import("user32.dll", "CreateWindowExW");
+    reg_import("user32.dll", "CreateWindowExW", CreateWindowExW);
     g_peek_w = resolve_import("user32.dll", "PeekMessageW");
     g_peek_a = resolve_import("user32.dll", "PeekMessageA");
     reg_import("user32.dll", "PeekMessageW", PeekMessageW);
@@ -511,6 +721,24 @@ void register_vcl() {
     reg_import("user32.dll", "SetTimer", SetTimer);
     reg_import("user32.dll", "KillTimer", KillTimer);
     reg_import("user32.dll", "WaitMessage", WaitMessage);
+    g_show_window = resolve_import("user32.dll", "ShowWindow");
+    reg_import("user32.dll", "ShowWindow", ShowWindow);
+    g_set_window_pos = resolve_import("user32.dll", "SetWindowPos");
+    reg_import("user32.dll", "SetWindowPos", SetWindowPos);
+    g_destroy_window = resolve_import("user32.dll", "DestroyWindow");
+    reg_import("user32.dll", "DestroyWindow", DestroyWindow);
+    g_active_window[0] = resolve_import("user32.dll", "GetActiveWindow");
+    g_active_window[1] = resolve_import("user32.dll", "GetForegroundWindow");
+    g_active_window[2] = resolve_import("user32.dll", "GetFocus");
+    reg_import("user32.dll", "GetActiveWindow", active_window<0>);
+    reg_import("user32.dll", "GetForegroundWindow", active_window<1>);
+    reg_import("user32.dll", "GetFocus", active_window<2>);
+    g_set_active[0] = resolve_import("user32.dll", "SetActiveWindow");
+    g_set_active[1] = resolve_import("user32.dll", "SetForegroundWindow");
+    g_set_active[2] = resolve_import("user32.dll", "SetFocus");
+    reg_import("user32.dll", "SetActiveWindow", set_active<0>);
+    reg_import("user32.dll", "SetForegroundWindow", set_active<1>);
+    reg_import("user32.dll", "SetFocus", set_active<2>);
 
     reg_import("kernel32.dll", "lstrcpynW", lstrcpynW);
     reg_import("kernel32.dll", "lstrcatW", lstrcatW);
@@ -545,6 +773,11 @@ void register_vcl() {
     reg_import("gdi32.dll", "GetRgnBox", GetRgnBox);
     reg_import("gdi32.dll", "GetTextMetricsW", GetTextMetricsW);
     reg_import("gdi32.dll", "GetTextExtentPointW", GetTextExtentPointW);
+    reg_import("gdi32.dll", "GetTextExtentPoint32W", GetTextExtentPointW);
+    reg_import("gdi32.dll", "GetGlyphOutlineW", GetGlyphOutlineW);
+    reg_import("gdi32.dll", "CreateFontIndirectW", CreateFontIndirectW);
+    g_select_object = resolve_import("gdi32.dll", "SelectObject");
+    reg_import("gdi32.dll", "SelectObject", SelectObject);
     reg_import("oleaut32.dll", "SysAllocStringLen", SysAllocStringLen);
     reg_import("oleaut32.dll", "SysFreeString", SysFreeString);
     reg_import("oleaut32.dll", "SysReAllocStringLen", SysReAllocStringLen);
@@ -582,7 +815,7 @@ void register_vcl() {
         {"gdi32.dll", "PolyPolyline", 4, 1}, {"gdi32.dll", "PolyBezierTo", 3, 1}, {"gdi32.dll", "PolyBezier", 3, 1},
         {"gdi32.dll", "PlayEnhMetaFile", 3, 0}, {"gdi32.dll", "Pie", 9, 1}, {"gdi32.dll", "MaskBlt", 12, 1},
         {"gdi32.dll", "LPtoDP", 3, 1}, {"gdi32.dll", "IntersectClipRect", 5, 2}, {"gdi32.dll", "GetWinMetaFileBits", 5, 0},
-        {"gdi32.dll", "GetObjectType", 1, 0}, {"gdi32.dll", "GetNearestPaletteIndex", 2, 0}, {"gdi32.dll", "GetGlyphOutlineW", 7, 0xFFFFFFFFu},
+        {"gdi32.dll", "GetObjectType", 1, 0}, {"gdi32.dll", "GetNearestPaletteIndex", 2, 0},
         {"gdi32.dll", "GetEnhMetaFilePaletteEntries", 3, 0}, {"gdi32.dll", "GetEnhMetaFileHeader", 3, 0},
         {"gdi32.dll", "GetEnhMetaFileDescriptionW", 3, 0}, {"gdi32.dll", "GetEnhMetaFileBits", 3, 0}, {"gdi32.dll", "GetDIBColorTable", 4, 0},
         {"gdi32.dll", "GetBitmapBits", 3, 0}, {"gdi32.dll", "FrameRgn", 5, 1}, {"gdi32.dll", "ExtTextOutW", 8, 1},
@@ -590,7 +823,7 @@ void register_vcl() {
         {"gdi32.dll", "EnumFontsW", 4, 1}, {"gdi32.dll", "EnumFontFamiliesExW", 5, 1}, {"gdi32.dll", "EndPage", 1, 0},
         {"gdi32.dll", "EndDoc", 1, 0}, {"gdi32.dll", "Ellipse", 5, 1}, {"gdi32.dll", "DeleteEnhMetaFile", 1, 1},
         {"gdi32.dll", "CreatePenIndirect", 1, 0x50022}, {"gdi32.dll", "CreateICW", 4, 0x40001}, {"gdi32.dll", "CreateHalftonePalette", 1, 0x50023},
-        {"gdi32.dll", "CreateFontIndirectW", 1, 0x50013}, {"gdi32.dll", "CreateEnhMetaFileW", 4, 0}, {"gdi32.dll", "CreateDCW", 4, 0x40001},
+        {"gdi32.dll", "CreateEnhMetaFileW", 4, 0}, {"gdi32.dll", "CreateDCW", 4, 0x40001},
         {"gdi32.dll", "CreateBrushIndirect", 1, 0x50024}, {"gdi32.dll", "CopyEnhMetaFileW", 2, 0}, {"gdi32.dll", "CombineRgn", 4, 1},
         {"gdi32.dll", "CloseEnhMetaFile", 1, 0}, {"gdi32.dll", "Chord", 9, 1}, {"gdi32.dll", "Arc", 9, 1}, {"gdi32.dll", "AbortDoc", 1, 0},
         {"mpr.dll", "WNetGetConnectionW", 3, 2250 /* ERROR_NOT_CONNECTED */},
