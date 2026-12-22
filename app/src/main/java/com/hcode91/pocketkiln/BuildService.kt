@@ -21,7 +21,10 @@ import java.util.concurrent.CopyOnWriteArraySet
 object BuildManager {
     enum class State { RUNNING, PAUSING, DONE, FAILED, PAUSED, CANCELLED }
 
-    class Status(val id: String, val title: String) {
+    /** What's running: a game's build, or a full backup being made or brought in (AppBackup), which take turns with builds. */
+    enum class Job { BUILD, BACKUP, IMPORT }
+
+    class Status(val id: String, val title: String, val job: Job = Job.BUILD) {
         @Volatile var state = State.RUNNING
         @Volatile var text = "Getting ready"
         @Volatile var pct = 0
@@ -39,9 +42,9 @@ object BuildManager {
     fun isBuilding(id: String) = busy && current?.id == id
 
     /** Starts building in the background. [task] does the build, reporting progress; false if a build is already running. */
-    fun start(ctx: Context, id: String, title: String, task: ((String, Int) -> Unit) -> String): Boolean {
+    fun start(ctx: Context, id: String, title: String, task: ((String, Int) -> Unit) -> String, job: Job = Job.BUILD): Boolean {
         if (busy) return false
-        current = Status(id, title)
+        current = Status(id, title, job)
         this.task = task
         ctx.startForegroundService(Intent(ctx, BuildService::class.java))
         return true
@@ -52,9 +55,9 @@ object BuildManager {
         val s = current ?: return
         if (s.state != State.RUNNING) return
         s.state = State.PAUSING
-        s.text = "Pausing…"
+        s.text = if (s.job == Job.BUILD) "Pausing…" else "Stopping…"
         changed(s)
-        GameBuilder.cancel(pause = true)
+        if (s.job == Job.BUILD) GameBuilder.cancel(pause = true) else AppBackup.stop()
     }
 
     fun listen(l: (Status) -> Unit) { listeners.add(l) }
@@ -127,7 +130,11 @@ class BuildService : Service() {
         runCatching { wake?.release() }
         stopForeground(STOP_FOREGROUND_REMOVE)
         val nm = getSystemService(NotificationManager::class.java)
-        val (title, text) = when (status.state) {
+        val (title, text) = if (status.job != BuildManager.Job.BUILD) when (status.state) {
+            BuildManager.State.DONE -> (if (status.job == BuildManager.Job.BACKUP) "Backup saved" else "Backup ready to put in place") to status.message
+            BuildManager.State.FAILED -> (if (status.job == BuildManager.Job.BACKUP) "Backup failed" else "Import failed") to status.message.take(200)
+            else -> null to null
+        } else when (status.state) {
             BuildManager.State.DONE -> "${status.title} is ready to play" to status.message
             BuildManager.State.PAUSED -> "${status.title}: build paused" to "Finished parts are kept. Resume it from the game's page."
             BuildManager.State.FAILED -> "${status.title}: build failed" to status.message.take(200)
@@ -158,13 +165,13 @@ class BuildService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return Notification.Builder(this, CHANNEL_PROGRESS)
             .setSmallIcon(R.drawable.ic_build)
-            .setContentTitle("Building ${s.title}")
+            .setContentTitle(if (s.job == BuildManager.Job.BUILD) "Building ${s.title}" else s.title)
             .setContentText("${s.pct}% · ${s.text}")
             .setProgress(100, s.pct, false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp())
-            .addAction(Notification.Action.Builder(null, "Pause", pause).build())
+            .addAction(Notification.Action.Builder(null, if (s.job == BuildManager.Job.BUILD) "Pause" else "Cancel", pause).build())
             .build()
     }
 

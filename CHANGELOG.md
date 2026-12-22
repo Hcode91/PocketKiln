@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **Back up or import everything.** In the menu: one .zip with every built game, its saves, mods, controls, covers and
+  settings, so moving to another phone doesn't mean building the games again. The backup is read back and checked once
+  saved; an import is unpacked and checked in full before anything changes, goes in when PocketKiln restarts, and can be
+  undone. It works in the background like a build. Including the compiled parts is a choice (bigger, but later updates
+  to a game build faster). Not in it: game folders on the phone's storage (it lists the ones to copy), the Steam sign-in,
+  and converted OUYA / Android games. Graphics drivers added for another phone's chip are left out on import.
+
 - **PS2: crowds drawn without going back and forth between buffers.** SmackDown vs. Raw 2007 draws every figure
   of an entrance's crowd into a small buffer and then onto the frame, hundreds of times a frame; a phone's GPU
   stores and reloads the whole frame at each change of buffer. The draws onto the frame now wait and are drawn

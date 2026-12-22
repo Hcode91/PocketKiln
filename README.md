@@ -98,6 +98,8 @@ tap **Play**.
 
 ## Features
 
+- Back up or import everything (in the menu): the built games, saves, mods and settings in one .zip, to move to another
+  phone without building the games again. Game folders on your storage are copied separately.
 - **Touch controls made for the game**: a floating stick wherever your left thumb lands,
   drag on the right to turn the camera, and Jump, Action, Whistle and Pause buttons.
   Controllers work too, and the touch controls hide while one is in use.
