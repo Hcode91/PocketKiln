@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS2: the speed line says how many megapixels the draws cover and where the GPU's own time goes** (on
+  screen-sized buffers, on small ones, showing, copying; EXT_disjoint_timer_query). SmackDown vs. Raw 2007's
+  entrances no longer wait on read-backs, and in their heavy seconds the drawing thread is busy the whole second
+  waiting for the GPU: this says for what.
 - **PS2: the small depth reads for lights off the screen are answered by the game's thread too, and a buffer is copied
   about once a frame, not at every read.** Most of SmackDown vs. Raw 2007's light checks in an entrance are for
   lights off the screen: their coordinates run past the depth buffer into the colour buffer's pages, which the game's

@@ -9,7 +9,10 @@
 // SPDX-License-Identifier: MIT
 #include "gs_int.h"
 
+#include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#define GL_GLEXT_PROTOTYPES 1
+#include <GLES2/gl2ext.h>
 
 #include <atomic>
 #include <chrono>
@@ -77,9 +80,48 @@ std::vector<ClutLoad> g_cluts;
 // what makes the GPU finish one batch of drawing and start another (costly on a phone's GPU, which draws a batch
 // tile by tile and has to store and reload the whole buffer in between): drawing to a different buffer, drawing
 // from a copy of the buffer being drawn to, and memory loaded into a buffer that is being drawn to
-std::atomic<uint64_t> g_st_spared{0}, g_st_zlate{0}, g_st_same_show{0};
+std::atomic<uint64_t> g_st_spared{0}, g_st_zlate{0}, g_st_same_show{0}, g_st_px{0};
 std::atomic<uint64_t> g_st_big{0}, g_st_passes{0}, g_st_selfcopy{0}, g_st_pagein{0};
 GLuint g_pass_fbo = 0;   // the framebuffer the last draw went to (0: something else was done since)
+// The GPU's own time by kind of work, for the speed line (EXT_disjoint_timer_query): what the drawing thread waits for
+// is seen when a picture is shown, whatever it was spent on.
+enum { Q_BIG, Q_SMALL, Q_SHOW, Q_OTHER, Q_KINDS };
+bool g_q_on = false;
+void (*q_gen)(GLsizei, GLuint*) = nullptr;
+void (*q_begin)(GLenum, GLuint) = nullptr;
+void (*q_end)(GLenum) = nullptr;
+void (*q_getu)(GLuint, GLenum, GLuint*) = nullptr;
+void (*q_get64)(GLuint, GLenum, GLuint64*) = nullptr;
+std::vector<GLuint> g_q_free;
+std::deque<std::pair<GLuint, int>> g_q_wait;
+GLuint g_q_now = 0;
+int g_q_kind = -1;
+std::atomic<uint64_t> g_st_gpu_ns[Q_KINDS], g_st_gpu_missed{0};
+void q_mark(int kind) {
+    if (!g_q_on || kind == g_q_kind) return;
+    if (g_q_now) { q_end(GL_TIME_ELAPSED_EXT); g_q_wait.push_back({g_q_now, g_q_kind}); g_q_now = 0; }
+    g_q_kind = kind;
+    if (g_q_free.empty()) { g_st_gpu_missed++; return; }
+    g_q_now = g_q_free.back();
+    g_q_free.pop_back();
+    q_begin(GL_TIME_ELAPSED_EXT, g_q_now);
+}
+void q_stop() {   // nothing of the GPU's is being timed until the next mark
+    if (g_q_now) { q_end(GL_TIME_ELAPSED_EXT); g_q_wait.push_back({g_q_now, g_q_kind}); g_q_now = 0; }
+    g_q_kind = -1;
+}
+void q_poll() {
+    while (!g_q_wait.empty()) {
+        GLuint ready = 0;
+        q_getu(g_q_wait.front().first, GL_QUERY_RESULT_AVAILABLE_EXT, &ready);
+        if (!ready) break;
+        GLuint64 ns = 0;
+        q_get64(g_q_wait.front().first, GL_QUERY_RESULT_EXT, &ns);
+        g_st_gpu_ns[g_q_wait.front().second] += ns;
+        g_q_free.push_back(g_q_wait.front().first);
+        g_q_wait.pop_front();
+    }
+}
 std::atomic<uint64_t> g_st_busy{0}, g_st_draws{0}, g_st_reads{0}, g_st_read_us{0}, g_st_tex{0}, g_st_tex_us{0}, g_st_wait{0}, g_st_same{0}, g_st_shows{0}, g_st_show_us{0};
 
 void submit() {
@@ -246,6 +288,7 @@ void read_back(Target* t, const std::vector<int>& pages) {
             if (want[t->page(px, py)]) { x0 = std::min(x0, px); x1 = std::max(x1, px); y0 = std::min(y0, py); y1 = std::max(y1, py); }
     if (x1 >= 0) {
         uint64_t t0 = us();
+        q_mark(Q_OTHER);
         int w = (x1 - x0 + 1) * 64, h = (y1 - y0 + 1) * t->ph;
         g_pass_fbo = 0;
         glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
@@ -541,6 +584,18 @@ GLuint new_tex(GLenum filter) {
 
 bool gl_setup() {
     const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+    if (ext && std::strstr(ext, "GL_EXT_disjoint_timer_query")) {
+        q_gen = (void (*)(GLsizei, GLuint*))eglGetProcAddress("glGenQueriesEXT");
+        q_begin = (void (*)(GLenum, GLuint))eglGetProcAddress("glBeginQueryEXT");
+        q_end = (void (*)(GLenum))eglGetProcAddress("glEndQueryEXT");
+        q_getu = (void (*)(GLuint, GLenum, GLuint*))eglGetProcAddress("glGetQueryObjectuivEXT");
+        q_get64 = (void (*)(GLuint, GLenum, GLuint64*))eglGetProcAddress("glGetQueryObjectui64vEXT");
+        if (q_gen && q_begin && q_end && q_getu && q_get64) {
+            g_q_on = true;
+            g_q_free.resize(1024);
+            q_gen(1024, g_q_free.data());
+        }
+    }
     if (!ext || !std::strstr(ext, "GL_EXT_shader_framebuffer_fetch")) {
         log("GS: this GPU has no framebuffer fetch: drawing in software");
         return false;
@@ -960,6 +1015,7 @@ void draw_now(const Cmd& c, const Bound* pre, GLuint vao, uint32_t at) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     if (fbo != g_pass_fbo) {
         g_pass_fbo = fbo; g_st_passes++;
+        q_mark(ct.w >= 256 && H >= 224 ? Q_BIG : Q_SMALL);
         if (ct.w >= 256 && H >= 224) g_st_big++;
     }
     glViewport(0, 0, ct.w, H);
@@ -1082,6 +1138,7 @@ void clut(const Cmd& c) {
 // a picture (part of a texture) to the window, or to the host's frame callback
 void show(GLuint tex, float x, float y, float sw, float sh, int w, int h) {
     g_pass_fbo = 0;
+    q_mark(Q_SHOW);
     int ww = 0, wh = 0;
     glDisable(GL_SCISSOR_TEST);
     glActiveTexture(GL_TEXTURE0);
@@ -1098,6 +1155,7 @@ void show(GLuint tex, float x, float y, float sw, float sh, int w, int h) {
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glBindSampler(0, 0);
         g_gs_host.gl->end();
+        q_stop();
         g_st_shows++;
         g_st_show_us += us() - t0;
         return;
@@ -1122,6 +1180,7 @@ void show(GLuint tex, float x, float y, float sw, float sh, int w, int h) {
     std::vector<uint32_t> px((size_t)w * h);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     g_gs_host.frame(px.data(), w, h);
+    q_stop();
 }
 
 void show_buffer(const Shown& s) {
@@ -1244,6 +1303,7 @@ static void take_copy(Target* t, uint64_t now) {
     if (!into) return;
     if (into->fence) glDeleteSync(into->fence);
     if (!into->pbo) glGenBuffers(1, &into->pbo);
+    q_mark(Q_OTHER);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, into->pbo);
     if (into->w != t->w || into->h != t->h) glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)t->w * t->h * 16, nullptr, GL_STREAM_READ);   // (room for either kind)
     g_pass_fbo = 0;
@@ -1310,6 +1370,7 @@ bool depth_read_from_a_copy(const Cmd& c, const std::vector<int>& pages, bool on
 
 void run(Chunk& ch) {
     uint64_t t0 = us();
+    q_poll();
     if (!ch.verts.empty()) {
         glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(ch.verts.size() * sizeof(GV)), ch.verts.data(), GL_STREAM_DRAW);
@@ -1321,7 +1382,19 @@ void run(Chunk& ch) {
         if (c.op == COPY || c.op == SHOW) flush_late();   // (transfers, palette loads and reads look at the pages they touch)
         if (c.op == XFER && i >= looked) looked = replaced(ch, i);
         switch (c.op) {
-        case DRAW: draw(c); break;
+        case DRAW:
+            if (!c.st.lines) {   // the pixels its triangles cover, for the speed line (what the GPU has to shade)
+                const GV* v = ch.verts.data() + c.at;
+                const double lim = (double)(c.x1 - c.x0 + 1) * (double)(c.y1 - c.y0 + 1);
+                double px = 0;
+                for (uint32_t k = 0; k + 2 < c.n; k += 3) {
+                    double a = std::fabs((double)(v[k + 1].x - v[k].x) * (v[k + 2].y - v[k].y) - (double)(v[k + 2].x - v[k].x) * (v[k + 1].y - v[k].y)) * 0.5;
+                    px += std::min(a, lim);
+                }
+                g_st_px += (uint64_t)px;
+            }
+            draw(c);
+            break;
         case CLUT: clut(c); break;
         case XFER: xfer_begin(c.x); break;
         case DATA: if (g_x.on) { if (late_clash(g_x_pages, true)) flush_late(); xfer_put(g_x, ch.data.data() + c.at, c.n); written(g_x_pages); } break;
@@ -1646,14 +1719,16 @@ void gpu_show(const Shown& s) {
     submit();
 }
 void gpu_stats(char* out, size_t n) {
-    std::snprintf(out, n, "GPU side busy %llu ms (%llu draws; %llu textures made, %llu ms, %llu sent again unchanged; %llu read back (%llu for the game, %llu for textures, %llu for transfers, %llu for buffers, %llu other), %llu ms, %llu more answered from a copy made the frame before (%llu of them by the game's thread) and %llu spared by a transfer; "
-                  "%llu pictures to the window, %llu ms, %llu more unchanged and not sent; %llu batches (%llu on a screen-sized buffer), %llu draws kept for later and drawn in %llu goes, %llu drawn from a copy of their own buffer, %llu pages loaded); game waited %llu ms",
-                  (unsigned long long)g_st_busy.exchange(0) / 5000, (unsigned long long)g_st_draws.exchange(0) / 5, (unsigned long long)g_st_tex.exchange(0) / 5,
+    std::snprintf(out, n, "GPU side busy %llu ms (%llu draws covering %llu megapixels; %llu textures made, %llu ms, %llu sent again unchanged; %llu read back (%llu for the game, %llu for textures, %llu for transfers, %llu for buffers, %llu other), %llu ms, %llu more answered from a copy made the frame before (%llu of them by the game's thread) and %llu spared by a transfer; "
+                  "%llu pictures to the window, %llu ms, %llu more unchanged and not sent; %llu batches (%llu on a screen-sized buffer), %llu draws kept for later and drawn in %llu goes, %llu drawn from a copy of their own buffer, %llu pages loaded); the GPU's own time: %llu ms on screen-sized buffers, %llu ms on small ones, %llu ms showing, %llu ms copying (%llu stretches not timed); game waited %llu ms",
+                  (unsigned long long)g_st_busy.exchange(0) / 5000, (unsigned long long)g_st_draws.exchange(0) / 5, (unsigned long long)g_st_px.exchange(0) / 5000000, (unsigned long long)g_st_tex.exchange(0) / 5,
                   (unsigned long long)g_st_tex_us.exchange(0) / 5000, (unsigned long long)g_st_same.exchange(0) / 5, (unsigned long long)g_st_reads.exchange(0) / 5,
                   (unsigned long long)g_st_why[0].exchange(0) / 5, (unsigned long long)g_st_why[1].exchange(0) / 5, (unsigned long long)g_st_why[2].exchange(0) / 5, (unsigned long long)g_st_why[3].exchange(0) / 5, (unsigned long long)g_st_why[4].exchange(0) / 5,
                   (unsigned long long)g_st_read_us.exchange(0) / 5000, (unsigned long long)(g_st_zlate.exchange(0) + g_st_zdirect.load()) / 5, (unsigned long long)g_st_zdirect.exchange(0) / 5, (unsigned long long)g_st_spared.exchange(0) / 5, (unsigned long long)g_st_shows.exchange(0) / 5,
                   (unsigned long long)g_st_show_us.exchange(0) / 5000, (unsigned long long)g_st_same_show.exchange(0) / 5, (unsigned long long)g_st_passes.exchange(0) / 5, (unsigned long long)g_st_big.exchange(0) / 5, (unsigned long long)g_st_late.exchange(0) / 5, (unsigned long long)g_st_flush.exchange(0) / 5,
-                  (unsigned long long)g_st_selfcopy.exchange(0) / 5, (unsigned long long)g_st_pagein.exchange(0) / 5, (unsigned long long)g_st_wait.exchange(0) / 5000);
+                  (unsigned long long)g_st_selfcopy.exchange(0) / 5, (unsigned long long)g_st_pagein.exchange(0) / 5,
+                  (unsigned long long)g_st_gpu_ns[0].exchange(0) / 5000000, (unsigned long long)g_st_gpu_ns[1].exchange(0) / 5000000, (unsigned long long)g_st_gpu_ns[2].exchange(0) / 5000000,
+                  (unsigned long long)g_st_gpu_ns[3].exchange(0) / 5000000, (unsigned long long)g_st_gpu_missed.exchange(0) / 5, (unsigned long long)g_st_wait.exchange(0) / 5000);
 }
 
 } // namespace ps2
