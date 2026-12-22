@@ -83,6 +83,10 @@ static void GetAdaptersInfo(KCpu* c) {
 static void CoCreateInstance(KCpu* c) {
     if (A(0) && A(4) && xaudio2_create(A(0), A(4))) { ret(c, 5, 0); return; }
     if (A(4)) wr32(A(4), 0);
+    static int told = 0;
+    if (A(0) && told++ < 8)
+        log("CoCreateInstance: no class {%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", rd32(A(0)), rd16(A(0) + 4), rd16(A(0) + 6), rd8(A(0) + 8), rd8(A(0) + 9),
+            rd8(A(0) + 10), rd8(A(0) + 11), rd8(A(0) + 12), rd8(A(0) + 13), rd8(A(0) + 14), rd8(A(0) + 15));
     ret(c, 5, 0x80040154u);   // REGDB_E_CLASSNOTREG
 }
 static void CoSetProxyBlanket(KCpu* c) { ret(c, 8, 0); }

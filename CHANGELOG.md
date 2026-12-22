@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **Groundwork for Delphi programs (GameMaker 8.1's runner; no game listed yet).** The analyser no longer takes the
+  type information, strings and tables that Delphi keeps between its routines for code (Power Star Frenzy: Star
+  Archives went from 499 MB of generated C to 43 MB), and the recompiler knows Delphi's ways: try/finally's
+  "push address; ret", exception frames and their except blocks, jump tables that follow their jump or are indexed
+  backwards, FillChar's jump into a run of stores, and memory copied eight bytes at a time through the x87 (all 64
+  bits are kept). In the runtime: about 230 more Windows functions for the VCL (rt_vcl.cpp), window procedures made
+  at run time, timers, D3DX 8's maths, and Direct3D 8 on top of the Direct3D 9 renderer (written, not yet run by a
+  game). Programs that aren't Delphi's are recompiled exactly as before.
+
 - **PS2: crowds drawn without going back and forth between buffers.** SmackDown vs. Raw 2007 draws every figure
   of an entrance's crowd into a small buffer and then onto the frame, hundreds of times a frame; a phone's GPU
   stores and reloads the whole frame at each change of buffer. The draws onto the frame now wait and are drawn

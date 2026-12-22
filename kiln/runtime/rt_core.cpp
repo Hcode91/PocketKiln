@@ -412,6 +412,8 @@ static std::string import_dll_key(const std::string& dll) {
     std::string d = lower(dll);
     if (d.size() < 4 || d.substr(d.size() - 4) != ".dll") d += ".dll";
     if (d.size() == 12 && d.compare(0, 6, "d3dx9_") == 0 && isdigit((unsigned char)d[6]) && isdigit((unsigned char)d[7])) d = "d3dx9_43.dll";
+    // D3DX 8 (GameMaker 8's runner unpacks its own copy and loads it): the maths and texture helpers it shares with 9
+    if (d == "d3dx8.dll" || (d.size() > 10 && d.compare(d.size() - 10, 10, "\\d3dx8.dll") == 0)) d = "d3dx9_43.dll";
     return d;
 }
 
@@ -758,6 +760,24 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     else {
         f = find_func(t);
         if (!f && how[0] == 'j') seh_try_resume_any(c, t);   // a longjmp to a setjmp call's return address
+        // A routine that takes its return address off the stack, drops a variable number of arguments and jumps to
+        // it (Delphi's string concatenation helpers): that jump is its return. The caller's compiled code goes on
+        // from there when this routine's returns.
+        if (!f && how[0] == 'j' && t >= 0x10005 && rd8(t - 5) == 0xE8 && find_func(t - 5 + 5 + rd32(t - 4))) return;
+        // Delphi's MakeObjectInstance: a window procedure that is a few bytes written at run time, "call <block>"
+        // with the object's method after it, where <block> is "pop ecx; jmp StdWndProc". Done here: ecx gets the
+        // address after the call and the routine it jumps to is entered.
+        if (!f && t >= 0x10000 && t < 0xFFE00000u && rd8(t) == 0xE8) {
+            uint32_t blk = t + 5 + rd32(t + 1);
+            if (blk >= 0x10000 && blk < 0xFFE00000u && rd8(blk) == 0x59 && rd8(blk + 1) == 0xE9) {
+                uint32_t to = blk + 6 + rd32(blk + 2);
+                if (KFunc g = find_func(to)) {
+                    c->ecx = t + 5;
+                    g(c);
+                    return;
+                }
+            }
+        }
         if (!f) {
             log("regs eax=%08X ecx=%08X edx=%08X ebx=%08X esi=%08X edi=%08X ebp=%08X", c->eax, c->ecx, c->edx, c->ebx, c->esi, c->edi, c->ebp);
             log("thread %u esp=%08X stack: %08X %08X %08X %08X %08X %08X %08X %08X", c->thread_id, c->esp, rd32(c->esp), rd32(c->esp + 4),

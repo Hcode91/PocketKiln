@@ -136,6 +136,7 @@ if(KILN_BUILD_RUNTIME)
         runtime/rt_d3dx9_shader.cpp
         runtime/rt_d3dx9_effect.cpp
         runtime/rt_more.cpp
+        runtime/rt_vcl.cpp
         runtime/rt_gui.cpp runtime/rt_plmpeg.c
         runtime/rt_start.cpp
     )

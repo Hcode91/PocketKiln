@@ -3968,9 +3968,11 @@ HostFn d3d9_builtin(const char* method) {
     return nullptr;
 }
 
+void register_d3d8();   // rt_d3d8.inc
 void register_d3d9() {
     reg_import("d3d9.dll", "Direct3DCreate9", Direct3DCreate9);
     reg_import("d3d9.dll", "Direct3DCreate9Ex", Direct3DCreate9Ex);
+    register_d3d8();
     c_d3d9.methods = iunknown();
     std::vector<ComMethod> m9 = {
         {"RegisterSoftwareDevice", 2, nullptr}, {"GetAdapterCount", 1, D3D9_GetAdapterCount},
@@ -4087,6 +4089,8 @@ void register_d3d9() {
                                                  {"GetDisplayMode", 2, nullptr}, {"GetDevice", 2, Res_GetDevice},
                                                  {"GetPresentParameters", 2, Swap_GetPresentParameters}});
 }
+
+#include "rt_d3d8.inc"   // Direct3D 8 on the same renderer
 
 } // namespace krt
 

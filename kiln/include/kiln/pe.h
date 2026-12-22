@@ -83,4 +83,11 @@ private:
     bool has_relocs_ = false;
 };
 
+// Delphi and C++Builder programs: their linker names the code sections CODE or .text + .itext, and puts type
+// information, strings and constants between the routines.
+inline bool image_is_delphi(const PeImage& pe) {
+    for (const auto& s : pe.sections())
+        if (s.name == ".itext" || s.name == "CODE") return true;
+    return false;
+}
 } // namespace kiln

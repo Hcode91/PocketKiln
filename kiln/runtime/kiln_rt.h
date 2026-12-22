@@ -94,6 +94,10 @@ typedef struct KCpu {
      * (e.g. MSVC's _CIsqrt reads ZF set by a helper it called earlier) */
     uint32_t lfa, lfb, lfr, lfx;
     int32_t lfk;
+    /* x87 registers loaded with "fild qword": the exact 64-bit integer, which a double can't hold past 53 bits.
+     * Delphi's Move copies memory eight bytes at a time with fild/fistp qword (bit i of sti_ok: st[i] has one). */
+    uint32_t sti_ok;
+    int64_t sti[8];
 } KCpu;
 #define KFSAVE() (c->lfa = fa, c->lfb = fb, c->lfr = fr, c->lfx = fx, c->lfk = fk)
 #define KFLOAD() (fa = c->lfa, fb = c->lfb, fr = c->lfr, fx = c->lfx, fk = c->lfk)
@@ -319,6 +323,7 @@ static inline void kfpush(KCpu* c, double v) {
     c->top = (c->top - 1) & 7;
     c->st[c->top] = v;
     c->ftag |= 1u << c->top;
+    c->sti_ok &= ~(1u << c->top);
 }
 static inline double kfpop(KCpu* c) {
     double v = c->st[c->top];
@@ -361,6 +366,18 @@ static inline int64_t kfist64(KCpu* c, double v) {
     double r = kfround(c, v);
     if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) return (int64_t)0x8000000000000000ull;
     return (int64_t)r;
+}
+/* fild qword / fistp qword that keep all 64 bits when nothing changed the value in between */
+static inline void kfild64(KCpu* c, int64_t q) {
+    kfpush(c, (double)q);
+    c->sti[c->top] = q;
+    c->sti_ok |= 1u << c->top;
+}
+static inline int64_t kfistq(KCpu* c) {
+    uint32_t t = c->top & 7;
+    double v = c->st[t];
+    if (((c->sti_ok >> t) & 1) && (double)c->sti[t] == v) return c->sti[t];
+    return kfist64(c, v);
 }
 static inline void kfxam(KCpu* c) {
     double v = *kst(c, 0);

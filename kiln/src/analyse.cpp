@@ -78,9 +78,87 @@ const char* origin_name(FuncOrigin o) {
 
 } // namespace
 
+// Does the code at va read as the start of a routine? Follows it (both ways at a conditional jump) for up to 96
+// instructions without marking anything. Text and tables read as code give themselves away quickly: port I/O and string I/O, segment
+// register pushes and pops, BCD arithmetic, far transfers, odd segment prefixes, or a branch that lands outside the
+// code or in the middle of an instruction that is already known.
+bool Analyser::plausible_code(uint32_t start) const {
+    static thread_local ZydisDecoder dec = make_decoder();
+    auto target_ok = [&](uint32_t t) {
+        if (!in_code(t)) return false;
+        uint8_t m = mark_at(t);
+        return m != B_BODY && m != B_TABLE;
+    };
+    std::vector<uint32_t> work{start};
+    std::unordered_set<uint32_t> seen;
+    int n = 0;
+    while (!work.empty() && n < 96) {
+        uint32_t va = work.back();
+        work.pop_back();
+        for (bool first = va == start; n < 96; first = false) {
+            if (!in_code(va)) return false;
+            uint8_t m = mark_at(va);
+            if (m == B_BODY || m == B_TABLE) return false;
+            if (m == B_INSN && !first) break;   // ran into known code at an instruction start
+            if (!seen.insert(va).second) break;
+            ++n;
+            ZydisDecodedInstruction in;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            const uint8_t* q = pe_.ptr_va(va);
+            size_t avail = std::min<size_t>(15, code_hi_ - va);
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, q, avail, &in, ops))) return false;
+            // an explicit segment prefix other than fs: compilers don't write these in 32-bit Windows code (a branch
+            // hint is the same byte as cs:/ds:, on a conditional jump only)
+            if ((in.attributes & (ZYDIS_ATTRIB_HAS_SEGMENT_GS | ZYDIS_ATTRIB_HAS_SEGMENT_ES | ZYDIS_ATTRIB_HAS_SEGMENT_SS |
+                                  ZYDIS_ATTRIB_HAS_SEGMENT_DS | ZYDIS_ATTRIB_HAS_SEGMENT_CS)) &&
+                in.meta.category != ZYDIS_CATEGORY_COND_BR) return false;
+            if (in.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED) return false;
+            // "add r/m8, r8" (opcode 00) is what zero bytes, small numbers and string lengths read as
+            if (q[0] == 0x00) return false;
+            switch (in.mnemonic) {
+            case ZYDIS_MNEMONIC_IN: case ZYDIS_MNEMONIC_OUT:
+            case ZYDIS_MNEMONIC_INSB: case ZYDIS_MNEMONIC_INSW: case ZYDIS_MNEMONIC_INSD:
+            case ZYDIS_MNEMONIC_OUTSB: case ZYDIS_MNEMONIC_OUTSW: case ZYDIS_MNEMONIC_OUTSD:
+            case ZYDIS_MNEMONIC_AAA: case ZYDIS_MNEMONIC_AAS: case ZYDIS_MNEMONIC_DAA: case ZYDIS_MNEMONIC_DAS:
+            case ZYDIS_MNEMONIC_AAM: case ZYDIS_MNEMONIC_AAD: case ZYDIS_MNEMONIC_SALC:
+            case ZYDIS_MNEMONIC_INTO: case ZYDIS_MNEMONIC_BOUND: case ZYDIS_MNEMONIC_ARPL:
+            case ZYDIS_MNEMONIC_LES: case ZYDIS_MNEMONIC_LDS: case ZYDIS_MNEMONIC_IRETD: case ZYDIS_MNEMONIC_IRET:
+            case ZYDIS_MNEMONIC_INT1: case ZYDIS_MNEMONIC_HLT: case ZYDIS_MNEMONIC_CLI: case ZYDIS_MNEMONIC_STI:
+            case ZYDIS_MNEMONIC_ENTER: case ZYDIS_MNEMONIC_XLAT: case ZYDIS_MNEMONIC_INT:
+            case ZYDIS_MNEMONIC_SLDT: case ZYDIS_MNEMONIC_SGDT: case ZYDIS_MNEMONIC_SIDT: case ZYDIS_MNEMONIC_STR:
+                return false;
+            case ZYDIS_MNEMONIC_PUSH: case ZYDIS_MNEMONIC_POP:
+                if (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                    ZydisRegisterGetClass(ops[0].reg.value) == ZYDIS_REGCLASS_SEGMENT) return false;
+                break;
+            default: break;
+            }
+            if (in.meta.category == ZYDIS_CATEGORY_RET) {
+                if (in.mnemonic != ZYDIS_MNEMONIC_RET || in.opcode == 0xCB || in.opcode == 0xCA) return false;
+                break;
+            }
+            if (in.mnemonic == ZYDIS_MNEMONIC_INT3) { if (first) return false; break; }
+            bool jump = in.meta.category == ZYDIS_CATEGORY_COND_BR || in.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
+            if (jump || in.meta.category == ZYDIS_CATEGORY_CALL) {
+                if (ops[0].type == ZYDIS_OPERAND_TYPE_POINTER) return false;   // far jmp/call
+                if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    ZyanU64 t64;
+                    if (!ops[0].imm.is_relative || !ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&in, &ops[0], va, &t64)) ||
+                        !target_ok((uint32_t)t64)) return false;
+                    if (jump) work.push_back((uint32_t)t64);
+                }
+                if (in.meta.category == ZYDIS_CATEGORY_UNCOND_BR) break;
+            }
+            va += in.length;
+        }
+    }
+    return true;
+}
+
 void Analyser::queue(uint32_t va, FuncOrigin o) {
     if (!in_code(va) || funcs_.count(va)) return;
     if (o != FuncOrigin::Entry && mark_at(va) == B_TABLE) return;   // a table (a PE directory, a jump table) isn't code
+    if (data_in_code_ && (o == FuncOrigin::DataPtr || o == FuncOrigin::Gap) && !plausible_code(va)) return;
     Function f;
     f.start = va;
     f.end = va;
@@ -123,6 +201,7 @@ void Analyser::run(const AnalysisOptions& opt) {
         }
     }
 
+    data_in_code_ = image_is_delphi(pe_);
     queue(pe_.entry_va(), FuncOrigin::Entry);
     for (uint32_t va : opt.extra_entries) queue(va, FuncOrigin::Config);
     drain();
@@ -213,7 +292,40 @@ void Analyser::analyse_function(Function& f) {
                 const auto& op = d.ops[k];
                 if (op.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op.size != 32 || op.imm.is_relative) continue;
                 uint32_t v = (uint32_t)op.imm.value.u;
+                // Delphi's exception frames: the handler is a routine (the system calls it), a try/finally's jump to its
+                // finally code is one too, and except blocks are part of this routine
+                if (data_in_code_ && d.insn.mnemonic == ZYDIS_MNEMONIC_PUSH && in_code(v)) {
+                    DelphiHandler dh = delphi_handler(pe_, va, v);
+                    if (dh.kind) {
+                        ZydisDecodedInstruction ji;
+                        ZydisDecodedOperand jo[ZYDIS_MAX_OPERAND_COUNT];
+                        ZyanU64 jt = 0;
+                        if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, pe_.ptr_va(v), 15, &ji, jo)) &&
+                            ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ji, &jo[0], v, &jt)))
+                            queue((uint32_t)jt, FuncOrigin::Call);   // @HandleFinally, @HandleAnyException, @HandleOnException
+                        queue(v, FuncOrigin::Call);
+                        if (dh.kind == 1) queue(v + 5, FuncOrigin::Call);
+                        for (uint32_t b : dh.blocks) blocks.push_back(b);
+                        for (uint32_t i = 0; i < dh.table_bytes; ++i)
+                            if (in_code(v + 5 + i) && mark_at(v + 5 + i) == B_NONE) mark(v + 5 + i) = B_TABLE;
+                        continue;
+                    }
+                }
                 if (!in_code(v) || funcs_.count(v) || v == va) continue;
+                // Delphi's run-time library swaps a frame's handler for one of its own while an except block runs
+                // ("mov [frame + 4], offset handler"): that handler, a jump, and the code after it are routines too
+                if (data_in_code_ && d.insn.mnemonic == ZYDIS_MNEMONIC_MOV && d.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                    d.ops[0].mem.disp.value == 4 && d.ops[0].mem.base != ZYDIS_REGISTER_NONE && d.ops[0].mem.index == ZYDIS_REGISTER_NONE &&
+                    big(d.ops[0].mem.base) != ZYDIS_REGISTER_EBP && big(d.ops[0].mem.base) != ZYDIS_REGISTER_ESP && in_code(v + 5)) {
+                    queue(v, FuncOrigin::Call);
+                    if (*pe_.ptr_va(v) == 0xE9) queue(v + 5, FuncOrigin::Call);
+                    continue;
+                }
+                // Delphi's try/finally: the address its "ret" jumps to is part of this routine
+                if (data_in_code_ && d.insn.mnemonic == ZYDIS_MNEMONIC_PUSH && delphi_resume_label(pe_, va, v)) {
+                    blocks.push_back(v);
+                    continue;
+                }
                 const uint8_t* q = pe_.ptr_va(v);
                 bool prologue = (q[0] == 0x55 && q[1] == 0x8B && q[2] == 0xEC) || (q[0] == 0x8B && q[1] == 0xFF && q[2] == 0x55) ||
                                 (q[0] == 0x6A && q[1] == 0xFF && q[2] == 0x68) || (q[0] == 0x83 && q[1] == 0xEC) ||
@@ -416,6 +528,25 @@ void Analyser::analyse_function(Function& f) {
                             targets.push_back(e);
                         }
                     }
+                    // Delphi's Move: "sub idx, n; jg ...; jmp [idx*4 + table]" indexes backwards from the table's
+                    // address: n + 1 entries ending with the one at that address
+                    uint32_t neg_first = 0;
+                    if (data_in_code_ && !byte_table && hist.size() >= 3) {
+                        const Dec& jg = hist[hist.size() - 2];
+                        const Dec& sub = hist[hist.size() - 3];
+                        if (jg.insn.mnemonic == ZYDIS_MNEMONIC_JNLE && sub.insn.mnemonic == ZYDIS_MNEMONIC_SUB &&
+                            sub.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && big(sub.ops[0].reg.value) == idx &&
+                            sub.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && sub.ops[1].imm.value.u <= 64) {
+                            uint32_t n = (uint32_t)sub.ops[1].imm.value.u;
+                            std::vector<uint32_t> back;
+                            for (uint32_t k = 0; k <= n; ++k) {
+                                uint32_t e;
+                                if (!pe_.read_u32(table - 4 * k, e) || !in_code(e)) { back.clear(); break; }
+                                back.push_back(e);
+                            }
+                            if (!back.empty()) { targets = back; neg_first = table - 4 * n; count = n + 1; }
+                        }
+                    }
                     if (const char* dbg = kiln_switch("KILN_DBG_TBL")) {
                         uint32_t a = (uint32_t)strtoul(dbg, nullptr, 16);
                         if ((a >= table && a < table + count * 4) || (byte_table && a >= byte_table && a < byte_table + (uint32_t)bound))
@@ -430,9 +561,30 @@ void Analyser::analyse_function(Function& f) {
                         JumpTable jt{va, table, count, byte_table, {}};
                         jt.targets = targets;
                         tables_.push_back(jt);
-                        if (in_code(table))
+                        uint32_t first = neg_first ? neg_first : table;
+                        if (in_code(first))
                             for (uint32_t i = 0; i < count * 4; ++i)
-                                if (in_code(table + i)) mark(table + i) = B_TABLE;
+                                if (in_code(first + i)) mark(first + i) = B_TABLE;
+                    }
+                }
+                // Delphi's FillChar: "lea r, [r*2 + end]; jmp r" jumps into a run of stores four bytes apart that ends at "end"
+                if (targets.empty() && data_in_code_ && op0.type == ZYDIS_OPERAND_TYPE_REGISTER && hist.size() >= 2) {
+                    const Dec& lea = hist[hist.size() - 2];
+                    if (lea.insn.mnemonic == ZYDIS_MNEMONIC_LEA && big(lea.ops[0].reg.value) == big(op0.reg.value) &&
+                        lea.ops[1].mem.base == ZYDIS_REGISTER_NONE && big(lea.ops[1].mem.index) == big(op0.reg.value) &&
+                        lea.ops[1].mem.scale == 2 && in_code((uint32_t)lea.ops[1].mem.disp.value)) {
+                        uint32_t end = (uint32_t)lea.ops[1].mem.disp.value;
+                        targets.push_back(end);
+                        for (uint32_t a = end - 4; a > va && end - a <= 256; a -= 4) {
+                            ZydisDecodedInstruction in2;
+                            ZydisDecodedOperand ops2[ZYDIS_MAX_OPERAND_COUNT];
+                            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, pe_.ptr_va(a), 15, &in2, ops2)) || in2.length > 4 ||
+                                in2.mnemonic != ZYDIS_MNEMONIC_MOV) break;
+                            targets.push_back(a);
+                        }
+                        JumpTable jt{va, 0, 0, 0, {}};
+                        jt.targets = targets;
+                        tables_.push_back(jt);
                     }
                 }
                 if (targets.empty()) {
@@ -508,6 +660,16 @@ size_t Analyser::scan_data_pointers() {
             // relocated addresses in a row, each a little before the table. Taken now, every case would become a
             // function with its own copy of the rest of the switch (Alan Wake's physics: 35 copies of a 10,000
             // instruction function, 77 MB of C). Held until the rounds are done; walking the function reaches them.
+            // Delphi puts a switch's table straight after its "jmp [reg*4 + table]", with the cases after the table
+            if (step == 2 && hold_cases_ && m == B_NONE && data_in_code_) {
+                bool held = false;
+                for (uint32_t s = slot, k = 0; k < 4096 && in_code(s - 7) && reloc_slots.count(s); s -= 4, ++k) {
+                    const uint8_t* q = pe_.ptr_va(s - 7);
+                    uint32_t t;
+                    if (q[0] == 0xFF && q[1] == 0x24 && (q[2] & 0xC7) == 0x85 && pe_.read_u32(s - 4, t) && t == s) { held = true; break; }
+                }
+                if (held) { held_cases_.push_back(v); continue; }
+            }
             if (step == 2 && hold_cases_ && m == B_NONE) {
                 auto case_like = [&](uint32_t s) {
                     uint32_t t;

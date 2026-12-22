@@ -281,6 +281,43 @@ void D3DXMatrixRotationZ(KCpu* c) {
     m[0] = co; m[1] = s; m[4] = -s; m[5] = co;
     put_m(A(0), m); ret(c, 2, A(0));
 }
+// (D3DX 8's share of these: GameMaker 8's runner)
+void D3DXMatrixTranslation(KCpu* c) {
+    float m[16]; translation(m, argf(c, 1), argf(c, 2), argf(c, 3));
+    put_m(A(0), m); ret(c, 4, A(0));
+}
+void D3DXMatrixRotationX(KCpu* c) {
+    float a = argf(c, 1), s = sinf(a), co = cosf(a), m[16]; ident(m);
+    m[5] = co; m[6] = s; m[9] = -s; m[10] = co;
+    put_m(A(0), m); ret(c, 2, A(0));
+}
+void D3DXMatrixRotationY(KCpu* c) {
+    float a = argf(c, 1), s = sinf(a), co = cosf(a), m[16]; ident(m);
+    m[0] = co; m[2] = -s; m[8] = s; m[10] = co;
+    put_m(A(0), m); ret(c, 2, A(0));
+}
+void D3DXMatrixRotationAxis(KCpu* c) {   // (out, axis, angle)
+    float v[3]; memcpy(v, KMEM + A(1), 12);
+    float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (l > 0) { v[0] /= l; v[1] /= l; v[2] /= l; }
+    float a = argf(c, 2), s = sinf(a), co = cosf(a), t = 1 - co, m[16]; ident(m);
+    m[0] = t * v[0] * v[0] + co;        m[1] = t * v[0] * v[1] + s * v[2]; m[2] = t * v[0] * v[2] - s * v[1];
+    m[4] = t * v[0] * v[1] - s * v[2];  m[5] = t * v[1] * v[1] + co;       m[6] = t * v[1] * v[2] + s * v[0];
+    m[8] = t * v[0] * v[2] + s * v[1];  m[9] = t * v[1] * v[2] - s * v[0]; m[10] = t * v[2] * v[2] + co;
+    put_m(A(0), m); ret(c, 3, A(0));
+}
+void D3DXMatrixPerspectiveLH(KCpu* c) {   // (out, width, height, near, far)
+    float w = argf(c, 1), h = argf(c, 2), zn = argf(c, 3), zf = argf(c, 4), m[16] = {};
+    m[0] = 2 * zn / w; m[5] = 2 * zn / h; m[10] = zf / (zf - zn); m[11] = 1; m[14] = zn * zf / (zn - zf);
+    put_m(A(0), m); ret(c, 5, A(0));
+}
+// (device, width*, height*, mip levels*, usage, format*, pool): what's asked for is what a texture can be here
+void D3DXCheckTextureRequirements(KCpu* c) { ret(c, 7, 0); }
+void D3DXGetErrorStringA(KCpu* c) {   // (result, buffer, size)
+    if (A(1) && A(2) >= 20) { char b[24]; snprintf(b, sizeof b, "error %08X", A(0)); gputs(A(1), b); }
+    else if (A(1) && A(2)) wr8(A(1), 0);
+    ret(c, 3, 0);
+}
 void D3DXMatrixTranspose(KCpu* c) {
     float a[16], o[16]; get_m(A(1), a);
     for (int r = 0; r < 4; ++r) for (int k = 0; k < 4; ++k) o[k * 4 + r] = a[r * 4 + k];
@@ -650,6 +687,13 @@ void register_more() {
     for (const char* d : {"d3dx9_43.dll"}) {
         reg_import(d, "D3DXMatrixScaling", D3DXMatrixScaling);
         reg_import(d, "D3DXMatrixRotationZ", D3DXMatrixRotationZ);
+        reg_import(d, "D3DXMatrixTranslation", D3DXMatrixTranslation);
+        reg_import(d, "D3DXMatrixRotationX", D3DXMatrixRotationX);
+        reg_import(d, "D3DXMatrixRotationY", D3DXMatrixRotationY);
+        reg_import(d, "D3DXMatrixRotationAxis", D3DXMatrixRotationAxis);
+        reg_import(d, "D3DXMatrixPerspectiveLH", D3DXMatrixPerspectiveLH);
+        reg_import(d, "D3DXCheckTextureRequirements", D3DXCheckTextureRequirements);
+        reg_import(d, "D3DXGetErrorStringA", D3DXGetErrorStringA);
         reg_import(d, "D3DXMatrixTranspose", D3DXMatrixTranspose);
         reg_import(d, "D3DXMatrixMultiplyTranspose", D3DXMatrixMultiplyTranspose);
         reg_import(d, "D3DXMatrixRotationQuaternion", D3DXMatrixRotationQuaternion);

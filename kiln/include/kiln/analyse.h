@@ -5,6 +5,7 @@
 #include "kiln/pe.h"
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <string>
@@ -61,6 +62,55 @@ struct AnalysisOptions {
     std::function<void(const char*, uint64_t, uint64_t)> progress;
 };
 
+// Delphi's try/finally leaves its protected block with "mov fs:[eax], edx; push offset after; <the finally code>;
+// ret": the ret is a jump to "after", further on in the same routine. True for such a pushed address.
+inline bool delphi_resume_label(const PeImage& pe, uint32_t push_va, uint32_t target) {
+    if (target <= push_va || target - push_va > 0x10000 || !pe.is_code_va(target) || !pe.is_code_va(push_va - 3)) return false;
+    const uint8_t* p = pe.ptr_va(push_va);
+    return p[-3] == 0x64 && p[-2] == 0x89 && p[-1] == 0x10;
+}
+
+// Delphi's exception frames: "push ebp; push offset handler; push fs:[eax]; mov fs:[eax], esp" in a routine, where
+// the handler, later in the same routine, is a jump into the run-time library followed by
+//  - try/finally: "jmp <the finally code>". That jump is called as a routine of its own (by @TryFinallyExit when
+//    the block is left with Exit, and when an exception unwinds through it).
+//  - try/except: the except block itself, which the run-time library jumps to in the routine's own frame;
+//  - try/except with "on" clauses: a table (count, then a class and a block address per clause), jumped to likewise.
+struct DelphiHandler {
+    int kind = 0;                  // 0: not one, 1: finally, 2: except, 3: except with "on" clauses
+    std::vector<uint32_t> blocks;  // the except blocks (kinds 2 and 3)
+    uint32_t table_bytes = 0;      // kind 3: the table's size, after the handler's jump
+};
+inline DelphiHandler delphi_handler(const PeImage& pe, uint32_t push_va, uint32_t h) {
+    DelphiHandler r;
+    if (h <= push_va || h - push_va > 0x10000 || !pe.is_code_va(h) || !pe.is_code_va(h + 16) || !pe.is_code_va(push_va - 1)) return r;
+    const uint8_t* p = pe.ptr_va(push_va);
+    if (p[-1] != 0x55 || p[5] != 0x64 || p[6] != 0xFF || (p[7] & 0xF8) != 0x30) return r;
+    const uint8_t* q = pe.ptr_va(h);
+    if (q[0] != 0xE9) return r;
+    int32_t rel = 0;
+    if (q[5] == 0xEB) rel = (int8_t)q[6] + 2;
+    else if (q[5] == 0xE9) { std::memcpy(&rel, q + 6, 4); rel += 5; }
+    if (rel < 0 && h + 5 + (uint32_t)rel > push_va) { r.kind = 1; return r; }
+    uint32_t n, first;
+    std::memcpy(&n, q + 5, 4);
+    std::memcpy(&first, q + 13, 4);
+    if (n >= 1 && n <= 64 && first > h && first - h < 0x10000 && pe.is_code_va(h + 5 + 4 + 8 * n)) {
+        bool ok = true;
+        std::vector<uint32_t> bl;
+        for (uint32_t k = 0; k < n && ok; ++k) {
+            uint32_t a;
+            std::memcpy(&a, q + 5 + 4 + 8 * k + 4, 4);
+            ok = a > h && a - h < 0x10000 && pe.is_code_va(a);
+            bl.push_back(a);
+        }
+        if (ok) { r.kind = 3; r.blocks = bl; r.table_bytes = 4 + 8 * n; return r; }
+    }
+    r.kind = 2;
+    r.blocks.push_back(h + 5);
+    return r;
+}
+
 class Analyser {
 public:
     explicit Analyser(const PeImage& pe) : pe_(pe) {}
@@ -80,6 +130,7 @@ private:
     uint8_t mark_at(uint32_t va) const { return map_[va - code_lo_]; }
 
     void queue(uint32_t va, FuncOrigin o);
+    bool plausible_code(uint32_t va) const;
     void analyse_function(Function& f);
     void drain();
     size_t scan_data_pointers();
@@ -97,6 +148,9 @@ private:
     // case addresses of jump tables in the code section whose function wasn't found yet (see scan_data_pointers)
     std::vector<uint32_t> held_cases_;
     bool hold_cases_ = true;
+    // the code section also holds data (Delphi: type information, strings and constants between the routines), so an
+    // address found by scanning has to read as code before it is taken as a function
+    bool data_in_code_ = false;
     // 16-byte aligned addresses that padding leads up to (gap functions may start there)
     std::unordered_set<uint32_t> pad_start_;
     AnalysisStats stats_;

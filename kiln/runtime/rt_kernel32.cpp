@@ -1889,7 +1889,7 @@ static void DebugBreak(KCpu* c) { log("DebugBreak"); ret(c, 0, 0); }
 // IMAGE_RESOURCE_DATA_ENTRY, and LoadResource hands back the data's address
 static uint32_t res_module(uint32_t h) {
     uint32_t b = h ? h : g_proc.image_base;
-    return b && rd32(b) == 0x00905A4Du ? b : 0;   // "MZ": one of the game's own modules
+    return b && rd16(b) == 0x5A4Du ? b : 0;   // "MZ": one of the game's own modules (the bytes after it vary: Delphi's linker writes "MZP")
 }
 // a name or type: an integer id (<= 0xFFFF) or a string, compared as Windows does (case-insensitive)
 static bool res_entry_matches(uint32_t root, uint32_t entry, uint32_t want, bool wide) {
@@ -1950,7 +1950,16 @@ static void FindResourceA(KCpu* c) {
     }
     ret(c, 3, r);
 }
-static void FindResourceW(KCpu* c) { uint32_t r = res_find(A(0), A(1), A(2), true); if (!r) set_last_error(1814); ret(c, 3, r); }
+static void FindResourceW(KCpu* c) {
+    uint32_t r = res_find(A(0), A(1), A(2), true);
+    if (!r) {
+        set_last_error(1814);
+        static int n = 0;
+        if (n++ < 20) log("FindResourceW(%X, %s, %s): not found", A(0), A(1) > 0xFFFF ? gwstr_utf8(A(1)).c_str() : std::to_string(A(1)).c_str(),
+                          A(2) > 0xFFFF ? gwstr_utf8(A(2)).c_str() : std::to_string(A(2)).c_str());
+    }
+    ret(c, 3, r);
+}
 static void LoadResource(KCpu* c) {   // (module, HRSRC) -> the data
     uint32_t base = res_module(A(0));
     ret(c, 2, base && A(1) ? base + rd32(A(1)) : 0);

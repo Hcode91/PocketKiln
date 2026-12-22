@@ -441,6 +441,9 @@ int kiln_start(const KilnStartInfo& si) {
     register_glu();
     register_winsock();
     register_gmotor_net();
+    // a Delphi program (GameMaker 8's runner): what its run-time library and the VCL need (rt_vcl.cpp), which
+    // replaces a few of the stand-ins above with working functions
+    if (!mods.empty() && kiln::image_is_delphi(*mods[0].pe)) register_vcl();
     if (have_config && gc.gui) register_gui(gc.gui_w, gc.gui_h);
     if (have_config && gc.gui && gc.ddraw) { register_ddraw(); start_tap_menus(gc); }
     stall_watch_start();

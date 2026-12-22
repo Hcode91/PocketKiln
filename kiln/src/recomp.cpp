@@ -216,6 +216,8 @@ private:
     std::map<uint32_t, Insn> insns_;
     std::set<uint32_t> labels_;
     std::set<uint32_t> conts_;
+    std::set<uint32_t> resume_;   // Delphi try/finally: the pushed addresses this function's "ret"s can jump to
+    bool delphi_ = false;
     std::map<uint32_t, std::vector<uint32_t>> seh_landings_;   // "push scopetable" address -> its __except landings
     const std::map<uint32_t, uint32_t>* imports_ = nullptr;
 };
@@ -235,6 +237,21 @@ void FuncEmitter::find_continuations() {
             if (pe_.is_code_va(t)) conts_.insert(t);
         }
     }
+    // Delphi: the except blocks of every exception frame ("push ebp; push handler; push fs:[reg]")
+    if (image_is_delphi(pe_))
+        for (const auto& sec : pe_.sections()) {
+            if (!sec.executable()) continue;
+            uint32_t base = pe_.image_base() + sec.va;
+            const uint8_t* p = pe_.ptr_va(base);
+            if (!p) continue;
+            uint32_t n = std::min(sec.vsize, pe_.size_of_image() - sec.va);
+            for (uint32_t k = 1; k + 8 <= n; ++k) {
+                if (p[k] != 0x68 || p[k - 1] != 0x55 || p[k + 5] != 0x64) continue;
+                uint32_t h;
+                std::memcpy(&h, p + k + 1, 4);
+                for (uint32_t t : delphi_handler(pe_, base + k, h).blocks) conts_.insert(t);
+            }
+        }
     // __except blocks (SEH3 / SEH4 scope tables, pushed by the function's prologue: "push scopetable" before
     // _except_handler3/4 or __SEH_prolog4): the handler address in each record with a filter is where execution
     // goes on after the filter accepts the exception. Visual C++'s own catch code (CallCatchBlock) runs every
@@ -479,7 +496,10 @@ std::string FuncEmitter::emit_x87(const Insn& i) {
     case ZYDIS_MNEMONIC_FLD:
         if (mk >= 0) return fmt("kfpush(c,%s);", fmem_rd(i, mk, false).c_str());
         return fmt("{double v=%s;kfpush(c,v);}", st(reg(0)).c_str());
-    case ZYDIS_MNEMONIC_FILD: return fmt("kfpush(c,%s);", fmem_rd(i, mk, true).c_str());
+    case ZYDIS_MNEMONIC_FILD:
+        // Delphi copies memory with fild/fistp qword: all 64 bits are kept (a double holds 53)
+        if (delphi_ && i.o[mk].size == 64) return "kfild64(c,(int64_t)rd64(ea));";
+        return fmt("kfpush(c,%s);", fmem_rd(i, mk, true).c_str());
     case ZYDIS_MNEMONIC_FST:
     case ZYDIS_MNEMONIC_FSTP: {
         if (mk >= 0) {
@@ -505,6 +525,7 @@ std::string FuncEmitter::emit_x87(const Insn& i) {
         } else {
             if (b == 16) s = fmt("wr16(ea,(uint16_t)kfist16(c,%s));", v.c_str());
             else if (b == 32) s = fmt("wr32(ea,(uint32_t)kfist32(c,%s));", v.c_str());
+            else if (delphi_) s = "wr64(ea,(uint64_t)kfistq(c));";
             else s = fmt("wr64(ea,(uint64_t)kfist64(c,%s));", v.c_str());
         }
         if (m != ZYDIS_MNEMONIC_FIST) s += "kfpop(c);";
@@ -807,6 +828,12 @@ std::string FuncEmitter::emit_insn(const Insn& i, bool& term) {
     if (m == ZYDIS_MNEMONIC_RET) {
         term = true;
         uint32_t n = nv >= 1 ? (uint32_t)i.o[0].imm.value.u : 0;
+        if (!n && !resume_.empty()) {
+            // Delphi's try/finally: this "ret" may be the jump to the address pushed before the finally code
+            std::string sw = "switch(rd32(c->esp)){";
+            for (uint32_t t : resume_) sw += fmt("case 0x%08Xu:c->esp+=4u;%s", t, goto_or_call(t).c_str());
+            return sw + fmt("}%sc->esp+=4u;return;", fi_ && fi_->ret(start_) ? "KFSAVE();" : "");
+        }
         return fmt("%sc->esp+=%uu;return;", fi_ && fi_->ret(start_) ? "KFSAVE();" : "", 4 + n);
     }
     if (m == ZYDIS_MNEMONIC_INT3 || m == ZYDIS_MNEMONIC_HLT || m == ZYDIS_MNEMONIC_UD2 || m == ZYDIS_MNEMONIC_INT ||
@@ -1115,6 +1142,15 @@ void FuncEmitter::discover(uint32_t start, std::set<uint32_t>& bad) {
             insns_.emplace(va, in);
             const auto m = in.d.mnemonic;
             uint32_t next = va + in.d.length;
+            if (delphi_ && m == ZYDIS_MNEMONIC_PUSH && in.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                delphi_resume_label(pe_, va, (uint32_t)in.o[0].imm.value.u)) {
+                uint32_t t = (uint32_t)in.o[0].imm.value.u;
+                resume_.insert(t);
+                if (!fstarts_.count(t)) work.push_back(t);
+            }
+            // Delphi's except blocks belong to the routine that set up their exception frame
+            if (delphi_ && m == ZYDIS_MNEMONIC_PUSH && in.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                for (uint32_t t : delphi_handler(pe_, va, (uint32_t)in.o[0].imm.value.u).blocks) work.push_back(t);
             if (m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_INT3 || m == ZYDIS_MNEMONIC_HLT || m == ZYDIS_MNEMONIC_UD2 ||
                 m == ZYDIS_MNEMONIC_IRETD)
                 break;
@@ -1271,6 +1307,8 @@ std::string FuncEmitter::emit(uint32_t start) {
     start_ = start;
     insns_.clear();
     labels_.clear();
+    resume_.clear();
+    delphi_ = image_is_delphi(pe_);
     call_out_.clear();
 
     // 1. discover the function body (same rules as the analyser)
