@@ -105,13 +105,89 @@ struct Gen {
     std::string fname() const { return fmt("spu_s%d", id); }
     std::string cname(uint32_t k) const { return fmt("spu_s%d_%u", id, k); }
 
-    // Which words are code: those reached from the roots by falling through and by direct branches. Only these are
-    // checked against local store: what else is in the section is data, which the program changes as it runs (a policy
-    // module keeps its variables among its code). Code only reached by computed jumps isn't checked.
+    // Which words are code: those reached from the roots by falling through and by direct branches, and from what
+    // follows a return and starts as a function does (functions only called through pointers: a SPURS job's, whose
+    // entry isn't known here). Only these are checked against local store, and only these are translated: what else
+    // is in the section is data, which the program changes as it runs (a policy module keeps its variables among its
+    // code), or code this didn't find, which the interpreter runs. (It used to be translated all the same, with only
+    // the found lines checked: inFAMOUS loads another job over most of a job image's place, the few found lines
+    // happened to hold the same bytes, and the translation of what was no longer there ran.)
     std::vector<uint8_t> code;   // per word
+    // from a: instructions this knows, one after the other, as far as a return or a jump (data seldom reads that way)
+    bool runs_as_code(uint32_t a) {
+        for (uint32_t n = 0; n < 8192; ++n, a += 4) {
+            if (!inside(a)) return false;
+            uint32_t w = word(a), op9 = w >> 23, op11 = w >> 21;
+            if (w == 0) return false;
+            bool known = insn(a, w, chunk_of(a)) != back(a);
+            // (what the interpreter does for the translated code: channels, stops, special registers)
+            if (!known) known = op11 == 0x00D || op11 == 0x00F || op11 == 0x10D || op11 == 0x00C || op11 == 0x10C || op11 == 0x140 || op11 == 0x1AA ||
+                                op11 == 0x002 || op11 == 0x003 || op11 == 0x001 || op11 == 0x201;
+            if (!known) return false;
+            if (op11 == 0x1A8 || op11 == 0x1AA || op9 == 0x064 || op9 == 0x060) return n >= 1;
+        }
+        return false;
+    }
     void find_code() {
         code.assign((sec.hi - sec.lo) / 4, 0);
         std::vector<uint32_t> work(sec.roots.begin(), sec.roots.end());
+        walk(work);
+        for (bool more = true; more;) {
+            more = false;
+            for (uint32_t a = sec.lo; a < sec.hi; a += 4) {
+                if (!code[(a - sec.lo) / 4]) continue;
+                uint32_t w = word(a), op9 = w >> 23, op11 = w >> 21;
+                // what follows a return or a jump (after any padding)
+                if (op11 == 0x1A8 || op9 == 0x064 || op9 == 0x060) {
+                    uint32_t b = a + 4;
+                    for (int pad = 0; pad < 64 && inside(b) && (word(b) == 0x00200000u || word(b) == 0x40200000u || word(b) == 0); ++pad) b += 4;   // lnop, nop, zeros
+                    if (inside(b) && !code[(b - sec.lo) / 4] && runs_as_code(b)) { work.push_back(b); walk(work); more = true; }
+                    // or a switch's table after its jump: offsets from the table to the cases that follow it
+                    else if (inside(b) && !code[(b - sec.lo) / 4]) {
+                        uint32_t end = sec.hi;
+                        for (uint32_t t = b; t < end && t < b + 0x1000; t += 4) {
+                            uint32_t off = word(t), to = b + off;
+                            if (off == 0 || (off & 3) || off >= 0x10000 || !inside(to) || to <= t) break;
+                            end = std::min(end, to);
+                            if (!code[(to - sec.lo) / 4] && runs_as_code(to)) { work.push_back(to); walk(work); more = true; }
+                        }
+                    }
+                }
+                // an address of the section's the code loads (a function called through a pointer)
+                if ((w >> 25) == 0x21 || op9 == 0x081) {   // ila, il
+                    uint32_t v = (w >> 25) == 0x21 ? (w >> 7) & 0x3FFFF : (w >> 7) & 0xFFFF;
+                    if (inside(v) && !(v & 3) && !code[(v - sec.lo) / 4] && runs_as_code(v)) { work.push_back(v); walk(work); more = true; }
+                }
+            }
+            // a table of functions in the data: a word that is the address of something in the section that starts where
+            // a function could (after a return, a jump, padding or data) and reads as code
+            for (uint32_t a = sec.lo; a < sec.hi; a += 4) {
+                if (code[(a - sec.lo) / 4]) continue;
+                uint32_t v = word(a);
+                if (!inside(v) || (v & 3) || v == sec.lo || code[(v - sec.lo) / 4]) continue;
+                uint32_t pw = word(v - 4), pop9 = pw >> 23, pop11 = pw >> 21;
+                bool start = !code[(v - 4 - sec.lo) / 4] || pop11 == 0x1A8 || pop9 == 0x064 || pop9 == 0x060 || pw == 0x00200000u || pw == 0x40200000u || pw == 0;
+                if (start && runs_as_code(v)) { work.push_back(v); walk(work); more = true; }
+            }
+            // what lies between two pieces of code and reads as code all the way: the cases of a switch, reached through
+            // a table of offsets
+            for (uint32_t a = sec.lo + 4; a < sec.hi; a += 4) {
+                if (code[(a - sec.lo) / 4] || !code[(a - 4 - sec.lo) / 4]) continue;
+                uint32_t e = a;
+                bool all = true;
+                for (; e < sec.hi && !code[(e - sec.lo) / 4]; e += 4) {
+                    uint32_t w = word(e), op11 = w >> 21;
+                    bool known = w != 0 && (insn(e, w, chunk_of(e)) != back(e) || op11 == 0x00D || op11 == 0x00F || op11 == 0x10D || op11 == 0x001 || op11 == 0x201);
+                    if (!known) { all = false; break; }
+                }
+                if (all && e < sec.hi) {
+                    for (uint32_t t = a; t < e; t += 4) if (!code[(t - sec.lo) / 4]) { work.push_back(t); walk(work); }
+                    more = true;
+                }
+            }
+        }
+    }
+    void walk(std::vector<uint32_t>& work) {
         while (!work.empty()) {
             uint32_t a = work.back();
             work.pop_back();
@@ -322,9 +398,9 @@ struct Gen {
             out += "    default: return;\n    }\n";
             for (uint32_t a = c0; a < c1; a += 4) {
                 if (labels.count(a)) out += fmt("L_%05X:", a);
-                out += insn(a, word(a), k);
+                if (code[(a - sec.lo) / 4]) { out += insn(a, word(a), k); st.instructions++; }
+                else out += back(a);   // not known to be code: the interpreter's
                 out += "\n";
-                st.instructions++;
             }
             if (c1 < sec.hi) out += fmt("s->pc=0x%05Xu;SPU_TAIL(%s);\n", c1, cname(k + 1).c_str());
             else out += fmt("s->pc=0x%05Xu;return;\n", c1 & (LS - 4));

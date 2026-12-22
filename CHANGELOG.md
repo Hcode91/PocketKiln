@@ -4,6 +4,17 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS3: recompiled SPU code is only what was found to be code, and all of that is checked against what the SPU
+  holds (inFAMOUS stopping after its install check; the game is recompiled again).** The recompiler translated every
+  word of an SPU program but only checked the few lines it had reached from the program's start, which for a SPURS
+  job, entered through a pointer, was almost nothing. inFAMOUS loads another job over most of one job's place: the
+  few checked lines happened to hold the same bytes, the translation of code that was no longer there ran, and a
+  fill loop wrote through the whole of the SPU's memory. Code is now also found after returns, through addresses
+  the code loads, function tables in the data, switch tables and what lies between pieces of code (from 9% of the
+  programs' lines to 95%), words not found to be code are left to the interpreter, and so every translated
+  instruction is one that was compared. My desktop test had used a copy of the game recompiled before the job was
+  added, which is why it ran there and not on the phone; with the phone's set it stopped the same way, and now runs
+  on into the menu's loading with the splash film as fast as before.
 - **PS2: the speed line says how many megapixels the draws cover and where the GPU's own time goes** (on
   screen-sized buffers, on small ones, showing, copying; EXT_disjoint_timer_query). SmackDown vs. Raw 2007's
   entrances no longer wait on read-backs, and in their heavy seconds the drawing thread is busy the whole second
