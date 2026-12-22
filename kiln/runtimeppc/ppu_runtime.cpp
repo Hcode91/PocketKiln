@@ -198,6 +198,7 @@ extern "C" int ppu_stcx32(PPU* c, uint32_t a, uint32_t v) {
     if (c->reserve_addr != (a | 1)) return 0;
     c->reserve_addr = 0;
     uint32_t expect = (uint32_t)c->reserve_val;
+    LineLock g(a);   // (an SPU's PUTLLC on this line is all before or all after)
     return __atomic_compare_exchange_n((uint32_t*)(PPUMEM + a), &expect, __builtin_bswap32(v), false, __ATOMIC_SEQ_CST,
                                        __ATOMIC_SEQ_CST);
 }
@@ -205,6 +206,7 @@ extern "C" int ppu_stcx64(PPU* c, uint32_t a, uint64_t v) {
     if (c->reserve_addr != (a | 1)) return 0;
     c->reserve_addr = 0;
     uint64_t expect = c->reserve_val;
+    LineLock g(a);
     return __atomic_compare_exchange_n((uint64_t*)(PPUMEM + a), &expect, __builtin_bswap64(v), false, __ATOMIC_SEQ_CST,
                                        __ATOMIC_SEQ_CST);
 }

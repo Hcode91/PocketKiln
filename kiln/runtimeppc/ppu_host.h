@@ -89,6 +89,17 @@ uint32_t thread_create(uint32_t entry_opd, uint64_t arg, uint32_t prio, uint32_t
 void thread_start(uint32_t id);
 // the calling thread is about to block: a creator of lower priority waiting for it to settle may go on
 void thread_blocking();
+// A 128-byte line of the memory that SPUs update with GETLLAR / PUTLLC: held for the moment of an update there, by the
+// SPUs' atomic commands, the PPU's stwcx. / stdcx. and the runtime's own writes to such lines. Without it a PUTLLC's
+// compare-then-copy could run between a PPU thread's load and store and wipe out its update (on a phone, with five
+// SPU threads really running at once, inFAMOUS's batch job list lost jobs that way and its SPUs ran off to address 0).
+extern std::atomic_flag g_line_locks[1024];
+struct LineLock {
+    std::atomic_flag& f;
+    explicit LineLock(uint32_t ea) : f(g_line_locks[(ea >> 7) & 1023]) { while (f.test_and_set(std::memory_order_acquire)) {} }
+    ~LineLock() { f.clear(std::memory_order_release); }
+    LineLock(const LineLock&) = delete;
+};
 void stuck_report();   // each thread and what it is waiting in, to the log
 std::string hle_name(uint32_t slot);
 void dump_threads(const char* why);   // each thread: name and its last function entries

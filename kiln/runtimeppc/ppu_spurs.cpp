@@ -57,11 +57,10 @@ static Spurs* spurs_at(uint32_t ea) {
 }
 static void spurs_wake(Spurs* s) { s->cv.notify_all(); }
 
-extern std::mutex g_resv_m;   // spu_interp.cpp: SPUs update the CellSpurs lines with GETLLAR/PUTLLC
 static uint8_t rb(uint32_t a) { return __atomic_load_n(PPUMEM + a, __ATOMIC_SEQ_CST); }
-static void wb(uint32_t a, uint8_t v) { std::lock_guard<std::mutex> g(g_resv_m); __atomic_store_n(PPUMEM + a, v, __ATOMIC_SEQ_CST); }
+static void wb(uint32_t a, uint8_t v) { LineLock g(a); __atomic_store_n(PPUMEM + a, v, __ATOMIC_SEQ_CST); }
 static void add_contention(uint32_t a, int d) {
-    std::lock_guard<std::mutex> g(g_resv_m);
+    LineLock g(a);
     int v = PPUMEM[a] + d;
     PPUMEM[a] = (uint8_t)(v < 0 ? 0 : v);
 }

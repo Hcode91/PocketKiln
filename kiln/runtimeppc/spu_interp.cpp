@@ -55,7 +55,7 @@ static void spu_prof(uint32_t pc, bool group) {
     static std::atomic<uint64_t> n{0};
     if ((++n % 200000000) == 0) for (int k = 0; k < 2; ++k) { std::string o; for (int i = 0; i < 64; ++i) if (g_prof[k][i] > n / 200) o += " " + std::to_string(i) + ":" + std::to_string(g_prof[k][i] * 100 / n) + "%"; log("SPU prof %s (4K pages):%s", k ? "thread groups" : "SPURS", o.c_str()); }
 }
-std::mutex g_resv_m;   // 128-byte atomic line updates (PUTLLC / PUTLLUC); hosts updating such lines take it too
+std::atomic_flag g_line_locks[1024];   // see LineLock (ppu_host.h)
 
 static int rec_rdch(SpuState* s, uint32_t ch, uint32_t* v);
 static int rec_rchcnt(SpuState* s, uint32_t ch, uint32_t* v);
@@ -272,7 +272,7 @@ void SpuCore::run_list(uint32_t tag) {
 
 uint32_t SpuCore::pending_events() {
     if ((event_mask & 0x400) && reserved && !(event_stat & 0x400)) {
-        std::lock_guard<std::mutex> g(g_resv_m);
+        LineLock g(reserve_ea);
         if (memcmp(PPUMEM + reserve_ea, reserve_data, 128)) { event_stat |= 0x400; reserved = false; }
     }
     return event_stat;
@@ -299,7 +299,7 @@ void SpuCore::mfc_cmd(uint32_t cmd) {
     case 0xD0: {   // GETLLAR
         uint32_t ea = mfc_eal & ~127u;
         {
-            std::lock_guard<std::mutex> g(g_resv_m);
+            LineLock g(ea);
             memcpy(reserve_data, PPUMEM + ea, 128);
         }
         memcpy(ls + (mfc_lsa & (LS_SIZE - 128)), reserve_data, 128);
@@ -311,9 +311,11 @@ void SpuCore::mfc_cmd(uint32_t cmd) {
     }
     case 0xB4: {   // PUTLLC
         uint32_t ea = mfc_eal & ~127u;
-        std::lock_guard<std::mutex> g(g_resv_m);
+        LineLock g(ea);
         if (reserved && reserve_ea == ea && !memcmp(PPUMEM + ea, reserve_data, 128)) {
-            memcpy(PPUMEM + ea, ls + (mfc_lsa & (LS_SIZE - 128)), 128);
+            // only the bytes the SPU changed: a PPU thread's plain store elsewhere in the line at this moment stays
+            const uint8_t* now = ls + (mfc_lsa & (LS_SIZE - 128));
+            for (int i = 0; i < 128; ++i) if (now[i] != reserve_data[i]) __atomic_store_n(PPUMEM + ea + i, now[i], __ATOMIC_RELAXED);
             atomic_stat = 0;
         } else {
             atomic_stat = 1;
@@ -323,7 +325,7 @@ void SpuCore::mfc_cmd(uint32_t cmd) {
     }
     case 0xB0: case 0xB8: {   // PUTLLUC / PUTQLLUC
         uint32_t ea = mfc_eal & ~127u;
-        std::lock_guard<std::mutex> g(g_resv_m);
+        LineLock g(ea);
         memcpy(PPUMEM + ea, ls + (mfc_lsa & (LS_SIZE - 128)), 128);
         if (reserved && reserve_ea == ea) reserved = false;
         atomic_stat = 2;
