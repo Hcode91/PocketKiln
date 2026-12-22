@@ -73,6 +73,11 @@ uint64_t g_clut_key[3] = {~0ull, ~0ull, ~0ull};   // the CLUT load last asked fo
 // some they never use, from wherever the register happens to point (the frame buffer, which would be read back)
 struct ClutLoad { uint64_t r[3]; };
 std::vector<ClutLoad> g_cluts;
+// what makes the GPU finish one batch of drawing and start another (costly on a phone's GPU, which draws a batch
+// tile by tile and has to store and reload the whole buffer in between): drawing to a different buffer, drawing
+// from a copy of the buffer being drawn to, and memory loaded into a buffer that is being drawn to
+std::atomic<uint64_t> g_st_big{0}, g_st_passes{0}, g_st_selfcopy{0}, g_st_pagein{0};
+GLuint g_pass_fbo = 0;   // the framebuffer the last draw went to (0: something else was done since)
 std::atomic<uint64_t> g_st_busy{0}, g_st_draws{0}, g_st_reads{0}, g_st_read_us{0}, g_st_tex{0}, g_st_tex_us{0}, g_st_wait{0}, g_st_same{0}, g_st_shows{0}, g_st_show_us{0};
 
 void submit() {
@@ -147,7 +152,11 @@ std::map<uint64_t, GLuint> g_fbos;
 
 std::vector<uint32_t> g_buf;
 
+bool late_holds_fwd(GLuint tex);
+void flush_late_fwd();
+bool late_clash(const std::vector<int>& pages, bool written);   // the late draws touch these pages (written: or read them)
 void target_alloc(Target& t, int h) {
+    if (t.tex && late_holds_fwd(t.tex)) flush_late_fwd();
     GLuint old = t.tex;
     int oldh = t.h;
     glGenTextures(1, &t.tex);
@@ -164,6 +173,7 @@ void target_alloc(Target& t, int h) {
     }
     t.h = h;
     if (!t.fbo) glGenFramebuffers(1, &t.fbo);
+    g_pass_fbo = 0;
     glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
     if (old) {
@@ -222,6 +232,7 @@ void read_back(Target* t, const std::vector<int>& pages) {
     if (x1 >= 0) {
         uint64_t t0 = us();
         int w = (x1 - x0 + 1) * 64, h = (y1 - y0 + 1) * t->ph;
+        g_pass_fbo = 0;
         glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
         if (is_z(t->fam)) {
@@ -283,6 +294,7 @@ void refresh(Target& t, int x0, int y0, int x1, int y1) {
         for (int px = x0 >> 6; px <= px1; ++px)
             if (int p = t.page(px, py); !t.valid[p]) pg.push_back(p);
     if (pg.empty()) return;
+    if (late_holds_fwd(t.tex)) flush_late_fwd();   // late draws read this texture as it is
     need_memory(pg);
     uint32_t b[64 * 64];
     glActiveTexture(GL_TEXTURE3);
@@ -293,6 +305,8 @@ void refresh(Target& t, int x0, int y0, int x1, int y1) {
             int p = t.page(px, py);
             if (t.valid[p]) continue;
             page_in(t, px, py, b);
+            g_st_pagein++;
+            g_pass_fbo = 0;
             glTexSubImage2D(GL_TEXTURE_2D, 0, px * 64, py * t.ph, 64, t.ph, is_z(t.fam) ? GL_RED_INTEGER : GL_RGBA,
                             is_z(t.fam) ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE, b);
             t.valid[p] = true;
@@ -596,8 +610,11 @@ void decode(const State& s, uint32_t w, uint32_t h, std::vector<uint32_t>& out) 
 
 struct Bound { GLuint tex; int ox, oy, kind; };
 
-// the texture for a draw: from a target the game drew it in, or decoded from the memory
-Bound texture_for(const Cmd& c, const Target* ct, const Target* zt) {
+// Where a draw's texture is. [pg]: the pages its texels are in; [owner]: a target that has some of them newer than
+// the memory. Returns the target the draw can read straight from (with where in it, and how its pixels are read
+// as this texture's), or null when the texture has to be decoded from the memory.
+struct TexSrc { int u0, v0, u1, v1; Target* owner = nullptr; int kind = -1, ox = 0, oy = 0; bool tops = false; };
+Target* tex_source(const Cmd& c, TexSrc& r, std::vector<int>& pg) {
     const State& s = c.st;
     // the texels it can use, after wrapping
     auto range = [](float a, float b, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx, int& lo, int& hi) {
@@ -609,25 +626,43 @@ Bound texture_for(const Cmd& c, const Target* ct, const Target* zt) {
         else { l = (int)mx; h = (int)(mn | mx); }
         lo = l; hi = h;
     };
-    int u0, u1, v0, v1;
-    range(c.u0, c.u1, s.tw, s.wms, s.minu, s.maxu, u0, u1);
-    range(c.v0, c.v1, s.th, s.wmt, s.minv, s.maxv, v0, v1);
+    range(c.u0, c.u1, s.tw, s.wms, s.minu, s.maxu, r.u0, r.u1);
+    range(c.v0, c.v1, s.th, s.wmt, s.minv, s.maxv, r.v0, r.v1);
     uint32_t bw = s.tbw ? s.tbw : 1;
-    static std::vector<int> pg;
-    rect_pages((int)s.psm, s.tbp, bw, u0, v0, u1, v1, pg);
+    rect_pages((int)s.psm, s.tbp, bw, r.u0, r.v0, r.u1, r.v1, pg);
     Target* o = nullptr;
     bool one = true;
     // a texture in the top bytes: only out of date if those were drawn over
-    bool tops = s.psm == T8H || s.psm == T4HL || s.psm == T4HH;
-    auto stale = [&](int p) { return g_page[p].owner && (!tops || g_page[p].top); };
+    r.tops = s.psm == T8H || s.psm == T4HL || s.psm == T4HH;
+    auto stale = [&](int p) { return g_page[p].owner && (!r.tops || g_page[p].top); };
     for (int p : pg) if (stale(p)) { if (!o) o = g_page[p].owner; else if (o != g_page[p].owner) one = false; }
-    if (o && one && (s.tbp & 31) == 0 && !is_z(o->fam) && (s.tbw == o->bw || (v1 < o->ph && u1 < (int)o->bw * 64))) {
+    r.owner = o;
+    if (o && one && (s.tbp & 31) == 0 && !is_z(o->fam) && (s.tbw == o->bw || (r.v1 < o->ph && r.u1 < (int)o->bw * 64))) {
         int kind = -1;
         if (o->fam == F32) kind = s.psm == CT32 ? 0 : s.psm == CT24 ? 1 : s.psm == T8H ? 3 : s.psm == T4HL ? 4 : s.psm == T4HH ? 5 : -1;
         else if ((o->fam == F16 && s.psm == CT16) || (o->fam == F16S && s.psm == CT16S)) kind = 2;
         uint32_t dp = (s.tbp / 32 - o->bp / 32) & (PAGES - 1);
         int ox = (int)(dp % o->bw) * 64, oy = (int)(dp / o->bw) * o->ph;
-        if (kind >= 0 && ox + u1 < o->w && oy + v1 < 2048) {
+        if (kind >= 0 && ox + r.u1 < o->w && oy + r.v1 < 2048) { r.kind = kind; r.ox = ox; r.oy = oy; return o; }
+    }
+    return nullptr;
+}
+
+// the texture for a draw: from a target the game drew it in, or decoded from the memory
+Bound texture_for(const Cmd& c, const Target* ct, const Target* zt) {
+    const State& s = c.st;
+    static std::vector<int> pg;
+    TexSrc ts;
+    Target* src = tex_source(c, ts, pg);
+    Target* o = ts.owner;
+    const int u0 = ts.u0, v0 = ts.v0, u1 = ts.u1, v1 = ts.v1;
+    const bool tops = ts.tops;
+    uint32_t bw = s.tbw ? s.tbw : 1;
+    auto stale = [&](int p) { return g_page[p].owner && (!tops || g_page[p].top); };
+    if (src) {
+        o = src;
+        const int kind = ts.kind, ox = ts.ox, oy = ts.oy;
+        {
             if (oy + v1 >= o->h) target_alloc(*o, std::min(2048, (oy + v1 + o->ph) / o->ph * o->ph));
             refresh(*o, ox + u0, oy + v0, ox + u1, oy + v1);
             if (kind >= 3 && g_pal_dirty) {
@@ -648,6 +683,8 @@ Bound texture_for(const Cmd& c, const Target* ct, const Target* zt) {
             glBindTexture(GL_TEXTURE_2D, g_tmp);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, o->fbo);
             glCopyTexSubImage2D(GL_TEXTURE_2D, 0, ox + u0, oy + v0, ox + u0, oy + v0, u1 - u0 + 1, v1 - v0 + 1);
+            g_st_selfcopy++;
+            g_pass_fbo = 0;
             return {g_tmp, ox, oy, kind};
         }
     }
@@ -714,6 +751,98 @@ Bound texture_for(const Cmd& c, const Target* ct, const Target* zt) {
 }
 
 // ---------------------------------------------------------------- the commands
+// Drawing put off. A game that draws each figure of a crowd into a small buffer and then onto the frame (SmackDown
+// vs. Raw's entrances: hundreds a frame) goes back and forth between the two buffers, and a phone's GPU stores and
+// reloads the whole frame each time. So a draw onto the frame that takes its texture from another buffer waits
+// (with that buffer's texture as it is: the buffer goes on in a copy), and the ones that have gathered are drawn
+// together, in their order, before anything that touches what they read or write.
+struct Late { Cmd c; Bound b; uint32_t at, n; };
+std::vector<Late> g_late;
+std::vector<GV> g_late_v;
+Target* g_late_ct = nullptr;                   // the buffer they draw to
+bool g_late_w[PAGES], g_late_r[PAGES];         // the pages they write / read (but for their textures)
+struct Spare { GLuint tex, fbo; int w, h; };
+std::vector<Spare> g_spare, g_late_held;       // textures free for a buffer to go on in / read by the late draws
+GLuint g_vao_late = 0, g_vbo_late = 0;
+std::atomic<uint64_t> g_st_late{0}, g_st_flush{0};
+bool g_flushing = false;
+void draw_now(const Cmd& c, const Bound* pre, GLuint vao, uint32_t at);
+Chunk* g_ch_now = nullptr;   // the chunk being run
+
+bool late_holds(GLuint tex) {
+    for (const Spare& h : g_late_held) if (h.tex == tex) return true;
+    return false;
+}
+void flush_late() {
+    if (g_late.empty() || g_flushing) return;
+    g_st_flush++;
+    g_flushing = true;
+    std::vector<Late> late;
+    late.swap(g_late);
+    std::memset(g_late_w, 0, sizeof g_late_w);
+    std::memset(g_late_r, 0, sizeof g_late_r);
+    g_late_ct = nullptr;
+    if (!g_vao_late) {
+        glGenVertexArrays(1, &g_vao_late);
+        glBindVertexArray(g_vao_late);
+        glGenBuffers(1, &g_vbo_late);
+        glBindBuffer(GL_ARRAY_BUFFER, g_vbo_late);
+        for (GLuint i = 0; i < 5; ++i) glEnableVertexAttribArray(i);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, x));
+        glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, z));
+        glVertexAttribIPointer(2, 1, GL_UNSIGNED_INT, sizeof(GV), (void*)offsetof(GV, zi));
+        glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(GV), (void*)offsetof(GV, c));
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(GV), (void*)offsetof(GV, s));
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo_late);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_late_v.size() * sizeof(GV)), g_late_v.data(), GL_STREAM_DRAW);
+    for (const Late& l : late) draw_now(l.c, &l.b, g_vao_late, l.at);
+    g_late_v.clear();
+    for (const Spare& h : g_late_held) {   // free again, unless its buffer never moved on from it
+        bool live = false;
+        for (auto& t : g_targets) if (t->tex == h.tex) live = true;
+        if (!live) g_spare.push_back(h);
+    }
+    g_late_held.clear();
+    g_flushing = false;
+}
+// [t]'s texture is read by late draws and [t] is about to be drawn on: it goes on in a copy
+void carry_on_in_a_copy(Target& t) {
+    Spare sp{0, 0, t.w, t.h};
+    for (size_t k = 0; k < g_spare.size(); ++k)
+        if (g_spare[k].w == t.w && g_spare[k].h == t.h) { sp = g_spare[k]; g_spare.erase(g_spare.begin() + (long)k); break; }
+    glActiveTexture(GL_TEXTURE3);
+    if (!sp.tex) {
+        glGenTextures(1, &sp.tex);
+        glBindTexture(GL_TEXTURE_2D, sp.tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, t.w, t.h);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &sp.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, sp.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sp.tex, 0);
+    } else {
+        glBindTexture(GL_TEXTURE_2D, sp.tex);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, t.fbo);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, t.w, t.h);
+    g_pass_fbo = 0;
+    // the texture the late draws read stays as it is (it is in g_late_held already), with its framebuffer
+    for (Spare& h : g_late_held) if (h.tex == t.tex) h.fbo = t.fbo;
+    t.tex = sp.tex;
+    t.fbo = sp.fbo;
+}
+
+bool late_holds_fwd(GLuint tex) { return late_holds(tex); }
+bool late_clash(const std::vector<int>& pages, bool written) {
+    if (g_late.empty()) return false;
+    for (int p : pages) if (g_late_w[p] || (written && g_late_r[p])) return true;
+    return false;
+}
+void flush_late_fwd() { flush_late(); }
+
 void draw(const Cmd& c) {
     const State& s = c.st;
     if (c.x0 > c.x1 || c.y0 > c.y1) return;
@@ -725,16 +854,71 @@ void draw(const Cmd& c) {
     if (use_z) target(s.zbp, s.fbw, fam_of((int)s.zpsm), c.y1 + 1);
     Target& ct = target(s.fbp, s.fbw, fam_of((int)s.fpsm), c.y1 + 1);
     Target* zt = use_z ? &target(s.zbp, s.fbw, fam_of((int)s.zpsm), c.y1 + 1) : nullptr;
+    if (g_flushing || !g_ch_now) { draw_now(c, nullptr, g_vao, c.at); return; }
+
+    static std::vector<int> fp, zp, tp;
+    TexSrc ts;
+    Target* src = s.tme ? tex_source(c, ts, tp) : nullptr;
+    if (!s.tme) tp.clear();
+    // one that can wait: onto the buffer the late ones draw to (or any, when none are waiting), from another buffer,
+    // a small one (it is copied when it's drawn on again) which isn't a palette's (the palette could change before it
+    // is drawn)
+    bool can_wait = src && src != &ct && src != zt && ts.kind < 3 && (g_late.empty() || g_late_ct == &ct) && g_late.size() < 256 &&
+                    ts.oy + ts.v1 < src->h && src->w <= 128 && src->h <= 512 && ct.w > src->w;
+    rect_pages((int)s.fpsm, s.fbp, s.fbw, c.x0, c.y0, x1, c.y1, fp);
+    if (zt) rect_pages((int)s.zpsm, s.zbp, s.fbw, c.x0, c.y0, x1, c.y1, zp); else zp.clear();
+    if (can_wait)
+        for (int p : tp) if (g_late_w[p]) { can_wait = false; break; }   // (its texture's memory is what late ones draw on)
+    static const bool no_late = getenv("KILN_PS2_NO_LATE") != nullptr;   // for comparing pictures with and without
+    if (no_late) can_wait = false;
+    if (can_wait) {
+        Late l;
+        l.c = c;
+        l.b = texture_for(c, &ct, zt);   // its texture as it is now
+        if (l.b.tex != src->tex) { flush_late(); draw_now(c, &l.b, g_vao, c.at); return; }   // (not expected)
+        l.at = (uint32_t)g_late_v.size();
+        l.n = c.n;
+        g_late_v.insert(g_late_v.end(), g_ch_now->verts.begin() + c.at, g_ch_now->verts.begin() + c.at + c.n);
+        if (!late_holds(src->tex)) g_late_held.push_back(Spare{src->tex, src->fbo, src->w, src->h});
+        g_late_ct = &ct;
+        for (int p : fp) { g_late_r[p] = true; if (s.fbmsk != 0xFFFFFFFFu) g_late_w[p] = true; }
+        for (int p : zp) { g_late_r[p] = true; if (s.zwrite) g_late_w[p] = true; }
+        g_late.push_back(std::move(l));
+        g_st_late++;
+        return;
+    }
+    if (!g_late.empty()) {
+        // it is drawn now: the late ones first if it touches what they write, or writes what they read
+        bool clash = &ct == g_late_ct;
+        for (int p : fp) if (g_late_w[p] || g_late_r[p]) clash = true;
+        for (int p : zp) if (g_late_w[p] || (s.zwrite && g_late_r[p])) clash = true;
+        for (int p : tp) if (g_late_w[p]) clash = true;
+        if (clash) flush_late();
+        else if (late_holds(ct.tex)) carry_on_in_a_copy(ct);
+    }
+    draw_now(c, nullptr, g_vao, c.at);
+}
+
+void draw_now(const Cmd& c, const Bound* pre, GLuint vao, uint32_t at) {
+    const State& s = c.st;
+    bool use_z = s.ztst != 1 || s.zwrite;
+    int x1 = std::min(c.x1, (int)s.fbw * 64 - 1);
+    target(s.fbp, s.fbw, fam_of((int)s.fpsm), c.y1 + 1);
+    if (use_z) target(s.zbp, s.fbw, fam_of((int)s.zpsm), c.y1 + 1);
+    Target& ct = target(s.fbp, s.fbw, fam_of((int)s.fpsm), c.y1 + 1);
+    Target* zt = use_z ? &target(s.zbp, s.fbw, fam_of((int)s.zpsm), c.y1 + 1) : nullptr;
     refresh(ct, c.x0, c.y0, x1, c.y1);
     if (zt) refresh(*zt, c.x0, c.y0, x1, c.y1);
     Bound b{0, 0, 0, 0};
-    if (s.tme) b = texture_for(c, &ct, zt);
+    if (pre) b = *pre;
+    else if (s.tme) b = texture_for(c, &ct, zt);
     GLuint fbo = ct.fbo;
     int H = ct.h;
     if (zt) {
         GLuint& f = g_fbos[(uint64_t)zt->tex << 32 | ct.tex];
         if (!f) {
             glGenFramebuffers(1, &f);
+            g_pass_fbo = 0;
             glBindFramebuffer(GL_FRAMEBUFFER, f);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ct.tex, 0);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, zt->tex, 0);
@@ -745,6 +929,10 @@ void draw(const Cmd& c) {
         fbo = f;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    if (fbo != g_pass_fbo) {
+        g_pass_fbo = fbo; g_st_passes++;
+        if (ct.w >= 256 && H >= 224) g_st_big++;
+    }
     glViewport(0, 0, ct.w, H);
     glEnable(GL_SCISSOR_TEST);
     glScissor(c.x0, c.y0, x1 - c.x0 + 1, c.y1 - c.y0 + 1);
@@ -773,8 +961,8 @@ void draw(const Cmd& c) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, b.tex);
     }
-    glBindVertexArray(g_vao);
-    glDrawArrays(s.lines ? GL_LINES : GL_TRIANGLES, (GLint)c.at, (GLsizei)c.n);
+    glBindVertexArray(vao);
+    glDrawArrays(s.lines ? GL_LINES : GL_TRIANGLES, (GLint)at, (GLsizei)c.n);
     g_st_draws++;
     if (zt && s.zwrite) drawn(*zt, c.x0, c.y0, x1, c.y1, s.zpsm != Z24);
     if (s.fbmsk != 0xFFFFFFFFu) drawn(ct, c.x0, c.y0, x1, c.y1, s.fpsm != CT24 && s.fbmsk < 0xFF000000u);
@@ -788,6 +976,7 @@ void xfer_begin(const Xfer& x) {
     g_x_pages.clear();
     if (!x.w || !x.h) { g_x.on = false; return; }
     rect_pages(x.psm, x.bp, x.bw, (int)x.x0, (int)x.y0, (int)(x.x0 + x.w) - 1, (int)(x.y0 + x.h) - 1, g_x_pages);
+    if (late_clash(g_x_pages, true)) flush_late_fwd();
     // pages the transfer replaces entirely needn't be read back first
     const Layout& l = layout(x.psm);
     if ((x.bp & 31) == 0 && x.psm != CT24 && x.psm != Z24 && x.psm != T8H && x.psm != T4HL && x.psm != T4HH) {
@@ -820,6 +1009,7 @@ void clut(const Cmd& c) {
     if (csm == 0) rect_pages(psm, cbp, 1, 0, 0, 15, 15, pg);
     else rect_pages(psm, cbp, std::max<uint32_t>(1, bits<uint32_t>(c.r[2], 0, 6)), (int)bits<uint32_t>(c.r[2], 6, 6) * 16, (int)bits<uint32_t>(c.r[2], 12, 10),
                     (int)bits<uint32_t>(c.r[2], 6, 6) * 16 + 255, (int)bits<uint32_t>(c.r[2], 12, 10), pg);
+    if (late_clash(pg, false)) flush_late_fwd();
     need_memory(pg);
     clut_load(c.r[0], c.r[1], c.r[2], g_clut);
     uint64_t h = 1469598103934665603ull;
@@ -829,6 +1019,7 @@ void clut(const Cmd& c) {
 
 // a picture (part of a texture) to the window, or to the host's frame callback
 void show(GLuint tex, float x, float y, float sw, float sh, int w, int h) {
+    g_pass_fbo = 0;
     int ww = 0, wh = 0;
     glDisable(GL_SCISSOR_TEST);
     glActiveTexture(GL_TEXTURE0);
@@ -902,6 +1093,7 @@ size_t replaced(const Chunk& ch, size_t i) {
         }
         end = k;
     }
+    if (late_clash(pages, true)) flush_late_fwd();
     for (int p : pages) {
         if (blocks[p] == 0xFFFFFFFFu) g_page[p].owner = nullptr;
         blocks[p] = 0;
@@ -915,22 +1107,32 @@ void run(Chunk& ch) {
         glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(ch.verts.size() * sizeof(GV)), ch.verts.data(), GL_STREAM_DRAW);
     }
+    g_ch_now = &ch;
     size_t looked = 0;
     for (size_t i = 0; i < ch.cmds.size(); ++i) {
         Cmd& c = ch.cmds[i];
+        if (c.op == COPY || c.op == SHOW) flush_late();   // (transfers, palette loads and reads look at the pages they touch)
         if (c.op == XFER && i >= looked) looked = replaced(ch, i);
         switch (c.op) {
         case DRAW: draw(c); break;
         case CLUT: clut(c); break;
         case XFER: xfer_begin(c.x); break;
-        case DATA: if (g_x.on) { xfer_put(g_x, ch.data.data() + c.at, c.n); written(g_x_pages); } break;
+        case DATA: if (g_x.on) { if (late_clash(g_x_pages, true)) flush_late(); xfer_put(g_x, ch.data.data() + c.at, c.n); written(g_x_pages); } break;
         case COPY: copy(c); break;
         case FETCH:
             rect_pages(c.x.psm, c.x.bp, c.x.bw, (int)c.x.x0, (int)c.x.y0, (int)(c.x.x0 + c.x.w) - 1, (int)(c.x.y0 + c.x.h) - 1, g_read_pages);
+            if (late_clash(g_read_pages, false)) flush_late();
             need_memory(g_read_pages);
             break;
         case SHOW: show_buffer(c.s); break;
         }
+    }
+    g_ch_now = nullptr;
+    {   // nothing more queued: what waits is drawn (a read of the memory, or the end of what the game sent)
+        std::unique_lock<std::mutex> lk(g_m);
+        bool idle = g_q.empty();
+        lk.unlock();
+        if (idle) flush_late();
     }
     static int told = 0;
     if (GLenum e = glGetError(); e && told++ < 5) log("GS: OpenGL error %X", e);
@@ -1192,11 +1394,12 @@ void gpu_show(const Shown& s) {
 }
 void gpu_stats(char* out, size_t n) {
     std::snprintf(out, n, "GPU side busy %llu ms (%llu draws; %llu textures made, %llu ms, %llu sent again unchanged; %llu read back, %llu ms; "
-                  "%llu pictures to the window, %llu ms); game waited %llu ms",
+                  "%llu pictures to the window, %llu ms; %llu batches (%llu on a screen-sized buffer), %llu draws kept for later and drawn in %llu goes, %llu drawn from a copy of their own buffer, %llu pages loaded); game waited %llu ms",
                   (unsigned long long)g_st_busy.exchange(0) / 5000, (unsigned long long)g_st_draws.exchange(0) / 5, (unsigned long long)g_st_tex.exchange(0) / 5,
                   (unsigned long long)g_st_tex_us.exchange(0) / 5000, (unsigned long long)g_st_same.exchange(0) / 5, (unsigned long long)g_st_reads.exchange(0) / 5,
                   (unsigned long long)g_st_read_us.exchange(0) / 5000, (unsigned long long)g_st_shows.exchange(0) / 5,
-                  (unsigned long long)g_st_show_us.exchange(0) / 5000, (unsigned long long)g_st_wait.exchange(0) / 5000);
+                  (unsigned long long)g_st_show_us.exchange(0) / 5000, (unsigned long long)g_st_passes.exchange(0) / 5, (unsigned long long)g_st_big.exchange(0) / 5, (unsigned long long)g_st_late.exchange(0) / 5, (unsigned long long)g_st_flush.exchange(0) / 5,
+                  (unsigned long long)g_st_selfcopy.exchange(0) / 5, (unsigned long long)g_st_pagein.exchange(0) / 5, (unsigned long long)g_st_wait.exchange(0) / 5000);
 }
 
 } // namespace ps2

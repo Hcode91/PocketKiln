@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 #include "ee_internal.h"
 #include "desktop_gl_ps2.h"
+#include "gs_int.h"
 
 #include <chrono>
 #include <cstdio>
@@ -29,6 +30,11 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     bool ok = ps2::gs_replay(argv[2], limit);
     ps2::gs_finish();
+    if (std::string(argv[1]) == "gl") {   // the GPU side's counts, which are kept as "each second" over five: so times five
+        char b[640];
+        ps2::gpu_stats(b, sizeof b);
+        std::printf("a fifth of the totals: %s\n", b);
+    }
     std::printf("%s: %d frames in %.2f s\n", ok ? "done" : "couldn't read it", n, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     std::fflush(nullptr);
     std::_Exit(ok ? 0 : 1);

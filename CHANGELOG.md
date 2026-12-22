@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS2: crowds drawn without going back and forth between buffers.** SmackDown vs. Raw 2007 draws every figure
+  of an entrance's crowd into a small buffer and then onto the frame, hundreds of times a frame; a phone's GPU
+  stores and reloads the whole frame at each change of buffer. The draws onto the frame now wait and are drawn
+  together (the small buffer goes on in a copy meanwhile), before anything that reads or writes what they touch,
+  so the picture is the same to the pixel. The speed line in a report now also says how many batches the GPU was
+  given, how many of them on a screen-sized buffer, and how many draws were kept for later.
+
 - **Power Star Frenzy (v0.2.4 Supernova Demo)**, a free GameMaker: Studio 1.4 fan game, under Windows PC games. Add the
   folder from its zip (the .exe with data.win and the Music folder). Its 32-bit runner is recompiled; on the desktop
   runner it plays from the first screens through the menus into the levels with sound and music, and keeps its settings
