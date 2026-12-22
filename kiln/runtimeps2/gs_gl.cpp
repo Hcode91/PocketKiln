@@ -861,13 +861,48 @@ void show_buffer(const Shown& s) {
     refresh(t, (int)s.x, (int)s.y, (int)s.x + s.w - 1, (int)s.y + s.h - 1);
     show(t.tex, (float)s.x / (float)t.w, (float)s.y / (float)t.h, (float)s.w / (float)t.w, (float)s.h / (float)t.h, s.w, s.h);
 }
+// Games upload a picture in strips. From cmds[i] on, transfers with nothing between them: what's in the pages they
+// replace entirely together needn't be read back for the first of them. Returns where the transfers end.
+size_t replaced(const Chunk& ch, size_t i) {
+    static uint32_t blocks[PAGES];       // a bit for each 256-byte block that gets new contents
+    std::vector<int> pages;
+    size_t end = i;
+    while (end < ch.cmds.size() && ch.cmds[end].op == XFER) {
+        const Xfer& x = ch.cmds[end].x;
+        size_t bytes = 0, k = end + 1;
+        for (; k < ch.cmds.size() && ch.cmds[k].op == DATA; ++k) bytes += ch.cmds[k].n;
+        const bool whole = bytes * 8 >= (size_t)x.w * x.h * (size_t)psm_bits(x.psm);
+        if (whole && x.w && x.h && x.x0 + x.w <= 2048 && x.y0 + x.h <= 2048 && x.psm != CT24 && x.psm != Z24 && x.psm != T8H && x.psm != T4HL && x.psm != T4HH) {
+            const Layout& l = layout(x.psm);
+            uint32_t per_row = std::max<uint32_t>(1, (x.bw * 64) >> l.pws);
+            for (uint32_t by = (x.y0 + (uint32_t)l.bh - 1) >> l.bhs; (by + 1) << l.bhs <= x.y0 + x.h; ++by)
+                for (uint32_t bx = (x.x0 + (uint32_t)l.bw - 1) >> l.bws; (bx + 1) << l.bws <= x.x0 + x.w; ++bx) {
+                    uint32_t px = bx << l.bws, py = by << l.bhs;
+                    uint32_t page = (py >> l.phs) * per_row + (px >> l.pws);
+                    uint32_t b = (x.bp + page * 32 + l.bt[((py & (uint32_t)(l.ph - 1)) >> l.bhs) * (uint32_t)l.btw + ((px & (uint32_t)(l.pw - 1)) >> l.bws)]) & 0x3FFF;
+                    if (!blocks[b >> 5]) pages.push_back((int)(b >> 5));
+                    blocks[b >> 5] |= 1u << (b & 31);
+                }
+        }
+        end = k;
+    }
+    for (int p : pages) {
+        if (blocks[p] == 0xFFFFFFFFu) g_page[p].owner = nullptr;
+        blocks[p] = 0;
+    }
+    return end;
+}
+
 void run(Chunk& ch) {
     uint64_t t0 = us();
     if (!ch.verts.empty()) {
         glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(ch.verts.size() * sizeof(GV)), ch.verts.data(), GL_STREAM_DRAW);
     }
-    for (Cmd& c : ch.cmds) {
+    size_t looked = 0;
+    for (size_t i = 0; i < ch.cmds.size(); ++i) {
+        Cmd& c = ch.cmds[i];
+        if (c.op == XFER && i >= looked) looked = replaced(ch, i);
         switch (c.op) {
         case DRAW: draw(c); break;
         case CLUT: clut(c); break;

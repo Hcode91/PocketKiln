@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 #include "ee_internal.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace ps2 {
@@ -291,7 +292,12 @@ uint32_t hw_read(uint32_t a, int size) {
     case 0x1000F230: return sif_get_reg(4);
     case 0x1000F240: return 0x60000000;   // SBUS_F240
     case 0x10003020: return 0;            // GIF_STAT: idle
-    case 0x10003800: case 0x10003C00: return 0;   // VIF_STAT: idle
+    case 0x10003800: return 0;            // VIF0_STAT: idle
+    case 0x10003C00: {                    // VIF1_STAT: idle; reading back from the GS (FDR), the quadwords that have arrived (FQC)
+        if (!(g_vif_regs[1][0] & 0x800000)) return 0;
+        mt_sync();
+        return 0x800000u | (uint32_t)std::min<size_t>(gs_readback_left(), 16) << 24;
+    }
     case 0x1000F130: return 0;
     case 0x1000F430: case 0x1000F440: return 0;
     }
@@ -398,6 +404,7 @@ void hw_write128(uint32_t a, const EeR* v) {
 
 void hw_read128(uint32_t a, EeR* v) {
     if (a == 0x10007000) { ipu_fifo_read((uint8_t*)v); return; }
+    if (a == 0x10005000) { mt_sync(); gs_readback((uint8_t*)v, 16); return; }   // VIF1's FIFO, from the GS
     for (int i = 0; i < 4; ++i) v->w[i] = hw_read(a + 4 * i, 4);
 }
 

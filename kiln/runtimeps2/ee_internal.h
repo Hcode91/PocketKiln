@@ -62,6 +62,7 @@ void gs_write_priv(uint32_t a, uint64_t v);
 uint64_t gs_read_priv(uint32_t a);
 void gif_transfer(const uint8_t* qw, size_t nqw, int path);
 size_t gs_readback(uint8_t* dst, size_t n);
+size_t gs_readback_left();         // quadwords of it not read yet (the GS sends them eight at a time)
 // ---- the same, and VU1, from the game's side: done on a thread of their own (gs_mt.cpp) ----
 void mt_vif1(const uint8_t* qw, size_t nqw);
 void mt_vif1_words(const uint32_t* w, size_t n);
