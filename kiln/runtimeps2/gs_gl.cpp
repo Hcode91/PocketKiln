@@ -1176,89 +1176,116 @@ size_t replaced(const Chunk& ch, size_t i) {
 }
 
 // A game reading a few pixels of the depth buffer (SmackDown vs. Raw 2007 looks whether each of its lights is hidden,
-// 4x4 pixels at a time, several times a frame) made the GPU finish everything it had been given each time, which on a
-// phone is most of a frame's time. Such a read is answered from a copy of the depth buffer taken, without waiting, at
-// the same read the frame before: a light shows or hides a frame late. (Lights off the screen read whatever lies past
-// the depth buffer, which can be a colour buffer: the same goes for those.)
+// 4x4 pixels at a time, several times a frame, most of them for lights off the screen: those read whatever lies past
+// the depth buffer in the memory, which is the colour buffer's pages) made the GPU finish everything it had been
+// given each time, which on a phone is most of a frame's time. Such a read is answered from copies of the buffers
+// taken, without waiting, at the same read the frame before (a light shows or hides a frame late), and by the game's
+// own thread: the copies that have arrived are handed over (the mirrors), with which buffer had each page.
 struct ZSnap { GLuint pbo = 0; GLsync fence = nullptr; Target* t = nullptr; int w = 0, h = 0; uint64_t taken = 0, order = 0; bool given = false; };
-// The newest copy of a depth buffer that has arrived, for the game's thread: it answers such a read itself
-// (gpu_read_small) and no longer waits for this thread to get through what it has queued.
-struct Mirror { uint32_t bp = 0, bw = 0; Fam fam = F32; int w = 0, h = 0; uint64_t taken = 0, order = 0; std::vector<uint32_t> px; };
-Mirror g_mir;
+ZSnap g_zs[6];
+uint64_t g_zs_order = 0;
+struct Mirror { Target* t = nullptr; uint32_t bp = 0, bw = 0; Fam fam = F32; int w = 0, h = 0; uint64_t taken = 0, order = 0; std::vector<uint32_t> px; };
+Mirror g_mir[4];
+uint8_t g_mir_owner[PAGES];   // by page: the mirror of the buffer that has it, 0xFF the memory itself, 0xFE another buffer
+uint64_t g_mir_owner_at = 0;
 std::mutex g_mir_m;
 std::atomic<uint64_t> g_st_zdirect{0};
-ZSnap g_zs[4];
-uint64_t g_zs_order = 0;
+static bool arrived(ZSnap& z) {
+    if (!z.fence) return false;
+    GLenum r = glClientWaitSync(z.fence, 0, 0);
+    return r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
+}
 void give_copies() {
     for (ZSnap& z : g_zs) {
-        if (!z.fence || z.given || !is_z(z.t->fam) || z.order <= g_mir.order) continue;
-        GLenum r = glClientWaitSync(z.fence, 0, 0);
-        if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) continue;
+        if (!z.fence || z.given || (z.t->fam != F32 && z.t->fam != FZ32) || !arrived(z)) continue;
         z.given = true;
+        Mirror* m = nullptr;
+        for (Mirror& k : g_mir) if (k.t == z.t) m = &k;
+        if (!m) for (Mirror& k : g_mir) if (!m || k.taken < m->taken) m = &k;   // the oldest gives way
+        if (m->t == z.t && m->order > z.order) continue;
+        const bool zf = is_z(z.t->fam);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, z.pbo);
-        const uint32_t* q = (const uint32_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)z.w * z.h * 16, GL_MAP_READ_BIT);
+        const uint32_t* q = (const uint32_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)z.w * z.h * (zf ? 16 : 4), GL_MAP_READ_BIT);
         if (q) {
             static std::vector<uint32_t> px;
             px.resize((size_t)z.w * z.h);
-            for (size_t i = 0; i < px.size(); ++i) px[i] = q[i * 4];
+            if (zf) for (size_t i = 0; i < px.size(); ++i) px[i] = q[i * 4];
+            else std::memcpy(px.data(), q, px.size() * 4);
             glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
             std::lock_guard<std::mutex> lk(g_mir_m);
-            g_mir.px.swap(px);
-            g_mir.bp = z.t->bp; g_mir.bw = z.t->bw; g_mir.fam = z.t->fam; g_mir.w = z.w; g_mir.h = z.h; g_mir.taken = z.taken; g_mir.order = z.order;
+            m->px.swap(px);
+            m->t = z.t; m->bp = z.t->bp; m->bw = z.t->bw; m->fam = z.t->fam; m->w = z.w; m->h = z.h; m->taken = z.taken; m->order = z.order;
         }
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     }
+    std::lock_guard<std::mutex> lk(g_mir_m);
+    for (int p = 0; p < PAGES; ++p) {
+        const Target* o = g_page[p].owner;
+        uint8_t v = o ? 0xFE : 0xFF;
+        if (o && !g_page[p].cut) for (int k = 0; k < 4; ++k) if (g_mir[k].t == o && !g_mir[k].px.empty()) v = (uint8_t)k;
+        g_mir_owner[p] = v;
+    }
+    g_mir_owner_at = us();
+}
+// a copy of a buffer as it is now, for the next time (one for each buffer about every frame)
+static void take_copy(Target* t, uint64_t now) {
+    if (t->copy_draws == t->draws || now - t->copy_at < 25000) return;
+    ZSnap* into = nullptr;
+    for (ZSnap& z : g_zs) {
+        // (not the newest that has arrived for a buffer: that one is what reads are answered from)
+        bool newest = false;
+        if (z.fence && arrived(z)) {
+            newest = true;
+            for (ZSnap& o : g_zs) if (&o != &z && o.t == z.t && o.fence && o.order > z.order && arrived(o)) newest = false;
+        }
+        bool free_ = !z.fence || (arrived(z) && !newest);
+        if (free_ && (!into || z.order < into->order)) into = &z;
+    }
+    if (!into) return;
+    if (into->fence) glDeleteSync(into->fence);
+    if (!into->pbo) glGenBuffers(1, &into->pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, into->pbo);
+    if (into->w != t->w || into->h != t->h) glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)t->w * t->h * 16, nullptr, GL_STREAM_READ);   // (room for either kind)
+    g_pass_fbo = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    if (is_z(t->fam)) glReadPixels(0, 0, t->w, t->h, GL_RGBA_INTEGER, GL_UNSIGNED_INT, nullptr);
+    else glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    into->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    into->t = t; into->w = t->w; into->h = t->h; into->taken = now; into->order = ++g_zs_order; into->given = false;
+    t->copy_draws = t->draws; t->copy_at = now;
 }
 bool depth_read_from_a_copy(const Cmd& c, const std::vector<int>& pages, bool only_copy) {   // only_copy: the game's thread answered it
     if (c.x.psm != Z32 && c.x.psm != Z24 && c.x.psm != Z16 && c.x.psm != Z16S) return false;
     if (c.x.w * c.x.h > 64) return false;
-    Target* t = nullptr;
+    Target* owners[4];
+    int n = 0;
+    bool plain = true;   // one buffer has all of it, whole
     for (int p : pages)
         if (Target* o = g_page[p].owner) {
-            if ((t && o != t) || g_page[p].cut) return false;
-            t = o;
+            if (g_page[p].cut) plain = false;
+            bool seen = false;
+            for (int k = 0; k < n; ++k) if (owners[k] == o) seen = true;
+            if (!seen) { if (n < 4) owners[n++] = o; else plain = false; }
         }
-    if (!t) return false;
+    if (!n) return false;
     uint64_t now = us();
+    Target* t = owners[0];
     // the newest copy that has arrived
     ZSnap* have = nullptr;
-    for (ZSnap& z : g_zs) {
-        if (!z.fence || z.t != t || z.w != t->w || z.h != t->h) continue;
-        GLenum r = glClientWaitSync(z.fence, 0, 0);
-        if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) continue;
-        if (!have || z.order > have->order) have = &z;
-    }
-    if (have && now - have->taken > 400000) have = nullptr;   // from another scene by now
-    // a copy of it as it is now, for the next time
-    const int bpp = is_z(t->fam) ? 16 : 4;
-    if (t->copy_draws != t->draws && now - t->copy_at > 8000) {
-        ZSnap* into = nullptr;
+    if (n == 1 && plain)
         for (ZSnap& z : g_zs) {
-            if (&z == have) continue;
-            bool free_ = !z.fence;
-            if (!free_) { GLenum r = glClientWaitSync(z.fence, 0, 0); free_ = r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED; }
-            if (free_ && (!into || z.order < into->order)) into = &z;
+            if (z.t != t || z.w != t->w || z.h != t->h || !arrived(z)) continue;
+            if (!have || z.order > have->order) have = &z;
         }
-        if (into) {
-            if (into->fence) glDeleteSync(into->fence);
-            if (!into->pbo) glGenBuffers(1, &into->pbo);
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, into->pbo);
-            if (into->w != t->w || into->h != t->h) glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)t->w * t->h * 16, nullptr, GL_STREAM_READ);   // (room for either kind)
-            g_pass_fbo = 0;
-            glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
-            glPixelStorei(GL_PACK_ALIGNMENT, 4);
-            if (is_z(t->fam)) glReadPixels(0, 0, t->w, t->h, GL_RGBA_INTEGER, GL_UNSIGNED_INT, nullptr);
-            else glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            into->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            glFlush();
-            into->t = t; into->w = t->w; into->h = t->h; into->taken = now; into->order = ++g_zs_order; into->given = false;
-            t->copy_draws = t->draws; t->copy_at = now;
-        }
-    }
+    if (have && now - have->taken > 400000) have = nullptr;   // from another scene by now
+    for (int k = 0; k < n; ++k) take_copy(owners[k], now);
     give_copies();
     if (only_copy) return true;
     if (!have) return false;
+    const int bpp = is_z(t->fam) ? 16 : 4;
     glBindBuffer(GL_PIXEL_PACK_BUFFER, have->pbo);
     const uint32_t* q = (const uint32_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)t->w * t->h * bpp, GL_MAP_READ_BIT);
     if (!q) { glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); return false; }
@@ -1566,23 +1593,40 @@ void gpu_read(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_
     c.x = Xfer{true, psm, bp, bw, x, y, w, h, x, y, 0, 0};
     finish();
 }
-// A read of a few pixels of a depth buffer, answered here on the game's thread from the newest copy the drawing thread
-// has (see depth_read_from_a_copy): false if there is none to answer from. The drawing thread is told, so that it takes
-// the next copy at this point of the frame.
+// A read of a few pixels in a depth format, answered here on the game's thread from the copies the drawing thread has
+// handed over (see depth_read_from_a_copy): false if a pixel lies in a buffer there is no fresh copy of. Each pixel is
+// looked up where it is in the memory: in the page of a buffer with a copy (the depth buffer itself, or a colour
+// buffer the coordinates run on into, whose blocks lie in another order), or in the memory when no buffer has the
+// page. The drawing thread is told, so that it takes the next copies at this point of the frame.
 bool gpu_read_small(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t* out) {
-    if (!w || !h || w * h > 64 || (psm != Z32 && psm != Z24 && psm != Z16 && psm != Z16S)) return false;
+    if (!w || !h || w * h > 64 || (psm != Z32 && psm != Z24) || (bp & 31) || !bw) return false;
+    static uint8_t inv32[32][2];   // a colour page's block number -> where the block is in it (row, column)
+    static bool inv_made = false;
+    if (!inv_made) { for (int r = 0; r < 4; ++r) for (int c = 0; c < 8; ++c) { inv32[bt32[r][c]][0] = (uint8_t)r; inv32[bt32[r][c]][1] = (uint8_t)c; } inv_made = true; }
     {
         std::lock_guard<std::mutex> lk(g_mir_m);
-        const Mirror& m = g_mir;
-        if (m.px.empty() || m.bp != bp || m.bw != bw || x + w > (uint32_t)m.w || y + h > (uint32_t)m.h) return false;
-        if (us() - m.taken > 400000) return false;
-        uint32_t mask;
-        if (m.fam == FZ32 && psm == Z32) mask = 0xFFFFFFFFu;
-        else if (m.fam == FZ32 && psm == Z24) mask = 0xFFFFFFu;
-        else if ((m.fam == FZ16 && psm == Z16) || (m.fam == FZ16S && psm == Z16S)) mask = 0xFFFFu;
-        else return false;
+        const uint64_t now = us();
+        if (now - g_mir_owner_at > 400000) return false;
         for (uint32_t j = 0; j < h; ++j)
-            for (uint32_t i = 0; i < w; ++i) out[j * w + i] = m.px[(size_t)(y + j) * m.w + x + i] & mask;
+            for (uint32_t i = 0; i < w; ++i) {
+                uint32_t px = (x + i) & 2047, py = (y + j) & 2047;
+                uint32_t page = (bp / 32 + (py >> 5) * bw + (px >> 6)) & (PAGES - 1);
+                uint32_t lx = px & 63, ly = py & 31, v;
+                uint8_t o = g_mir_owner[page];
+                if (o == 0xFF) v = read_px(Z32, bp, bw, px, py);
+                else if (o < 4) {
+                    const Mirror& m = g_mir[o];
+                    if (now - m.taken > 400000 || (m.bp & 31)) return false;
+                    uint32_t dp = (page - m.bp / 32) & (PAGES - 1), tx = dp % m.bw, ty = dp / m.bw;
+                    if (m.fam == F32) {   // the same words, as the colour format numbers its blocks
+                        const uint8_t* rc = inv32[btz32[ly >> 3][lx >> 3]];
+                        lx = (uint32_t)rc[1] * 8 + (lx & 7); ly = (uint32_t)rc[0] * 8 + (ly & 7);
+                    } else if (m.fam != FZ32) return false;
+                    if ((int)(ty * 32 + ly) >= m.h || (int)(tx * 64 + lx) >= m.w) return false;
+                    v = m.px[(size_t)(ty * 32 + ly) * m.w + tx * 64 + lx];
+                } else return false;
+                out[j * w + i] = psm == Z24 ? v & 0xFFFFFFu : v;
+            }
     }
     Cmd& c = push(ZHINT);
     c.x = Xfer{true, psm, bp, bw, x, y, w, h, x, y, 0, 0};

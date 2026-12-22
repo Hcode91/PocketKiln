@@ -4,6 +4,13 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS2: the small depth reads for lights off the screen are answered by the game's thread too, and a buffer is copied
+  about once a frame, not at every read.** Most of SmackDown vs. Raw 2007's light checks in an entrance are for
+  lights off the screen: their coordinates run past the depth buffer into the colour buffer's pages, which the game's
+  thread couldn't answer, so it still waited for the drawing thread 300-700 ms of each second. Each pixel is now
+  looked up where it lies in the memory (the depth buffer's copy, the colour buffer's copy with its blocks in their
+  own order, or the memory itself), checked against the memory's own addressing for 156,000 random cases. Copies of a
+  buffer are taken at most every 25 ms (they were taken up to 70 times a second).
 - **PS2: the log says what the phone's Vulkan driver can do** (its name and version, and the extensions a Vulkan
   version of the GS renderer would use to read the pixel it draws over). The first step of that renderer: which way
   it is written depends on the answer.
