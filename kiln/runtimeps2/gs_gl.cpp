@@ -254,12 +254,24 @@ void rect_pages(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y
     const Layout& l = layout(psm);
     uint32_t per_row = std::max<uint32_t>(1, (bw * 64) >> l.pws);
     bool seen[PAGES] = {};
+    const uint32_t first = bp & 31;
     for (int py = y0 >> l.phs; py <= y1 >> l.phs; ++py)
-        for (int px = x0 >> l.pws; px <= x1 >> l.pws; ++px)
-            for (uint32_t k = 0; k < ((bp & 31) ? 2u : 1u); ++k) {
+        for (int px = x0 >> l.pws; px <= x1 >> l.pws; ++px) {
+            // a buffer that starts inside a page: its pages lie over two each, and a small part of one maybe in only one
+            // of them (a palette at the end of the memory doesn't reach the picture at its start)
+            uint32_t lo = 0, hi = 31;
+            if (first) {
+                int bx0 = std::max(x0 - (px << l.pws), 0) >> l.bws, bx1 = std::min(x1 - (px << l.pws), (int)l.pw - 1) >> l.bws;
+                int by0 = std::max(y0 - (py << l.phs), 0) >> l.bhs, by1 = std::min(y1 - (py << l.phs), (int)l.ph - 1) >> l.bhs;
+                lo = 31; hi = 0;
+                for (int by = by0; by <= by1; ++by)
+                    for (int bx = bx0; bx <= bx1; ++bx) { uint32_t b = l.bt[by * (int)l.btw + bx]; lo = std::min(lo, b); hi = std::max(hi, b); }
+            }
+            for (uint32_t k = (first + lo) / 32; k <= (first + hi) / 32; ++k) {
                 uint32_t p = (bp / 32 + (uint32_t)py * per_row + (uint32_t)px + k) & (PAGES - 1);
                 if (!seen[p]) { seen[p] = true; out.push_back((int)p); }
             }
+        }
 }
 
 // a target's texture brought up to date over a rectangle about to be drawn on or read

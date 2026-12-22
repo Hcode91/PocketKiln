@@ -81,7 +81,7 @@ void run_chain(int ch, const std::function<void(const uint8_t*, size_t)>& sink, 
         std::memcpy(&tag, tp, 8);
         uint32_t qwc = tag & 0xFFFF, id = (tag >> 28) & 7, addr = (uint32_t)(tag >> 32) & 0x7FFFFFF0, irq = (tag >> 31) & 1;
         bool spr = (tag >> 63) & 1;
-        if (tte) vif_words(ch, (const uint32_t*)(tp + 8), 2);
+        if (tte) { if (ch == 1) mt_vif1_words((const uint32_t*)(tp + 8), 2); else vif_words(ch, (const uint32_t*)(tp + 8), 2); }
         bool end = false;
         uint32_t data = 0;
         switch (id) {
@@ -111,6 +111,7 @@ void dma_start(int ch) {
     switch (ch) {
     case 1:
         if (!(d.chcr & 1)) {   // VIF1 to memory: what the GS sends back (a local -> host transfer)
+            mt_sync();
             if (d.qwc) gs_readback(dma_mem(d.madr, (d.madr & 0x80000000u) != 0), d.qwc * 16);
             d.madr += d.qwc * 16;
             d.qwc = 0;
@@ -118,7 +119,7 @@ void dma_start(int ch) {
         }
         [[fallthrough]];
     case 0: {
-        auto sink = [ch](const uint8_t* p, size_t n) { vif_transfer(ch, p, n); };
+        auto sink = [ch](const uint8_t* p, size_t n) { if (ch == 1) mt_vif1(p, n); else vif_transfer(0, p, n); };
         if (chain) {
             if (d.qwc) normal(sink);
             run_chain(ch, sink, tte && ch <= 1);
@@ -128,7 +129,7 @@ void dma_start(int ch) {
         break;
     }
     case 2: {
-        auto sink = [](const uint8_t* p, size_t n) { gif_transfer(p, n, 3); };
+        auto sink = [](const uint8_t* p, size_t n) { mt_gif(p, n); };
         if (chain) {
             if (d.qwc) normal(sink);
             run_chain(ch, sink, false);
@@ -168,6 +169,7 @@ void dma_start(int ch) {
         d.qwc = 0;
         break;
     }
+    if (ch == 1 || ch == 2) mt_sent();
     d.chcr &= ~0x100u;
     raise_dmac(ch);
 }
@@ -239,8 +241,9 @@ void timers_poll() {
 }
 
 uint32_t hw_read(uint32_t a, int size) {
-    if (a >= 0x12000000 && a < 0x12002000) return (uint32_t)(gs_read_priv(a & ~7u) >> ((a & 4) * 8));
+    if (a >= 0x12000000 && a < 0x12002000) return (uint32_t)(mt_read_priv(a & ~7u) >> ((a & 4) * 8));
     if (a >= 0x11000000 && a < 0x11010000) {
+        if (a >= 0x11008000) mt_sync();   // VU1's
         uint8_t* p = a < 0x11004000 ? VU_CODE[0] + (a & 0xFFF) : a < 0x11008000 ? VU_MEM[0] + (a & 0xFFF) : a < 0x1100C000 ? VU_CODE[1] + (a & 0x3FFF) : VU_MEM[1] + (a & 0x3FFF);
         uint32_t v = 0;
         std::memcpy(&v, p, size);
@@ -279,7 +282,7 @@ uint32_t hw_read(uint32_t a, int size) {
     case 0x1000E040: return g_drbsr;
     case 0x1000E050: return g_drbor;
     case 0x1000E060: return g_dstadr;
-    case 0x1000F000: return g_intc_stat;
+    case 0x1000F000: if (g_gs_irq.exchange(false)) raise_intc(0); return g_intc_stat;
     case 0x1000F010: return g_intc_mask;
     case 0x1000F520: return g_denable;
     case 0x1000F200: return sif_get_reg(1);
@@ -303,15 +306,16 @@ uint32_t hw_read(uint32_t a, int size) {
 void hw_write(uint32_t a, uint64_t v64, int size) {
     uint32_t v = (uint32_t)v64;
     if (a >= 0x12000000 && a < 0x12002000) {
-        if (size == 8) gs_write_priv(a, v64);
+        if (size == 8) mt_write_priv(a, v64);
         else {
-            uint64_t old = gs_read_priv(a & ~7u);
+            uint64_t old = mt_read_priv(a & ~7u);
             int sh = (a & 4) * 8;
-            gs_write_priv(a & ~7u, (old & ~(0xFFFFFFFFull << sh)) | ((uint64_t)v << sh));
+            mt_write_priv(a & ~7u, (old & ~(0xFFFFFFFFull << sh)) | ((uint64_t)v << sh));
         }
         return;
     }
     if (a >= 0x11000000 && a < 0x11010000) {
+        if (a >= 0x11008000) mt_sync();   // VU1's
         uint8_t* p = a < 0x11004000 ? VU_CODE[0] + (a & 0xFFF) : a < 0x11008000 ? VU_MEM[0] + (a & 0xFFF) : a < 0x1100C000 ? VU_CODE[1] + (a & 0x3FFF) : VU_MEM[1] + (a & 0x3FFF);
         if (a < 0x11004000 || (a >= 0x11008000 && a < 0x1100C000)) vu_code_changed(a >= 0x11008000);
         std::memcpy(p, &v64, size);
@@ -382,8 +386,8 @@ void hw_write(uint32_t a, uint64_t v64, int size) {
 
 void hw_write128(uint32_t a, const EeR* v) {
     if (a == 0x10007010) { ipu_fifo_write((const uint8_t*)v); return; }
-    if (a == 0x10006000) { gif_transfer((const uint8_t*)v, 1, 3); return; }
-    if (a == 0x10005000) { vif_transfer(1, (const uint8_t*)v, 1); return; }
+    if (a == 0x10006000) { mt_gif((const uint8_t*)v, 1); mt_sent(); return; }
+    if (a == 0x10005000) { mt_vif1((const uint8_t*)v, 1); mt_sent(); return; }
     if (a == 0x10004000) { vif_transfer(0, (const uint8_t*)v, 1); return; }
     if (a >= 0x11000000 && a < 0x11010000) {
         for (int i = 0; i < 4; ++i) hw_write(a + 4 * i, v->w[i], 4);

@@ -108,13 +108,14 @@ uint64_t hsyncs() {   // PAL: 15625 a second
 // interrupts whose time has come; true if any handler ran
 bool deliver() {
     bool ran = false;
+    if (g_gs_irq.load(std::memory_order_relaxed) && g_gs_irq.exchange(false)) raise_intc(0);
     auto now = Clock::now();
     if (!g_vblank_in && now >= g_next_vstart) {
         g_vblank_in = true;
         g_vsync_count++;
         hw_vsync(true);
         pad_vsync();
-        gs_present();
+        mt_present();
         g_next_vend = g_next_vstart + std::chrono::microseconds((int)(g_frame_s * 1e6 * 0.08));
         g_next_vstart += std::chrono::microseconds((int)(g_frame_s * 1e6));
         if (now > g_next_vstart + std::chrono::milliseconds(200)) g_next_vstart = now;   // fell far behind: don't run a backlog
@@ -355,7 +356,7 @@ void syscall(Ee* c, int n) {
     if (g_trace >= 1 && an != 0x7A && an != 0x76 && an != 0x2F && an != 0x7C) log("syscall %s%02X (%08X, %08X, %08X, %08X) thread %d", n < 0 ? "-" : "", an, A(0), A(1), A(2), A(3), c->id);
     switch (an) {
     case 0x02:                                                        // SetGsCrt(interlace, mode, ffmd): SMODE2
-        gs_write_priv(0x12000020, (c->r[4].d[0] & 1) | (c->r[6].d[0] & 1) << 1);
+        mt_write_priv(0x12000020, (c->r[4].d[0] & 1) | (c->r[6].d[0] & 1) << 1);
         ret(0);
         return;
     case 0x04: log("Exit(%d)", (int)A(0)); std::fflush(stderr); std::_Exit(0);

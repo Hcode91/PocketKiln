@@ -3,6 +3,7 @@
 #pragma once
 #include "ee_rt.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -61,6 +62,17 @@ void gs_write_priv(uint32_t a, uint64_t v);
 uint64_t gs_read_priv(uint32_t a);
 void gif_transfer(const uint8_t* qw, size_t nqw, int path);
 size_t gs_readback(uint8_t* dst, size_t n);
+// ---- the same, and VU1, from the game's side: done on a thread of their own (gs_mt.cpp) ----
+void mt_vif1(const uint8_t* qw, size_t nqw);
+void mt_vif1_words(const uint32_t* w, size_t n);
+void mt_gif(const uint8_t* qw, size_t nqw);          // PATH3
+void mt_sent();                    // a transfer's end: that thread can start on it
+void mt_sync();                    // waits until all of it has been done
+void mt_present();
+void mt_write_priv(uint32_t a, uint64_t v);
+uint64_t mt_read_priv(uint32_t a);
+extern std::atomic<bool> g_gs_irq;        // a GS interrupt (SIGNAL, FINISH) to deliver
+extern std::atomic<uint64_t> g_us_wait, g_n_sync;   // for the speed line: time the game waited for that thread, and waits for its results
 // ---- memory cards (mcserv.cpp) ----
 extern std::string g_save_dir;   // where card 1's folder (mc0) is kept
 void mc_rpc(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_t>& out);

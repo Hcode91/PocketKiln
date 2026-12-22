@@ -10,6 +10,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#if defined(__aarch64__)
+#include <sys/mman.h>
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <set>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+#endif
 
 namespace ps2 {
 
@@ -59,7 +69,7 @@ inline I4 geti4(const void* p) { I4 v; std::memcpy(&v, p, 16); return v; }
 
 // does any operation in the micro memory read the MAC or status flags? (most programs don't: working them out for every
 // result is then left out). Looked at again when code is loaded.
-bool g_code_new[2] = {true, true};
+bool g_code_new[2] = {true, true}, g_code_new_jit = true;   // (for the interpreter and for vu_jit.h)
 bool reads_flags(int unit) {
     static bool r[2];
     if (unit == 0) return true;   // (the EE can read VU0's flags)
@@ -512,20 +522,48 @@ struct Vu {
         return u;
     }
 
-    void run(uint32_t start) {
+    struct Slot {   // a decoded operation
+        uint32_t lw = 0, uw = 0;
+        bool set = false, nop_up = false;
+        uint8_t q = 0, p = 0;    // waits for the division / EFU operation before
+        Bits rd, wr;
+    };
+    static Slot decode(uint32_t lw, uint32_t uw) {
+        Use k = use_of(lw, uw);
+        Slot u;
+        u.lw = lw; u.uw = uw; u.set = true;
+        auto add = [](Bits& b, uint32_t reg, uint32_t m) { if (reg < 16) b.a |= (uint64_t)m << (reg * 4); else b.b |= (uint64_t)m << ((reg - 16) * 4); };
+        for (int i = 0; i < 3; ++i) if (k.rd[i] != 255) add(u.rd, k.rd[i], k.rdm[i]);
+        for (int i = 0; i < 2; ++i) if (k.wr[i] != 255) add(u.wr, k.wr[i], k.wrm[i]);
+        u.rd.i = (1u << k.vir[0] | 1u << k.vir[1]) & ~1u;
+        u.wr.i = (1u << k.viw) & ~1u;
+        u.q = k.q; u.p = k.p;
+        u.nop_up = (uw & 0x3F) >= 0x3C && (((uw >> 6) & 0x1F) << 2 | (uw & 3)) >= 0x2F;
+        return u;
+    }
+
+    // goes on where translated code stopped (vu_jit.h), with what it had on its way
+    template <class K, class S> void resume(const K& k, const S& s) {
+        now = 1;
+        for (uint32_t i = 0; i < k.nmac; ++i) p_mac.push(now + k.mac[i], s.pend_mac[i]);
+        for (uint32_t i = 0; i < k.nclip; ++i) p_clip.push(now + k.clip[i], s.pend_clip[i]);
+        if (k.q) { q_new = s.qn; q_at = now + k.q; }
+        if (k.p) { p_new = s.pn; p_at = now + k.p; }
+        old_vi_now = (int)k.ovi;
+        old_val_now = s.old;
+        for (int i = 0; i < 3; ++i) busy[i] = {k.busy[i][0], k.busy[i][1], (uint32_t)k.busy[i][2]};
+        pass(0);
+        next_due = 0;
+        run(k.pc * 8, true);
+    }
+
+    void run(uint32_t start, bool going = false) {
         uint32_t code_mask = unit ? 0x7FF : 0x1FF;   // in instruction pairs
         uint32_t pc = (start / 8) & code_mask;
         int pending_branch = -1, end_after = -1;
-        // decoded operations, by place; kept while the code there is the same
-        struct Slot {
-            uint32_t lw = 0, uw = 0;
-            bool set = false, nop_up = false;
-            uint8_t q = 0, p = 0;    // waits for the division / EFU operation before
-            Bits rd, wr;
-        };
-        static Slot slots[2][0x800];
+        static Slot slots[2][0x800];   // decoded operations, by place; kept while the code there is the same
         micro = true;
-        now = 1;
+        if (!going) now = 1;
         flags_read = reads_flags(unit);
         r.vf[0].w[0] = 0; r.vf[0].w[1] = 0; r.vf[0].w[2] = 0; r.vf[0].f[3] = 1.0f;
         r.vi[0] = 0;
@@ -536,16 +574,7 @@ struct Vu {
             std::memcpy(&uw, code + pc * 8 + 4, 4);
             Slot& u = slots[unit][pc];
             if (u.lw != lw || u.uw != uw || !u.set) {
-                Use k = use_of(lw, uw);
-                u = Slot{};
-                u.lw = lw; u.uw = uw; u.set = true;
-                auto add = [](Bits& b, uint32_t reg, uint32_t m) { if (reg < 16) b.a |= (uint64_t)m << (reg * 4); else b.b |= (uint64_t)m << ((reg - 16) * 4); };
-                for (int i = 0; i < 3; ++i) if (k.rd[i] != 255) add(u.rd, k.rd[i], k.rdm[i]);
-                for (int i = 0; i < 2; ++i) if (k.wr[i] != 255) add(u.wr, k.wr[i], k.wrm[i]);
-                u.rd.i = (1u << k.vir[0] | 1u << k.vir[1]) & ~1u;
-                u.wr.i = (1u << k.viw) & ~1u;
-                u.q = k.q; u.p = k.p;
-                u.nop_up = (uw & 0x3F) >= 0x3C && (((uw >> 6) & 0x1F) << 2 | (uw & 3)) >= 0x2F;
+                u = decode(lw, uw);
             }
             // the cycle it runs in: once what it reads is there
             uint32_t wait = 0;
@@ -580,14 +609,23 @@ struct Vu {
     }
 };
 
+#if defined(__aarch64__)
+#include "vu_jit.h"
+#endif
+
 } // namespace
 
 uint64_t g_ns_vu = 0;
-void vu_code_changed(int unit) { g_code_new[unit] = true; }
+void vu_code_changed(int unit) { g_code_new[unit] = true; if (unit) g_code_new_jit = true; }
 void vu_run(int unit, uint32_t pc) {
     auto t0 = std::chrono::steady_clock::now();
-    Vu v(unit);
-    v.run(pc);
+#if defined(__aarch64__)
+    if (unit == 0 || !g_jit.run(pc))
+#endif
+    {
+        Vu v(unit);
+        v.run(pc);
+    }
     g_ns_vu += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -657,7 +695,7 @@ void vu0_ctc2(Ee* c, int r, uint32_t x) {
     case 22: std::memcpy(&v.q, &x, 4); return;
     case 27: v.cmsar = x & 0xFFFF; return;
     case 28: return;   // FBRST
-    case 31: g_vu[1].cmsar = x & 0xFFFF; vu_run(1, (x & 0xFFFF) * 8); return;   // starts VU1
+    case 31: mt_sync(); g_vu[1].cmsar = x & 0xFFFF; vu_run(1, (x & 0xFFFF) * 8); return;   // starts VU1
     }
 }
 
