@@ -78,6 +78,12 @@ bool load_game_modules(const std::string& exe_path, const std::vector<std::strin
     };
     if (!add(exe_path.substr(slash == std::string::npos ? 0 : slash + 1), exe_path)) return false;
     for (const auto& f : dlls) {
+        // a full path: a DLL the game unpacked from its own data when it ran (kept in its save folder, see
+        // rt_kernel32.cpp's keep_unpacked), named as the file is
+        if (!f.empty() && f[0] == '/') {
+            if (!add(f.substr(f.find_last_of('/') + 1), f)) return false;
+            continue;
+        }
         std::string p = find_in(dir, f);
         if (p.empty()) { err = "the game folder has no " + f; return false; }
         if (!add(f, p)) return false;

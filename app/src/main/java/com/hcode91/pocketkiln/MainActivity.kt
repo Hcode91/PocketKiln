@@ -1425,6 +1425,7 @@ class MainActivity : Activity() {
         accessBanner.visibility = if (Environment.isExternalStorageManager()) View.GONE else View.VISIBLE
         BuildManager.listen(buildWatcher)
         if (buildScreen == null) refreshLibrary()
+        playedPc?.let { playedPc = null; if (!BuildManager.busy) askToBuildUnpacked(it) }
         pushSteamStats()
         relic.resumed()
         relicInstallChanged()
@@ -2624,8 +2625,36 @@ class MainActivity : Activity() {
     /** The game's config, copied out of the app's assets for the native side. */
     private fun configFile(cfg: GameConfig): File {
         val f = File(gameDir(cfg.id), "game.json")
-        f.writeText(GameCatalog.configText(this, cfg))
+        var text = GameCatalog.configText(this, cfg)
+        // code the game unpacked when it ran: more modules, by full path (after the game folder's own)
+        val unpacked = GameBuilder.unpackedCode(gameDir(cfg.id))
+        if (unpacked.isNotEmpty() && !cfg.isWin64) runCatching {
+            val j = JSONObject(text)
+            val mods = j.optJSONArray("modules") ?: JSONArray().also { j.put("modules", it) }
+            val have = (0 until mods.length()).map { mods.getString(it).substringAfterLast('/').lowercase() }
+            unpacked.filter { it.name.lowercase() !in have }.forEach { mods.put(it.path) }
+            text = j.toString()
+        }
+        f.writeText(text)
         return f
+    }
+
+    /** The PC game last started from here: when the player is back, it may have unpacked code that has to be built in. */
+    private var playedPc: GameConfig? = null
+
+    /**
+     * A game that unpacked more of its own code when it ran ends itself, and has to be built again with that code
+     * before it plays. Asks to; true when it asked.
+     */
+    private fun askToBuildUnpacked(cfg: GameConfig): Boolean {
+        if (cfg.isWin64 || !GameBuilder.unpackedPending(gameDir(cfg.id))) return false
+        val names = GameBuilder.unpackedCode(gameDir(cfg.id)).joinToString(", ") { it.name }
+        AlertDialog.Builder(this).setTitle("One more build needed")
+            .setMessage("${cfg.title} keeps some of its code packed inside its data and unpacked it when it started ($names). " +
+                "It has to be built once more with that code included. Most of the first build is kept, so this one is quicker.")
+            .setPositiveButton("Build") { _, _ -> startBuild(cfg) }
+            .setNegativeButton("Not now", null).show()
+        return true
     }
 
     private fun play(cfg: GameConfig) {
@@ -2664,6 +2693,8 @@ class MainActivity : Activity() {
                 .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
             return
         }
+        if (askToBuildUnpacked(cfg)) return
+        playedPc = cfg
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         var path = prefs.getString("path_${cfg.id}", "") ?: ""
         if (!Environment.isExternalStorageManager()) {

@@ -57,6 +57,23 @@ object GameBuilder {
         else if (cfg.isPs2) builtPs2Library(gameDir)
         else builtLibrary(gameDir, cfg.isWin64, mayKeepBeforeMemoryOrder(cfg))
 
+    /**
+     * DLLs the game carries inside its own data and unpacked when it ran (GameMaker 8's extensions): the runtime keeps
+     * them in the save folder's kiln_unpacked and ends the game (kiln/runtime/rt_kernel32.cpp, keep_unpacked), and the
+     * game is built again with them, as modules.
+     */
+    fun unpackedCode(gameDir: File): List<File> =
+        File(gameDir, "save/kiln_unpacked").listFiles { f -> f.isFile && f.name.endsWith(".dll", true) }
+            ?.sortedBy { it.name.lowercase() } ?: emptyList()
+    private fun unpackedKey(gameDir: File) = unpackedCode(gameDir).joinToString(",") { "${it.name}:${it.length()}" }
+    /** The game unpacked code that its build doesn't have yet: it has to be built again before it's played. */
+    fun unpackedPending(gameDir: File): Boolean {
+        val key = unpackedKey(gameDir)
+        if (key.isEmpty()) return false
+        val info = runCatching { JSONObject(File(gameDir, "build.json").readText()) }.getOrNull() ?: return false
+        return info.optString("unpacked") != key
+    }
+
     /** The game runs, but was built by an older recompiler: building it again would bring in the improvements. */
     fun canImprove(gameDir: File, cfg: GameConfig): Boolean {
         if (builtFor(gameDir, cfg) == null) return false
@@ -519,6 +536,7 @@ object GameBuilder {
             .put("runtime", runtime)
             .put("recomp", "v${recompVersion(cfg)}")
             .put("game_rev", cfg.buildRev)
+            .put("unpacked", unpackedKey(gameDir))
             .put("app", runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "")
             .put("files", sources.size)
             .put("kept", kept.get())

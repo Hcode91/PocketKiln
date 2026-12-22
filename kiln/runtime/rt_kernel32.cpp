@@ -4,6 +4,7 @@
 #include "rt_host.h"
 
 #include <dirent.h>
+#include <fstream>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -1038,6 +1039,60 @@ static void TlsSetValue(KCpu* c) { uint32_t i = A(0); if (i < 64) wr32(tls_slot(
 static std::unordered_map<uint32_t, std::string> g_modules; // handle -> dll name (system DLLs; host functions)
 static uint32_t g_next_module = 0xF8000000u;   // stand-in handles, clear of the heap and the game's modules
 static std::mutex g_mod_mu;
+// A game can carry DLLs inside its own data and unpack them to a temporary folder when it starts (GameMaker 8's
+// extensions). They're game code like the rest, but the build couldn't see them. The first time one is loaded, every
+// DLL unpacked beside it is copied to the save folder's kiln_unpacked and the game soon ends: the app then builds the
+// game again with them (as modules, by full path) and from then on they're found like the game folder's own.
+static void keep_unpacked(const std::string& winpath, const std::string& name) {
+    if (g_proc.save_dir.empty() || winpath.find_first_of("\\/") == std::string::npos) return;
+    std::string host = host_path(winpath);
+    if (host.compare(0, g_proc.save_dir.size() + 1, g_proc.save_dir + "/") != 0) return;   // the game folder's: not unpacked
+    std::string dir = host.substr(0, host.find_last_of('/'));
+    const std::string keep = g_proc.save_dir + "/kiln_unpacked";
+    if (dir == keep) return;
+    auto is_pe32 = [](const std::string& p) {
+        std::ifstream in(p, std::ios::binary);
+        uint8_t h[0x40] = {}, sig[6] = {};
+        if (!in.read((char*)h, sizeof h) || h[0] != 'M' || h[1] != 'Z') return false;
+        uint32_t lfa = h[0x3C] | h[0x3D] << 8 | h[0x3E] << 16 | (uint32_t)h[0x3F] << 24;
+        in.seekg(lfa);
+        return in.read((char*)sig, 6) && sig[0] == 'P' && sig[1] == 'E' && !sig[2] && !sig[3] && sig[4] == 0x4C && sig[5] == 0x01;
+    };
+    std::string kept;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            std::string f = e->d_name, lf;
+            for (char ch : f) lf += (char)tolower((unsigned char)ch);
+            if (lf.size() < 5 || lf.substr(lf.size() - 4) != ".dll") continue;
+            if (game_module_named(lf) || runtime_has_dll(lf) || !is_pe32(dir + "/" + f)) continue;
+            // already kept and still not part of the game: building it again didn't help, so the game isn't ended again
+            struct stat a{}, b{};
+            if (!stat((dir + "/" + f).c_str(), &a) && !stat((keep + "/" + f).c_str(), &b) && a.st_size == b.st_size) continue;
+            mkdir(keep.c_str(), 0755);
+            std::ifstream in(dir + "/" + f, std::ios::binary);
+            std::ofstream out(keep + "/" + f + ".part", std::ios::binary | std::ios::trunc);
+            out << in.rdbuf();
+            out.close();
+            if (!out || rename((keep + "/" + f + ".part").c_str(), (keep + "/" + f).c_str())) { log("%s couldn't be kept", f.c_str()); continue; }
+            kept += (kept.empty() ? "" : ", ") + f;
+        }
+        closedir(d);
+    }
+    if (kept.empty()) return;
+    log("The game unpacked more of its code (%s, asked for %s): it has to be built again to include it", kept.c_str(), name.c_str());
+    // the game goes on for a moment without it, as it may unpack and ask for more (one library per extension), and
+    // ends 4 seconds after the last
+    static std::atomic<int64_t> last{0};
+    auto now = [] { return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    if (!last.exchange(now()))
+        std::thread([now] {
+            while (now() - last.load() < 4000) usleep(100000);
+            log("Ending the game so it can be built again with the code it unpacked");
+            std::fflush(stderr);
+            _exit(0);
+        }).detach();
+}
+
 static uint32_t load_module(const std::string& n) {
     std::string l;
     for (char ch : n) l += (char)tolower((unsigned char)ch);
@@ -1051,6 +1106,7 @@ static uint32_t load_module(const std::string& n) {
     // A game split over its own DLLs (Unreal Engine) probes for optional ones, e.g. a "<package>.dll"
     // of native code for each package it loads: one that is neither the game's nor a system DLL the
     // runtime provides doesn't exist, as on Windows.
+    if (!runtime_has_dll(l)) keep_unpacked(n, l);
     if (game_has_modules() && !runtime_has_dll(l)) {
         static std::atomic<int> misses{0};
         int k = ++misses;

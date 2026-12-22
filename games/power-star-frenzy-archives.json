@@ -1,0 +1,120 @@
+{
+  "id": "power-star-frenzy-archives",
+  "title": "Power Star Frenzy: Star Archives",
+  "platform": "win32-x86",
+  "exe": "Power Star Frenzy Archives.exe",
+  "sha1": "4ce61092dcf0d48f8d2fa07da2393f5a7805de08",
+  "version": "Star Archives: the folder from its zip, with OpenAL32.dll, wrap_oal.dll, msvcr100.dll and the audio and data folders beside the .exe",
+  "notes": "Random.NICK's free fan game: an older version of Power Star Frenzy (2017), which doesn't play or look like the 2018/19 Supernova Demo. A GameMaker 8 game: its runner (Delphi, Direct3D 8) is recompiled and runs the game's scripts in its own interpreter. Sound goes through the game's Caster extension to OpenAL and plays here. It stands alone: it doesn't look for the Power Star Frenzy demo. The game keeps three more libraries (Caster.dll, Dll.dll, XinDLL.dll) packed inside its data and unpacks them when it starts, so the first start ends by itself after a few seconds and PocketKiln asks for one more build that includes them. On the desktop runner it plays from the first screens through the controls setup and the title into the first area (walking and jumping), with music. The first start asks you to set the controls: on each \"Set a key for...\" line, press the button with that name.",
+  "modules": [
+    "OpenAL32.dll",
+    "wrap_oal.dll",
+    "msvcr100.dll"
+  ],
+  "module_aliases": {
+    "msvcr90.dll": "msvcr100.dll"
+  },
+  "module_aliases_note": "Caster.dll was built against msvcr90.dll, which the game doesn't ship: it gets the same functions from the game's msvcr100.dll",
+  "touch_layout": "pad",
+  "pad_buttons": [
+    {
+      "label": "Jump",
+      "button": "A",
+      "icon": "jump"
+    },
+    {
+      "label": "Run",
+      "button": "X",
+      "icon": "bolt"
+    },
+    {
+      "label": "Spin jump",
+      "button": "B",
+      "icon": "swap"
+    },
+    {
+      "label": "Reserve item",
+      "button": "Y",
+      "icon": "grab"
+    },
+    {
+      "label": "Pause",
+      "button": "START",
+      "icon": "pause"
+    },
+    {
+      "label": "Bubble",
+      "button": "BACK"
+    },
+    {
+      "label": "Cam L",
+      "button": "LB"
+    },
+    {
+      "label": "Cam R",
+      "button": "RB"
+    },
+    {
+      "label": "Shift",
+      "button": "LT"
+    }
+  ],
+  "pad_win_keys": {
+    "UP": "0x26",
+    "DOWN": "0x28",
+    "LEFT": "0x25",
+    "RIGHT": "0x27",
+    "A": "x",
+    "X": "z",
+    "B": "c",
+    "Y": "space",
+    "START": "enter",
+    "BACK": "v",
+    "LB": "q",
+    "RB": "e",
+    "LT": "shift"
+  },
+  "pad_note": "The buttons press the game's own default keys: arrow keys move, X jump and confirm, Z run and back, C spin jump and shoot, Space reserve item and inventory, Enter pause, V bubble (multiplayer), Q and E shift the camera. Shift is what the first screens ask for (\"Press SHIFT to continue\"). The game asks for each key on its first start: pressing the button it names keeps these.",
+  "controls": [
+    {
+      "do": "D-pad (left thumb)",
+      "does": "Move, crouch, climb; and move through the menus"
+    },
+    {
+      "do": "Jump",
+      "does": "Jump; confirm in menus (\"press X\")"
+    },
+    {
+      "do": "Run",
+      "does": "Run and pick things up (hold); back in menus (\"press Z\")"
+    },
+    {
+      "do": "Spin jump",
+      "does": "Spin jump; shoot an item"
+    },
+    {
+      "do": "Reserve item",
+      "does": "Drop the reserve item; inventory"
+    },
+    {
+      "do": "Pause",
+      "does": "Pause; Enter on the title screen"
+    },
+    {
+      "do": "Bubble",
+      "does": "Multiplayer: put yourself in a bubble"
+    },
+    {
+      "do": "Cam L / Cam R",
+      "does": "Shift the camera left or right"
+    },
+    {
+      "do": "Shift",
+      "does": "Continue on the first screens (\"Press SHIFT to continue\")"
+    },
+    {
+      "do": "First start",
+      "does": "The game asks for 8 keys, one line at a time: press Jump, Run, Spin jump, Reserve item, Pause, Bubble, Cam L, Cam R as each is named"
+    }
+  ]
+}

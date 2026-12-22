@@ -24,7 +24,7 @@ import java.util.zip.ZipOutputStream
 object SaveBackup {
     private const val MARKER = "pocketkiln-save.txt"
     /** Made by PocketKiln, not the game: left out of backups and kept on import. */
-    private val OWN = setOf("shadercache", "kiln_game_files.txt")
+    private val OWN = setOf("shadercache", "kiln_game_files.txt", "kiln_unpacked")
 
     private fun stamp() = SimpleDateFormat("yyyy-MM-dd HHmm", Locale.UK).format(Date())
 
