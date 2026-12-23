@@ -121,6 +121,11 @@ uint32_t sif_get_reg(uint32_t r);
 void sif_set_reg(uint32_t r, uint32_t v);
 void iop_poll();
 void pad_vsync();                         // replies that are due
+// SCREAM / 989snd sound banks and commands (scream.cpp)
+uint32_t scream_load_bank(uint32_t ee_addr);
+uint32_t scream_command(uint32_t cmd, const uint8_t* args, uint32_t size);
+void scream_mix(int16_t* stereo, int frames);
+void audio_mix(int16_t* stereo, int frames);   // the game's sound, 48 kHz: the host's sound output calls it as it plays
 extern uint8_t* IOP_RAM;                 // 2 MB
 
 // ---- the disc ----

@@ -86,7 +86,7 @@ target_sources(pocketkiln PRIVATE ${CMAKE_BINARY_DIR}/vita_header.cpp jni_vita.c
 # libkilnps2.so: the player recompiled PS2 games run on (kiln/runtimeps2: the EE kernel, the SIF and IOP services,
 # DMA, VIF, VU, the GS) with ps2_player.cpp's JNI. A game's library links against it.
 add_library(kilnps2 SHARED ps2_player.cpp)
-target_link_libraries(kilnps2 PRIVATE -Wl,--whole-archive kiln_runtime_ps2 -Wl,--no-whole-archive kiln_core android log dl EGL GLESv3)
+target_link_libraries(kilnps2 PRIVATE -Wl,--whole-archive kiln_runtime_ps2 -Wl,--no-whole-archive kiln_core aaudio android log dl EGL GLESv3)
 target_link_options(kilnps2 PRIVATE -Wl,-z,max-page-size=16384)
 # ee_rt.h and ee_mmi.h as strings: the headers a PS2 game's C is compiled against on the phone
 set(PS2_RT ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtimeps2)

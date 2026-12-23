@@ -124,6 +124,12 @@ struct GlHost {
 };
 extern const GlHost* g_gl_host;
 extern std::atomic<uint32_t> g_pad_buttons, g_pad_sticks;
+// ---- full-screen Bink movies shown by the player (ppu_movie.cpp) ----
+bool movie_stub(const std::string& host, std::vector<uint8_t>& stub);   // the game opens one: what it gets in its place
+void movie_play(const std::string& host);
+bool movie_showing();                                                   // one is on the screen: the game's pictures wait
+bool movie_take_frame(std::vector<uint8_t>& rgba, int& w, int& h);      // (the RSX thread) a new picture to show
+void movie_audio(float* out, int frames);                               // (the sound thread) its sound, added
 uint32_t tls_alloc();   // a TLS block for the calling/new thread; returns the value for r13
 void run_guest(PPU* c, uint32_t opd);   // call a guest function through its descriptor (r3.. already set)
 uint64_t call_guest(uint32_t opd, std::initializer_list<uint64_t> args);   // from a host callback, on this thread

@@ -161,6 +161,7 @@ struct FsFile {
 };
 static std::map<uint32_t, FsFile> g_files;
 static uint32_t g_next_fd = 3;
+static std::atomic<uint32_t> g_movie_tmp{0};
 
 static uint32_t fs_err() {
     switch (errno) {
@@ -222,7 +223,19 @@ HLE(cellFsOpen) {   // (path, flags, fd*, arg, size)
         fl = O_RDONLY;
         same_only = true;
     }
-    int fd = open(h.c_str(), fl, 0644);
+    int fd = -1;
+    // a full-screen movie: the player shows it, and the game gets its first picture alone (ppu_movie.cpp)
+    std::vector<uint8_t> stub;
+    if (fl == O_RDONLY && movie_stub(h, stub)) {
+        std::string tmp = g_proc.save_root + "/.kiln_movie_" + std::to_string(getpid()) + "_" + std::to_string(g_movie_tmp++);
+        fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            unlink(tmp.c_str());   // (the player's own scratch file: it lives only as long as it is open)
+            if (write(fd, stub.data(), stub.size()) != (ssize_t)stub.size()) { close(fd); fd = -1; }
+            else { lseek(fd, 0, SEEK_SET); movie_play(h); }
+        }
+    }
+    if (fd < 0) fd = open(h.c_str(), fl, 0644);
     if (fd < 0) {
         uint32_t e = fs_err();
         log("cellFsOpen %s: not found (%s)", g.c_str(), h.c_str());
@@ -311,6 +324,8 @@ HLE(cellFsStat) {
         if (g_trace) log("cellFsStat %s: missing", g.c_str());
         return CELL_ENOENT;
     }
+    std::vector<uint8_t> stub;   // (a movie the player shows: the size of what the game will be given)
+    if (S_ISREG(st.st_mode) && movie_stub(host_path(g), stub)) st.st_size = (off_t)stub.size();
     write_stat(A32(1), st);
     return CELL_OK;
 }

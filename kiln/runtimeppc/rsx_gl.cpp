@@ -894,7 +894,69 @@ std::atomic<bool> g_pending{false};
 Pending g_pending_v;
 GlTex g_disp_tex;
 
+// a picture, as big as fits the window
+void show_texture(GLuint tex, uint32_t w, uint32_t h, float sx, float sy, bool swap_rb) {
+    int ww = 0, wh = 0;
+    if (!g_gl_host->begin_frame(&ww, &wh)) return;
+    glDisable(GL_RASTERIZER_DISCARD);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glViewport(0, 0, ww, wh);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    float scale = std::min((float)ww / w, (float)wh / h);
+    int vw = (int)(w * scale), vh = (int)(h * scale);
+    glViewport((ww - vw) / 2, (wh - vh) / 2, vw, vh);
+    glUseProgram(g_blit_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    g_tex_params.erase(tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+    glUniform4f(g_blit_flip, sx, sy, swap_rb ? 1.f : 0.f, 0);
+    glBindVertexArray(g_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    g_gl_host->end_frame();
+}
+
+// a movie the player shows itself (ppu_movie.cpp): its next picture, if one is due (rows top first, as the blit
+// draws the RSX's render targets)
+GLuint g_movie_tex = 0;
+int g_movie_w = 0, g_movie_h = 0;
+std::vector<uint8_t> g_movie_px;
+void show_movie() {
+    int w = 0, h = 0;
+    if (!movie_take_frame(g_movie_px, w, h)) return;
+    gl_touched();
+    glActiveTexture(GL_TEXTURE0);
+    if (!g_movie_tex || w != g_movie_w || h != g_movie_h) {
+        if (g_movie_tex) glDeleteTextures(1, &g_movie_tex);
+        glGenTextures(1, &g_movie_tex);
+        glBindTexture(GL_TEXTURE_2D, g_movie_tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        g_movie_w = w; g_movie_h = h;
+    }
+    glBindTexture(GL_TEXTURE_2D, g_movie_tex);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_movie_px.data());
+    show_texture(g_movie_tex, (uint32_t)w, (uint32_t)h, 1, 1, false);
+    GLCHECK("movie");
+}
+
 void present_now(uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch) {
+    if (movie_showing()) { forget_old_meshes(); return; }   // (the player's movie is on the screen)
     GLuint tex = 0;
     float sx = 1, sy = 1;
     bool swap_rb = false;
@@ -911,37 +973,10 @@ void present_now(uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch) {
         if (!g_disp_tex.tex || hsh != g_disp_tex.hash || g_disp_tex.w != w || g_disp_tex.h != h) { upload_tex(t, g_disp_tex); g_disp_tex.hash = hsh; }
         tex = g_disp_tex.tex;
     }
-    int ww = 0, wh = 0;
     gl_touched();
     GLCHECK("frame");   // (once a frame: asking after every draw makes some drivers wait for the GPU)
     forget_old_meshes();
-    if (!g_gl_host->begin_frame(&ww, &wh)) return;
-    glDisable(GL_RASTERIZER_DISCARD);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_CULL_FACE);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glViewport(0, 0, ww, wh);
-    glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
-    // the picture's shape, as big as fits
-    float scale = std::min((float)ww / w, (float)wh / h);
-    int vw = (int)(w * scale), vh = (int)(h * scale);
-    glViewport((ww - vw) / 2, (wh - vh) / 2, vw, vh);
-    glUseProgram(g_blit_prog);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    g_tex_params.erase(tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
-    glUniform4f(g_blit_flip, sx, sy, swap_rb ? 1.f : 0.f, 0);
-    glBindVertexArray(g_vao);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    g_gl_host->end_frame();
+    show_texture(tex, w, h, sx, sy, swap_rb);
     GLCHECK("present");
 }
 
@@ -1684,6 +1719,10 @@ bool rsx_gl_present(uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch) {
 }
 
 void rsx_gl_poll() {
+    if (movie_showing()) {
+        if (g_state == 0) rsx_gl_active();   // (a movie before the game has drawn anything)
+        if (g_state > 0) show_movie();
+    }
     if (g_state > 0 && g_pending.exchange(false)) {
         Pending p = g_pending_v;
         present_now(p.ea, p.w, p.h, p.pitch);

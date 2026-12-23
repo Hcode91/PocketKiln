@@ -72,6 +72,15 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends autoconf automake libtool bison flex spirv-headers wine64-tools > /dev/null
           tools/android/build_vkd3d.sh "$ANDROID_HOME/ndk/27.2.12479018" build-vkd3d app/toolchain-libs/arm64-v8a
 
+      - name: Movie decoder build (cached)
+        uses: actions/cache@v4
+        with:
+          path: build-movie
+          key: kilnmovie-ffmpeg-n7.1.1-ndk27.2-1
+
+      - name: libkilnmovie (FFmpeg's Bink decoders) for the movies of PS3 games
+        run: tools/android/build_movie.sh "$ANDROID_HOME/ndk/27.2.12479018" build-movie app/toolchain-libs/arm64-v8a
+
       # restored and saved as separate steps, so a build that fails later still keeps the (long) Godot build
       - name: Godot engine build (cached)
         id: godot-cache

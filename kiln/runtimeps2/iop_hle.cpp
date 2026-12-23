@@ -5,11 +5,14 @@
 // SPDX-License-Identifier: MIT
 #include "ee_internal.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 
 namespace ps2 {
 
@@ -41,7 +44,14 @@ struct DtxSlot {
     size_t drop = 0;                                // the first of them that go back unplayed: their output was closed
 };
 std::map<uint32_t, DtxSlot> g_dtx_slot;   // by id (function 0x400 gave it)
-struct Rna { std::vector<uint32_t> sjs; bool on = false; uint32_t rate = 48000; };
+struct Rna {
+    std::vector<uint32_t> sjs; bool on = false; uint32_t rate = 48000;
+    std::deque<int16_t> pcm[2];   // what has been "played": waiting for the mixer (audio_mix), one lane a channel
+    bool flowing = false;         // the mixer is taking it (it waits for a little to gather first, and again after running dry)
+    double pos = 0;               // the mixer's place between two samples
+    float gain = 1;               // (command 5: tenths of a decibel, 0 the loudest)
+};
+std::mutex g_rna_m;   // the outputs and their sound, between the EE's thread and the host's sound thread
 std::map<uint32_t, Rna> g_rna;   // the outputs (function 0x408 {channels, -, IOP streams...}) by id
 uint64_t g_rna_t = 0;            // when held chunks were last looked at (microseconds)
 uint32_t g_pad_area[2];   // the EE's pad areas (two 128-byte frames each), as opened
@@ -198,7 +208,7 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
         return out;
     }
     case 0x90000200:   // CRI's DTX (EE <-> IOP transfer channels for the ADX driver): create gives a channel id
-        // (the ADX driver's other functions: create calls give handles too; no sound is made yet)
+        // (the ADX driver's other functions: create calls give handles too)
         {
             static uint32_t next = 1;
             if (g_trace >= 1) {
@@ -213,6 +223,7 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
             // a stream slot opened {EE stream, IOP stream, lane, the slot's EE address}: DTX 0's replies name the slot
             if (fn == 0x400 && in_size >= 16) { DtxSlot& sl = g_dtx_slot[id]; sl = DtxSlot{}; sl.ee = in32(12); sl.iop_sj = in32(4); }
             if (fn == 0x401 && in_size >= 4) g_dtx_slot.erase(in32(0));   // closed
+            std::lock_guard<std::mutex> rna_lock(g_rna_m);
             if (fn == 0x409 && in_size >= 4) {   // an output closed: what it hadn't played goes back to the EE. (Left here it
                 // took up room in the EE's buffer, and the next movie's sound, so the movie, never started)
                 if (auto it = g_rna.find(in32(0)); it != g_rna.end()) {
@@ -249,14 +260,30 @@ std::vector<uint8_t> rpc_call(uint32_t sid, uint32_t fn, const uint8_t* in, uint
         ret32(12, r);
         return out;
     }
-    case 0x00123456: {   // the game's own sound driver (commands): the reply's first and last words are -1 once it has arrived
+    case 0x00123456: {   // SCREAM / 989snd (scream.cpp): one command (the function), or function 50, a batch {count, then
+        // for each: command and size (16 bits each), arguments}. The reply: -1, a word for each command, -1 (the EE's
+        // library takes the -1s as "answered")
+        std::vector<uint32_t> results;
+        if (fn == 50) {
+            uint32_t n = in32(0), o = 4;
+            for (uint32_t i = 0; i < n && o + 4 <= in_size; ++i) {
+                uint16_t cmd, sz;
+                std::memcpy(&cmd, in + o, 2);
+                std::memcpy(&sz, in + o + 2, 2);
+                if (o + 4 + sz > in_size) break;
+                results.push_back(scream_command(cmd, in + o + 4, sz));
+                o += 4 + sz;
+            }
+        } else results.push_back(scream_command(fn, in, in_size));
         for (size_t o = 0; o + 4 <= out.size(); o += 4) ret32(o, 0);
         ret32(0, 0xFFFFFFFF);
+        for (size_t i = 0; i < results.size(); ++i) ret32(4 + 4 * i, results[i]);
         if (out.size() >= 8) ret32(out.size() - 4, 0xFFFFFFFF);
         return out;
     }
-    case 0x00123457: {   // the same driver's status channel: anything but -1 means answered
+    case 0x00123457: {   // its loader channel: anything but -1 means answered. 59 loads a bank from the EE's memory
         for (size_t o = 0; o + 4 <= out.size(); o += 4) ret32(o, 0);
+        if (fn == 59 && in_size >= 4) ret32(0, scream_load_bank(in32(0)));
         return out;
     }
     case 0x80000400:   // mcserv: memory cards (mcserv.cpp)
@@ -379,13 +406,50 @@ void sif_set_reg(uint32_t r, uint32_t v) {
     g_sregs[r] = v;
 }
 
-// the IOP's side of a DTX exchange (no sound is made yet): stream data sent to the IOP is taken at once (its
+// The game's sound, 48 kHz stereo, for the host's sound output (which asks for it as it plays): the CRI outputs' PCM
+// brought to 48 kHz, and the SCREAM driver's sounds
+void audio_mix(int16_t* out, int frames) {
+    std::vector<float> acc((size_t)frames * 2, 0.f);
+    {
+        std::lock_guard<std::mutex> rna_lock(g_rna_m);
+        for (auto& [id, r] : g_rna) {
+            size_t ch = std::min<size_t>(r.sjs.size(), 2);
+            if (!ch) continue;
+            double step = r.rate / 48000.0;
+            for (int i = 0; i < frames; ++i) {
+                size_t have = r.pcm[0].size();
+                for (size_t c = 1; c < ch; ++c) have = std::min(have, r.pcm[c].size());
+                if (have < 2) { r.flowing = false; break; }
+                if (!r.flowing) {   // (80 ms in hand: the chunks arrive in bursts)
+                    if (have < r.rate * 2 / 25) break;
+                    r.flowing = true;
+                }
+                float v[2];
+                for (size_t c = 0; c < ch; ++c) v[c] = r.pcm[c][0] + (r.pcm[c][1] - r.pcm[c][0]) * (float)r.pos;
+                if (ch == 1) v[1] = v[0];
+                acc[2 * i] += v[0] * r.gain;
+                acc[2 * i + 1] += v[1] * r.gain;
+                r.pos += step;
+                while (r.pos >= 1 && have >= 2) {
+                    r.pos -= 1;
+                    for (size_t c = 0; c < ch; ++c) r.pcm[c].pop_front();
+                    --have;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < frames * 2; ++i) out[i] = (int16_t)std::clamp(acc[i], -32768.f, 32767.f);
+    scream_mix(out, frames);
+}
+
+// the IOP's side of a DTX exchange: stream data sent to the IOP is taken at once (its
 // chunks go back to the EE stream's free lane); commands are taken and nothing is reported back
 void dtx_received(const Dtx& d, uint32_t iop) {
     uint8_t* b = IOP_RAM + iop;
     uint32_t seq;
     std::memcpy(&seq, b + d.size - 4, 4);
     std::vector<uint8_t> reply(d.size, 0);
+    std::lock_guard<std::mutex> rna_lock(g_rna_m);
     if (d.id == 0) {   // stream data: {count, -, -, -, entries of 16 bytes: kind, lane, -, -, slot id, chunk (address, size)}
         uint32_t n;
         std::memcpy(&n, b, 4);
@@ -406,7 +470,7 @@ void dtx_received(const Dtx& d, uint32_t iop) {
         if (dt > 0.25) dt = 0.25;
         uint32_t m = 0, cap = (d.size - 0x50) / 16;
         for (auto& [sid, sl] : g_dtx_slot) {
-            const Rna* r = nullptr;
+            Rna* r = nullptr;
             for (auto& [rid, rr] : g_rna)
                 for (uint32_t sj : rr.sjs) if (sj == sl.iop_sj) r = &rr;
             bool playing = r ? r->on : true;   // a slot feeding no known output: played at once
@@ -418,7 +482,21 @@ void dtx_received(const Dtx& d, uint32_t iop) {
                 std::memcpy(&size, e.data() + 12, 4);
                 if (sl.drop) sl.drop--;
                 else if (!playing || sl.budget < size) break;
-                else sl.budget -= size;
+                else {
+                    sl.budget -= size;
+                    if (r) {   // its samples (16 bits, one channel) are heard now
+                        uint32_t addr;
+                        std::memcpy(&addr, e.data() + 8, 4);
+                        addr &= 0x1FFFFF;
+                        size_t c = 0;
+                        while (c + 1 < r->sjs.size() && r->sjs[c] != sl.iop_sj) ++c;
+                        if (c < 2 && addr + size <= 0x200000) {
+                            std::deque<int16_t>& q = r->pcm[c];
+                            for (uint32_t o = 0; o + 2 <= size; o += 2) { int16_t v; std::memcpy(&v, IOP_RAM + addr + o, 2); q.push_back(v); }
+                            while (q.size() > r->rate) q.pop_front();   // (nobody listening: a second is kept)
+                        }
+                    }
+                }
                 sl.held.pop_front();
                 e[0] = 0;
                 e[1] = 0;
@@ -440,6 +518,7 @@ void dtx_received(const Dtx& d, uint32_t iop) {
             if (it == g_rna.end()) continue;
             if ((e[0] & 0xFFFF) == 2) { it->second.on = e[2] != 0; if (g_trace >= 1) log("RNA %X: %s", e[1], e[2] ? "on" : "off"); }
             if ((e[0] & 0xFFFF) == 4 && e[2] >= 8000 && e[2] <= 96000) it->second.rate = e[2];
+            if ((e[0] & 0xFFFF) == 5) it->second.gain = (int32_t)e[2] >= 0 ? 1.f : std::pow(10.f, std::max((int32_t)e[2], -960) / 200.f);
         }
     }
     if (g_trace >= 1) {

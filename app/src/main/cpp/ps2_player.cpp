@@ -3,6 +3,7 @@
 // OpenGL ES to the activity's Surface (or in software and copied to it, on a GPU without framebuffer fetch), and the pad from the on-screen buttons or a controller.
 // SPDX-License-Identifier: MIT
 #include <jni.h>
+#include <aaudio/AAudio.h>
 #include <EGL/egl.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -116,6 +117,25 @@ void present(const uint32_t* px, int w, int h) {
     for (int y = 0; y < rows; ++y) std::memcpy((uint8_t*)b.bits + (size_t)y * b.stride * 4, px + (size_t)y * w, (size_t)cols * 4);
     ANativeWindow_unlockAndPost(g_win);
 }
+
+// the game's sound: the phone's output asks the runtime's mixer for it as it plays (48 kHz stereo)
+AAudioStream* g_stream = nullptr;
+aaudio_data_callback_result_t audio_cb(AAudioStream*, void*, void* data, int32_t frames) {
+    if (g_paused) std::memset(data, 0, (size_t)frames * 4);
+    else ps2::audio_mix((int16_t*)data, frames);
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+void start_audio() {
+    AAudioStreamBuilder* b = nullptr;
+    if (g_stream || AAudio_createStreamBuilder(&b) != AAUDIO_OK) return;
+    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setChannelCount(b, 2);
+    AAudioStreamBuilder_setSampleRate(b, 48000);
+    AAudioStreamBuilder_setDataCallback(b, audio_cb, nullptr);
+    if (AAudioStreamBuilder_openStream(b, &g_stream) == AAUDIO_OK) AAudioStream_requestStart(g_stream);
+    else { g_stream = nullptr; std::fprintf(stderr, "[ps2 host] no sound output\n"); }
+    AAudioStreamBuilder_delete(b);
+}
 } // namespace
 
 extern "C" JNIEXPORT void JNICALL
@@ -136,6 +156,7 @@ Java_com_hcode91_pocketkiln_Ps2GameActivity_nativeStart(JNIEnv* env, jobject, js
         ps2::g_gs_host.gl = &g_android_gl;
         if (!ps2::gs_use_gpu()) ps2::g_gs_host.frame = present;   // no framebuffer fetch: in software
         ps2::g_save_dir = save;
+        start_audio();
         std::fprintf(stderr, "[ps2 host] %u functions; starting from %s\n", *count, disc.c_str());
         std::string err = ps2::boot("", disc, table, *count, overlays);
         std::fprintf(stderr, "[ps2 host] the game ended%s%s\n", err.empty() ? "" : ": ", err.c_str());

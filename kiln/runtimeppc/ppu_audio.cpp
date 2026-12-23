@@ -54,6 +54,7 @@ static void audio_thread() {
             p.tags[idx] = g_tag;
             w64(p.index_addr, (idx + 1) % p.blocks);
         }
+        movie_audio(out, 256);
         if (g_audio_sink) g_audio_sink(out, 256);
     }
 }
@@ -62,9 +63,12 @@ static void audio_thread() {
 #define A32(i) ((uint32_t)c->r[3 + (i)])
 #define HLE(name) static uint64_t name(PPU* c)
 
+void audio_start() {   // (also for the player's own movies, which may come before the game starts its sound)
+    if (!g_audio_started.exchange(true)) std::thread(audio_thread).detach();
+}
 HLE(cellAudioInit) {
     (void)c;
-    if (!g_audio_started.exchange(true)) std::thread(audio_thread).detach();
+    audio_start();
     return CELL_OK;
 }
 HLE(cellAudioPortOpen) {   // (param{u64 nChannel, u64 nBlock, u64 attr, float level}*, *portNum)

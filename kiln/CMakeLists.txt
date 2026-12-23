@@ -222,7 +222,7 @@ endif()
 
 # PS3 runtime for recompiled PS3 games (PPU threads, LV2 system calls, HLE system modules, RSX FIFO, cellAudio)
 add_library(kiln_runtime_ps3 STATIC runtimeppc/ppu_runtime.cpp runtimeppc/ppu_lv2.cpp runtimeppc/ppu_hle.cpp runtimeppc/ppu_savedata.cpp runtimeppc/ppu_boot.cpp runtimeppc/ppu_spu_thread.cpp
-    runtimeppc/ppu_gcm.cpp runtimeppc/ppu_audio.cpp runtimeppc/ppu_spurs.cpp runtimeppc/ppu_spurs_tasks.cpp runtimeppc/spu_interp.cpp
+    runtimeppc/ppu_gcm.cpp runtimeppc/ppu_audio.cpp runtimeppc/ppu_movie.cpp runtimeppc/ppu_spurs.cpp runtimeppc/ppu_spurs_tasks.cpp runtimeppc/spu_interp.cpp
     runtimeppc/rsx_soft.cpp runtimeppc/rsx_gl.cpp)
 target_include_directories(kiln_runtime_ps3 PUBLIC runtimeppc)
 target_link_libraries(kiln_runtime_ps3 PUBLIC kiln_core)
@@ -236,7 +236,15 @@ add_library(kiln_runtime_ps2 STATIC runtimeps2/ee_runtime.cpp runtimeps2/ee_kern
     runtimeps2/ps2_disc.cpp runtimeps2/ps2_pad.cpp runtimeps2/ps2_boot.cpp runtimeps2/vu.cpp runtimeps2/vif.cpp runtimeps2/gs.cpp
     runtimeps2/ipu.cpp runtimeps2/mcserv.cpp runtimeps2/gs_gl.cpp runtimeps2/gs_mt.cpp runtimeps2/vk_probe.cpp)
 target_include_directories(kiln_runtime_ps2 PUBLIC runtimeps2)
-target_link_libraries(kiln_runtime_ps2 PUBLIC kiln_core ${CMAKE_DL_LIBS})
+# OpenGOAL's reimplementation of Sony's 989snd / SCREAM sound driver (ISC, third_party/989snd), with the runtime's
+# side of it (runtimeps2/scream.cpp). C++20.
+set(SND989 ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/989snd)
+file(GLOB SND989_SRC ${SND989}/game/sound/989snd/*.cpp ${SND989}/game/sound/common/*.cpp)
+add_library(kiln_989snd STATIC ${SND989_SRC} runtimeps2/scream.cpp)
+set_target_properties(kiln_989snd PROPERTIES CXX_STANDARD 20 POSITION_INDEPENDENT_CODE ON)
+target_include_directories(kiln_989snd PRIVATE ${SND989} runtimeps2 include)
+target_compile_options(kiln_989snd PRIVATE -include ${SND989}/prelude.h -w)
+target_link_libraries(kiln_runtime_ps2 PUBLIC kiln_989snd kiln_core ${CMAKE_DL_LIBS})
 # Desktop runner: links the game library made from kiln-recomp-ee's output (-DKILN_PS2_GAME_LIB=/path/libgame.a)
 if(NOT ANDROID AND KILN_PS2_GAME_LIB)
     add_executable(kiln-run-ps2 tools/kiln_run_ps2.cpp)

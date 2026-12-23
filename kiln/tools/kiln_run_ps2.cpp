@@ -6,6 +6,8 @@
 #include "kiln/recomp_ee.h"
 #include "desktop_gl_ps2.h"
 
+#include <chrono>
+#include <thread>
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +23,35 @@ int main(int argc, char** argv) {
     if (getenv("KILN_PS2_GL")) ps2::g_gs_host.gl = &gl;   // the GPU renderer (frames read back)
     if (const char* t = getenv("KILN_PS2_TRACE")) ps2::g_trace = atoi(t);
     if (const char* m = getenv("KILN_PS2_SAVE")) ps2::g_save_dir = m;   // memory card 1 is <this>/mc0
+
+    // KILN_PS2_WAV=file: the game's sound as it would be heard (48 kHz stereo, taken in real time)
+    if (const char* wav = getenv("KILN_PS2_WAV")) {
+        static FILE* wf = std::fopen(wav, "wb");
+        if (wf) std::thread([] {
+            auto header = [](uint32_t bytes) {
+                uint32_t rate = 48000, byte_rate = rate * 4, riff = 36 + bytes, fmt_len = 16;
+                uint16_t pcm = 1, ch = 2, align = 4, bits = 16;
+                std::fseek(wf, 0, SEEK_SET);
+                std::fwrite("RIFF", 1, 4, wf); std::fwrite(&riff, 4, 1, wf); std::fwrite("WAVEfmt ", 1, 8, wf);
+                std::fwrite(&fmt_len, 4, 1, wf); std::fwrite(&pcm, 2, 1, wf); std::fwrite(&ch, 2, 1, wf); std::fwrite(&rate, 4, 1, wf);
+                std::fwrite(&byte_rate, 4, 1, wf); std::fwrite(&align, 2, 1, wf); std::fwrite(&bits, 2, 1, wf);
+                std::fwrite("data", 1, 4, wf); std::fwrite(&bytes, 4, 1, wf);
+                std::fseek(wf, 0, SEEK_END);
+            };
+            header(0);
+            uint32_t bytes = 0;
+            auto next = std::chrono::steady_clock::now();
+            for (int n = 0;; ++n) {
+                int16_t buf[480 * 2];
+                ps2::audio_mix(buf, 480);
+                std::fwrite(buf, 4, 480, wf);
+                bytes += 480 * 4;
+                if (n % 100 == 99) { header(bytes); std::fflush(wf); }
+                next += std::chrono::milliseconds(10);
+                std::this_thread::sleep_until(next);
+            }
+        }).detach();
+    }
 
     // frames: KILN_PS2_SHOTS=dir saves every KILN_PS2_SHOT_EVERY-th (default 25) as PPM; KILN_PS2_QUIT=n stops
     static std::string shots = getenv("KILN_PS2_SHOTS") ? getenv("KILN_PS2_SHOTS") : "";

@@ -8,13 +8,19 @@
 #include "../runtimeppc/spu_core.h"
 
 #include <EGL/egl.h>
+#include <GLES3/gl3.h>
 #include <EGL/eglext.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <algorithm>
+#include <string>
+#include <vector>
 #include <thread>
 #include <unistd.h>
 
+namespace ps3 { extern void (*g_audio_sink)(const float* stereo, int frames); }
 using namespace ps3;
 // the GPU renderer's GL here: a headless EGL context (Mesa) on the RSX thread
 static bool gl_init() {
@@ -36,7 +42,47 @@ static bool gl_init() {
     return ctx != EGL_NO_CONTEXT && eglMakeCurrent(dpy, surf, surf, ctx);
 }
 static bool gl_begin(int* w, int* h) { *w = 1280; *h = 720; return true; }
-static void gl_end() {}
+// KILN_PS3_SCREEN=dir[,every]: what is shown (the window's picture), every n-th time, as PPMs
+static void gl_end() {
+    static const char* e = getenv("KILN_PS3_SCREEN");
+    if (!e) return;
+    static const std::string dir = std::string(e).substr(0, std::string(e).find(','));
+    static const int every = strchr(e, ',') ? std::max(1, atoi(strchr(e, ',') + 1)) : 30;
+    static int n = 0;
+    if (++n % every) return;
+    std::vector<uint8_t> px(1280 * 720 * 4);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadPixels(0, 0, 1280, 720, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    char name[600];
+    std::snprintf(name, sizeof name, "%s/screen%05d.ppm", dir.c_str(), n);
+    if (FILE* f = std::fopen(name, "wb")) {
+        std::fprintf(f, "P6\n1280 720\n255\n");
+        for (int y = 719; y >= 0; --y) for (int x = 0; x < 1280; ++x) std::fwrite(&px[(y * 1280 + x) * 4], 1, 3, f);
+        std::fclose(f);
+    }
+}
+// KILN_PS3_WAV=file: the sound as it is heard (48 kHz stereo, 16 bits; the header is filled in as it grows)
+static FILE* g_wav = nullptr;
+static uint32_t g_wav_bytes = 0;
+static void wav_header() {
+    uint32_t rate = 48000, byte_rate = rate * 4, riff = 36 + g_wav_bytes, fmt_len = 16;
+    uint16_t pcm = 1, ch = 2, align = 4, bits = 16;
+    std::fseek(g_wav, 0, SEEK_SET);
+    std::fwrite("RIFF", 1, 4, g_wav); std::fwrite(&riff, 4, 1, g_wav); std::fwrite("WAVEfmt ", 1, 8, g_wav);
+    std::fwrite(&fmt_len, 4, 1, g_wav); std::fwrite(&pcm, 2, 1, g_wav); std::fwrite(&ch, 2, 1, g_wav); std::fwrite(&rate, 4, 1, g_wav);
+    std::fwrite(&byte_rate, 4, 1, g_wav); std::fwrite(&align, 2, 1, g_wav); std::fwrite(&bits, 2, 1, g_wav);
+    std::fwrite("data", 1, 4, g_wav); std::fwrite(&g_wav_bytes, 4, 1, g_wav);
+    std::fseek(g_wav, 0, SEEK_END);
+}
+static void wav_sink(const float* st, int frames) {
+    for (int i = 0; i < frames * 2; ++i) {
+        float v = st[i] * 32767.f;
+        int16_t x = (int16_t)(v > 32767.f ? 32767.f : v < -32768.f ? -32768.f : v);
+        std::fwrite(&x, 2, 1, g_wav);
+    }
+    g_wav_bytes += frames * 4;
+    if ((g_wav_bytes % 192000) < (uint32_t)frames * 4) { wav_header(); std::fflush(g_wav); }
+}
 static const GlHost g_desktop_gl = {gl_init, gl_begin, gl_end};
 
 extern "C" const ps3::SpuSection spu_sections[];
@@ -59,6 +105,7 @@ int main(int argc, char** argv) {
             _exit(0);
         }).detach();
     }
+    if (const char* w = getenv("KILN_PS3_WAV")) { g_wav = std::fopen(w, "wb"); if (g_wav) { wav_header(); g_audio_sink = wav_sink; } }
     g_ppu_table = ppu_table;
     g_ppu_table_n = ppu_table_n;
     if (!getenv("KILN_RSX_SOFT")) g_gl_host = &g_desktop_gl;

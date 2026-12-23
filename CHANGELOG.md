@@ -4,6 +4,18 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **PS2: sound.** The PS2 player had none. Two parts are in: the PCM that CRI's ADX hands to its IOP driver (movies'
+  sound and streamed music: SmackDown vs. Raw 2007's intro movies and menu music), and Sony's SCREAM / 989snd driver
+  (sound effects from sound banks), played by OpenGOAL's reimplementation of it (ISC, `third_party/989snd`). Both are
+  mixed at 48 kHz for the phone's output. Heard here as a recording: movies, menu music, the menu's cursor sound and
+  sounds in an entrance and a match; whether every kind of sound in a match is there (commentary, the entrance
+  themes) isn't known yet.
+- **PS3: full-screen Bink movies are shown by the player itself** (inFAMOUS's opening movie, at its real speed with
+  its sound). The game's own decoder runs as recompiled PPU and SPU code, far too slow for 720p on a phone. When the
+  game opens such a movie the player decodes it with FFmpeg's Bink decoders (`libkilnmovie.so`, a library of its
+  own) and shows it, holding the game's pictures back until it ends, while the game is handed the movie cut down to
+  its first picture and gets on with loading behind it. START or CROSS skips. Small Bink movies (textures in the
+  game's world) are left to the game.
 - **PS3: recompiled SPU code is only what was found to be code, and all of that is checked against what the SPU
   holds (inFAMOUS stopping after its install check; the game is recompiled again).** The recompiler translated every
   word of an SPU program but only checked the few lines it had reached from the program's start, which for a SPURS
