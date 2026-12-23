@@ -108,6 +108,7 @@ class GameActivity : Activity() {
             { vk, down -> Kiln.setKey(vk, down) }, cfg?.touchLayout ?: "sadx")
         root.addView(surface)
         root.addView(controls)
+        root.addView(pointerView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
         // the phone's keyboard, for typing into the game (a name, a save's title): from the Paused menu, and a button
         // of its own in the mouse layout (games played by tapping, which are the ones that ask for text)
         typing = TypingView(this)
@@ -602,6 +603,11 @@ class GameActivity : Activity() {
         if (ev.actionMasked == MotionEvent.ACTION_DOWN && controls.visibility != View.VISIBLE &&
             profile.layout != ControlProfile.LAYOUT_HIDDEN) controls.visibility = View.VISIBLE
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) setTouchMode(true)
+        // a finger is its own pointer: the drawn one goes, and a stick carries on from where the finger was
+        if (mouseGame && (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_MOVE)) {
+            pointerX = ev.x; pointerY = ev.y
+            pointerView.hide()
+        }
         return super.dispatchTouchEvent(ev)
     }
 
@@ -725,8 +731,15 @@ class GameActivity : Activity() {
     private var stickX = 0f
     private var stickY = 0f
     private var pointerTicking = false
-    private var pointerCarryX = 0f
-    private var pointerCarryY = 0f
+    // where the pointer is, in the screen's pixels (as a finger's place is), and its picture: a stick moves an arrow
+    // the player can see (issue #5: it used to move the game's pointer unseen, which most of these games don't draw)
+    private var pointerX = Float.NaN
+    private var pointerY = Float.NaN
+    private val pointerView by lazy { PointerView(this) }
+    /** The game's "Show a mouse pointer when using a controller" option. */
+    private val pointerWanted by lazy {
+        getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getBoolean("pointer_${cfg?.id}", false)
+    }
     private val pointerTick = object : Runnable {
         override fun run() {
             val dead = 0.18f
@@ -734,15 +747,17 @@ class GameActivity : Activity() {
                 val t = (kotlin.math.abs(v) - dead) / (1 - dead)
                 kotlin.math.sign(v) * t * t
             }
-            val speed = 14f   // pixels per tick at full tilt (the game's own pixels)
-            pointerCarryX += curve(stickX) * speed
-            pointerCarryY += curve(stickY) * speed
-            val dx = pointerCarryX.toInt()
-            val dy = pointerCarryY.toInt()
-            pointerCarryX -= dx
-            pointerCarryY -= dy
-            if (dx != 0 || dy != 0) Kiln.mouseMove(dx, dy)
-            if (curve(stickX) != 0f || curve(stickY) != 0f) root.postDelayed(this, 16) else pointerTicking = false
+            val mx = curve(stickX)
+            val my = curve(stickY)
+            if (root.width > 0 && root.height > 0 && (mx != 0f || my != 0f)) {
+                if (pointerX.isNaN()) { pointerX = root.width / 2f; pointerY = root.height / 2f }
+                val speed = root.height * 0.023f   // a tick's move at full tilt: the screen's height in about 0.7 s
+                pointerX = (pointerX + mx * speed).coerceIn(0f, root.width - 1f)
+                pointerY = (pointerY + my * speed).coerceIn(0f, root.height - 1f)
+                Kiln.mouseTo(pointerX, pointerY)
+                if (!pointerWanted || Kiln.pointerSeen()) pointerView.hide() else pointerView.showAt(pointerX, pointerY)   // (a game that draws its own has no need of ours)
+            }
+            if (mx != 0f || my != 0f) root.postDelayed(this, 16) else pointerTicking = false
         }
     }
     private fun mouseGamePad(e: MotionEvent) {

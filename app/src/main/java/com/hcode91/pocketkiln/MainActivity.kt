@@ -976,6 +976,12 @@ class MainActivity : Activity() {
             p.addView(toggle("Limit to 60 fps", prefs.getBoolean("fps60_${cfg.id}", cfg.limit60)) {
                 prefs.edit().putBoolean("fps60_${cfg.id}", it).apply()
             })
+            // games played with a mouse: an arrow to see where a controller's stick has put the pointer (issue #5)
+            if (cfg.touchLayout == "point" || cfg.touchLayout == "strategy") {
+                p.addView(toggle("Show a mouse pointer when using a controller", prefs.getBoolean("pointer_${cfg.id}", false)) {
+                    prefs.edit().putBoolean("pointer_${cfg.id}", it).apply()
+                })
+            }
             if (cfg.onlineNote.isNotEmpty()) {
                 p.addView(toggle("Online play", prefs.getBoolean(onlineKey(cfg), false)) {
                     prefs.edit().putBoolean(onlineKey(cfg), it).apply()
