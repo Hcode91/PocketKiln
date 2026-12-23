@@ -18,6 +18,9 @@ inline uint32_t R(uint32_t m) { return reg[m >> 2]; }
 extern uint32_t vp_ucode[512 * 4];
 extern float vp_const[468 * 4];
 extern uint64_t vp_const_serial;   // goes up whenever vp_const is written
+extern uint64_t vp_ucode_serial;   // and whenever vp_ucode is
+extern uint32_t vp_const_lo, vp_const_hi;   // the floats of vp_const written since the GL renderer last took them
+extern std::vector<uint32_t> draw_first, draw_count, idx_first, idx_count;   // the ranges of the draw being collected
 extern V4 attr_const[16];
 extern uint32_t prim;
 extern uint64_t draws, tris;
@@ -54,6 +57,9 @@ uint32_t ea_of(uint32_t off, uint32_t loc);
 bool rsx_gl_active();   // true once the host's GL context is up (tried at the first draw); false: software
 constexpr uint32_t RSX_RESTART = 0xFFFFFFFFu;   // in a draw's index list: the primitive starts again
 void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<rsx::ImmVtx>* imm);
+// the draw being collected (rsx::draw_first.. idx_count), from kept copies of its vertices and indices; false: it isn't
+// one this handles (rsx_gl_draw then)
+bool rsx_gl_draw_kept();
 void rsx_gl_clear(uint32_t mask);
 // shows the colour buffer at ea (what the game flips to); false if the GL renderer isn't running
 bool rsx_gl_present(uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch);

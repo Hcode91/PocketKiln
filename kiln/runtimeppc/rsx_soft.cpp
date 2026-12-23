@@ -30,6 +30,8 @@ uint32_t vp_load = 0;               // next word to write
 float vp_const[468 * 4];
 uint32_t vc_load = 0;
 uint64_t vp_const_serial = 0;
+uint64_t vp_ucode_serial = 0;       // goes up whenever vp_ucode is written
+uint32_t vp_const_lo = ~0u, vp_const_hi = 0;   // the floats of vp_const written since the GL renderer last took them
 V4 attr_const[16];                  // SET_VERTEX_DATA*_M (immediate attributes)
 uint32_t prim = 0;                  // between BEGIN and END
 std::vector<uint32_t> draw_first, draw_count;   // DRAW_ARRAYS ranges
@@ -886,6 +888,12 @@ void draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>* imm =
 
 void flush_draw() {
     if (rsx_gl_active()) {   // the GPU draws it; restarts stay in the list (the strips start again there)
+        // the usual draw (arrays in memory, a dense range of vertices) from what the GL renderer keeps of it
+        if (imm_verts.empty() && (!draw_first.empty() || !idx_first.empty()) && rsx_gl_draw_kept()) {
+            ++draws;
+            draw_first.clear(); draw_count.clear(); idx_first.clear(); idx_count.clear(); inline_data.clear();
+            return;
+        }
         std::vector<uint32_t> idx;
         for (size_t k = 0; k < draw_first.size(); ++k) {
             if (k) idx.push_back(RSX_RESTART);
@@ -985,11 +993,14 @@ void rsx_method(uint32_t m, uint32_t arg) {
     if (m >= 0x10000) return;
     reg[m >> 2] = arg;
     if (m >= 0xB80 && m < 0xC00) {   // TRANSFORM_PROGRAM
-        if (vp_load < 512 * 4) vp_ucode[vp_load++] = arg;
+        if (vp_load < 512 * 4) { vp_ucode[vp_load++] = arg; ++vp_ucode_serial; }
         return;
     }
     if (m >= 0x1F00 && m < 0x1F80) {   // TRANSFORM_CONSTANT
-        if (vc_load < 468 * 4) { memcpy(&vp_const[vc_load++], &arg, 4); ++vp_const_serial; }
+        if (vc_load < 468 * 4) {
+            vp_const_lo = std::min(vp_const_lo, vc_load); vp_const_hi = std::max(vp_const_hi, vc_load);
+            memcpy(&vp_const[vc_load++], &arg, 4); ++vp_const_serial;
+        }
         return;
     }
     if (m >= 0x1C00 && m < 0x1D00) {   // VERTEX_DATA4F_M

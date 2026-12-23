@@ -235,7 +235,7 @@ uint64_t spu_syscall(PPU* c, uint32_t num, bool& handled) {
         for (uint32_t i = 0; i < nsegs; ++i) {
             uint32_t s = segs + 16 * i, type = r32(s), ls = r32(s + 4) & (LS_SIZE - 1), size = r32(s + 8), src = r32(s + 12);
             if (ls + size > LS_SIZE) size = LS_SIZE - ls;
-            if (type == 1) { memcpy(t->core->ls + ls, PPUMEM + src, size); t->core->ls_written(ls, size); t->core->gets[t->core->ngets++ % 32] = {ls, src, size}; }
+            if (type == 1) { memcpy(t->core->ls + ls, PPUMEM + src, size); t->core->ls_written(ls, size); t->core->note_load(ls, src, size); t->core->gets[t->core->ngets++ % 32] = {ls, src, size}; }
             else if (type == 2) for (uint32_t k = 0; k + 4 <= size; k += 4) t->core->ls32w(ls + k, src);
         }
         t->id = kobj_add(t, KT_SPU_THREAD);

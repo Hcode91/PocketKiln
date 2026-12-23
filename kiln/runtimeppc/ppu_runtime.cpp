@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 #include "ppu_host.h"
 #include <unistd.h>
+#include <sys/syscall.h>
 
 #include <algorithm>
 #include <chrono>
@@ -286,8 +287,54 @@ uint64_t call_guest(uint32_t opd, std::initializer_list<uint64_t> args) {
     return r;
 }
 
+// The host thread carries the guest thread's name (15 characters), for profilers and crash reports, and is noted for
+// cpu_report: where the processor time of a frame goes, thread by thread.
+struct HostThread { int tid; std::string name; uint64_t last = 0; };
+static std::mutex g_host_threads_m;
+static std::vector<HostThread> g_host_threads;
+static void name_host_thread(const std::string& n, bool rename = true) {
+    if (rename) pthread_setname_np(pthread_self(), n.substr(0, 15).c_str());
+    std::lock_guard<std::mutex> g(g_host_threads_m);
+    g_host_threads.push_back(HostThread{(int)syscall(SYS_gettid), n});
+}
+// "main 120, rsx 80, spu0 60 ..." (ms of processor time for each frame shown since the last call; threads under 2 ms
+// left out, ended ones dropped)
+std::string cpu_report(uint64_t frames) {
+    std::lock_guard<std::mutex> g(g_host_threads_m);
+    std::vector<std::pair<double, std::string>> rows;
+    const double tick_ms = 1000.0 / (double)sysconf(_SC_CLK_TCK);
+    for (auto it = g_host_threads.begin(); it != g_host_threads.end();) {
+        char path[64], buf[512];
+        snprintf(path, sizeof path, "/proc/self/task/%d/stat", it->tid);
+        FILE* f = fopen(path, "r");
+        if (!f) { it = g_host_threads.erase(it); continue; }
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        // (the name, in brackets, can hold spaces: the numbers are counted from the last bracket)
+        const char* q = strrchr(buf, ')');
+        unsigned long long ut = 0, st = 0;
+        if (q && sscanf(q + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) == 2) {
+            uint64_t now = ut + st;
+            if (it->last && frames) rows.push_back({(double)(now - it->last) * tick_ms / (double)frames, it->name});
+            it->last = now;
+        }
+        ++it;
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::string o;
+    for (auto& r : rows) {
+        if (r.first < 2) break;
+        char b[64];
+        snprintf(b, sizeof b, "%s%s %.0f", o.empty() ? "" : ", ", r.second.c_str(), r.first);
+        o += b;
+    }
+    return o;
+}
+
 static void thread_main(std::shared_ptr<Thread> t) {
     t_cur = t.get();
+    name_host_thread(t->name.empty() ? "ppu" : t->name);
     jmp_buf jb;
     t->jmp = &jb;
     if (!setjmp(jb)) {
@@ -403,6 +450,7 @@ Thread* adopt_host_thread(const char* name) {
     auto t = std::make_shared<Thread>();
     t->id = g_next_tid++;
     t->name = name;
+    name_host_thread(t->name);
     t->stack_size = 0x40000;
     t->stack_addr = mem_alloc_stack(t->stack_size);
     t->c.id = t->id;
@@ -422,6 +470,7 @@ void run_primary(uint32_t argv, uint32_t envp, int argc) {
     auto t = std::make_shared<Thread>();
     t->id = g_next_tid++;
     t->name = "main";
+    name_host_thread("main", false);   // (the process's own first thread keeps its name)
     t->prio = g_proc.primary_prio;
     t->stack_size = g_proc.primary_stack ? g_proc.primary_stack : 0x100000;
     if (t->stack_size < 0x100000) t->stack_size = 0x100000;   // the host side of HLE calls needs room too

@@ -5,6 +5,7 @@
 #include <chrono>
 #include "spu_core.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include "ppu_host.h"
@@ -43,6 +44,10 @@ static void spu_stats(uint64_t add) {
     uint64_t br = g_rec_branches.load();
     log("SPU: %.1f million interpreted instructions and %.1f million recompiled branches a second (all SPUs), %.1f frames a second",
         (t - last_insns) / secs / 1e6, (br - last_br) / secs / 1e6, (f - last_flips) / secs);
+    if (f > last_flips) {
+        std::string cpu = ps3::cpu_report(f - last_flips);
+        if (!cpu.empty()) log("speed: processor time of each frame, ms: %s", cpu.c_str());
+    } else ps3::cpu_report(0);
     static int told = 0;
     static const bool always = getenv("KILN_PS3_THREADS") != nullptr;   // (desktop: the report with every speed line)
     if (always || (f == last_flips && f > 0 && told < 3)) { ++told; ps3::stuck_report(); }
@@ -69,17 +74,24 @@ SpuCore::SpuCore() {
     pc = 0; budget = 0; code_written = 0; ints = 0;
     rdch = rec_rdch; wrch = rec_wrch; rchcnt = rec_rchcnt;
     static const bool off = getenv("KILN_SPU_INTERP") != nullptr;   // desktop: compare against the interpreter alone
-    if (g_spu_sections_n && !off) {
-        rec_state.assign(g_spu_sections_n, -1);
-        rec_lo = LS_SIZE;
-        for (unsigned i = 0; i < g_spu_sections_n; ++i) {
-            rec_lo = std::min(rec_lo, g_spu_sections[i].lo);
-            rec_hi = std::max(rec_hi, g_spu_sections[i].hi);
-        }
-    }
+    rec_on = g_spu_sections_n && !off;
 }
 
-// whether [a, a+n) touches a line of s that holds code
+// the sections by where their bytes are in the game's memory (those that say)
+static const std::vector<std::array<uint32_t, 3>>& sections_by_ea() {   // {from, to, section}
+    static std::vector<std::array<uint32_t, 3>> v;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (unsigned i = 0; i < g_spu_sections_n; ++i) {
+            const SpuSection& s = g_spu_sections[i];
+            if (s.ea) v.push_back({s.ea, s.ea + (s.hi - s.lo), i});
+        }
+        std::sort(v.begin(), v.end());
+    });
+    return v;
+}
+
+// whether [a, a+n) (less the place's delta: in the section's own addresses) touches a line of s that holds code
 static bool touches_code(const SpuSection& s, uint32_t a, uint32_t n) {
     uint32_t base = s.lo & ~15u;
     if (a >= s.hi || a + n <= base) return false;
@@ -89,34 +101,85 @@ static bool touches_code(const SpuSection& s, uint32_t a, uint32_t n) {
     return false;
 }
 
-// whether local store holds the section's code (its code lines; the data between them may be anything)
-bool SpuCore::code_matches(const SpuSection& s) const {
+// whether local store holds the section's code delta bytes on from where it was built for (its code lines; the data
+// between them may be anything)
+bool SpuCore::code_matches(const SpuSection& s, uint32_t delta) const {
     uint32_t base = s.lo & ~15u, nl = (s.hi - base + 15) >> 4;
     for (uint32_t l = 0; l < nl;) {
         if (!((s.lines[l >> 3] >> (l & 7)) & 1)) { ++l; continue; }
         uint32_t e = l;
         while (e < nl && ((s.lines[e >> 3] >> (e & 7)) & 1)) ++e;   // a run of code lines
         uint32_t a = std::max(base + 16 * l, s.lo), b = std::min(base + 16 * e, s.hi);
-        if (memcmp(ls + a, s.code + (a - s.lo), b - a)) return false;
+        if (memcmp(ls + a + delta, s.code + (a - s.lo), b - a)) return false;
         l = e;
     }
     return true;
 }
 
-void SpuCore::ls_written_slow(uint32_t a, uint32_t n) {
-    for (unsigned i = 0; i < g_spu_sections_n; ++i)
-        if (rec_state[i] != -1 && touches_code(g_spu_sections[i], a, n)) rec_state[i] = -1;
-    if (rec_cur >= 0 && rec_state[rec_cur] < 0) rec_cur = -1;
+int SpuCore::add_place(int sec, uint32_t delta, int8_t state) {
+    const SpuSection& s = g_spu_sections[sec];
+    for (size_t i = 0; i < places.size(); ++i)
+        if (places[i].sec == sec && places[i].delta == delta) { places.erase(places.begin() + (long)i); break; }
+    if (places.size() >= 24) places.pop_back();
+    Place p;
+    p.sec = sec; p.delta = delta; p.lo = s.lo + delta; p.hi = s.hi + delta; p.state = state;
+    places.insert(places.begin(), p);
+    rec_cur = -1;
+    pl_lo = LS_SIZE; pl_hi = 0;
+    for (const Place& q : places) { pl_lo = std::min(pl_lo, q.lo & ~15u); pl_hi = std::max(pl_hi, q.hi); }
+    return 0;
 }
 
-// the section pc is in whose bytes are in local store now, or -1
+void SpuCore::note_load(uint32_t lsa, uint32_t ea, uint32_t size) {
+    ++load_epoch;
+    if (!rec_on || size < 16) return;
+    const auto& v = sections_by_ea();
+    // the sections whose bytes [ea, ea + size) takes from
+    auto it = std::upper_bound(v.begin(), v.end(), std::array<uint32_t, 3>{ea, 0xFFFFFFFFu, 0xFFFFFFFFu});
+    if (it != v.begin()) --it;
+    for (; it != v.end() && (*it)[0] < ea + size; ++it) {
+        if ((*it)[1] <= ea) continue;
+        const SpuSection& s = g_spu_sections[(*it)[2]];
+        // the section's first byte lands at lsa - (ea - s.ea)
+        int64_t first = (int64_t)lsa + ((int64_t)s.ea - (int64_t)ea);
+        if (first < 0 || first + (int64_t)(s.hi - s.lo) > (int64_t)LS_SIZE) continue;
+        uint32_t delta = (uint32_t)first - s.lo;
+        if (delta & 15) continue;
+        add_place((int)(*it)[2], delta, -1);
+    }
+}
+
+void SpuCore::ls_written_slow(uint32_t a, uint32_t n) {
+    for (size_t i = 0; i < places.size(); ++i) {
+        Place& p = places[i];
+        if (p.state == -1 || a >= p.hi || a + n <= (p.lo & ~15u)) continue;
+        if (touches_code(g_spu_sections[p.sec], a - p.delta, n)) {
+            p.state = -1;
+            if (rec_cur == (int)i) rec_cur = -1;
+        }
+    }
+}
+
+// the place pc is in whose section's bytes are in local store now, or -1
 int SpuCore::rec_find(uint32_t at) {
+    for (size_t i = 0; i < places.size(); ++i) {
+        Place& p = places[i];
+        if (at < p.lo || at >= p.hi) continue;
+        if (p.state < 0) p.state = code_matches(g_spu_sections[p.sec], p.delta);
+        if (p.state) return (int)i;
+    }
+    // none placed there: a section built for there that came in a way not seen (looked for once per transfer)
+    uint32_t page = (at & (LS_SIZE - 1)) >> 8;
+    if (miss_epoch[page] == load_epoch) return -1;
     for (unsigned i = 0; i < g_spu_sections_n; ++i) {
         const SpuSection& s = g_spu_sections[i];
         if (at < s.lo || at >= s.hi) continue;
-        if (rec_state[i] < 0) rec_state[i] = code_matches(s);
-        if (rec_state[i]) return (int)i;
+        bool placed = false;
+        for (const Place& p : places) placed |= p.sec == (int)i && p.delta == 0;
+        if (placed || !code_matches(s, 0)) continue;
+        return add_place((int)i, 0, 1);
     }
+    miss_epoch[page] = load_epoch;
     return -1;
 }
 
@@ -181,7 +244,10 @@ static int rec_rchcnt(SpuState* s, uint32_t ch, uint32_t* v) { ((SpuCore*)s)->ch
 static int rec_wrch(SpuState* s, uint32_t ch, uint32_t v) {
     SpuCore* c = (SpuCore*)s;
     int cur = c->rec_cur;
+    uint32_t epoch = c->load_epoch;
     if (!c->ch_write(ch, v)) return 0;
+    // (a transfer can also put another section where this one is: the places are looked at again)
+    if (epoch != c->load_epoch && c->rec_cur >= 0) { const SpuCore::Place& p = c->places[(size_t)c->rec_cur]; if (p.state != 1) c->rec_cur = -1; }
     return cur >= 0 && c->rec_cur < 0 ? 2 : 1;
 }
 
@@ -210,8 +276,8 @@ void SpuCore::learn_code(uint32_t at) {
 }
 
 uint32_t SpuCore::rec_run() {
-    if (rec_hi == 0 || pc < rec_lo || pc >= rec_hi) return 0;
-    if (rec_cur < 0 || pc < g_spu_sections[rec_cur].lo || pc >= g_spu_sections[rec_cur].hi) {
+    if (!rec_on) return 0;
+    if (rec_cur < 0 || pc < places[(size_t)rec_cur].lo || pc >= places[(size_t)rec_cur].hi) {
         rec_cur = rec_find(pc);
         if (rec_cur < 0) return 0;
     }
@@ -219,12 +285,14 @@ uint32_t SpuCore::rec_run() {
     // pending one often
     const int32_t B = ints ? 32 : 4096;
     budget = B;
-    g_spu_sections[rec_cur].fn(this);
+    const Place& p = places[(size_t)rec_cur];
+    delta = p.delta;
+    g_spu_sections[p.sec].fn(this);
     uint32_t taken = (uint32_t)(B - std::max(budget, 0));
     g_rec_branches += taken;
     if (code_written) {   // it changed its own code: look at the bytes again
         code_written = 0;
-        std::fill(rec_state.begin(), rec_state.end(), (int8_t)-1);
+        for (Place& q : places) q.state = -1;
         rec_cur = -1;
     }
     return taken + 1;
@@ -244,7 +312,9 @@ static void dma(SpuCore& s, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t si
     if (put) memcpy(PPUMEM + ea, s.ls + lsa, size);
     else {
         memcpy(s.ls + lsa, PPUMEM + ea, size);
+        s.got_bytes += size;
         s.ls_written(lsa, size);
+        s.note_load(lsa, ea, size);
         if (size >= 256) s.gets[s.ngets++ % 32] = {lsa, ea, size};   // (where code came from: see learn_code)
     }
 }
@@ -367,12 +437,16 @@ bool SpuCore::run(uint64_t max) {
             pc = 0;
             ints = false;
         }
-        if (rec_hi) {   // recompiled code runs as far as it can; the interpreter does the instruction it stops at
+        if (rec_on) {   // recompiled code runs as far as it can; the interpreter does the instruction it stops at
             uint32_t ran = rec_run();
             n += 8 * (uint64_t)ran;   // about 8 instructions a branch, for `max`
             if (ran && ints && (pending_events() & event_mask)) continue;   // an interrupt to take first
-            if (!ran && rec_cur < 0 && ++interp_run >= 1000000) { learn_code(pc); interp_run = 0; }   // (code with none)
+            if (ran) interp_run = 0;
+            else if (++interp_run >= 20000) { learn_code(pc); interp_run = 0; }   // (code with none, run for a while)
             if (max && n >= max) return true;
+            // it stopped to be looked at (its branches used up, or interrupts switched), not at an instruction it
+            // leaves to the interpreter: straight back in
+            if (ran && budget < 0) continue;
         }
         if ((++insns & 0xFFFF) == 0) spu_stats(0x10000);
         { static const bool prof = getenv("KILN_SPU_PROF"); if (prof) spu_prof(pc, name.rfind("spurs", 0) != 0); }

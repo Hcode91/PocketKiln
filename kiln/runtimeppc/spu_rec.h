@@ -25,7 +25,8 @@ typedef struct SpuState {
     int (*rdch)(struct SpuState*, uint32_t ch, uint32_t* v);
     int (*wrch)(struct SpuState*, uint32_t ch, uint32_t v);
     int (*rchcnt)(struct SpuState*, uint32_t ch, uint32_t* v);
-    void* pad2_;
+    uint32_t delta;          /* where the running section is, less where it was built for (a SPURS job goes anywhere) */
+    uint32_t pad2_;
     uint8_t ls[SPU_LS_SIZE] __attribute__((aligned(16)));
 } SpuState;
 
@@ -37,6 +38,7 @@ typedef struct SpuSection {
     const uint8_t* code;
     void (*fn)(SpuState*);
     const uint8_t* lines;
+    uint32_t ea;   /* where its bytes are in the game's memory (0: not known): a transfer from there tells where it went */
 } SpuSection;
 
 #ifdef __cplusplus

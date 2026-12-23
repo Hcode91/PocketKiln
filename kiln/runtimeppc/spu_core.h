@@ -34,6 +34,7 @@ struct SpuCore : SpuState {   // r, pc, ls (and what recompiled code needs) are 
     bool stopped = false;
     uint32_t stop_code = 0;
     uint64_t insns = 0;
+    uint64_t got_bytes = 0;   // fetched from main memory by plain GETs (how the SPURS kernel tells work from a look for work)
     std::string name;
 
     // the host's side of channels and stop: return false to stop running
@@ -42,10 +43,19 @@ struct SpuCore : SpuState {   // r, pc, ls (and what recompiled code needs) are 
     std::function<bool(SpuCore&, uint32_t ch, uint32_t v)> on_wrch;
     std::function<uint32_t(SpuCore&, uint32_t ch)> on_rchcnt;
 
-    // recompiled code: whether each of g_spu_sections is what's in local store now (-1: not looked at since it last changed)
-    std::vector<int8_t> rec_state;
-    int rec_cur = -1;                 // the section pc was last in, if it matches
-    uint32_t rec_lo = 0, rec_hi = 0;  // the span every section is in
+    // Recompiled code. A section runs where its bytes are in local store: at the address it was built for, or
+    // (SPURS jobs are position-independent and go wherever there's room) anywhere else in steps of 16 bytes. places:
+    // the sections thought to be in local store now and where, newest first; found when a transfer brings bytes from
+    // where a section's are in the game's memory, or by looking at pc for a section built for there.
+    struct Place { int sec = -1; uint32_t delta = 0, lo = 0, hi = 0; int8_t state = -1; };   // state: its code lines match (-1: not looked at since they changed)
+    std::vector<Place> places;
+    int rec_cur = -1;                 // the place pc was last in, if it matches
+    bool rec_on = false;
+    uint32_t pl_lo = 0, pl_hi = 0;    // the span the places are in
+    uint32_t load_epoch = 1;          // counts transfers into local store
+    uint32_t miss_epoch[SPU_LS_SIZE >> 8] = {};   // by 256 bytes of pc: no section was found for there, as of that count
+    void note_load(uint32_t lsa, uint32_t ea, uint32_t size);   // bytes from main memory arrived
+    int add_place(int sec, uint32_t delta, int8_t state);
     // where code came from: the last DMA transfers into local store, so code that runs a lot and isn't recompiled can
     // be named (main memory address, size, local store address) for the recompiler
     struct Get { uint32_t lsa = 0, ea = 0, size = 0; };
@@ -54,10 +64,10 @@ struct SpuCore : SpuState {   // r, pc, ls (and what recompiled code needs) are 
     void learn_code(uint32_t at);
     uint32_t rec_run();               // runs recompiled code from pc if there is any: branches taken + 1, or 0 when there isn't
     int rec_find(uint32_t pc);
-    bool code_matches(const SpuSection& s) const;
+    bool code_matches(const SpuSection& s, uint32_t delta) const;
     // local store [a, a+n) was written by something other than recompiled code (DMA, the host, interpreted stores)
     void ls_written(uint32_t a, uint32_t n) {
-        if (a < rec_hi && a + n > rec_lo) ls_written_slow(a, n);
+        if (a < pl_hi && a + n > pl_lo) ls_written_slow(a, n);
     }
     void ls_written_slow(uint32_t a, uint32_t n);
 

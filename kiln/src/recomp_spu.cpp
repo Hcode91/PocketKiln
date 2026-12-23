@@ -221,6 +221,11 @@ struct Gen {
 
     void find_labels() {
         for (uint32_t a = sec.lo; a < sec.hi; a += CHUNK) labels.insert(a);
+        // Every instruction can be entered. Code gets to places no direct branch names (a loop closed by bi through a
+        // register, tables of offsets, what a job manager calls), and entered between labels it used to be the
+        // interpreter's as far as the next one: inFAMOUS's jobs ran whole inner loops that way, five million
+        // interpreted instructions for each picture.
+        for (uint32_t a = sec.lo; a < sec.hi; a += 4) if (code[(a - sec.lo) / 4]) labels.insert(a);
         uint32_t last_ilhu_rt = 999, last_ilhu = 0;
         for (uint32_t a = sec.lo; a < sec.hi; a += 4) {
             uint32_t w = word(a), next = a + 4;
@@ -252,16 +257,22 @@ struct Gen {
         }
     }
 
-    // a direct branch to t from inside chunk k
-    std::string branch(uint32_t t, uint32_t k) const {
-        if (inside(t) && chunk_of(t) == k && labels.count(t)) return fmt("{if(--s->budget<0){s->pc=0x%05Xu;return;}goto L_%05X;}", t, t);
-        if (inside(t)) return fmt("{s->pc=0x%05Xu;if(--s->budget<0)return;SPU_TAIL(%s);}", t, cname(chunk_of(t)).c_str());
-        return fmt("{s->pc=0x%05Xu;return;}", t);
+    // An address of the section as C: where it is now. D (each function's first line) is how far the section is from
+    // where it was built for: 0, or (a SPURS job, position-independent, put wherever there was room) some multiple
+    // of 16. Everything relative to pc moves with it: branch targets, return addresses, lqr / stqr. Absolute
+    // addresses (bra, lqa, ila) don't, which is what the SPU does too.
+    static std::string P(uint32_t a) { return fmt("((0x%05Xu+D)&0x3FFFCu)", a); }
+    // a direct branch to t from inside chunk k; rel: relative to pc (it moves with the section)
+    std::string branch(uint32_t t, uint32_t k, bool rel = true) const {
+        if (!rel) return fmt("{s->pc=0x%05Xu;return;}", t);   // (an absolute target: wherever that is; the runtime finds it)
+        if (inside(t) && chunk_of(t) == k && labels.count(t)) return fmt("{if(--s->budget<0){s->pc=%s;return;}goto L_%05X;}", P(t).c_str(), t);
+        if (inside(t)) return fmt("{s->pc=%s;if(--s->budget<0)return;SPU_TAIL(%s);}", P(t).c_str(), cname(chunk_of(t)).c_str());
+        return fmt("{s->pc=%s;return;}", P(t).c_str());
     }
     std::string indirect(const char* target) const {
         return fmt("{s->pc=(%s)&0x3FFFCu;if(--s->budget<0)return;SPU_TAIL(%s);}", target, fname().c_str());
     }
-    static std::string back(uint32_t a) { return fmt("{s->pc=0x%05Xu;return;}", a); }
+    static std::string back(uint32_t a) { return fmt("{s->pc=%s;return;}", P(a).c_str()); }
 
     std::string insn(uint32_t a, uint32_t w, uint32_t k) {
         uint32_t next = (a + 4) & (LS - 4);
@@ -293,9 +304,9 @@ struct Gen {
             uint32_t pcrel = (a + rel) & (LS - 4), abs = rel & (LS - 4);
             switch (op9) {
             case 0x064: return branch(pcrel, k);
-            case 0x060: return branch(abs, k);
-            case 0x066: return fmt("spu_link(s,%d,0x%05Xu);", rt, next) + branch(pcrel, k);
-            case 0x062: return fmt("spu_link(s,%d,0x%05Xu);", rt, next) + branch(abs, k);
+            case 0x060: return branch(abs, k, false);
+            case 0x066: return fmt("spu_link(s,%d,%s);", rt, P(next).c_str()) + branch(pcrel, k);
+            case 0x062: return fmt("spu_link(s,%d,%s);", rt, P(next).c_str()) + branch(abs, k, false);
             case 0x042: return fmt("if(VW(R(%d),0)!=0)", rt) + branch(pcrel, k);
             case 0x040: return fmt("if(VW(R(%d),0)==0)", rt) + branch(pcrel, k);
             case 0x046: return fmt("if(VH(R(%d),1)!=0)", rt) + branch(pcrel, k);
@@ -306,9 +317,9 @@ struct Gen {
             case 0x0C1: return fmt("spu_iohl(s,%d,0x%Xu);", rt, i16);
             case 0x065: return fmt("spu_fsmbi(s,%d,0x%Xu);", rt, i16);
             case 0x061: return fmt("spu_ldq(s,0x%05Xu,%d);", rel & (LS - 16), rt);
-            case 0x067: return fmt("spu_ldq(s,0x%05Xu,%d);", (a + rel) & (LS - 16), rt);
+            case 0x067: return fmt("spu_ldq(s,0x%05Xu+D,%d);", (a + rel) & (LS - 16), rt);
             case 0x041: return fmt("if(ST(0x%05Xu,%d))%s", rel & (LS - 16), rt, back(next).c_str());
-            case 0x047: return fmt("if(ST(0x%05Xu,%d))%s", (a + rel) & (LS - 16), rt, back(next).c_str());
+            case 0x047: return fmt("if(ST(0x%05Xu+D,%d))%s", (a + rel) & (LS - 16), rt, back(next).c_str());
             }
         }
         {
@@ -344,13 +355,13 @@ struct Gen {
         switch (op11) {
         case 0x001: case 0x201: case 0x002: case 0x003: case 0x1AC: case 0x10C: case 0x3BA: return "";
         // channels: the SPU's own (the MFC, events) here, the host's (mailboxes, signals) and waits by the interpreter
-        case 0x00D: return fmt("{uint32_t v_;if(!s->rdch(s,%d,&v_)){s->pc=0x%05Xu;return;}memset(&R(%d),0,16);VW(R(%d),0)=v_;}", ra, a, rt, rt);
-        case 0x00F: return fmt("{uint32_t v_;if(!s->rchcnt(s,%d,&v_)){s->pc=0x%05Xu;return;}memset(&R(%d),0,16);VW(R(%d),0)=v_;}", ra, a, rt, rt);
-        case 0x10D: return fmt("{int r_=s->wrch(s,%d,VW(R(%d),0));if(r_!=1){s->pc=r_?0x%05Xu:0x%05Xu;return;}}", ra, rt, next, a);
+        case 0x00D: return fmt("{uint32_t v_;if(!s->rdch(s,%d,&v_)){s->pc=%s;return;}memset(&R(%d),0,16);VW(R(%d),0)=v_;}", ra, P(a).c_str(), rt, rt);
+        case 0x00F: return fmt("{uint32_t v_;if(!s->rchcnt(s,%d,&v_)){s->pc=%s;return;}memset(&R(%d),0,16);VW(R(%d),0)=v_;}", ra, P(a).c_str(), rt, rt);
+        case 0x10D: return fmt("{int r_=s->wrch(s,%d,VW(R(%d),0));if(r_!=1){s->pc=r_?%s:%s;return;}}", ra, rt, P(next).c_str(), P(a).c_str());
         case 0x398: return fmt("memset(&R(%d),0,16);", rt);
         case 0x1A8: return fl + indirect(fmt("VW(R(%d),0)", ra).c_str());
         case 0x1A9: case 0x1AB:
-            return fmt("{uint32_t t_=VW(R(%d),0);spu_link(s,%d,0x%05Xu);", ra, rt, next) + fl + indirect("t_") + "}";
+            return fmt("{uint32_t t_=VW(R(%d),0);spu_link(s,%d,%s);", ra, rt, P(next).c_str()) + fl + indirect("t_") + "}";
         case 0x128: return fl + fmt("if(VW(R(%d),0)==0){", rt) + indirect(fmt("VW(R(%d),0)", ra).c_str()) + "}";
         case 0x129: return fl + fmt("if(VW(R(%d),0)!=0){", rt) + indirect(fmt("VW(R(%d),0)", ra).c_str()) + "}";
         case 0x12A: return fl + fmt("if(VH(R(%d),1)==0){", rt) + indirect(fmt("VW(R(%d),0)", ra).c_str()) + "}";
@@ -386,14 +397,14 @@ struct Gen {
         out += fmt("const uint8_t spu_l%d[] = {", id);
         for (size_t k = 0; k < lm.size(); ++k) out += fmt("%s%u,", k % 32 ? "" : "\n", lm[k]);
         out += "};\n";
-        out += fmt("#define ST(a, t) spu_stq_c(s, (a), (t), 0x%05Xu, 0x%05Xu, spu_l%d)\n", sec.lo, sec.hi, id);
+        out += fmt("#define ST(a, t) spu_stq_c(s, (a), (t), 0x%05Xu + D, 0x%05Xu + D, spu_l%d)\n", sec.lo, sec.hi, id);
         for (uint32_t k = 0; k < nchunks; ++k) out += "static void " + cname(k) + "(SpuState* s);\n";
-        out += "void " + fname() + "(SpuState* s) {\n    uint32_t o = s->pc - 0x" + fmt("%05Xu", sec.lo) + ";\n    switch (o / 0x" + fmt("%X", CHUNK) + "u) {\n";
+        out += "void " + fname() + "(SpuState* s) {\n    uint32_t o = s->pc - s->delta - 0x" + fmt("%05Xu", sec.lo) + ";\n    switch (o / 0x" + fmt("%X", CHUNK) + "u) {\n";
         for (uint32_t k = 0; k < nchunks; ++k) out += fmt("    case %u: if (o < 0x%Xu) SPU_TAIL(%s); return;\n", k, sec.hi - sec.lo, cname(k).c_str());
         out += "    }\n}\n";
         for (uint32_t k = 0; k < nchunks; ++k) {
             uint32_t c0 = sec.lo + k * CHUNK, c1 = std::min(sec.hi, c0 + CHUNK);
-            out += "static void " + cname(k) + "(SpuState* s) {\n    switch (s->pc) {\n";
+            out += "static void " + cname(k) + "(SpuState* s) {\n    const uint32_t D = s->delta;\n    switch (s->pc - D) {\n";
             for (auto it = labels.lower_bound(c0); it != labels.end() && *it < c1; ++it) out += fmt("    case 0x%05Xu: goto L_%05X;\n", *it, *it);
             out += "    default: return;\n    }\n";
             for (uint32_t a = c0; a < c1; a += 4) {
@@ -402,8 +413,8 @@ struct Gen {
                 else out += back(a);   // not known to be code: the interpreter's
                 out += "\n";
             }
-            if (c1 < sec.hi) out += fmt("s->pc=0x%05Xu;SPU_TAIL(%s);\n", c1, cname(k + 1).c_str());
-            else out += fmt("s->pc=0x%05Xu;return;\n", c1 & (LS - 4));
+            if (c1 < sec.hi) out += fmt("s->pc=%s;SPU_TAIL(%s);\n", P(c1).c_str(), cname(k + 1).c_str());
+            else out += fmt("s->pc=%s;return;\n", P(c1 & (LS - 4)).c_str());
             out += "}\n";
         }
     }
@@ -525,6 +536,7 @@ bool recomp_spu(const Ps3Elf& e, const std::string& out_dir, RecompSpuStats& st,
         s.hi = im.ls + (im.size & ~3u);
         s.bytes.assign(p, p + (s.hi - s.lo));
         s.roots.push_back(s.lo);   // (entered at its start)
+        s.ea = im.ea;
         st.extra += add(std::move(s));
     }
     for (auto& img : find_spu_programs(e)) {
@@ -552,10 +564,10 @@ bool recomp_spu(const Ps3Elf& e, const std::string& out_dir, RecompSpuStats& st,
             table += fmt("0x%Xu,", (uint32_t)b[k] | b[k + 1] << 8 | b[k + 2] << 16 | (uint32_t)b[k + 3] << 24);
         }
         table += "};\n";
-        entries += fmt("{0x%05Xu,0x%05Xu,(const uint8_t*)spu_b%zu,spu_s%zu,spu_l%zu},\n", secs[i].lo, secs[i].hi, i, i, i);
+        entries += fmt("{0x%05Xu,0x%05Xu,(const uint8_t*)spu_b%zu,spu_s%zu,spu_l%zu,0x%08Xu},\n", secs[i].lo, secs[i].hi, i, i, i, secs[i].ea);
         st.sections++;
     }
-    table += "const SpuSection spu_sections[] = {\n" + entries + (secs.empty() ? "{0,0,0,0,0}\n" : "") + "};\n";
+    table += "const SpuSection spu_sections[] = {\n" + entries + (secs.empty() ? "{0,0,0,0,0,0}\n" : "") + "};\n";
     table += fmt("const unsigned spu_sections_n = %zu;\n", secs.size());
     if (!write_if_changed(out_dir + "/spu_table.c", table)) { err = "can't write spu_table.c"; return false; }
     return true;

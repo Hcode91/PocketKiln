@@ -100,6 +100,7 @@ struct LineLock {
     ~LineLock() { f.clear(std::memory_order_release); }
     LineLock(const LineLock&) = delete;
 };
+std::string cpu_report(uint64_t frames);   // each thread's processor time for each of [frames] frames since the last call
 void stuck_report();   // each thread and what it is waiting in, to the log
 std::string hle_name(uint32_t slot);
 void dump_threads(const char* why);   // each thread: name and its last function entries

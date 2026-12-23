@@ -47,6 +47,7 @@ struct Spurs {
     std::condition_variable cv;
     std::map<uint32_t, uint32_t> ports;   // SPU event port -> event queue id
     uint64_t port_bits = 0;
+    int kicks = 0;        // SPUs still to be sent looking for work the game said there is (spurs_wake), under m
 };
 static std::mutex g_spurs_m;
 static std::map<uint32_t, Spurs*> g_spurs;
@@ -55,7 +56,11 @@ static Spurs* spurs_at(uint32_t ea) {
     auto it = g_spurs.find(ea);
     return it == g_spurs.end() ? nullptr : it->second;
 }
-static void spurs_wake(Spurs* s) { s->cv.notify_all(); }
+// the game says there is work for n SPUs: that many of those waiting between looks go and look
+static void spurs_wake(Spurs* s, int n = 8) {
+    { std::lock_guard<std::mutex> g(s->m); s->kicks = std::min(std::max(s->kicks, 0) + std::max(n, 1), s->nspus); }
+    s->cv.notify_all();
+}
 
 static uint8_t rb(uint32_t a) { return __atomic_load_n(PPUMEM + a, __ATOMIC_SEQ_CST); }
 static void wb(uint32_t a, uint8_t v) { LineLock g(a); __atomic_store_n(PPUMEM + a, v, __ATOMIC_SEQ_CST); }
@@ -184,6 +189,13 @@ static void spu_kernel(SpuThread* tp) {
         return 0;
     };
 
+    // A workload's policy module asked to run when it has no work looks through its lists and comes back (inFAMOUS's
+    // job manager: about 4000 branches, with some hundreds of bytes fetched; a job fetches its code and data, far
+    // more). A real SPU does that flat out. Here an SPU that found nothing waits before it looks again, a little
+    // longer each time up to 2 ms, and at once when the game says there is work (kicks: cellSpursReadyCountStore,
+    // which inFAMOUS calls for its jobs, with how many SPUs it wants: that many go). Before, every SPU looked every 0.3 ms whatever happened, 20,000 looks for
+    // each picture of the city: one whole second of processor time a frame.
+    int looks = 0;   // in a row that found nothing
     for (;;) {
         uint32_t w;
         {
@@ -201,6 +213,7 @@ static void spu_kernel(SpuThread* tp) {
         if (size > LS_SIZE - LS_PM) size = LS_SIZE - LS_PM;
         memcpy(c.ls + LS_PM, PPUMEM + addr, size);
         c.ls_written(LS_PM, size);
+        c.note_load(LS_PM, addr, size);
         c.gets[c.ngets++ % 32] = {LS_PM, addr, size};
         c.ls32w(KC_WKLADDR, 0);
         c.ls32w(KC_WKLADDR + 4, addr);
@@ -218,7 +231,7 @@ static void spu_kernel(SpuThread* tp) {
         c.ints = false;
         c.event_mask = c.event_stat = c.list_stall = 0;
         for (auto& l : c.stalled) l.active = false;
-        uint64_t before = c.insns;
+        uint64_t before = c.insns, before_got = c.got_bytes;
         if (g_trace >= 2) log("SPU %d runs workload %u (module %08X, %X bytes, arg %llX)", t.num, w, addr, size, (unsigned long long)arg);
         c.run();
         if (g_trace >= 2) log("SPU %d leaves workload %u at %05X (%llu instructions so far)", t.num, w, c.pc, (unsigned long long)c.insns);
@@ -228,11 +241,14 @@ static void spu_kernel(SpuThread* tp) {
         }
         t.cur_wid = 0x20;
         c.ls32w(KC_WKLID, 0x20);
-        // a policy module that found nothing to do (an idle-SPU poll): don't spin the host core flat out
-        if (c.insns - before < 5000) {
+        // a policy module that found nothing to do: wait before the next look, unless the game has said since that
+        // there is work
+        if (c.insns - before < 5000 && c.got_bytes - before_got < 2048) {
             std::unique_lock<std::mutex> lk(sp.m);
-            sp.cv.wait_for(lk, std::chrono::microseconds(300));
-        }
+            int us = looks < 2 ? 100 : looks < 6 ? 300 : looks < 12 ? 1000 : 2000;
+            if (looks < 100) ++looks;
+            if (sp.cv.wait_for(lk, std::chrono::microseconds(us), [&] { return sp.kicks > 0; })) { --sp.kicks; looks = std::min(looks, 2); }
+        } else looks = 0;
         if (c.pc != LS_EXIT + 4 && c.stop_code != STOP_EXIT) std::this_thread::sleep_for(std::chrono::milliseconds(50));   // a fault: don't spin
     }
 }
@@ -338,7 +354,7 @@ HLE(cellSpursReadyCountStore) {   // (spurs, wid, value)
         std::lock_guard<std::mutex> g(sp->m);
         wb(sp->ea + SP_READY + A32(1), (uint8_t)A32(2));
     }
-    spurs_wake(sp);
+    spurs_wake(sp, (int)A32(2));
     return CELL_OK;
 }
 HLE(cellSpursGetInfo) {   // (spurs, info*): CellSpursInfo is 0x118 bytes
