@@ -25,6 +25,15 @@ class Ps2GameActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativePad(buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int)
 
     private var started = false
+    private var pad: PadControls? = null
+
+    /** Back: the pause menu (the game waits while it, or the on-screen controls' editing, is up). */
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        val p = pad ?: return finish()
+        if (started) nativePause(true)
+        p.pauseMenu(this, quit = { finish() }, closed = { if (started) nativePause(false); hideBars() })
+    }
     private lateinit var view: SurfaceView
 
     // the on-screen pad's state and a controller's, combined
@@ -45,6 +54,8 @@ class Ps2GameActivity : Activity(), SurfaceHolder.Callback {
             touchSticks = intArrayOf(stick(lx), stick(-ly), stick(rx), stick(-ry))
             sendPad()
         }
+        pad.layoutKey = intent.getStringExtra("save")
+        this.pad = pad
         val root = FrameLayout(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
             addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, android.view.Gravity.CENTER))

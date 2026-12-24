@@ -36,7 +36,8 @@ class PadControls(
     private val cameraMouse: Boolean = false,
     private val onChange: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) -> Unit,
 ) : View(context) {
-    private class Btn(val def: GameConfig.PadButton, val bit: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f)
+    private class Btn(val def: GameConfig.PadButton, val bit: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f,
+                      var r0: Float = 0f)   // (r0: its size before the player's own)
 
     private val btns = buttons.mapNotNull { b ->
         val bit = BITS[b.button.uppercase()] ?: return@mapNotNull null
@@ -64,7 +65,68 @@ class PadControls(
     private var camAt = 0L
     private var camMx = 0f; private var camMy = 0f   // mouse movement not sent yet (under a count)
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+    // ---- the player's own layout: where they have put each button and how big (edit mode), kept for the game ----
+    /** The name the layout is kept under (the game). Null: the buttons can't be rearranged. */
+    var layoutKey: String? = null
+        set(v) { field = v; loadLayout(); if (width > 0) place(width, height) }
+    /** Edit mode: buttons are dragged to move them, and made bigger or smaller; nothing goes to the game. */
+    var editing = false
+        private set
+    /** Edit mode ended (Done, or stopEditing). */
+    var onEditDone: () -> Unit = {}
+    private val custom = HashMap<String, FloatArray>()   // button -> x and y (fractions of the screen), size (times its own)
+    private var chosen: Btn? = null
+    private var dragId = -1
+    private var dragDx = 0f; private var dragDy = 0f
+    private val bar = ArrayList<Pair<String, android.graphics.RectF>>()
+
+    private fun prefs() = context.getSharedPreferences("pad_layouts", Context.MODE_PRIVATE)
+    private fun loadLayout() {
+        custom.clear()
+        val key = layoutKey ?: return
+        runCatching {
+            val j = org.json.JSONObject(prefs().getString(key, "{}") ?: "{}")
+            for (name in j.keys()) {
+                val a = j.getJSONArray(name)
+                custom[name] = floatArrayOf(a.getDouble(0).toFloat(), a.getDouble(1).toFloat(), a.getDouble(2).toFloat())
+            }
+        }
+    }
+    private fun saveLayout() {
+        val key = layoutKey ?: return
+        val j = org.json.JSONObject()
+        for ((name, v) in custom) j.put(name, org.json.JSONArray().put(v[0].toDouble()).put(v[1].toDouble()).put(v[2].toDouble()))
+        prefs().edit().putString(key, j.toString()).apply()
+    }
+    private fun keep(b: Btn) {
+        if (width <= 0 || height <= 0 || b.r0 <= 0f) return
+        custom[b.def.button.uppercase()] = floatArrayOf(b.cx / width, b.cy / height, b.r / b.r0)
+    }
+    fun startEditing() {
+        if (layoutKey == null || editing) return
+        held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f
+        report()
+        editing = true; chosen = null; dragId = -1
+        invalidate()
+    }
+    fun stopEditing() {
+        if (!editing) return
+        editing = false; chosen = null; dragId = -1
+        saveLayout()
+        invalidate()
+        onEditDone()
+    }
+    /** Every button back where the game's layout has it. */
+    fun resetLayout() {
+        custom.clear()
+        saveLayout()
+        if (width > 0) place(width, height)
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = place(w, h)
+
+    private fun place(w: Int, h: Int) {
         unit = min(w, h) / 10f
         stickR = unit * 1.5f
         val fx = w - unit * 2.6f; val fy = h - unit * 2.4f   // centre of the face buttons
@@ -90,7 +152,19 @@ class PadControls(
                 "RIGHT" -> { b.cx = unit * 2.6f; b.cy = h - unit * 5.5f; b.r = unit * 0.5f }
                 else -> {}
             }
+            b.r0 = b.r
+            custom[b.def.button.uppercase()]?.let { c ->
+                b.r = b.r0 * c[2].coerceIn(0.5f, 2.2f)
+                b.cx = (c[0] * w).coerceIn(b.r * 0.5f, w - b.r * 0.5f)
+                b.cy = (c[1] * h).coerceIn(b.r * 0.5f, h - b.r * 0.5f)
+            }
         }
+        // edit mode's bar, in the middle of the screen
+        bar.clear()
+        val names = listOf("Smaller", "Bigger", "Reset", "Done")
+        val bw = unit * 2.1f; val bh = unit * 0.95f; val gap = unit * 0.2f
+        val x0 = (w - (bw * names.size + gap * (names.size - 1))) / 2f; val y0 = h / 2f - bh / 2f
+        for ((k, n) in names.withIndex()) bar += n to android.graphics.RectF(x0 + k * (bw + gap), y0, x0 + k * (bw + gap) + bw, y0 + bh)
     }
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -98,7 +172,64 @@ class PadControls(
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 255, 255); textAlign = Paint.Align.CENTER; isFakeBoldText = true }
     private fun tint(rgb: Int, a: Int) = Color.argb(a, (rgb shr 16) and 255, (rgb shr 8) and 255, rgb and 255)
 
+    private fun drawEditing(canvas: Canvas) {
+        canvas.drawColor(Color.argb(110, 0, 0, 0))
+        text.textSize = unit * 0.36f
+        canvas.drawText("Drag a button to move it. Tap one, then Smaller or Bigger, to resize it.", width / 2f, height / 2f - unit * 0.85f, text)
+        for ((name, r) in bar) {
+            val off = (name == "Smaller" || name == "Bigger") && chosen == null
+            fill.color = Color.argb(if (off) 90 else 220, 40, 44, 56)
+            canvas.drawRoundRect(r, unit * 0.2f, unit * 0.2f, fill)
+            rim.strokeWidth = unit * 0.04f
+            canvas.drawRoundRect(r, unit * 0.2f, unit * 0.2f, rim)
+            text.textSize = unit * 0.38f
+            text.alpha = if (off) 110 else 235
+            canvas.drawText(name, r.centerX(), r.centerY() + text.textSize * 0.35f, text)
+            text.alpha = 235
+        }
+        chosen?.let { b ->
+            rim.strokeWidth = unit * 0.07f
+            rim.color = Color.argb(255, 255, 214, 64)
+            canvas.drawCircle(b.cx, b.cy, b.r + unit * 0.12f, rim)
+            rim.color = Color.argb(170, 255, 255, 255)
+        }
+    }
+
+    private fun editTouch(e: MotionEvent) {
+        val i = e.actionIndex
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val x = e.getX(i); val y = e.getY(i)
+                val hit = bar.firstOrNull { it.second.contains(x, y) }?.first
+                when (hit) {
+                    "Done" -> { stopEditing(); return }
+                    "Reset" -> { chosen = null; resetLayout() }
+                    "Smaller", "Bigger" -> chosen?.let { b ->
+                        b.r = (b.r * if (hit == "Bigger") 1.1f else 1f / 1.1f).coerceIn(b.r0 * 0.5f, b.r0 * 2.2f)
+                        keep(b); saveLayout()
+                    }
+                    else -> {
+                        val b = buttonAt(x, y)
+                        chosen = b
+                        if (b != null) { dragId = e.getPointerId(i); dragDx = b.cx - x; dragDy = b.cy - y }
+                    }
+                }
+            }
+            MotionEvent.ACTION_MOVE -> chosen?.let { b ->
+                val k = e.findPointerIndex(dragId)
+                if (k >= 0) {
+                    b.cx = (e.getX(k) + dragDx).coerceIn(b.r * 0.5f, width - b.r * 0.5f)
+                    b.cy = (e.getY(k) + dragDy).coerceIn(b.r * 0.5f, height - b.r * 0.5f)
+                    keep(b)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { if (dragId >= 0) saveLayout(); dragId = -1 }
+        }
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
+        if (editing) drawEditing(canvas)
         val down = held.values.fold(0) { acc, b -> acc or (b?.bit ?: 0) }
         for (b in btns) {
             val on = down and b.bit != 0
@@ -128,6 +259,7 @@ class PadControls(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (editing) { editTouch(e); return true }
         val i = e.actionIndex
         // (each finger comes here on its own, as its own ACTION_DOWN: the layout splits touches between views)
         if (e.actionMasked == MotionEvent.ACTION_DOWN && buttonAt(e.getX(i), e.getY(i)) == null &&
@@ -225,6 +357,26 @@ class PadControls(
         val lt = if (bits and LT_BIT != 0) 255 else 0
         val rt = if (bits and RT_BIT != 0) 255 else 0
         onChange(bits and 0xFFFF, lx, ly, rx, ry, lt, rt)
+    }
+
+    /**
+     * The menu a player's Back opens over a game played with this pad: back to the game, rearranging the on-screen
+     * buttons, putting them back, and leaving. [closed] runs when the menu (and any editing) is over.
+     */
+    fun pauseMenu(activity: android.app.Activity, quit: () -> Unit, closed: () -> Unit) {
+        if (editing) { stopEditing(); return }
+        val items = mutableListOf<Pair<String, () -> Unit>>("Back to the game" to {})
+        var toEdit = false
+        if (layoutKey != null) {
+            items += "Edit on-screen controls" to { toEdit = true; onEditDone = closed; startEditing() }
+            if (custom.isNotEmpty()) items += "Reset on-screen controls" to { resetLayout() }
+        }
+        items += "Quit" to quit
+        android.app.AlertDialog.Builder(activity)
+            .setTitle("Paused")
+            .setItems(items.map { it.first }.toTypedArray()) { _, k -> items[k].second() }
+            .setOnDismissListener { if (!toEdit) closed() }
+            .show()
     }
 
     companion object {

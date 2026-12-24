@@ -27,6 +27,15 @@ class VitaGameActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeTouches(ids: IntArray, xs: FloatArray, ys: FloatArray, n: Int)
 
     private var started = false
+    private var pad: PadControls? = null
+
+    /** Back: the pause menu (the game waits while it, or the on-screen controls' editing, is up). */
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        val p = pad ?: return finish()
+        if (started) nativePause(true)
+        p.pauseMenu(this, quit = { finish() }, closed = { if (started) nativePause(false); hideBars() })
+    }
     private lateinit var view: SurfaceView
 
     // the on-screen pad's state and a controller's, combined
@@ -50,6 +59,8 @@ class VitaGameActivity : Activity(), SurfaceHolder.Callback {
         // a touch that starts off the buttons is the Vita's screen, except at the bottom left, where the d-pad /
         // left stick appears under the thumb
         pad.passThrough = { x, y -> !(x < pad.width * 0.22f && y > pad.height * 0.4f) }
+        pad.layoutKey = intent.getStringExtra("save")
+        this.pad = pad
         setContentView(FrameLayout(this).apply {
             addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
             addView(pad, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))

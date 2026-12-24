@@ -152,6 +152,7 @@ class WiiuWebActivity : Activity() {
         }
         // touches on the GamePad's screen (off the buttons) go to the game's GamePad page
         pad.passThrough = { x, y -> gpRect?.contains(x, y) == true }
+        pad.layoutKey = "wiiu:$id"
 
         val root = FrameLayout(this)
         root.addView(web, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -406,7 +407,7 @@ class WiiuWebActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        web.evaluateJavascript("window.kilnSave && kilnSave()") { finish() }
+        pad.pauseMenu(this, quit = { web.evaluateJavascript("window.kilnSave && kilnSave()") { finish() } }, closed = { immersive() })
     }
 
     override fun onDestroy() {
