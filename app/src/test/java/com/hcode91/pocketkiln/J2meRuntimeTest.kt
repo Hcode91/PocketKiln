@@ -76,8 +76,8 @@ class J2meRuntimeTest {
         assertEquals(a, out[0])
         // the top-left pixel's bottom-right quarter becomes b (b above-right... both neighbours b)
         assertEquals(b, out[1 * 4 + 1])
-        assertArrayEquals(IntArray(16) { 7 }, Scaler.scale(IntArray(4) { 7 }, 2, 2, 2, true))
-        assertEquals(36, Scaler.scale(IntArray(1) { 5 }, 1, 1, 6, true).size)
+        assertArrayEquals(IntArray(16) { 7 }, Scaler.scale(IntArray(4) { 7 }, 2, 2, 2, Scaler.FILTER_SCALEX))
+        assertEquals(36, Scaler.scale(IntArray(1) { 5 }, 1, 1, 6, Scaler.FILTER_SCALEX).size)
     }
 
     @Test fun recordStoresAreKept() {
