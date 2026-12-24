@@ -144,7 +144,7 @@ class Ps3GameActivity : Activity(), SurfaceHolder.Callback {
         const val TRIANGLE = 0x0010; const val CIRCLE = 0x0020; const val CROSS = 0x0040; const val SQUARE = 0x0080
 
         /** The DualShock 3's buttons on screen, where an Xbox pad has them (PadControls): Cross bottom, Circle right,
-         *  Square left, Triangle top; L1 / R1 and L2 / R2 above them; Start and Select at the top; L3 and R3. */
+         *  Square left, Triangle top; L1 / R1 and L2 / R2 above them; Start and Select at the top; L3 and R3; the d-pad. */
         private val BUTTONS = listOf(
             GameConfig.PadButton("Cross", "A", "ps_cross"),
             GameConfig.PadButton("Circle", "B", "ps_circle"),
@@ -157,7 +157,12 @@ class Ps3GameActivity : Activity(), SurfaceHolder.Callback {
             GameConfig.PadButton("L3", "LS", ""),
             GameConfig.PadButton("R3", "RS", ""),
             GameConfig.PadButton("Start", "START", ""),
-            GameConfig.PadButton("Select", "BACK", ""))
+            GameConfig.PadButton("Select", "BACK", ""),
+            // the d-pad, a small cross above the stick (the editor moves it, or takes it off)
+            GameConfig.PadButton("\u25B2", "UP", ""),
+            GameConfig.PadButton("\u25BC", "DOWN", ""),
+            GameConfig.PadButton("\u25C0", "LEFT", ""),
+            GameConfig.PadButton("\u25B6", "RIGHT", ""))
 
         /** PadControls' (Xbox) bits as the PS3's */
         private fun ps3Bits(b: Int): Int {

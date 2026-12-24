@@ -7,7 +7,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 - **PS2, PS3, Vita and Wii U games: the on-screen buttons can be rearranged, and Back opens a pause menu.** These
   players had no menu at all (Back left the game at once). Back now pauses and offers "Edit on-screen controls":
   drag a button to move it, tap one and use Smaller / Bigger to resize it, Reset puts them all back. The layout is
-  kept for each game.
+  kept for each game. PS2 and PS3 games also get a d-pad on screen (a small cross above the stick; they had none),
+  which the editor moves and resizes as one piece, or takes off ("No d-pad" / "Add d-pad").
 - **PS2: sound.** The PS2 player had none. Two parts are in: the PCM that CRI's ADX hands to its IOP driver (movies'
   sound and streamed music: SmackDown vs. Raw 2007's intro movies and menu music), and Sony's SCREAM / 989snd driver
   (sound effects from sound banks), played by OpenGOAL's reimplementation of it (ISC, `third_party/989snd`). Both are

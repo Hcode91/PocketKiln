@@ -79,6 +79,11 @@ class PadControls(
     private var dragId = -1
     private var dragDx = 0f; private var dragDy = 0f
     private val bar = ArrayList<Pair<String, android.graphics.RectF>>()
+    // the d-pad's four buttons are one thing in the editor: moved and resized together, and taken off or put back
+    private val dpad get() = btns.filter { it.bit and (UP or DOWN or LEFT or RIGHT) != 0 }
+    private fun inDpad(b: Btn) = b.bit and (UP or DOWN or LEFT or RIGHT) != 0
+    private val dpadOff get() = custom.containsKey(DPAD_OFF)
+    private fun shown(b: Btn) = !(inDpad(b) && dpadOff)
 
     private fun prefs() = context.getSharedPreferences("pad_layouts", Context.MODE_PRIVATE)
     private fun loadLayout() {
@@ -161,7 +166,7 @@ class PadControls(
         }
         // edit mode's bar, in the middle of the screen
         bar.clear()
-        val names = listOf("Smaller", "Bigger", "Reset", "Done")
+        val names = listOfNotNull("Smaller", "Bigger", if (dpad.isNotEmpty()) "D-pad" else null, "Reset", "Done")
         val bw = unit * 2.1f; val bh = unit * 0.95f; val gap = unit * 0.2f
         val x0 = (w - (bw * names.size + gap * (names.size - 1))) / 2f; val y0 = h / 2f - bh / 2f
         for ((k, n) in names.withIndex()) bar += n to android.graphics.RectF(x0 + k * (bw + gap), y0, x0 + k * (bw + gap) + bw, y0 + bh)
@@ -184,13 +189,14 @@ class PadControls(
             canvas.drawRoundRect(r, unit * 0.2f, unit * 0.2f, rim)
             text.textSize = unit * 0.38f
             text.alpha = if (off) 110 else 235
-            canvas.drawText(name, r.centerX(), r.centerY() + text.textSize * 0.35f, text)
+            val shownName = if (name == "D-pad") (if (dpadOff) "Add d-pad" else "No d-pad") else name
+            canvas.drawText(shownName, r.centerX(), r.centerY() + text.textSize * 0.35f, text)
             text.alpha = 235
         }
-        chosen?.let { b ->
+        chosen?.let { c ->
             rim.strokeWidth = unit * 0.07f
             rim.color = Color.argb(255, 255, 214, 64)
-            canvas.drawCircle(b.cx, b.cy, b.r + unit * 0.12f, rim)
+            for (b in if (inDpad(c)) dpad else listOf(c)) canvas.drawCircle(b.cx, b.cy, b.r + unit * 0.12f, rim)
             rim.color = Color.argb(170, 255, 255, 255)
         }
     }
@@ -204,9 +210,23 @@ class PadControls(
                 when (hit) {
                     "Done" -> { stopEditing(); return }
                     "Reset" -> { chosen = null; resetLayout() }
-                    "Smaller", "Bigger" -> chosen?.let { b ->
-                        b.r = (b.r * if (hit == "Bigger") 1.1f else 1f / 1.1f).coerceIn(b.r0 * 0.5f, b.r0 * 2.2f)
-                        keep(b); saveLayout()
+                    "D-pad" -> {
+                        if (dpadOff) custom.remove(DPAD_OFF) else custom[DPAD_OFF] = floatArrayOf(1f, 0f, 0f)
+                        chosen = null
+                        saveLayout()
+                    }
+                    "Smaller", "Bigger" -> chosen?.let { c ->
+                        val group = if (inDpad(c)) dpad else listOf(c)
+                        val was = c.r / c.r0
+                        val now = (was * if (hit == "Bigger") 1.1f else 1f / 1.1f).coerceIn(0.5f, 2.2f)
+                        // (the d-pad grows about its middle: its buttons move apart as they get bigger)
+                        val mx = group.map { it.cx }.average().toFloat(); val my = group.map { it.cy }.average().toFloat()
+                        for (b in group) {
+                            b.cx = mx + (b.cx - mx) * now / was; b.cy = my + (b.cy - my) * now / was
+                            b.r = b.r0 * now
+                            keep(b)
+                        }
+                        saveLayout()
                     }
                     else -> {
                         val b = buttonAt(x, y)
@@ -215,12 +235,17 @@ class PadControls(
                     }
                 }
             }
-            MotionEvent.ACTION_MOVE -> chosen?.let { b ->
+            MotionEvent.ACTION_MOVE -> chosen?.let { c ->
                 val k = e.findPointerIndex(dragId)
                 if (k >= 0) {
-                    b.cx = (e.getX(k) + dragDx).coerceIn(b.r * 0.5f, width - b.r * 0.5f)
-                    b.cy = (e.getY(k) + dragDy).coerceIn(b.r * 0.5f, height - b.r * 0.5f)
-                    keep(b)
+                    val group = if (inDpad(c)) dpad else listOf(c)
+                    // as far as the finger went, but no button of the group off the screen
+                    var dx = e.getX(k) + dragDx - c.cx; var dy = e.getY(k) + dragDy - c.cy
+                    for (b in group) {
+                        dx = dx.coerceIn(b.r * 0.5f - b.cx, width - b.r * 0.5f - b.cx)
+                        dy = dy.coerceIn(b.r * 0.5f - b.cy, height - b.r * 0.5f - b.cy)
+                    }
+                    for (b in group) { b.cx += dx; b.cy += dy; keep(b) }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { if (dragId >= 0) saveLayout(); dragId = -1 }
@@ -232,6 +257,7 @@ class PadControls(
         if (editing) drawEditing(canvas)
         val down = held.values.fold(0) { acc, b -> acc or (b?.bit ?: 0) }
         for (b in btns) {
+            if (!shown(b)) continue
             val on = down and b.bit != 0
             fill.color = tint(b.rgb, if (on) 230 else 120)
             canvas.drawCircle(b.cx, b.cy, b.r, fill)
@@ -255,7 +281,7 @@ class PadControls(
     }
 
     private fun buttonAt(x: Float, y: Float): Btn? =
-        btns.filter { hypot(x - it.cx, y - it.cy) <= it.r * 1.25f }.minByOrNull { hypot(x - it.cx, y - it.cy) }
+        btns.filter { shown(it) && hypot(x - it.cx, y - it.cy) <= it.r * 1.25f }.minByOrNull { hypot(x - it.cx, y - it.cy) }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -382,6 +408,7 @@ class PadControls(
     companion object {
         const val UP = 0x0001; const val DOWN = 0x0002; const val LEFT = 0x0004; const val RIGHT = 0x0008
         const val LT_BIT = 0x10000; const val RT_BIT = 0x20000
+        private const val DPAD_OFF = "_DPAD_OFF"   // (in a kept layout: the d-pad taken off)
         /** Mouse counts for a drag of one unit (a tenth of the screen's short side), with "pad_camera_mouse" */
         const val MOUSE_PER_UNIT = 120f
         /** A button's bit in the state reported (as named in "pad_buttons"), 0 if unknown. */
@@ -392,6 +419,6 @@ class PadControls(
             "Y" to 0x8000, "LT" to LT_BIT, "RT" to RT_BIT)
         private val COLOURS = mapOf(
             "A" to 0x2E9E4A, "B" to 0xC8322E, "X" to 0x2B6FD6, "Y" to 0xD8B020, "LB" to 0x9A9AA8, "RB" to 0x9A9AA8,
-            "LT" to 0x8A8A98, "RT" to 0x8A8A98, "START" to 0xD8B020, "BACK" to 0x707080, "LS" to 0x707080, "RS" to 0x707080)
+            "LT" to 0x8A8A98, "RT" to 0x8A8A98, "UP" to 0x5A5A6A, "DOWN" to 0x5A5A6A, "LEFT" to 0x5A5A6A, "RIGHT" to 0x5A5A6A, "START" to 0xD8B020, "BACK" to 0x707080, "LS" to 0x707080, "RS" to 0x707080)
     }
 }
