@@ -104,8 +104,11 @@ class MainActivity : Activity() {
         window.navigationBarColor = Ui.BG_BOTTOM
         setContentView(buildLayout())
         refreshLibrary()
+        backup = BackupScreens(this, io) { bottomSheet(it) }
         if (savedInstanceState == null) launchFromIntent(intent)
     }
+
+    private lateinit var backup: BackupScreens
 
     // ---------------------------------------------------------------- layout
 
@@ -1186,6 +1189,7 @@ class MainActivity : Activity() {
             p.addView(menuItem(R.drawable.ic_console, "Virtual controller test") { d.dismiss(); relic.openVirtualPadTest() })
             p.addView(menuItem(R.drawable.ic_report, "Global game log") { d.dismiss(); relic.openGlobalLog() })
             p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
+            p.addView(menuItem(R.drawable.ic_download, "Back up or import everything") { d.dismiss(); backup.show(sheetPanel()) })
             p.addView(menuItem(R.drawable.ic_info, "OUYA / Android licences") { d.dismiss(); relic.showLicences() })
             p.addView(menuItem(R.drawable.ic_info, "About PocketKiln") { d.dismiss(); showAbout() })
             d.show()
@@ -1194,6 +1198,7 @@ class MainActivity : Activity() {
         p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
         if (!iphone && section != "wiiu") p.addView(menuItem(R.drawable.ic_folder, "Install from an installer (.exe) or CD image") { d.dismiss(); pickInstaller() })
         p.addView(menuItem(R.drawable.ic_account, SteamAccount.accountName(this)?.let { "Steam account: $it" } ?: "Sign in to Steam") { d.dismiss(); showSteamAccount() })
+        p.addView(menuItem(R.drawable.ic_download, "Back up or import everything") { d.dismiss(); backup.show(sheetPanel()) })
         p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
         if (!Environment.isExternalStorageManager()) p.addView(menuItem(R.drawable.ic_warning, "Allow file access") {
             d.dismiss()
@@ -1356,6 +1361,11 @@ class MainActivity : Activity() {
     }
 
     private fun busyAlert() {
+        BuildManager.current?.takeIf { it.job != BuildManager.Job.BUILD }?.let {
+            AlertDialog.Builder(this).setTitle(it.title).setMessage("Wait for it to finish before building a game.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
         AlertDialog.Builder(this).setTitle("Another game is building")
             .setMessage("${BuildManager.current?.title ?: "A game"} is building. Wait for it to finish, or pause it, before building another.")
             .setPositiveButton("OK", null).show()
@@ -1399,6 +1409,7 @@ class MainActivity : Activity() {
 
     /** Starts a game asked for by another app or a link (see the manifest); unknown or missing games stay on the library. */
     private fun launchFromIntent(i: Intent?) {
+        if (AppBackup.waiting(this)) return   // an import has to go in first: a game started now would save into what it replaces
         // a game the OUYA store downloaded: convert and install it
         if (i?.action == RelicLibrary.ACTION_IMPORT_STORE) {
             val apk = i.getStringExtra("apk")
@@ -1430,6 +1441,7 @@ class MainActivity : Activity() {
         super.onResume()
         accessBanner.visibility = if (Environment.isExternalStorageManager()) View.GONE else View.VISIBLE
         BuildManager.listen(buildWatcher)
+        backup.resumed()
         if (buildScreen == null) refreshLibrary()
         playedPc?.let { playedPc = null; if (!BuildManager.busy) askToBuildUnpacked(it) }
         pushSteamStats()
@@ -1444,6 +1456,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         BuildManager.unlisten(buildWatcher)
+        backup.paused()
         super.onPause()
     }
 
@@ -1495,6 +1508,7 @@ class MainActivity : Activity() {
         }
         val uri = data?.data ?: return
         if (resultCode != RESULT_OK) return
+        if (backup.picked(requestCode, uri)) return
         when (requestCode) {
             REQ_TREE -> {
                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)

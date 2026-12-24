@@ -35,6 +35,7 @@
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 
     <application
+        android:name=".KilnApplication"
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:allowNativeHeapPointerTagging="false"
