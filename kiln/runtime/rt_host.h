@@ -191,6 +191,14 @@ void register_user32();
 void register_misc();
 bool run_apcs(KCpu* c);   // rt_kernel32.cpp: runs the thread's queued I/O completion routines
 void set_cpu_count(uint32_t n);   // rt_kernel32.cpp: GameConfig::cpu_count (before the game starts)
+// rt_core.cpp: threads another thread can stop (GameConfig::stop_threads)
+extern bool g_stop_threads;
+bool stop_threads_on();
+uint32_t thread_dup_current();
+bool thread_exit_code(uint32_t h, uint32_t* code);
+bool thread_context(uint32_t h, uint32_t ctx);
+void user32_create_sends_no_size(bool on);   // rt_user32.cpp: GameConfig::create_sends_no_size
+extern bool g_runtime_code;         // rt_core.cpp: GameConfig::runtime_code (unknown code addresses are interpreted)
 void steam_running(uint32_t app);   // rt_misc.cpp: GameConfig::steam_running (before the game starts)
 uint32_t steam_client_interface(uint32_t app);
 void steam_post(int id, const void* data, size_t size);   // rt_misc.cpp: a callback for SteamAPI_RunCallbacks   // rt_steam.cpp: the stand-in ISteamClient

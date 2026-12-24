@@ -154,6 +154,10 @@ bool parse_game_config(const std::string& text, GameConfig& out, std::string& er
         }
     }
     if (const J* o = root.get("steam_running")) out.steam_running = o->t == J::BOOL && o->b;
+    if (const J* o = root.get("runtime_code")) out.runtime_code = o->t == J::BOOL && o->b;
+    if (const J* o = root.get("stop_threads")) out.stop_threads = o->t == J::BOOL && o->b;
+    if (const J* o = root.get("dll_thread_calls")) out.dll_thread_calls = o->t == J::BOOL && o->b;
+    if (const J* o = root.get("create_sends_no_size")) out.create_sends_no_size = o->t == J::BOOL && o->b;
     if (const J* o = root.get("steam_app")) if (o->t == J::NUM) out.steam_app = (uint32_t)o->n;
     if (const J* o = root.get("cpu_count")) if (o->t == J::NUM && o->n >= 1 && o->n <= 32) out.cpu_count = (uint32_t)o->n;
     // "first_open_set": [ { "ext": ".plr", "if": { "key": "value" }, "set": { "key": "value" } } ]

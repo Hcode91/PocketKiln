@@ -84,9 +84,13 @@ bool load_game_modules(const std::string& exe_path, const std::vector<std::strin
             if (!add(f.substr(f.find_last_of('/') + 1), f)) return false;
             continue;
         }
-        std::string p = find_in(dir, f);
+        // in the game folder, or a folder inside it ("HuniePop_Data/Mono/mono.dll"): each step found ignoring case.
+        // The module is known by its file's name alone, as the game loads it.
+        std::string p = dir, rest = f;
+        for (size_t cut; !p.empty() && (cut = rest.find('/')) != std::string::npos; rest = rest.substr(cut + 1)) p = find_in(p, rest.substr(0, cut));
+        if (!p.empty()) p = find_in(p, rest);
         if (p.empty()) { err = "the game folder has no " + f; return false; }
-        if (!add(f, p)) return false;
+        if (!add(rest, p)) return false;
     }
     // the ranges taken so far (64 KB aligned)
     std::vector<std::pair<uint64_t, uint64_t>> taken;

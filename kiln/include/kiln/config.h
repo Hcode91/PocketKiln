@@ -125,6 +125,19 @@ struct GameConfig {
     // "steam_app": its Steam app id, which the game may ask for
     bool steam_running = false;
     uint32_t steam_app = 0;
+    // "runtime_code": true: the game makes x86 code as it runs (an old Unity game: Mono's JIT). Calls to addresses
+    // no recompiled function starts at are run by the runtime's interpreter (rt_x86interp.cpp), not an error.
+    bool runtime_code = false;
+    // "create_sends_no_size": true: CreateWindowEx doesn't send WM_SIZE for a window made hidden (Windows sends it
+    // when the window is first shown). Unity's player resizes its graphics device on WM_SIZE, before it has one.
+    bool create_sends_no_size = false;
+    // "dll_thread_calls": true: the game's own DLLs are told of each new thread and of its end (DllMain with
+    // DLL_THREAD_ATTACH / DETACH), as Windows does. Mono's garbage collector learns of threads that way.
+    bool dll_thread_calls = false;
+    // "stop_threads": true: SuspendThread really stops another thread (at its next safe point), GetThreadContext
+    // gives its registers, GetExitCodeThread says whether it still runs, and a duplicated "current thread" handle
+    // works from other threads. A garbage collector that stops the world (Mono's) needs all four.
+    bool stop_threads = false;
     // "cpu_count": the number of processors GetSystemInfo reports (default 1). Devil May Cry 4 takes a buggy
     // single-core loading path with 1 (it crashes on the first mission's character models)
     uint32_t cpu_count = 0;

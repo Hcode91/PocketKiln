@@ -1,0 +1,27 @@
+{
+  "id": "huniepop-gog",
+  "title": "HuniePop (GOG)",
+  "platform": "win32-x86",
+  "exe": "HuniePop.exe",
+  "sha1": "d9fca021c61a744039a503e96a1f2367d3bca98d",
+  "version": "the GOG version (1.2.0, Unity 4.2.2)",
+  "modules": [
+    "HuniePop_Data/Mono/mono.dll"
+  ],
+  "runtime_code": true,
+  "stop_threads": true,
+  "dll_thread_calls": true,
+  "create_sends_no_size": true,
+  "touch_layout": "mouse",
+  "notes": "Work in progress: the first old Unity game (Unity 4, scripts run by Mono). HuniePop.exe (Unity's player) and mono.dll are recompiled; the game's scripts are compiled to x86 by Mono's JIT while it plays, and that code is run by the runtime's interpreter. Graphics are Direct3D 9, drawn with OpenGL ES. It reaches the title screen and the save menu; sound, saving and how fast it runs on a phone aren't checked yet.",
+  "controls": [
+    {
+      "do": "Tap",
+      "does": "Click"
+    },
+    {
+      "do": "Drag",
+      "does": "Move the mouse with the button held"
+    }
+  ]
+}

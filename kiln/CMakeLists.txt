@@ -115,6 +115,8 @@ set(KILN_GL_INCLUDE "" CACHE PATH "Extra include dir with EGL/GLES3 headers (des
 if(KILN_BUILD_RUNTIME)
     add_library(kiln_runtime STATIC
         runtime/rt_core.cpp
+        runtime/rt_x86interp.cpp
+        runtime/rt_unity.cpp
         runtime/rt_cheats.cpp
         runtime/rt_cpu.cpp
         runtime/rt_fiber.cpp

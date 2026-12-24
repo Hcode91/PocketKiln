@@ -1350,6 +1350,7 @@ void register_misc_more() {
 static void crt_same_pointer(KCpu* c) { ret_cdecl(c, arg(c, 0)); }
 static void crt_encoded_null(KCpu* c) { ret_cdecl(c, 0); }
 void register_more();   // rt_more.cpp
+void register_unity();  // rt_unity.cpp
 
 void register_misc() {
     for (const char* d : {"msvcr80.dll", "msvcr90.dll"}) {
@@ -1359,6 +1360,7 @@ void register_misc() {
         reg_data_import(d, "_adjust_fdiv", 4);
     }
     register_more();
+    register_unity();
     reg_import("imm32.dll", "ImmDisableIME", ImmDisableIME);
     reg_import("advapi32.dll", "RegQueryValueExW", RegQueryValueExW2);
     reg_import("advapi32.dll", "RegOpenKeyW", RegOpenKeyW);

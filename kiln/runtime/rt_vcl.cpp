@@ -704,6 +704,14 @@ void forms_without_web_browsers() {
 
 } // namespace
 
+// the ones here that are plain Windows, for other programs that need them (rt_unity.cpp)
+void register_vcl_plain() {
+    reg_import("kernel32.dll", "CreateFileMappingW", CreateFileMappingW);
+    reg_import("kernel32.dll", "WaitForMultipleObjectsEx", WaitForMultipleObjectsEx);
+    reg_import("kernel32.dll", "lstrcpynW", lstrcpynW);
+    reg_import("kernel32.dll", "lstrcatW", lstrcatW);
+}
+
 void register_vcl() {
     register_gdi_only();   // TBitmap and TCanvas work on real bitmaps
     forms_without_web_browsers();

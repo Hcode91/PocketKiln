@@ -1031,7 +1031,9 @@ static std::atomic<uint32_t> g_tls_next{0};
 int tls_reserve_slot() { return (int)g_tls_next.fetch_add(1); }
 static void TlsAlloc(KCpu* c) { uint32_t s = g_tls_next.fetch_add(1); ret(c, 0, s < 64 ? s : 0xFFFFFFFFu); }
 static void TlsFree(KCpu* c) { ret(c, 1, 1); }
-static uint32_t tls_slot(uint32_t i) { return rd32(cpu_current()->fs_base + 0x2C) + 4 * i; }
+// (where Windows keeps them: the TEB's TlsSlots, at 0xE10. Code may read a slot straight from there: Mono's JIT
+// compiles "the current thread" to "mov eax, fs:[0xE10 + 4 * index]".)
+static uint32_t tls_slot(uint32_t i) { return cpu_current()->fs_base + 0xE10 + 4 * i; }
 static void TlsGetValue(KCpu* c) { uint32_t i = A(0); set_last_error(0); ret(c, 1, i < 64 ? rd32(tls_slot(i)) : 0); }
 static void TlsSetValue(KCpu* c) { uint32_t i = A(0); if (i < 64) wr32(tls_slot(i), A(1)); ret(c, 2, i < 64); }
 
@@ -1467,7 +1469,11 @@ static void LCMapStringW(KCpu* c) {
     ret(c, 6, n);
 }
 static void SuspendThread(KCpu* c) { ret(c, 1, suspend_thread(A(0))); }
-static void GetExitCodeThread(KCpu* c) { wr32(A(1), 0); ret(c, 2, 1); }
+static void GetExitCodeThread(KCpu* c) {
+    uint32_t code = 0;
+    if (stop_threads_on() && thread_exit_code(A(0), &code)) { wr32(A(1), code); ret(c, 2, 1); return; }
+    wr32(A(1), 0); ret(c, 2, 1);
+}
 // RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue): call each registration's handler with the
 // unwinding flag, unlinking it, until TargetFrame is reached; then return normally (TargetIp is the return address
 // in MSVC's callers).
@@ -1607,10 +1613,14 @@ static void InterlockedCompareExchange(KCpu* c) {
     __atomic_compare_exchange_n((uint32_t*)(KMEM + A(0)), &want, A(1), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     ret(c, 3, want);
 }
-static void DuplicateHandle(KCpu* c) { if (A(3)) wr32(A(3), A(1)); ret(c, 7, 1); }
+static void DuplicateHandle(KCpu* c) {
+    // the "current thread" pseudo-handle becomes a handle other threads can use for this one (when they can stop it)
+    if (stop_threads_on() && A(1) == 0xFFFFFFFEu && A(3)) { wr32(A(3), thread_dup_current()); ret(c, 7, 1); return; }
+    if (A(3)) wr32(A(3), A(1)); ret(c, 7, 1);
+}
 static void GetCurrentThread(KCpu* c) { ret(c, 0, 0xFFFFFFFEu); }
 static void TerminateThread(KCpu* c) { log("TerminateThread(%X) isn't supported", A(0)); ret(c, 2, 0); }
-static void GetThreadContext(KCpu* c) { ret(c, 2, 0); }
+static void GetThreadContext(KCpu* c) { ret(c, 2, stop_threads_on() && thread_context(A(0), A(1)) ? 1 : 0); }
 static void DisableThreadLibraryCalls(KCpu* c) { ret(c, 1, 1); }
 static void SetErrorMode(KCpu* c) { ret(c, 1, 0); }
 
@@ -1831,6 +1841,12 @@ static void VirtualQuery(KCpu* c) {   // MEMORY_BASIC_INFORMATION
     if (!p || A(2) < 28) { ret(c, 3, 0); return; }
     wr32(p, a); wr32(p + 4, a); wr32(p + 8, 0x04); wr32(p + 12, 0x1000);
     wr32(p + 16, 0x1000); wr32(p + 20, 0x04); wr32(p + 24, 0x20000);
+    // inside the calling thread's own stack: one region from that page to the stack's top (a garbage collector
+    // finds where the stack ends this way)
+    if (c->fs_base) {
+        uint32_t top = rd32(c->fs_base + 4), low = rd32(c->fs_base + 8);
+        if (low < top && a >= low && a < top) { wr32(p + 4, low); wr32(p + 12, top - a); }
+    }
     ret(c, 3, 28);
 }
 static void GlobalAlloc(KCpu* c) { ret(c, 2, galloc(A(1) ? A(1) : 1, (A(0) & 0x40) != 0)); }

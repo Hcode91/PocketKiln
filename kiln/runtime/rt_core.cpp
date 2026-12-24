@@ -196,10 +196,12 @@ static uint32_t size_class(uint32_t n) {
     return c;
 }
 
+bool interp_fault(uint32_t guest_addr);   // rt_x86interp.cpp
 static void crash_context(void* uc);
 static void on_segv(int sig, siginfo_t* si, void* uc) {
     uintptr_t a = (uintptr_t)si->si_addr;
     uintptr_t base = (uintptr_t)KMEM;
+    if (a >= base && a < base + 0x100000000ull && interp_fault((uint32_t)(a - base))) return;   // (it doesn't come back)
     if (a >= base && a < base + 0x100000000ull)
         log("SIGNAL %d: guest memory access at guest address 0x%08X", sig, (uint32_t)(a - base));
     else
@@ -707,13 +709,86 @@ void stall_watch_start() {
     }).detach();
 }
 
+// ---- threads another thread can stop ("stop_threads" in the game's config) ----
+// Mono's garbage collector suspends every other thread (SuspendThread), reads where its stack is (GetThreadContext)
+// and scans it. A thread here is stopped where its state is whole: it parks when it next passes a safe point (a call
+// through the dispatcher, the interpreter's loop, coming back from a Windows function), and one inside a Windows
+// function counts as stopped already, parking as it comes out. At those points every guest register is in its KCpu.
+struct Stop {
+    std::atomic<int> req{0};            // suspensions asked for and not yet undone
+    std::atomic<bool> in_guest{false};  // running the game's code (not inside the runtime's)
+    std::atomic<bool> parked{false};
+    std::atomic<bool> exited{false};
+    KCpu* cpu = nullptr;
+    std::mutex m;
+    std::condition_variable cv;
+};
+bool g_stop_threads = false;
+static std::mutex g_stops_m;
+static std::unordered_map<uint32_t, Stop*> g_stops;   // by thread id (kept after the thread ends: handles may outlive it)
+struct StopOwner {
+    Stop* s = nullptr;
+    ~StopOwner() { if (s) { s->exited.store(true); s->in_guest.store(false); } }
+};
+static thread_local StopOwner t_stop;
+static void stop_register(KCpu* c, bool in_guest) {
+    if (!g_stop_threads || t_stop.s) return;
+    Stop* s = new Stop();
+    s->cpu = c;
+    s->in_guest.store(in_guest);
+    t_stop.s = s;
+    std::lock_guard<std::mutex> lk(g_stops_m);
+    g_stops[c->thread_id] = s;
+}
+static void stop_park(Stop* s) {
+    std::unique_lock<std::mutex> lk(s->m);
+    s->parked.store(true);
+    s->cv.wait(lk, [&] { return s->req.load() <= 0; });
+    s->parked.store(false);
+}
+static inline void stop_point() { Stop* s = t_stop.s; if (s && s->req.load(std::memory_order_relaxed) > 0) stop_park(s); }
+void interp_stop_point() { stop_point(); }   // (rt_x86interp.cpp's loop)
+// entering or leaving the runtime's own code; the value to give back to stop_host_leave
+static inline bool stop_host_enter() { Stop* s = t_stop.s; return s ? s->in_guest.exchange(false) : false; }
+static inline void stop_host_leave(bool was) { Stop* s = t_stop.s; if (s && was) { s->in_guest.store(true); stop_point(); } }
+static Stop* stop_of(uint32_t tid) {
+    std::lock_guard<std::mutex> lk(g_stops_m);
+    auto it = g_stops.find(tid);
+    return it == g_stops.end() ? nullptr : it->second;
+}
+// SuspendThread / ResumeThread on another thread (by id): the count before, or -1
+static uint32_t stop_suspend(uint32_t tid) {
+    Stop* s = stop_of(tid);
+    if (!s) return 0xFFFFFFFFu;
+    int prev = s->req.fetch_add(1);
+    if (s == t_stop.s) { stop_park(s); return (uint32_t)prev; }   // (itself: until another thread resumes it)
+    for (int spins = 0; !(s->parked.load() || !s->in_guest.load() || s->exited.load()); ++spins) {
+        if (spins > 40000) { log("SuspendThread: thread %u didn't reach a point where it can stop; going on", tid); break; }   // (2 s)
+        usleep(50);
+    }
+    return (uint32_t)prev;
+}
+static uint32_t stop_resume(uint32_t tid) {
+    Stop* s = stop_of(tid);
+    if (!s) return 0xFFFFFFFFu;
+    int prev = s->req.load();
+    if (prev > 0) { std::lock_guard<std::mutex> lk(s->m); s->req.fetch_sub(1); }
+    s->cv.notify_all();
+    return (uint32_t)prev;
+}
+
 void seh_try_resume_any(KCpu* c, uint32_t t);
+void interp_run(KCpu* c, uint32_t eip);   // rt_x86interp.cpp
+// the game makes code as it runs (its config's "runtime_code": true): unknown addresses are interpreted, not an error
+bool g_runtime_code = false;
+static inline bool interp_wanted() { return g_runtime_code; }
 bool d3d_thread_check(const char* name);   // rt_d3d9.cpp: true on a thread other than the device's
 void d3d_thread_done();
 static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     if (t >= KTHUNK_BASE) {
         uint32_t idx = (t - KTHUNK_BASE) / 4;
         if (idx >= g_thunks.size()) fatal("%s to bad thunk 0x%08X", how, t);
+        struct InHost { bool was = stop_host_enter(); ~InHost() { stop_host_leave(was); } } in_host;   // (see Stop)
         ThreadWatch* w = watch_slot(c);
         w->thunk.store(idx, std::memory_order_relaxed);
         w->ret.store(rd32(c->esp), std::memory_order_relaxed);
@@ -754,6 +829,7 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
     static const uint32_t dbg_wstr = kiln_switch("KILN_DBG_WSTR") ? (uint32_t)strtoul(kiln_switch("KILN_DBG_WSTR"), nullptr, 16) : 0;
     if (dbg_wstr && t == dbg_wstr)
         log("%08X(\"%s\" / \"%s\")", t, gwstr_utf8(rd32(c->esp + 4), 400).c_str(), gwstr_utf8(rd32(c->esp + 8), 400).c_str());
+    stop_point();
     uint32_t slot = ((t >> 2) ^ (t >> 14)) & (kCacheSlots - 1);
     KFunc f;
     if (t_cache_va[slot] == t && t_cache_fn[slot]) f = t_cache_fn[slot];
@@ -778,6 +854,8 @@ static inline void dispatch(KCpu* c, uint32_t t, const char* how) {
                 }
             }
         }
+        // code that wasn't in the game's files when it was recompiled (made as the game runs: a JIT's): interpreted
+        if (!f && t >= 0x10000 && t < 0xFFE00000u && interp_wanted()) { interp_run(c, t); return; }
         if (!f) {
             log("regs eax=%08X ecx=%08X edx=%08X ebx=%08X esi=%08X edi=%08X ebp=%08X", c->eax, c->ecx, c->edx, c->ebx, c->esi, c->edi, c->ebp);
             log("thread %u esp=%08X stack: %08X %08X %08X %08X %08X %08X %08X %08X", c->thread_id, c->esp, rd32(c->esp), rd32(c->esp + 4),
@@ -801,6 +879,11 @@ extern "C" void kiln_seh_push(KCpu* c, KSehRec* r, const uint32_t* k, uint32_t n
     r->prev = kiln_seh_head; r->conts = k; r->n = n; r->entry_esp = c->esp; r->target = 0; kiln_seh_head = r;
 }
 extern "C" void kiln_seh_pop(KSehRec* r) { kiln_seh_head = r->prev; }
+namespace krt {
+bool interp_compiled(uint32_t va) { return find_func(va) != nullptr; }   // (for rt_x86interp.cpp)
+void* interp_seh_get() { return kiln_seh_head; }
+void interp_seh_set(void* head) { kiln_seh_head = (KSehRec*)head; }
+}
 #if defined(__ANDROID__) && defined(__aarch64__)
 // game code built on the phone declares the jump buffer itself (kiln_rt.h, KILN_FREESTANDING)
 static_assert(sizeof(long[33]) == sizeof(sigjmp_buf), "bionic's sigjmp_buf changed size; update kiln_rt.h");
@@ -1060,7 +1143,13 @@ uint32_t call_guest(KCpu* c, uint32_t fn, std::initializer_list<uint32_t> args, 
     std::vector<uint32_t> v(args);
     for (auto it = v.rbegin(); it != v.rend(); ++it) kpush(c, *it);
     kpush(c, KRET_MAGIC);
-    kiln_call(c, fn);
+    {   // the game's code, called from the runtime's (see Stop)
+        Stop* s = t_stop.s;
+        bool was = s ? s->in_guest.exchange(true) : true;
+        if (s && !was) stop_point();
+        kiln_call(c, fn);
+        if (s && !was) s->in_guest.store(false);
+    }
     if (cdecl_) c->esp += 4u * (uint32_t)v.size();
     if (c->esp != saved_esp) {
         // stdcall callee popped a different amount; restore to be safe
@@ -1095,6 +1184,7 @@ struct ThreadObj : KObject {
     }
 };
 
+void game_modules_thread(KCpu* c, uint32_t reason);   // rt_start.cpp
 static thread_local ThreadObj* t_self_thread = nullptr;
 
 static void* thread_main(void* p) {
@@ -1105,7 +1195,10 @@ static void* thread_main(void* p) {
         t->cv.wait(lk, [&] { return t->suspend_count == 0; });
     }
     bind_thread(t->cpu);
+    stop_register(t->cpu, false);
+    game_modules_thread(t->cpu, 2);
     uint32_t r = call_guest(t->cpu, t->start, {t->param});
+    game_modules_thread(t->cpu, 3);
     bool free_it;
     {
         std::lock_guard<std::mutex> lk(t->mu);
@@ -1141,7 +1234,51 @@ uint32_t create_thread(uint32_t start, uint32_t param, bool suspended, uint32_t*
     return h;
 }
 
+// a second handle to a thread (DuplicateHandle of the "current thread" pseudo-handle), by the thread's id
+struct ThreadRef : KObject { uint32_t tid = 0; };
+// the id of the thread a handle is of, when threads can be stopped (0: not one, or they can't)
+static uint32_t stop_tid(uint32_t h) {
+    if (!g_stop_threads) return 0;
+    if (h == 0xFFFFFFFEu) return t_cpu ? t_cpu->thread_id : 0;
+    KObject* o = handle_get(h);
+    if (auto* r = dynamic_cast<ThreadRef*>(o)) return r->tid;
+    if (auto* t = dynamic_cast<ThreadObj*>(o)) return t->started || t->suspend_count == 0 ? t->cpu->thread_id : 0;
+    return 0;
+}
+bool stop_threads_on() { return g_stop_threads; }
+uint32_t thread_dup_current() {
+    ThreadRef* r = new ThreadRef();
+    r->tid = t_cpu ? t_cpu->thread_id : 0;
+    return handle_new(r);
+}
+// GetExitCodeThread: false if the handle isn't a thread's
+bool thread_exit_code(uint32_t h, uint32_t* code) {
+    KObject* o = h == 0xFFFFFFFEu ? nullptr : handle_get(h);
+    if (auto* t = dynamic_cast<ThreadObj*>(o)) { std::lock_guard<std::mutex> lk(t->mu); *code = t->done ? t->exit_code : 259; return true; }
+    uint32_t tid = stop_tid(h);
+    Stop* s = tid ? stop_of(tid) : nullptr;
+    if (!s) return false;
+    *code = s->exited.load() ? 0 : 259;   // STILL_ACTIVE
+    return true;
+}
+// GetThreadContext of a stopped thread: its registers as its KCpu has them (CONTEXT, x86)
+bool thread_context(uint32_t h, uint32_t ctx) {
+    uint32_t tid = stop_tid(h);
+    Stop* s = tid ? stop_of(tid) : nullptr;
+    if (!s || !ctx) return false;
+    const KCpu* k = s->cpu;
+    wr32(ctx + 0x8C, 0x2B); wr32(ctx + 0x90, 0x53); wr32(ctx + 0x94, 0x2B); wr32(ctx + 0x98, 0x2B);
+    wr32(ctx + 0x9C, k->edi); wr32(ctx + 0xA0, k->esi); wr32(ctx + 0xA4, k->ebx); wr32(ctx + 0xA8, k->edx); wr32(ctx + 0xAC, k->ecx);
+    wr32(ctx + 0xB0, k->eax); wr32(ctx + 0xB4, k->ebp); wr32(ctx + 0xB8, 0); wr32(ctx + 0xBC, 0x23); wr32(ctx + 0xC0, 0x202);
+    wr32(ctx + 0xC4, k->esp); wr32(ctx + 0xC8, 0x2B);
+    return true;
+}
+
 uint32_t resume_thread(uint32_t h) {
+    if (uint32_t tid = stop_tid(h)) {
+        ThreadObj* started = dynamic_cast<ThreadObj*>(h == 0xFFFFFFFEu ? nullptr : handle_get(h));
+        if (!started || started->suspend_count == 0) return stop_resume(tid);   // (one made suspended is started below)
+    }
     ThreadObj* t = h == 0xFFFFFFFEu ? t_self_thread : dynamic_cast<ThreadObj*>(handle_get(h));
     if (!t) return 0xFFFFFFFFu;
     uint32_t prev;
@@ -1158,6 +1295,7 @@ uint32_t resume_thread(uint32_t h) {
 // threads until there is work); suspending another thread just counts, as it would have to be
 // interrupted at an arbitrary point.
 uint32_t suspend_thread(uint32_t h) {
+    if (uint32_t tid = stop_tid(h)) return stop_suspend(tid);
     ThreadObj* t = h == 0xFFFFFFFEu ? t_self_thread : dynamic_cast<ThreadObj*>(handle_get(h));
     if (!t) return 0xFFFFFFFFu;
     std::unique_lock<std::mutex> lk(t->mu);
@@ -1166,7 +1304,7 @@ uint32_t suspend_thread(uint32_t h) {
     return prev;
 }
 
-void bind_main_thread(KCpu* c) { bind_thread(c); }
+void bind_main_thread(KCpu* c) { bind_thread(c); stop_register(c, true); }
 
 } // namespace krt
 

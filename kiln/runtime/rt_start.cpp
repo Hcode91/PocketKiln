@@ -88,6 +88,16 @@ void game_module_attach(const GameModuleInfo& mi, KCpu* c) {
     uint32_t r = call_guest(c, pe.entry_va(), {pe.image_base(), 1, 0});
     log("%s started%s", mi.file.c_str(), r ? "" : " (DllMain returned FALSE)");
 }
+// a thread of the game's has started (reason 2) or is ending (3): its DLLs' entry points hear of it
+bool g_dll_thread_calls = false;
+void game_modules_thread(KCpu* c, uint32_t reason) {
+    if (!g_dll_thread_calls) return;
+    for (size_t i = 1; i < g_game_mods.size(); ++i) {
+        GameMod& m = g_game_mods[i];
+        const kiln::PeImage& pe = *m.pe;
+        if (m.attached && pe.entry_va() != pe.image_base()) call_guest(c, pe.entry_va(), {pe.image_base(), reason, 0});
+    }
+}
 } // namespace krt
 
 using namespace krt;
@@ -393,6 +403,10 @@ int kiln_start(const KilnStartInfo& si) {
         user32_show_sends_size(gc.show_sends_size);
         dinput_hide_pad(gc.no_dinput_pad);
         if (gc.steam_running) steam_running(gc.steam_app);
+        g_runtime_code = gc.runtime_code;
+        user32_create_sends_no_size(gc.create_sends_no_size);
+        g_dll_thread_calls = gc.dll_thread_calls;
+        g_stop_threads = gc.stop_threads;
         if (gc.cpu_count) set_cpu_count(gc.cpu_count);
         {
             std::vector<FirstOpenSet> rules;

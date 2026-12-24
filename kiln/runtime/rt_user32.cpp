@@ -758,6 +758,8 @@ static void class_info_ex(KCpu* c, bool wide) {
 static void GetClassInfoExA(KCpu* c) { class_info_ex(c, false); }
 static void GetClassInfoExW(KCpu* c) { class_info_ex(c, true); }
 
+static bool g_create_no_size = false;   // the game's config: "create_sends_no_size"
+void user32_create_sends_no_size(bool on) { g_create_no_size = on; }
 static void send_size(uint32_t h, Win& w) {
     call_wndproc(w.proc, h, 0x0005, 0, ((uint32_t)(uint16_t)w.h << 16) | (uint16_t)w.w);   // WM_SIZE
 }
@@ -795,7 +797,7 @@ static void create_window(KCpu* c, bool wide) {
         ret(c, 12, 0);
         return;
     }
-    if (Win* p = win(h)) send_size(h, *p);
+    if (Win* p = win(h)) if (!g_create_no_size || (style & 0x10000000)) send_size(h, *p);
     if (style & 0x10000000) { make_main(h); if (g_hwnd == h) activate_once(h); }   // WS_VISIBLE
     ret(c, 12, h);
 }

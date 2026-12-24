@@ -4,6 +4,15 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- **New, work in progress: HuniePop (GOG), the first old Unity game** (Unity 4, scripts run by Mono). Mono's JIT
+  makes x86 code while the game plays, which recompiling ahead of time can't see, so the PC runtime has an x86
+  interpreter for code made at run time (`rt_x86interp.cpp`, `"runtime_code"` in a game's config): it runs on the
+  same CPU state as the recompiled code, hands faults to the game's vectored handler (Mono's null checks) and follows
+  Mono's exception unwinding. With it: threads another thread can really stop, with their registers readable
+  (`"stop_threads"`: Mono's garbage collector), DLL thread attach calls (`"dll_thread_calls"`), TLS slots where
+  Windows keeps them in the TEB, VirtualQuery that knows a thread's stack, recompiled DLLs in a subfolder of the
+  game. On the desktop runner the game reaches its title screen and save menu and takes clicks. Not checked yet:
+  the phone, sound, saving, and speed (its scripts are interpreted).
 - **PS2, PS3, Vita and Wii U games: the on-screen buttons can be rearranged, and Back opens a pause menu.** These
   players had no menu at all (Back left the game at once). Back now pauses and offers "Edit on-screen controls":
   drag a button to move it, tap one and use Smaller / Bigger to resize it, Reset puts them all back. The layout is
