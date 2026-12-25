@@ -31,6 +31,7 @@ struct Tex {
     uint32_t ea = 0, w = 1, h = 1, fmt = 0, pitch = 0, remap = 0;
     bool linear = false, enabled = false, unnorm = false;
     uint32_t wrap_s = 1, wrap_t = 1;
+    uint32_t mips = 1;   // levels in memory, one after another
 };
 Tex tex_state(int i);
 V4 texel(const Tex& t, int x, int y);

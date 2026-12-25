@@ -4,6 +4,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PS3 (inFAMOUS): textures use the game's own smaller versions at a distance, so walls, rubble and ground no longer turn to speckle; a pink and blue glow down the right edge is gone; more texture formats are read.
 - PS3: **inFAMOUS gets past its opening into play**: Cole wakes in the crater and the first control prompt comes up. It
   waited for ever on a black screen because its sound engine runs on a system timer that wasn't there (sys_timer: start,
   stop, connect to an event queue).

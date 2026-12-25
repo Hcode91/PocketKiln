@@ -335,23 +335,23 @@ bool bind_targets(const Surface& s, bool want_depth, uint32_t& W, uint32_t& H, i
 }
 
 // ---------------------------------------------------------------- textures from memory
-struct GlTex { GLuint tex = 0; uint64_t hash = 0, checked = 0; uint32_t w = 0, h = 0; };
+struct GlTex { GLuint tex = 0; uint64_t hash = 0, checked = 0; uint32_t w = 0, h = 0, levels = 1; };
 struct TexKey {
-    uint32_t ea, w, h, fmt, pitch, remap;
-    bool operator==(const TexKey& o) const { return ea == o.ea && w == o.w && h == o.h && fmt == o.fmt && pitch == o.pitch && remap == o.remap; }
+    uint32_t ea, w, h, fmt, pitch, remap, mips;
+    bool operator==(const TexKey& o) const { return ea == o.ea && mips == o.mips && w == o.w && h == o.h && fmt == o.fmt && pitch == o.pitch && remap == o.remap; }
 };
 struct TexKeyHash {
     size_t operator()(const TexKey& k) const { return (size_t)mix64(mix64(mix64((uint64_t)k.ea << 32 | k.w, (uint64_t)k.h << 32 | k.fmt), k.pitch), k.remap); }
 };
 std::unordered_map<TexKey, GlTex, TexKeyHash> g_texs;
 
-uint32_t tex_bytes(const Tex& t) {
+uint32_t level_bytes(const Tex& t) {
     uint32_t f = t.fmt & ~0x60u;
     if (f == 0x86 || f == 0x87 || f == 0x88) return ((t.w + 3) / 4) * ((t.h + 3) / 4) * (f == 0x86 ? 8 : 16);
     uint32_t bpp = 4;
     switch (f) {
     case 0x81: bpp = 1; break;
-    case 0x82: case 0x83: case 0x84: case 0x8B: case 0x9D: bpp = 2; break;
+    case 0x82: case 0x83: case 0x84: case 0x8B: case 0x9D: case 0x94: case 0x97: bpp = 2; break;
     case 0x9A: bpp = 8; break;
     case 0x9B: bpp = 16; break;
     }
@@ -362,31 +362,75 @@ uint32_t tex_bytes(const Tex& t) {
     return w2 * h2 * bpp;
 }
 
+// level [n] of a texture as a texture of its own (each lies right after the one before; a linear one's keep its pitch)
+Tex tex_level(const Tex& t, uint32_t n) {
+    Tex l = t;
+    for (uint32_t k = 0; k < n; ++k) {
+        uint32_t f = l.fmt & ~0x60u;
+        bool blocks = f == 0x86 || f == 0x87 || f == 0x88;
+        l.ea += t.linear && !blocks ? l.pitch * l.h : level_bytes(l);
+        l.w = std::max(1u, l.w / 2); l.h = std::max(1u, l.h / 2);
+    }
+    return l;
+}
+// how many levels to take: what the game says there are, down to 1x1
+uint32_t tex_levels(const Tex& t) {
+    if (t.unnorm) return 1;
+    uint32_t most = 1;
+    while ((std::max(t.w, t.h) >> most) != 0) ++most;
+    return std::min(t.mips, most);
+}
+uint32_t tex_bytes(const Tex& t) {   // all its levels
+    Tex l = tex_level(t, tex_levels(t) - 1);
+    return l.ea + level_bytes(l) - t.ea;
+}
+
 GLuint g_black = 0;   // what a unit with no texture gives: (0, 0, 0, 1)
 
-void upload_tex(const Tex& t, GlTex& g) {
-    uint32_t f = t.fmt & ~0x60u;
-    bool flt = f == 0x9A || f == 0x9B || f == 0x9C;
-    bool identity = !t.remap || t.remap == 0xAAE4;
-    gl_touched();
-    if (!g.tex || g.w != t.w || g.h != t.h) {
-        if (g.tex) { g_tex_params.erase(g.tex); glDeleteTextures(1, &g.tex); }
-        g.tex = flt ? new_tex(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, t.w, t.h, nullptr) : new_tex(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, t.w, t.h, nullptr);
-        g.w = t.w; g.h = t.h;
-    }
-    glBindTexture(GL_TEXTURE_2D, g.tex);
-    if (flt) {
-        std::vector<uint16_t> px((size_t)t.w * t.h * 4);
-        for (uint32_t y = 0; y < t.h; ++y)
-            for (uint32_t x = 0; x < t.w; ++x) {
-                V4 c = texel(t, (int)x, (int)y);
-                for (int k = 0; k < 4; ++k) px[((size_t)y * t.w + x) * 4 + k] = to_half(c[k]);
+// DXT1/3/5 blocks as RGBA (whole blocks at a time: a city's worth of textures goes through here)
+void dxt_pixels(const Tex& t, uint32_t f, uint8_t* out) {
+    uint32_t bw = (t.w + 3) / 4, bh = (t.h + 3) / 4;
+    const uint8_t* s = PPUMEM + t.ea;
+    for (uint32_t by = 0; by < bh; ++by)
+        for (uint32_t bx = 0; bx < bw; ++bx) {
+            uint8_t al[16];
+            if (f == 0x86) memset(al, 255, 16);
+            else if (f == 0x87) { for (int k = 0; k < 16; ++k) al[k] = (uint8_t)(((k & 1) ? s[k / 2] >> 4 : s[k / 2] & 15) * 17); s += 8; }
+            else {
+                int a0 = s[0], a1 = s[1], a[8] = {a0, a1};
+                if (a0 > a1) for (int k = 1; k < 7; ++k) a[k + 1] = ((7 - k) * a0 + k * a1) / 7;
+                else { for (int k = 1; k < 5; ++k) a[k + 1] = ((5 - k) * a0 + k * a1) / 5; a[6] = 0; a[7] = 255; }
+                uint64_t bits = 0;
+                for (int k = 0; k < 6; ++k) bits |= (uint64_t)s[2 + k] << (8 * k);
+                for (int k = 0; k < 16; ++k) al[k] = (uint8_t)a[(bits >> (3 * k)) & 7];
+                s += 8;
             }
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t.w, t.h, GL_RGBA, GL_HALF_FLOAT, px.data());
-        return;
-    }
-    std::vector<uint8_t> px((size_t)t.w * t.h * 4);
-    if (t.linear && identity && (f == 0x85 || f == 0x9E || f == 0x81)) {   // the common ones, quickly
+            uint32_t c0 = s[0] | s[1] << 8, c1 = s[2] | s[3] << 8, bits = s[4] | s[5] << 8 | s[6] << 16 | (uint32_t)s[7] << 24;
+            s += 8;
+            int c[4][4];
+            auto ex = [](uint32_t v, int* o) { o[0] = (int)(v >> 11) * 255 / 31; o[1] = (int)((v >> 5) & 63) * 255 / 63; o[2] = (int)(v & 31) * 255 / 31; o[3] = 255; };
+            ex(c0, c[0]); ex(c1, c[1]);
+            for (int k = 0; k < 3; ++k) {
+                if (c0 > c1 || f != 0x86) { c[2][k] = (2 * c[0][k] + c[1][k]) / 3; c[3][k] = (c[0][k] + 2 * c[1][k]) / 3; }
+                else { c[2][k] = (c[0][k] + c[1][k]) / 2; c[3][k] = 0; }
+            }
+            c[2][3] = 255; c[3][3] = c0 > c1 || f != 0x86 ? 255 : 0;
+            for (uint32_t y = 0; y < 4 && by * 4 + y < t.h; ++y)
+                for (uint32_t x = 0; x < 4 && bx * 4 + x < t.w; ++x) {
+                    uint32_t k = y * 4 + x;
+                    const int* q = c[(bits >> (2 * k)) & 3];
+                    uint8_t* d = out + ((size_t)(by * 4 + y) * t.w + bx * 4 + x) * 4;
+                    d[0] = (uint8_t)q[0]; d[1] = (uint8_t)q[1]; d[2] = (uint8_t)q[2]; d[3] = f == 0x86 ? (uint8_t)q[3] : al[k];
+                }
+        }
+}
+// one level's pixels, as RGBA bytes
+void level_pixels(const Tex& t, std::vector<uint8_t>& px) {
+    uint32_t f = t.fmt & ~0x60u;
+    bool identity = !(t.remap & 0xFFFF) || (t.remap & 0xFFFF) == 0xAAE4;
+    px.resize((size_t)t.w * t.h * 4);
+    if (identity && (f == 0x86 || f == 0x87 || f == 0x88)) dxt_pixels(t, f, px.data());
+    else if (t.linear && identity && (f == 0x85 || f == 0x9E || f == 0x81)) {   // the common ones, quickly
         for (uint32_t y = 0; y < t.h; ++y) {
             const uint8_t* s = PPUMEM + t.ea + y * t.pitch;
             uint8_t* d = &px[(size_t)y * t.w * 4];
@@ -401,12 +445,50 @@ void upload_tex(const Tex& t, GlTex& g) {
                 for (int k = 0; k < 4; ++k) d[k] = (uint8_t)(std::min(std::max(c[k], 0.f), 1.f) * 255.f + 0.5f);
             }
     }
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t.w, t.h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+}
+void upload_tex(const Tex& t, GlTex& g) {
+    uint32_t f = t.fmt & ~0x60u;
+    bool flt = f == 0x9A || f == 0x9B || f == 0x9C;
+    uint32_t n = tex_levels(t);
+    gl_touched();
+    bool make = !g.tex || g.w != t.w || g.h != t.h || g.levels != n;
+    if (make) {
+        if (g.tex) { g_tex_params.erase(g.tex); glDeleteTextures(1, &g.tex); }
+        g.tex = flt ? new_tex(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, t.w, t.h, nullptr) : new_tex(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, t.w, t.h, nullptr);
+        g.w = t.w; g.h = t.h; g.levels = n;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)n - 1);
+        if (n > 1) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    }
+    glBindTexture(GL_TEXTURE_2D, g.tex);
+    for (uint32_t k = 0; k < n; ++k) {
+        Tex l = tex_level(t, k);
+        if (flt) {
+            std::vector<uint16_t> px((size_t)l.w * l.h * 4);
+            for (uint32_t y = 0; y < l.h; ++y)
+                for (uint32_t x = 0; x < l.w; ++x) {
+                    V4 c = texel(l, (int)x, (int)y);
+                    for (int i = 0; i < 4; ++i) px[((size_t)y * l.w + x) * 4 + i] = to_half(c[i]);
+                }
+            if (make && k) glTexImage2D(GL_TEXTURE_2D, (GLint)k, GL_RGBA16F, l.w, l.h, 0, GL_RGBA, GL_HALF_FLOAT, px.data());
+            else glTexSubImage2D(GL_TEXTURE_2D, (GLint)k, 0, 0, l.w, l.h, GL_RGBA, GL_HALF_FLOAT, px.data());
+        } else {
+            static std::vector<uint8_t> px;
+            level_pixels(l, px);
+            if (make && k) glTexImage2D(GL_TEXTURE_2D, (GLint)k, GL_RGBA8, l.w, l.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            else glTexSubImage2D(GL_TEXTURE_2D, (GLint)k, 0, 0, l.w, l.h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        }
+    }
 }
 
 GLenum wrap_mode(uint32_t m) { return m == 1 ? GL_REPEAT : m == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE; }
 
 // unit u's texture: its GL name, the wrap and channel order it needs (as g_tex_params keeps them) and what the
+// a texture that is only a corner of its GL picture (games put small targets in a big one's memory): clamping has to stop
+// at the corner's own edge, not the picture's, or blurs take in what lies beside it
+void part_of(const Tex& t, uint32_t w, uint32_t h, float scale[4]) {
+    if (t.w < w && wrap_mode(t.wrap_s) == GL_CLAMP_TO_EDGE) scale[2] = (t.w - 0.5f) / w;
+    if (t.h < h && wrap_mode(t.wrap_t) == GL_CLAMP_TO_EDGE) scale[3] = (t.h - 0.5f) / h;
+}
 bool shadow_fmt(uint32_t f) { f &= ~0x60u; return f == 0x90 || f == 0x91; }   // DEPTH24_D8 and its float twin
 // the units among [units] whose texture is a shadow map drawn here
 uint32_t shadow_units(uint32_t units) {
@@ -430,17 +512,19 @@ void pack_depth_units(uint32_t units) {
 // program multiplies coordinates by. The texture is brought up to date with memory (once a frame).
 GLuint find_texture(int u, float scale[4], uint64_t& params) {
     Tex t = tex_state(u);
-    scale[0] = scale[1] = 1; scale[2] = scale[3] = 0;
+    scale[0] = scale[1] = 1; scale[2] = scale[3] = 1e9f;   // (what coordinates are multiplied by, then the most they may be)
     params = 0;
     if (!t.ea) return g_black;
     GLint sw[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA};
     GLuint tex;
+    uint64_t lod = 0;
     auto sit = g_surfs.find(t.ea);
     auto dit = t.linear ? g_depths.find(t.ea) : g_depths.end();
     if (dit != g_depths.end() && shadow_fmt(t.fmt)) {   // a shadow map: compared with the coordinate's third number
         GlDepth& d = dit->second;
         scale[0] = t.unnorm ? 1.f / d.w : (float)t.w / d.w;
         scale[1] = t.unnorm ? 1.f / d.h : (float)t.h / d.h;
+        part_of(t, d.w, d.h, scale);
         // (the RSX asks "memory's value ? the coordinate", GL the other way round: less is greater, and so on)
         static const uint8_t turned[8] = {0, 4, 2, 6, 1, 5, 3, 7};
         uint32_t zf = turned[(R(0x1A00 + 0x20 * u + 8) >> 28) & 7];
@@ -452,7 +536,7 @@ GLuint find_texture(int u, float scale[4], uint64_t& params) {
         tex = d.packed;         // (pack_depth_units made it, before the draw's own state was set)
         GLint src[4] = {GL_ALPHA, GL_RED, GL_GREEN, GL_BLUE};
         GLint o[4];
-        uint32_t rm = (!t.remap || t.remap == 0xAAE4) ? 0xAAE4 : t.remap;
+        uint32_t rm = (t.remap & 0xFFFF) ? t.remap & 0xFFFF : 0xAAE4;
         for (int k = 0; k < 4; ++k) {
             uint32_t sel = (rm >> (2 * k)) & 3, op = (rm >> (8 + 2 * k)) & 3;
             o[k] = op == 0 ? GL_ZERO : op == 1 ? GL_ONE : src[sel];
@@ -460,6 +544,7 @@ GLuint find_texture(int u, float scale[4], uint64_t& params) {
         sw[0] = o[1]; sw[1] = o[2]; sw[2] = o[3]; sw[3] = o[0];
         scale[0] = t.unnorm ? 1.f / d.w : (float)t.w / d.w;
         scale[1] = t.unnorm ? 1.f / d.h : (float)t.h / d.h;
+        part_of(t, d.w, d.h, scale);
     } else if (sit != g_surfs.end() && t.linear) {   // a render target: its GL copy
         GlSurface& g = sit->second;
         check_surface(g);
@@ -470,7 +555,7 @@ GLuint find_texture(int u, float scale[4], uint64_t& params) {
         uint32_t f = t.fmt & ~0x60u;
         if (f == 0x9E) src[0] = GL_ONE;
         GLint o[4];
-        uint32_t rm = (!t.remap || t.remap == 0xAAE4) ? 0xAAE4 : t.remap;
+        uint32_t rm = (t.remap & 0xFFFF) ? t.remap & 0xFFFF : 0xAAE4;
         for (int k = 0; k < 4; ++k) {   // A R G B outputs
             uint32_t sel = (rm >> (2 * k)) & 3, op = (rm >> (8 + 2 * k)) & 3;
             o[k] = op == 0 ? GL_ZERO : op == 1 ? GL_ONE : src[sel];
@@ -478,8 +563,9 @@ GLuint find_texture(int u, float scale[4], uint64_t& params) {
         sw[0] = o[1]; sw[1] = o[2]; sw[2] = o[3]; sw[3] = o[0];
         scale[0] = t.unnorm ? 1.f / g.w : (float)t.w / g.w;
         scale[1] = t.unnorm ? 1.f / g.h : (float)t.h / g.h;
+        part_of(t, g.w, g.h, scale);
     } else {
-        GlTex& g = g_texs[TexKey{t.ea, t.w, t.h, t.fmt, t.pitch, t.remap}];
+        GlTex& g = g_texs[TexKey{t.ea, t.w, t.h, t.fmt, t.pitch, t.remap, t.mips}];
         if (g.checked != g_frame) {
             uint64_t h = mem_hash(t.ea, tex_bytes(t));
             if (!g.tex || h != g.hash) { upload_tex(t, g); g.hash = h; }
@@ -487,10 +573,14 @@ GLuint find_texture(int u, float scale[4], uint64_t& params) {
         }
         tex = g.tex;
         if (t.unnorm) { scale[0] = 1.f / t.w; scale[1] = 1.f / t.h; }
+        if (g.levels > 1) {   // which levels the game lets it use (it streams the big ones in), and how slanted surfaces are read
+            uint32_t c0 = R(0x1A00 + 0x20 * u + 0xC);
+            lod = 1ull | (uint64_t)((c0 >> 27) & 15) << 1 | (uint64_t)std::min((c0 >> 15) & 15, 15u) << 5 | (uint64_t)((c0 >> 4) & 7) << 9;
+        }
     }
     // (GL's names for these are 16-bit numbers; 0 and 1 are ZERO and ONE)
     auto code = [](GLint v) -> uint64_t { return v == GL_ZERO ? 1 : v == GL_ONE ? 2 : v == GL_RED ? 3 : v == GL_GREEN ? 4 : v == GL_BLUE ? 5 : 6; };
-    params = code(sw[0]) | code(sw[1]) << 4 | code(sw[2]) << 8 | code(sw[3]) << 12 | (uint64_t)(t.wrap_s & 15) << 16 | (uint64_t)(t.wrap_t & 15) << 20 | 1ull << 24;
+    params = code(sw[0]) | code(sw[1]) << 4 | code(sw[2]) << 8 | code(sw[3]) << 12 | (uint64_t)(t.wrap_s & 15) << 16 | (uint64_t)(t.wrap_t & 15) << 20 | 1ull << 24 | lod << 32;
     return tex;
 }
 
@@ -507,6 +597,18 @@ void give_tex_params(GLuint tex, uint64_t params) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, name[(params >> 12) & 15]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode((params >> 16) & 15));
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode((params >> 20) & 15));
+    if (uint64_t lod = params >> 32) {
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_LOD, (float)((lod >> 1) & 15));
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, (float)((lod >> 5) & 15));
+        static const float most = [] {
+            const char* e = (const char*)glGetString(GL_EXTENSIONS);
+            GLfloat v = 1;
+            if (e && strstr(e, "GL_EXT_texture_filter_anisotropic")) glGetFloatv(0x84FF, &v);
+            return std::min(v, 4.f);   // (more costs a phone more than it shows)
+        }();
+        static const float taps[8] = {1, 2, 4, 6, 8, 10, 12, 16};
+        if (most > 1) glTexParameterf(GL_TEXTURE_2D, 0x84FE, std::min(taps[(lod >> 9) & 7], most));
+    }
     if ((params >> 28) & 15) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_NEVER + (GLint)((params >> 28) & 15) - 1);
@@ -771,7 +873,7 @@ FpInfo translate_fp(const FpProgram& p, bool r32out, int nout, uint32_t shadow, 
             uint32_t u = (d0 >> 17) & 15;
             info.units |= 1u << u;
             if (shadow & (1u << u)) { e = fmt("vec4(shad(t%u, A, u_ts[%u], %s))", u, u, op == 0x18 ? "true" : "false"); break; }
-            e = op == 0x18 ? fmt("texp(t%u, A, u_ts[%u])", u, u) : fmt("texture(t%u, A.xy * u_ts[%u].xy)", u, u);
+            e = op == 0x18 ? fmt("texp(t%u, A, u_ts[%u])", u, u) : fmt("texture(t%u, min(A.xy * u_ts[%u].xy, u_ts[%u].zw))", u, u, u);
             break;
         }
         case 0x1A: e = "vec4(1.0/A.x)"; break;
@@ -827,8 +929,8 @@ FpInfo translate_fp(const FpProgram& p, bool r32out, int nout, uint32_t shadow, 
     if (info.nconst) s += fmt("uniform vec4 u_fc[%d];\n", info.nconst);
     for (int u = 0; u < 16; ++u) if (info.units & (1u << u)) s += fmt(shadow & (1u << u) ? "uniform highp sampler2DShadow t%d;\n" : "uniform sampler2D t%d;\n", u);
     for (int k = 0; k < std::max(nout, 1); ++k) s += fmt("layout(location=%d) out vec4 f%d;\n", k, k);
-    s += "vec4 texp(sampler2D t, vec4 a, vec4 sc) { vec2 uv = a.w != 0.0 ? a.xy / a.w : a.xy; return texture(t, uv * sc.xy); }\n";
-    if (shadow) s += "float shad(highp sampler2DShadow t, vec4 a, vec4 sc, bool pr) { vec3 c = pr && a.w != 0.0 ? a.xyz / a.w : a.xyz; return texture(t, vec3(c.xy * sc.xy, c.z)); }\n";
+    s += "vec4 texp(sampler2D t, vec4 a, vec4 sc) { vec2 uv = a.w != 0.0 ? a.xy / a.w : a.xy; return texture(t, min(uv * sc.xy, sc.zw)); }\n";
+    if (shadow) s += "float shad(highp sampler2DShadow t, vec4 a, vec4 sc, bool pr) { vec3 c = pr && a.w != 0.0 ? a.xyz / a.w : a.xyz; return texture(t, vec3(min(c.xy * sc.xy, sc.zw), c.z)); }\n";
     if (bounds) s += "uniform highp sampler2D tb;\nuniform vec2 u_bd;\n";
     s += "void main() {\nvec4 vin0 = vec4(gl_FragCoord.xy, gl_FragCoord.z, gl_FragCoord.w);\n"
          "vec4 vin14 = gl_FrontFacing ? vec4(1.0) : vec4(-1.0);\nvec4 cc0 = vec4(0.0), cc1 = vec4(0.0);\n";
@@ -1832,7 +1934,7 @@ static void dump_draw(const GlProgram& gp, const FpProgram& fp, const Surface& s
     for (int u = 0; u < 16; ++u)
         if (gp.units & (1u << u)) {
             Tex x = tex_state(u);
-            t += fmt(" t%d:%08X %ux%u f%02X rm%X%s%s", u, x.ea, x.w, x.h, x.fmt, x.remap, g_surfs.count(x.ea) ? " TARGET" : "", g_depths.count(x.ea) ? " DEPTH" : "");
+            t += fmt(" t%d:%08X %ux%u f%02X rm%X m%u c0 %08X flt %08X%s%s", u, x.ea, x.w, x.h, x.fmt, x.remap, x.mips, R(0x1A00 + 0x20 * u + 0xC), R(0x1A00 + 0x20 * u + 0x14), g_surfs.count(x.ea) ? " TARGET" : "", g_depths.count(x.ea) ? " DEPTH" : "");
         }
     if (gp.u_fc >= 0) { std::vector<float> fc; fp_split(fp, nullptr, &fc); t += " fc"; for (float v : fc) t += fmt(" %g", v); }
     if (o) { fprintf(o, "%s\n", t.c_str()); fflush(o); }
@@ -1856,6 +1958,18 @@ static void dump_vertices(const std::vector<int>& arr, const std::vector<V4>& vb
             fputc('\n', o);
         }
         for (int c = 256; c < 268; ++c) fprintf(o, "  c%d %g %g %g %g\n", c, vp_const[c * 4], vp_const[c * 4 + 1], vp_const[c * 4 + 2], vp_const[c * 4 + 3]);
+        fclose(o);
+    }
+}
+// (the characters, which are marked in the stencil: all of each mesh)
+static void dump_mesh(const std::vector<int>& arr, const std::vector<V4>& vb, uint32_t n, const std::vector<uint32_t>& tri) {
+    static int count = 0;
+    if (FILE* o = fopen(fmt("%s/mesh%03d_%08X.bin", dump_dir().c_str(), count++, tex_state(0).ea).c_str(), "wb")) {
+        uint32_t h[3] = {n, (uint32_t)arr.size(), (uint32_t)tri.size()};
+        fwrite(h, 4, 3, o); fwrite(arr.data(), 4, arr.size(), o);
+        for (int a : arr) { uint32_t f[2] = {R(0x1680 + 4 * a), R(0x1740 + 4 * a)}; fwrite(f, 4, 2, o); }
+        fwrite(vb.data(), sizeof(V4), vb.size(), o); fwrite(tri.data(), 4, tri.size(), o);
+        fwrite(vp_const, 4, 268 * 4, o);
         fclose(o);
     }
 }
@@ -2011,6 +2125,7 @@ void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>
     }
     if (g_dumping) dump_draw(*gp, fp, s, ncolor, (uint32_t)tri.size() / 3);
     if (g_dumping && tri.size() <= 60) dump_vertices(arr, vb, nverts);
+    if (g_dumping && (R(0x334) & 0xFF) != 0 && (R(0x334) & 0xFF) != 4) dump_mesh(arr, vb, nverts, tri);
     static const char* glog = getenv("KILN_RSX_GL_LOG");   // desktop: from=frame[,count]: each draw of those frames
     if (glog) {
         static uint64_t from = strtoull(glog, nullptr, 10), until = from + (strchr(glog, ',') ? strtoull(strchr(glog, ',') + 1, nullptr, 10) : 1);

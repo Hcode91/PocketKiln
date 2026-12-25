@@ -302,6 +302,9 @@ V4 texel(const Tex& t, int x, int y) {
         argb = dxt_color(ea, x, y, f == 0x86 ? 1 : f == 0x87 ? 3 : 5);
         break;
     }
+    case 0x95: { uint32_t v = r32(addr(4)); uint32_t y8 = v >> 24, x8 = (v >> 8) & 0xFF; argb = y8 << 24 | x8 << 16 | y8 << 8 | x8; break; }   // Y16_X16: A G = Y, R B = X
+    case 0x94: { uint32_t x8 = r16(addr(2)) >> 8; argb = 0xFF000000 | x8 * 0x010101u; break; }                                        // X16
+    case 0x97: { uint16_t v = r16(addr(2)); argb = (v & 1 ? 0xFF000000 : 0) | ((v >> 11) * 255 / 31) << 16 | (((v >> 6) & 31) * 255 / 31) << 8 | ((v >> 1) & 31) * 255 / 31; break; }   // R5G5B5A1
     case 0x9A: {   // W16Z16Y16X16 float
         uint32_t a = addr(8);
         return V4{half_to_float(r16(a)), half_to_float(r16(a + 2)), half_to_float(r16(a + 4)), half_to_float(r16(a + 6))};
@@ -312,7 +315,7 @@ V4 texel(const Tex& t, int x, int y) {
     }
     V4 c{((argb >> 16) & 0xFF) / 255.f, ((argb >> 8) & 0xFF) / 255.f, (argb & 0xFF) / 255.f, (argb >> 24) / 255.f};
     // remap (CONTROL1): which channel feeds each output (A R G B order, 2 bits each) and 0/1 overrides
-    uint32_t rm = t.remap;
+    uint32_t rm = t.remap & 0xFFFF;
     if (rm != 0xAAE4 && rm) {
         float src[4] = {c.w, c.x, c.y, c.z};   // A R G B
         float o[4];
@@ -341,6 +344,7 @@ Tex tex_state(int i) {
     t.remap = R(b + 0x10);
     t.wrap_s = addr & 15;
     t.wrap_t = (addr >> 8) & 15;
+    t.mips = std::max(1u, (fmt >> 16) & 15);
     return t;
 }
 
