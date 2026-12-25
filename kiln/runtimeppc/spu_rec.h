@@ -7,8 +7,6 @@
 #ifndef SPU_REC_H
 #define SPU_REC_H
 #include "ppu_rt.h"
-#include <math.h>
-#include <string.h>
 
 #ifdef __cplusplus
 namespace ps3 {
