@@ -7,6 +7,8 @@
 #ifndef SPU_REC_H
 #define SPU_REC_H
 #include "ppu_rt.h"
+#include <math.h>
+#include <string.h>
 
 #ifdef __cplusplus
 namespace ps3 {
@@ -41,6 +43,24 @@ typedef struct SpuSection {
     uint32_t ea;   /* where its bytes are in the game's memory (0: not known): a transfer from there tells where it went */
 } SpuSection;
 
+/* ---- the SPU's floating point, for both */
+static inline float spu_ftz(float f) {   /* as the interpreter's ftz: denormals to zero, any NaN the same one */
+    uint32_t u; memcpy(&u, &f, 4);
+    if ((u & 0x7F800000u) == 0) return f < 0 ? -0.0f : 0.0f;
+    if (f != f) { u = 0x7FC00000u; memcpy(&f, &u, 4); }
+    return f;
+}
+/* The SPU has no infinities and no not-a-numbers: what would be one is just its largest number, and nothing times it is
+ * nothing. (A game's skinning multiplies weights of 0 by 1/0: as NaN those vertices, the bent knees, were lost.)
+ * The plain sum is right unless a result comes out as one of those, which is seldom: then again with the inputs brought
+ * into range. */
+static inline float spu_in(float f) { uint32_t u; memcpy(&u, &f, 4); if ((u & 0x7F800000u) == 0x7F800000u) u = (u & 0x80000000u) | 0x7F7FFFFFu; memcpy(&f, &u, 4); return f; }
+static inline float spu_out(float f) { return spu_in(spu_ftz(f)); }
+/* a number to compare as an integer (sign and size; denormals are 0) */
+static inline int32_t spu_key(uint32_t v) { uint32_t u = v & 0x7FFFFFFFu, g = 0u - (v >> 31); u = u < 0x800000u ? 0 : u; return (int32_t)((u ^ g) - g); }
+static inline float spu_rcp(float f) { return spu_out(1.0f / spu_in(f)); }
+static inline float spu_rsq(float f) { return spu_out(1.0f / sqrtf(fabsf(spu_in(f)))); }
+
 #ifdef __cplusplus
 }
 }
@@ -53,12 +73,6 @@ typedef struct SpuSection {
 #define SB(i) for (int i = 0; i < 16; ++i)
 #define R(n) (s->r[n])
 static inline int32_t spu_sx(uint32_t v, int bits) { return (int32_t)(v << (32 - bits)) >> (32 - bits); }
-static inline float spu_ftz(float f) {   /* as the interpreter's ftz: denormals to zero, any NaN the same one */
-    uint32_t u; memcpy(&u, &f, 4);
-    if ((u & 0x7F800000u) == 0) return f < 0 ? -0.0f : 0.0f;
-    if (f != f) { u = 0x7FC00000u; memcpy(&f, &u, 4); }
-    return f;
-}
 static inline void spu_ldq(SpuState* s, uint32_t a, int t) { const uint8_t* p = s->ls + (a & (SPU_LS_SIZE - 16)); PV v; for (int i = 0; i < 16; ++i) v.u8[15 - i] = p[i]; R(t) = v; }
 /* a store; 1 when it wrote over this code's own instructions (the code goes back to the runtime, which looks again) */
 static inline int spu_stq_c(SpuState* s, uint32_t a, int t, uint32_t lo, uint32_t hi, const uint8_t* lines) {
@@ -100,9 +114,14 @@ static inline void spu_shufb(SpuState* s, int t, int a, int b, int c) {
     R(t) = r;
 }
 static inline void spu_mpya(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.s32[i] = (int32_t)(int16_t)R(a).u32[i] * (int16_t)R(b).u32[i] + R(c).s32[i]; R(t) = r; }
-static inline void spu_fnms(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.f32[i] = spu_ftz(R(c).f32[i] - R(a).f32[i] * R(b).f32[i]); R(t) = r; }
-static inline void spu_fma(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] * R(b).f32[i] + R(c).f32[i]); R(t) = r; }
-static inline void spu_fms(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] * R(b).f32[i] - R(c).f32[i]); R(t) = r; }
+static inline int spu_wide(const PV* v) {
+    uint32_t m = 0;
+    SL(i) m |= (v->u32[i] & 0x7F800000u) == 0x7F800000u ? 1u : 0u;
+    return __builtin_expect(m != 0, 0);
+}
+static inline void spu_fnms(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.f32[i] = spu_ftz(R(c).f32[i] - R(a).f32[i] * R(b).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(c).f32[i]) - spu_in(R(a).f32[i]) * spu_in(R(b).f32[i])); R(t) = r; }
+static inline void spu_fma(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] * R(b).f32[i] + R(c).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) * spu_in(R(b).f32[i]) + spu_in(R(c).f32[i])); R(t) = r; }
+static inline void spu_fms(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] * R(b).f32[i] - R(c).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) * spu_in(R(b).f32[i]) - spu_in(R(c).f32[i])); R(t) = r; }
 
 /* RI18 / RI16 immediates */
 static inline void spu_ila(SpuState* s, int t, uint32_t v) { SL(i) R(t).u32[i] = v; }
@@ -191,15 +210,15 @@ RR_W(rotm, ((0u - B.u32[i]) & 0x3F) > 31 ? 0 : A.u32[i] >> ((0u - B.u32[i]) & 0x
 RR_H(rothm, ((0u - B.u16[i]) & 0x1F) > 15 ? 0 : A.u16[i] >> ((0u - B.u16[i]) & 0x1F))
 RR_W(rotma, (uint32_t)(A.s32[i] >> (((0u - B.u32[i]) & 0x3F) > 31 ? 31 : ((0u - B.u32[i]) & 0x3F))))
 RR_H(rotmah, (uint16_t)(A.s16[i] >> (((0u - B.u16[i]) & 0x1F) > 15 ? 15 : ((0u - B.u16[i]) & 0x1F))))
-static inline void spu_fa(SpuState* s, int t, int a, int b) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] + R(b).f32[i]); R(t) = r; }
-static inline void spu_fs(SpuState* s, int t, int a, int b) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] - R(b).f32[i]); R(t) = r; }
-static inline void spu_fm(SpuState* s, int t, int a, int b) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] * R(b).f32[i]); R(t) = r; }
-static inline void spu_fceq(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = R(a).f32[i] == R(b).f32[i] ? ~0u : 0; R(t) = r; }
-static inline void spu_fcgt(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = R(a).f32[i] > R(b).f32[i] ? ~0u : 0; R(t) = r; }
-static inline void spu_fcmeq(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = fabsf(R(a).f32[i]) == fabsf(R(b).f32[i]) ? ~0u : 0; R(t) = r; }
-static inline void spu_fcmgt(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = fabsf(R(a).f32[i]) > fabsf(R(b).f32[i]) ? ~0u : 0; R(t) = r; }
-static inline void spu_frest(SpuState* s, int t, int a) { PV r; SL(i) r.f32[i] = 1.0f / R(a).f32[i]; R(t) = r; }
-static inline void spu_frsqest(SpuState* s, int t, int a) { PV r; SL(i) r.f32[i] = 1.0f / sqrtf(fabsf(R(a).f32[i])); R(t) = r; }
+static inline void spu_fa(SpuState* s, int t, int a, int b) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] + R(b).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) + spu_in(R(b).f32[i])); R(t) = r; }
+static inline void spu_fs(SpuState* s, int t, int a, int b) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] - R(b).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) - spu_in(R(b).f32[i])); R(t) = r; }
+static inline void spu_fm(SpuState* s, int t, int a, int b) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] * R(b).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) * spu_in(R(b).f32[i])); R(t) = r; }
+static inline void spu_fceq(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = spu_key(R(a).u32[i]) == spu_key(R(b).u32[i]) ? ~0u : 0; R(t) = r; }
+static inline void spu_fcgt(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = spu_key(R(a).u32[i]) > spu_key(R(b).u32[i]) ? ~0u : 0; R(t) = r; }
+static inline void spu_fcmeq(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = spu_key(R(a).u32[i] & 0x7FFFFFFFu) == spu_key(R(b).u32[i] & 0x7FFFFFFFu) ? ~0u : 0; R(t) = r; }
+static inline void spu_fcmgt(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = spu_key(R(a).u32[i] & 0x7FFFFFFFu) > spu_key(R(b).u32[i] & 0x7FFFFFFFu) ? ~0u : 0; R(t) = r; }
+static inline void spu_frest(SpuState* s, int t, int a) { PV r; SL(i) r.f32[i] = spu_rcp(R(a).f32[i]); R(t) = r; }
+static inline void spu_frsqest(SpuState* s, int t, int a) { PV r; SL(i) r.f32[i] = spu_rsq(R(a).f32[i]); R(t) = r; }
 static inline void spu_fi(SpuState* s, int t, int a, int b) { (void)a; R(t) = R(b); }
 #define DBL_OP(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int b) { PV A = R(a), B = R(b), T = R(t), r; \
     for (int i = 0; i < 2; ++i) { double x, y, z, v; memcpy(&x, &A.u64[i], 8); memcpy(&y, &B.u64[i], 8); memcpy(&z, &T.u64[i], 8); (void)z; v = (expr); memcpy(&r.u64[i], &v, 8); } R(t) = r; }
@@ -259,12 +278,12 @@ static inline void spu_qshr_bytes(SpuState* s, int t, int a, uint32_t n) { n &= 
 /* RI8 conversions */
 static inline void spu_cflts(SpuState* s, int t, int a, int i8) {
     double sc = __builtin_ldexp(1.0, 173 - i8); PV A = R(a), r;
-    SL(i) { double v = (double)A.f32[i] * sc; r.s32[i] = v != v ? 0 : v >= 2147483647.0 ? 0x7FFFFFFF : v <= -2147483648.0 ? (int32_t)0x80000000u : (int32_t)v; }
+    SL(i) { double v = (double)spu_in(A.f32[i]) * sc; r.s32[i] = v != v ? 0 : v >= 2147483647.0 ? 0x7FFFFFFF : v <= -2147483648.0 ? (int32_t)0x80000000u : (int32_t)v; }
     R(t) = r;
 }
 static inline void spu_cfltu(SpuState* s, int t, int a, int i8) {
     double sc = __builtin_ldexp(1.0, 173 - i8); PV A = R(a), r;
-    SL(i) { double v = (double)A.f32[i] * sc; r.u32[i] = v != v || v <= 0 ? 0 : v >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)v; }
+    SL(i) { double v = (double)spu_in(A.f32[i]) * sc; r.u32[i] = v != v || v <= 0 ? 0 : v >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)v; }
     R(t) = r;
 }
 static inline void spu_csflt(SpuState* s, int t, int a, int i8) { double sc = __builtin_ldexp(1.0, i8 - 155); PV A = R(a), r; SL(i) r.f32[i] = (float)((double)A.s32[i] * sc); R(t) = r; }

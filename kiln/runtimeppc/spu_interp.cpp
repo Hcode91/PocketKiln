@@ -24,7 +24,6 @@ static inline float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static inline uint32_t u32f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 // denormals flush to zero; a NaN comes out as one fixed NaN (which one the host makes depends on how its compiler
 // ordered the operands, and recompiled code must give the same)
-static inline float ftz(float f) { uint32_t u = u32f(f); return (u & 0x7F800000u) == 0 ? (f < 0 ? -0.0f : 0.0f) : f != f ? f32(0x7FC00000u) : f; }
 
 uint64_t gcm_flip_count();
 static std::atomic<uint64_t> g_rec_branches{0};
@@ -476,9 +475,9 @@ bool SpuCore::run(uint64_t max) {
                 }
                 break;
             case 0xC: for (int i = 0; i < 4; ++i) res.s32[i] = (int32_t)(int16_t)A.u32[i] * (int16_t)B.u32[i] + C.s32[i]; break;   // mpya
-            case 0xD: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(C.f32[i] - A.f32[i] * B.f32[i]); break;   // fnms
-            case 0xE: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] * B.f32[i] + C.f32[i]); break;   // fma
-            case 0xF: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] * B.f32[i] - C.f32[i]); break;   // fms
+            case 0xD: for (int i = 0; i < 4; ++i) res.f32[i] = spu_out(spu_in(C.f32[i]) - spu_in(A.f32[i]) * spu_in(B.f32[i])); break;   // fnms
+            case 0xE: for (int i = 0; i < 4; ++i) res.f32[i] = spu_out(spu_in(A.f32[i]) * spu_in(B.f32[i]) + spu_in(C.f32[i])); break;   // fma
+            case 0xF: for (int i = 0; i < 4; ++i) res.f32[i] = spu_out(spu_in(A.f32[i]) * spu_in(B.f32[i]) - spu_in(C.f32[i])); break;   // fms
             default: goto bad;
             }
             D = res;
@@ -566,7 +565,7 @@ bool SpuCore::run(uint64_t max) {
             case 0x1D8: {   // cflts
                 double sc = std::ldexp(1.0, 173 - (int)i8);
                 for (int i = 0; i < 4; ++i) {
-                    double v = (double)A.f32[i] * sc;
+                    double v = (double)spu_in(A.f32[i]) * sc;
                     res.s32[i] = std::isnan(v) ? 0 : v >= 2147483647.0 ? 0x7FFFFFFF : v <= -2147483648.0 ? (int32_t)0x80000000u : (int32_t)v;
                 }
                 break;
@@ -574,7 +573,7 @@ bool SpuCore::run(uint64_t max) {
             case 0x1D9: {   // cfltu
                 double sc = std::ldexp(1.0, 173 - (int)i8);
                 for (int i = 0; i < 4; ++i) {
-                    double v = (double)A.f32[i] * sc;
+                    double v = (double)spu_in(A.f32[i]) * sc;
                     res.u32[i] = std::isnan(v) || v <= 0 ? 0 : v >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)v;
                 }
                 break;
@@ -734,15 +733,15 @@ bool SpuCore::run(uint64_t max) {
             case 0x1FD: sh = (0u - (uint32_t)i7) & 0x1F; setq(res, sh > 15 ? 0 : q(A) >> (8 * sh)); break;   // rotqmbyi
             case 0x1CD: sh = (0u - (VW(B, 0) >> 3)) & 0x1F; setq(res, sh > 15 ? 0 : q(A) >> (8 * sh)); break;   // rotqmbybi
             // single precision
-            case 0x2C4: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] + B.f32[i]); break;   // fa
-            case 0x2C5: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] - B.f32[i]); break;   // fs
-            case 0x2C6: for (int i = 0; i < 4; ++i) res.f32[i] = ftz(A.f32[i] * B.f32[i]); break;   // fm
-            case 0x3C2: for (int i = 0; i < 4; ++i) res.u32[i] = A.f32[i] == B.f32[i] ? ~0u : 0; break;   // fceq
-            case 0x2C2: for (int i = 0; i < 4; ++i) res.u32[i] = A.f32[i] > B.f32[i] ? ~0u : 0; break;    // fcgt
-            case 0x3CA: for (int i = 0; i < 4; ++i) res.u32[i] = std::fabs(A.f32[i]) == std::fabs(B.f32[i]) ? ~0u : 0; break;   // fcmeq
-            case 0x2CA: for (int i = 0; i < 4; ++i) res.u32[i] = std::fabs(A.f32[i]) > std::fabs(B.f32[i]) ? ~0u : 0; break;    // fcmgt
-            case 0x1B8: for (int i = 0; i < 4; ++i) res.f32[i] = 1.0f / A.f32[i]; break;                 // frest (full precision)
-            case 0x1B9: for (int i = 0; i < 4; ++i) res.f32[i] = 1.0f / std::sqrt(std::fabs(A.f32[i])); break;   // frsqest
+            case 0x2C4: for (int i = 0; i < 4; ++i) res.f32[i] = spu_out(spu_in(A.f32[i]) + spu_in(B.f32[i])); break;   // fa
+            case 0x2C5: for (int i = 0; i < 4; ++i) res.f32[i] = spu_out(spu_in(A.f32[i]) - spu_in(B.f32[i])); break;   // fs
+            case 0x2C6: for (int i = 0; i < 4; ++i) res.f32[i] = spu_out(spu_in(A.f32[i]) * spu_in(B.f32[i])); break;   // fm
+            case 0x3C2: for (int i = 0; i < 4; ++i) res.u32[i] = spu_key(A.u32[i]) == spu_key(B.u32[i]) ? ~0u : 0; break;   // fceq
+            case 0x2C2: for (int i = 0; i < 4; ++i) res.u32[i] = spu_key(A.u32[i]) > spu_key(B.u32[i]) ? ~0u : 0; break;    // fcgt
+            case 0x3CA: for (int i = 0; i < 4; ++i) res.u32[i] = spu_key(A.u32[i] & 0x7FFFFFFFu) == spu_key(B.u32[i] & 0x7FFFFFFFu) ? ~0u : 0; break;   // fcmeq
+            case 0x2CA: for (int i = 0; i < 4; ++i) res.u32[i] = spu_key(A.u32[i] & 0x7FFFFFFFu) > spu_key(B.u32[i] & 0x7FFFFFFFu) ? ~0u : 0; break;    // fcmgt
+            case 0x1B8: for (int i = 0; i < 4; ++i) res.f32[i] = spu_rcp(A.f32[i]); break;                 // frest (full precision)
+            case 0x1B9: for (int i = 0; i < 4; ++i) res.f32[i] = spu_rsq(A.f32[i]); break;   // frsqest
             case 0x3D4: res = B; break;                                                                   // fi: the estimate is exact already
             case 0x398: memset(&res, 0, 16); break;   // fscrrd
             case 0x3BA: pc = npc; continue;           // fscrwr
