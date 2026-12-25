@@ -2008,8 +2008,20 @@ class MainActivity : Activity() {
 
     /** Filesystem path of a picked file on internal or external storage, which the installer reader opens directly. */
     private fun documentPath(uri: Uri): String? {
-        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
-        return resolveStoragePath(id)
+        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+        id?.let { resolveStoragePath(it) }?.takeIf { File(it).canRead() }?.let { return it }
+        // Picked through "Downloads", "Recent" or a gallery, the document's ID is a number in the phone's media
+        // list, not a place ("msf:1234"). The file is still an ordinary one on storage: the system says where when
+        // it is opened (the open file's own path).
+        return runCatching {
+            contentResolver.openFileDescriptor(uri, "r")?.use { fd ->
+                android.system.Os.readlink("/proc/self/fd/${fd.fd}")
+            }
+        }.getOrNull()?.let { path ->
+            // (shared storage can come back by its other names: all the same files)
+            listOf(path, path.replaceFirst(Regex("^/mnt/user/\\d+/"), "/storage/"), path.replaceFirst(Regex("^/data/media/(\\d+)/"), "/storage/emulated/$1/"))
+                .firstOrNull { it.startsWith("/") && File(it).canRead() }
+        }
     }
 
     /**
