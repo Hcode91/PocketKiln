@@ -202,8 +202,7 @@ struct Ctx {
         auto rec = [&](const std::string& dst) { return rc ? fmt("cr0_rc(c,%s);", dst.c_str()) : std::string(); };
         auto local = [&](uint32_t t) { return f.insns.count(t) && f.insns.at(t) != 0xFFFFFFFFu && f.labels.count(t); };
         auto go = [&](uint32_t t) -> std::string {
-            if (local(t)) return fmt("goto L_%08X;", t);
-            if (t == f.start) return fmt("goto L_%08X;", t);
+            if (local(t) || t == f.start) return jump(a, t);
             decls.insert(name(t));
             return fmt("%s(c);return;", name(t).c_str());
         };
@@ -324,6 +323,8 @@ struct Ctx {
     }
 
     // branch condition (BO, BI) as C; decrements CTR when BO says so
+    // a jump inside a function; going back, what's in memory is looked at anew (see PPU_BACK)
+    static std::string jump(uint32_t a, uint32_t t) { return fmt(t <= a ? "{PPU_BACK goto L_%08X;}" : "goto L_%08X;", t); }
     static std::string cond(uint32_t bo, uint32_t bi) {
         std::string s;
         if (!(bo & 4)) s += (bo & 2) ? "(--c->ctr==0)" : "(--c->ctr!=0)";
@@ -345,7 +346,7 @@ struct Ctx {
             return fmt("if(%s){c->lr=0x%08Xu;%s(c);}", cnd.c_str(), a + 4, name(t).c_str());
         }
         std::string g;
-        if (f.insns.count(t) && f.insns.at(t) != 0xFFFFFFFFu && (f.labels.count(t) || t == f.start)) g = fmt("goto L_%08X;", t);
+        if (f.insns.count(t) && f.insns.at(t) != 0xFFFFFFFFu && (f.labels.count(t) || t == f.start)) g = jump(a, t);
         else { decls.insert(name(t)); g = fmt("{%s(c);return;}", name(t).c_str()); }
         if (always) { term = true; return g; }
         return fmt("if(%s)%s", cnd.c_str(), g.c_str());
@@ -353,7 +354,7 @@ struct Ctx {
 
     std::string xl(Func& f, uint32_t a, uint32_t w, bool& term, std::set<std::string>& decls) {
         auto go = [&](uint32_t t) -> std::string {
-            if (f.insns.count(t) && f.insns.at(t) != 0xFFFFFFFFu && (f.labels.count(t) || t == f.start)) return fmt("goto L_%08X;", t);
+            if (f.insns.count(t) && f.insns.at(t) != 0xFFFFFFFFu && (f.labels.count(t) || t == f.start)) return jump(a, t);
             decls.insert(name(t));
             return fmt("%s(c);return;", name(t).c_str());
         };
@@ -567,7 +568,7 @@ struct Ctx {
         case 598: return "__sync_synchronize();";            // sync / lwsync
         case 854: return "__sync_synchronize();";            // eieio
         case 86: case 54: case 278: case 246: case 982: case 470: return ";";   // dcbf dcbst dcbt dcbtst icbi dcbi
-        case 1014: return fmt("ppu_dcbz(%s);", EA.c_str());
+        case 1014: return fmt("memset(M_+(%s&~127u),0,128);", EA.c_str());
         case 597: {   // lswi
             uint32_t nb = rb ? rb : 32;
             return fmt("{uint32_t a_=(uint32_t)%s;int r_=%d;uint32_t n_=%u;while(n_){uint32_t v_=0;for(int k_=0;k_<4;++k_){v_<<=8;if(n_){v_|=ld8(a_++);--n_;}}c->r[r_]=v_;r_=(r_+1)&31;}}",
@@ -587,12 +588,12 @@ struct Ctx {
         case 135: return fmt("{uint32_t a_=%s;st8(a_,VB(c->v[%d],a_&15));}", EA.c_str(), rd);   // stvebx
         case 167: return fmt("{uint32_t a_=%s&~1u;st16(a_,VH(c->v[%d],(a_&15)>>1));}", EA.c_str(), rd);   // stvehx
         case 199: return fmt("{uint32_t a_=%s&~3u;st32(a_,VW(c->v[%d],(a_&15)>>2));}", EA.c_str(), rd);   // stvewx
-        case 6: return fmt("{uint32_t s_=%s&15;for(int k_=0;k_<16;++k_)VB(c->v[%d],k_)=(uint8_t)(s_+k_);}", EA.c_str(), rd);   // lvsl
-        case 38: return fmt("{uint32_t s_=%s&15;for(int k_=0;k_<16;++k_)VB(c->v[%d],k_)=(uint8_t)(16-s_+k_);}", EA.c_str(), rd);   // lvsr
+        case 6: return fmt("lvsl(&c->v[%d],%s);", rd, EA.c_str());   // lvsl
+        case 38: return fmt("lvsr(&c->v[%d],%s);", rd, EA.c_str());   // lvsr
         case 519: case 775:   // lvlx: bytes from EA to the end of its 16-byte block, at the left
-            return fmt("{uint32_t a_=%s,s_=a_&15;PV t_;ldv(a_&~15u,&t_);PV r_;memset(&r_,0,16);for(int k_=0;k_<16-(int)s_;++k_)VB(r_,k_)=VB(t_,k_+s_);c->v[%d]=r_;}", EA.c_str(), rd);
+            return fmt("lvlx(%s,&c->v[%d]);", EA.c_str(), rd);
         case 551: case 807:   // lvrx: bytes before EA in its block, at the right
-            return fmt("{uint32_t a_=%s,s_=a_&15;PV t_;ldv(a_&~15u,&t_);PV r_;memset(&r_,0,16);for(int k_=0;k_<(int)s_;++k_)VB(r_,16-s_+k_)=VB(t_,k_);c->v[%d]=r_;}", EA.c_str(), rd);
+            return fmt("lvrx(%s,&c->v[%d]);", EA.c_str(), rd);
         case 647: case 903:   // stvlx
             return fmt("{uint32_t a_=%s,s_=a_&15;for(int k_=0;k_<16-(int)s_;++k_)st8(a_+k_,VB(c->v[%d],k_));}", EA.c_str(), rd);
         case 679: case 935:   // stvrx
@@ -736,7 +737,7 @@ struct Ctx {
     }
 
     void emit_func(Func& f, std::string& out, std::set<std::string>& decls) {
-        out += "void " + name(f.start) + "(PPU*c){\n";
+        out += "void " + name(f.start) + "(PPU*restrict c){\n";
         out += fmt("PPU_ENTER(0x%08Xu);\n", f.start);
         out += fmt("goto L_%08X;\n", f.start);
         for (auto& [a, w] : f.insns) {
@@ -776,7 +777,7 @@ bool recomp_ppu(const Ps3Elf& e, const RecompPpuOptions& opt, const std::string&
         std::string body;
         std::set<std::string> decls;
         for (size_t i = k * per; i < std::min(fs.size(), (k + 1) * per); ++i) x.emit_func(*fs[i], body, decls);
-        std::string head = "#include \"ppu_vmx.h\"\n";
+        std::string head = "#define KILN_PPU_CODE 1\n#include \"ppu_vmx.h\"\n";
         for (auto& dn : decls) head += "void " + dn + "(PPU*);\n";
         std::string path = fmt("%s/ppu_funcs_%03zu.c", out_dir.c_str(), k);
         std::string all = head + body;

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <pthread.h>
 #include <thread>
 #include <unordered_map>
@@ -294,6 +295,9 @@ static std::mutex g_host_threads_m;
 static std::vector<HostThread> g_host_threads;
 static void name_host_thread(const std::string& n, bool rename = true) {
     if (rename) pthread_setname_np(pthread_self(), n.substr(0, 15).c_str());
+    // A sleep ends up to 50 us late unless the thread says otherwise, and games wait for their SPU jobs in sleeps of 1 us,
+    // again and again, many times a frame
+    prctl(PR_SET_TIMERSLACK, 5000ul, 0, 0, 0);
     std::lock_guard<std::mutex> g(g_host_threads_m);
     g_host_threads.push_back(HostThread{(int)syscall(SYS_gettid), n});
 }

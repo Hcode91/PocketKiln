@@ -23,7 +23,7 @@ typedef struct SpuState {
     /* channels the SPU answers itself (the MFC, events): 0 leaves the instruction to the interpreter, 1 done, 2 (wrch)
      * done but new code came in over the running code */
     int (*rdch)(struct SpuState*, uint32_t ch, uint32_t* v);
-    int (*wrch)(struct SpuState*, uint32_t ch, uint32_t v);
+    int (*wrch)(struct SpuState*, uint8_t* ls, uint32_t ch, uint32_t v);   /* (ls: s->ls; see SPU_FN) */
     int (*rchcnt)(struct SpuState*, uint32_t ch, uint32_t* v);
     uint32_t delta;          /* where the running section is, less where it was built for (a SPURS job goes anywhere) */
     uint32_t pad2_;
@@ -41,23 +41,17 @@ typedef struct SpuSection {
     uint32_t ea;   /* where its bytes are in the game's memory (0: not known): a transfer from there tells where it went */
 } SpuSection;
 
-/* ---- the SPU's floating point, for both */
-static inline float spu_ftz(float f) {   /* as the interpreter's ftz: denormals to zero, any NaN the same one */
-    uint32_t u; memcpy(&u, &f, 4);
-    if ((u & 0x7F800000u) == 0) return f < 0 ? -0.0f : 0.0f;
-    if (f != f) { u = 0x7FC00000u; memcpy(&f, &u, 4); }
-    return f;
-}
-/* The SPU has no infinities and no not-a-numbers: what would be one is just its largest number, and nothing times it is
- * nothing. (A game's skinning multiplies weights of 0 by 1/0: as NaN those vertices, the bent knees, were lost.)
- * The plain sum is right unless a result comes out as one of those, which is seldom: then again with the inputs brought
- * into range. */
+/* ---- the SPU's floating point, for both. The threads that run SPU code have denormals off in the host's own floating
+ * point (SpuCore::run: they're zero to the SPU, going in and coming out), so nothing here looks for them.
+ * The SPU has no infinities and no not-a-numbers: those bit patterns are just its largest numbers, and nothing times one
+ * is nothing. So what goes into a sum is brought into range first. (A game's skinning multiplies weights of 0 by 1/0: as
+ * NaN those vertices, the bent knees, were lost.) */
 static inline float spu_in(float f) { uint32_t u; memcpy(&u, &f, 4); if ((u & 0x7F800000u) == 0x7F800000u) u = (u & 0x80000000u) | 0x7F7FFFFFu; memcpy(&f, &u, 4); return f; }
-static inline float spu_out(float f) { return spu_in(spu_ftz(f)); }
+static inline float spu_out(float f) { return f; }
 /* a number to compare as an integer (sign and size; denormals are 0) */
 static inline int32_t spu_key(uint32_t v) { uint32_t u = v & 0x7FFFFFFFu, g = 0u - (v >> 31); u = u < 0x800000u ? 0 : u; return (int32_t)((u ^ g) - g); }
-static inline float spu_rcp(float f) { return spu_out(1.0f / spu_in(f)); }
-static inline float spu_rsq(float f) { return spu_out(1.0f / sqrtf(fabsf(spu_in(f)))); }
+static inline float spu_rcp(float f) { return 1.0f / spu_in(f); }
+static inline float spu_rsq(float f) { return 1.0f / sqrtf(fabsf(spu_in(f))); }
 
 #ifdef __cplusplus
 }
@@ -65,158 +59,211 @@ static inline float spu_rsq(float f) { return spu_out(1.0f / sqrtf(fabsf(spu_in(
 #endif
 
 #ifndef __cplusplus
-/* ---- the instructions (generated code only) */
+/* ---- the instructions (generated code only). A register is kept as the host has it: byte 0 of the SPU's (its most
+ * significant) is byte 15 here, so words, halfwords and bytes are ordinary numbers in the host's vector registers, and
+ * lane i of the SPU's is lane 3 - i (7 - i, 15 - i). Written with the compiler's own vectors, and with single ARM
+ * instructions where C can't say what's meant; the phone's compiler has no arm_neon.h. */
 #define SL(i) for (int i = 0; i < 4; ++i)
 #define SH(i) for (int i = 0; i < 8; ++i)
 #define SB(i) for (int i = 0; i < 16; ++i)
 #define R(n) (s->r[n])
-static inline int32_t spu_sx(uint32_t v, int bits) { return (int32_t)(v << (32 - bits)) >> (32 - bits); }
-static inline void spu_ldq(SpuState* s, uint32_t a, int t) { const uint8_t* p = s->ls + (a & (SPU_LS_SIZE - 16)); PV v; for (int i = 0; i < 16; ++i) v.u8[15 - i] = p[i]; R(t) = v; }
+typedef uint8_t VU8 __attribute__((vector_size(16), may_alias));
+typedef int8_t VS8 __attribute__((vector_size(16), may_alias));
+typedef uint16_t VU16 __attribute__((vector_size(16), may_alias));
+typedef int16_t VS16 __attribute__((vector_size(16), may_alias));
+typedef uint32_t VU32 __attribute__((vector_size(16), may_alias));
+typedef int32_t VS32 __attribute__((vector_size(16), may_alias));
+typedef uint64_t VU64 __attribute__((vector_size(16), may_alias));
+typedef float VF32 __attribute__((vector_size(16), may_alias));
+#define RT(T, n) (*(T*)&s->r[n])
+#define V32(x) ((VU32){(x), (x), (x), (x)})
+#define V16(x) ((VU16){(x), (x), (x), (x), (x), (x), (x), (x)})
+#define V8(x) ((VU8){(x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x)})
+#define SPU_IOTA ((VU8){0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+#if defined(__aarch64__)
+#define SPU_ASM2(name, T, U, op) static inline T name(T a, U b) { T r; __asm__(op : "=w"(r) : "w"(a), "w"(b)); return r; }
+SPU_ASM2(spu_tbl, VU8, VU8, "tbl %0.16b, {%1.16b}, %2.16b")          /* a[b[i]], 0 where b[i] > 15 */
+SPU_ASM2(spu_ushl4, VU32, VU32, "ushl %0.4s, %1.4s, %2.4s")          /* left by the low byte of each, right when it's negative */
+SPU_ASM2(spu_sshl4, VU32, VU32, "sshl %0.4s, %1.4s, %2.4s")
+SPU_ASM2(spu_ushl8, VU16, VU16, "ushl %0.8h, %1.8h, %2.8h")
+SPU_ASM2(spu_sshl8, VU16, VU16, "sshl %0.8h, %1.8h, %2.8h")
+SPU_ASM2(spu_smin, VU32, VU32, "smin %0.4s, %1.4s, %2.4s")
+SPU_ASM2(spu_umin, VU32, VU32, "umin %0.4s, %1.4s, %2.4s")
+SPU_ASM2(spu_addpb, VU8, VU8, "addp %0.16b, %1.16b, %2.16b")
+static inline VS32 spu_toint(VF32 a) { VS32 r; __asm__("fcvtzs %0.4s, %1.4s" : "=w"(r) : "w"(a)); return r; }   /* both keep to the range */
+static inline VU32 spu_touint(VF32 a) { VU32 r; __asm__("fcvtzu %0.4s, %1.4s" : "=w"(r) : "w"(a)); return r; }
+static inline VU8 spu_rev(VU8 a) { VU8 r; __asm__("rev64 %0.16b, %1.16b\n\text %0.16b, %0.16b, %0.16b, #8" : "=&w"(r) : "w"(a)); return r; }
+#else   /* the desktop, where games are tried out */
+#if defined(__SSSE3__)
+typedef char SpuC16 __attribute__((vector_size(16)));
+static inline VU8 spu_tbl(VU8 a, VU8 b) {   /* pshufb gives 0 where the top bit is set, so put it there for 16 and up */
+    VU8 big = (VU8)(b > V8(15));
+    return (VU8)__builtin_ia32_pshufb128((SpuC16)a, (SpuC16)(b | (big & V8(0x80))));
+}
+#else
+static inline VU8 spu_tbl(VU8 a, VU8 b) { VU8 r; SB(i) r[i] = b[i] < 16 ? a[b[i]] : 0; return r; }
+#endif
+static inline VU32 spu_ushl4(VU32 a, VU32 b) { VU32 r; SL(i) { int n = (int8_t)b[i]; r[i] = n > 31 || n < -31 ? 0 : n >= 0 ? a[i] << n : a[i] >> -n; } return r; }
+static inline VU32 spu_sshl4(VU32 a, VU32 b) { VU32 r; SL(i) { int n = (int8_t)b[i]; r[i] = n >= 0 ? (n > 31 ? 0 : a[i] << n) : (uint32_t)((int32_t)a[i] >> (n < -31 ? 31 : -n)); } return r; }
+static inline VU16 spu_ushl8(VU16 a, VU16 b) { VU16 r; SH(i) { int n = (int8_t)b[i]; r[i] = n > 15 || n < -15 ? 0 : n >= 0 ? a[i] << n : a[i] >> -n; } return r; }
+static inline VU16 spu_sshl8(VU16 a, VU16 b) { VU16 r; SH(i) { int n = (int8_t)b[i]; r[i] = n >= 0 ? (n > 15 ? 0 : a[i] << n) : (uint16_t)((int16_t)a[i] >> (n < -15 ? 15 : -n)); } return r; }
+static inline VU32 spu_smin(VU32 a, VU32 b) { VU32 m = (VU32)((VS32)a < (VS32)b); return (a & m) | (b & ~m); }
+static inline VU32 spu_umin(VU32 a, VU32 b) { VU32 m = (VU32)(a < b); return (a & m) | (b & ~m); }
+static inline VU8 spu_addpb(VU8 a, VU8 b) { VU8 r; for (int i = 0; i < 8; ++i) { r[i] = a[2 * i] + a[2 * i + 1]; r[8 + i] = b[2 * i] + b[2 * i + 1]; } return r; }
+static inline VS32 spu_toint(VF32 a) { VS32 r; SL(i) r[i] = a[i] != a[i] ? 0 : a[i] >= 2147483648.0f ? 0x7FFFFFFF : a[i] <= -2147483648.0f ? (int32_t)0x80000000u : (int32_t)a[i]; return r; }
+static inline VU32 spu_touint(VF32 a) { VU32 r; SL(i) r[i] = !(a[i] > 0) ? 0 : a[i] >= 4294967296.0f ? 0xFFFFFFFFu : (uint32_t)a[i]; return r; }
+static inline VU8 spu_rev(VU8 a) { return spu_tbl(a, V8(15) - SPU_IOTA); }
+#endif
+
+/* local store holds the SPU's bytes in order, so a quadword is turned round on its way in and out */
+/* Each function takes the registers (s) and the local store (L, which is s->ls) as two things that don't overlap: a store
+ * to one can't have changed the other, so the C compiler can keep registers in the phone's own, through whole loops. What
+ * changes local store behind its back is a channel write (a transfer), which is given L for that reason. */
+#define SPU_FN SpuState* restrict s, uint8_t* restrict L
+#define spu_ldq(s, a, t) spu_ldq_l(s, L, (a), (t))
+static inline void spu_ldq_l(SpuState* s, const uint8_t* L, uint32_t a, int t) { VU8 v; memcpy(&v, L + (a & (SPU_LS_SIZE - 16)), 16); RT(VU8, t) = spu_rev(v); }
 /* a store; 1 when it wrote over this code's own instructions (the code goes back to the runtime, which looks again) */
-static inline int spu_stq_c(SpuState* s, uint32_t a, int t, uint32_t lo, uint32_t hi, const uint8_t* lines) {
+static inline int spu_stq_c(SpuState* s, uint8_t* L, uint32_t a, int t, uint32_t lo, uint32_t hi, const uint8_t* lines) {
     a &= SPU_LS_SIZE - 16;
-    uint8_t* p = s->ls + a; PV v = R(t); for (int i = 0; i < 16; ++i) p[i] = v.u8[15 - i];
+    VU8 v = spu_rev(RT(VU8, t));
+    memcpy(L + a, &v, 16);
     uint32_t base = lo & ~15u;
-    if (a >= base && a < hi) {
+    if (__builtin_expect(a - base < hi - base, 0)) {
         uint32_t l = (a - base) >> 4;
-        if ((lines[l >> 3] >> (l & 7)) & 1) { s->code_written = 1; return 1; }
+        if ((lines[l >> 3] >> (l & 7)) & 1) { s->code_written = a | 1; return 1; }
     }
     return 0;
 }
 #if defined(__clang__)
-#define SPU_TAIL(f) __attribute__((musttail)) return f(s)
+#define SPU_TAIL(f) __attribute__((musttail)) return f(s, L)
 #else
-#define SPU_TAIL(f) do { f(s); return; } while (0)
+#define SPU_TAIL(f) do { f(s, L); return; } while (0)
 #endif
-typedef unsigned __int128 spu_u128;
-static inline spu_u128 spu_q(PV v) { return ((spu_u128)v.u64[1] << 64) | v.u64[0]; }
-static inline PV spu_setq(spu_u128 x) { PV v; v.u64[0] = (uint64_t)x; v.u64[1] = (uint64_t)(x >> 64); return v; }
-static inline PV spu_ctrl(uint32_t addr, int size) {
-    PV r; for (int i = 0; i < 16; ++i) VB(r, i) = (uint8_t)(0x10 + i);
-    uint32_t off = addr & 15 & ~(uint32_t)(size - 1);
-    for (int i = 0; i < size; ++i) VB(r, off + i) = (uint8_t)((size == 8 ? 0 : size == 4 ? 0 : size == 2 ? 2 : 3) + i);
-    return r;
-}
-static inline uint32_t spu_clz(uint32_t x) { return x ? (uint32_t)__builtin_clz(x) : 32; }
 
 /* RRR */
-static inline void spu_selb(SpuState* s, int t, int a, int b, int c) { PV r; for (int i = 0; i < 2; ++i) r.u64[i] = (R(a).u64[i] & ~R(c).u64[i]) | (R(b).u64[i] & R(c).u64[i]); R(t) = r; }
+static inline void spu_selb(SpuState* s, int t, int a, int b, int c) { VU64 C = RT(VU64, c); RT(VU64, t) = (RT(VU64, a) & ~C) | (RT(VU64, b) & C); }
 static inline void spu_shufb(SpuState* s, int t, int a, int b, int c) {
-    PV A = R(a), B = R(b), C = R(c), r;
-    for (int i = 0; i < 16; ++i) {
-        uint8_t x = VB(C, i), v;
-        if (x & 0x80) v = (x & 0xE0) == 0xC0 ? 0xFF : (x & 0xE0) == 0xE0 ? 0x80 : 0x00;
-        else { x &= 0x1F; v = x < 16 ? VB(A, x) : VB(B, x - 16); }
-        VB(r, i) = v;
-    }
-    R(t) = r;
+    /* bytes 0-15 of the pattern are a's, 16-31 b's, 0x80 up are 00, 0xC0 up FF and 0xE0 up 80; the other bits don't count */
+    static const VU8 K = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0x80, 0x80};
+    VU8 C = RT(VU8, c), k = spu_tbl(K, C >> V8(4)), r;
+    if (a == b) r = spu_tbl(RT(VU8, a), (C ^ V8(0x0F)) & V8(0x8F));
+    else { VU8 x = (C ^ V8(0x1F)) & V8(0x9F); r = spu_tbl(RT(VU8, b), x) | spu_tbl(RT(VU8, a), x - V8(16)); }
+    RT(VU8, t) = r | k;
 }
-static inline void spu_mpya(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.s32[i] = (int32_t)(int16_t)R(a).u32[i] * (int16_t)R(b).u32[i] + R(c).s32[i]; R(t) = r; }
-static inline int spu_wide(const PV* v) {
-    uint32_t m = 0;
-    SL(i) m |= (v->u32[i] & 0x7F800000u) == 0x7F800000u ? 1u : 0u;
-    return __builtin_expect(m != 0, 0);
+/* the pattern that puts a byte, halfword, word or doubleword into the quadword at addr (cbd, chd, cwd, cdd) */
+static inline void spu_ctrl(SpuState* s, int t, uint32_t addr, int size) {
+    VU8 at = V8(15) - SPU_IOTA;   /* which of the SPU's bytes each is */
+    VU8 d = at - V8((uint8_t)(addr & 15 & ~(uint32_t)(size - 1)));
+    VU8 in = (VU8)(d < V8((uint8_t)size));
+    RT(VU8, t) = (in & (d + V8(size >= 4 ? 0 : size == 2 ? 2 : 3))) | (~in & (at + V8(16)));
 }
-static inline void spu_fnms(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.f32[i] = spu_ftz(R(c).f32[i] - R(a).f32[i] * R(b).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(c).f32[i]) - spu_in(R(a).f32[i]) * spu_in(R(b).f32[i])); R(t) = r; }
-static inline void spu_fma(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] * R(b).f32[i] + R(c).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) * spu_in(R(b).f32[i]) + spu_in(R(c).f32[i])); R(t) = r; }
-static inline void spu_fms(SpuState* s, int t, int a, int b, int c) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] * R(b).f32[i] - R(c).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) * spu_in(R(b).f32[i]) - spu_in(R(c).f32[i])); R(t) = r; }
+static inline VS32 spu_lo16(SpuState* s, int n) { return (VS32)(RT(VU32, n) << V32(16)) >> (VS32)V32(16); }
+static inline VS32 spu_hi16(SpuState* s, int n) { return RT(VS32, n) >> (VS32)V32(16); }
+static inline void spu_mpya(SpuState* s, int t, int a, int b, int c) { RT(VS32, t) = spu_lo16(s, a) * spu_lo16(s, b) + RT(VS32, c); }
+/* a register going into a sum: infinities and NaNs as the largest number of their sign (as integers: the signed
+ * smaller of it and the largest, then the unsigned smaller of that and the largest negative one) */
+static inline VF32 spu_fin(SpuState* s, int n) { return (VF32)spu_umin(spu_smin(RT(VU32, n), V32(0x7F7FFFFFu)), V32(0xFF7FFFFFu)); }
+static inline void spu_fnms(SpuState* s, int t, int a, int b, int c) { RT(VF32, t) = spu_fin(s, c) - spu_fin(s, a) * spu_fin(s, b); }
+static inline void spu_fma(SpuState* s, int t, int a, int b, int c) { RT(VF32, t) = spu_fin(s, a) * spu_fin(s, b) + spu_fin(s, c); }
+static inline void spu_fms(SpuState* s, int t, int a, int b, int c) { RT(VF32, t) = spu_fin(s, a) * spu_fin(s, b) - spu_fin(s, c); }
 
 /* RI18 / RI16 immediates */
-static inline void spu_ila(SpuState* s, int t, uint32_t v) { SL(i) R(t).u32[i] = v; }
-static inline void spu_il(SpuState* s, int t, int32_t v) { SL(i) R(t).s32[i] = v; }
-static inline void spu_ilh(SpuState* s, int t, uint32_t v) { SH(i) R(t).u16[i] = (uint16_t)v; }
-static inline void spu_ilhu(SpuState* s, int t, uint32_t v) { SL(i) R(t).u32[i] = v << 16; }
-static inline void spu_iohl(SpuState* s, int t, uint32_t v) { SL(i) R(t).u32[i] |= v; }
-static inline void spu_fsmbi(SpuState* s, int t, uint32_t v) { PV r; SB(i) VB(r, i) = (v >> (15 - i)) & 1 ? 0xFF : 0; R(t) = r; }
+static inline void spu_ila(SpuState* s, int t, uint32_t v) { RT(VU32, t) = V32(v); }
+static inline void spu_il(SpuState* s, int t, int32_t v) { RT(VU32, t) = V32((uint32_t)v); }
+static inline void spu_ilh(SpuState* s, int t, uint32_t v) { RT(VU16, t) = V16((uint16_t)v); }
+static inline void spu_ilhu(SpuState* s, int t, uint32_t v) { RT(VU32, t) = V32(v << 16); }
+static inline void spu_iohl(SpuState* s, int t, uint32_t v) { RT(VU32, t) |= V32(v); }
+static inline void spu_fsmbi(SpuState* s, int t, uint32_t v) { VU8 r; SB(i) r[i] = (v >> i) & 1 ? 0xFF : 0; RT(VU8, t) = r; }
 
 /* RI10 */
-#define RI10_W(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int32_t i10) { PV A = R(a), r; SL(i) r.u32[i] = (expr); R(t) = r; }
-#define RI10_H(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int32_t i10) { PV A = R(a), r; SH(i) r.u16[i] = (uint16_t)(expr); R(t) = r; }
-#define RI10_B(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int32_t i10) { PV A = R(a), r; SB(i) r.u8[i] = (uint8_t)(expr); R(t) = r; }
-RI10_W(ai, A.u32[i] + (uint32_t)i10)
-RI10_H(ahi, A.u16[i] + i10)
-RI10_W(sfi, (uint32_t)i10 - A.u32[i])
-RI10_H(sfhi, i10 - A.u16[i])
-RI10_W(andi, A.u32[i] & (uint32_t)i10)
-RI10_H(andhi, A.u16[i] & (uint16_t)i10)
-RI10_B(andbi, A.u8[i] & (uint8_t)i10)
-RI10_W(ori, A.u32[i] | (uint32_t)i10)
-RI10_H(orhi, A.u16[i] | (uint16_t)i10)
-RI10_B(orbi, A.u8[i] | (uint8_t)i10)
-RI10_W(xori, A.u32[i] ^ (uint32_t)i10)
-RI10_H(xorhi, A.u16[i] ^ (uint16_t)i10)
-RI10_B(xorbi, A.u8[i] ^ (uint8_t)i10)
-RI10_W(mpyi, (uint32_t)((int32_t)(int16_t)A.u32[i] * i10))
-RI10_W(mpyui, (uint32_t)(uint16_t)A.u32[i] * (uint16_t)i10)
-RI10_W(ceqi, A.s32[i] == i10 ? ~0u : 0)
-RI10_H(ceqhi, A.s16[i] == (int16_t)i10 ? 0xFFFF : 0)
-RI10_B(ceqbi, A.u8[i] == (uint8_t)i10 ? 0xFF : 0)
-RI10_W(cgti, A.s32[i] > i10 ? ~0u : 0)
-RI10_H(cgthi, A.s16[i] > (int16_t)i10 ? 0xFFFF : 0)
-RI10_B(cgtbi, A.s8[i] > (int8_t)i10 ? 0xFF : 0)
-RI10_W(clgti, A.u32[i] > (uint32_t)i10 ? ~0u : 0)
-RI10_H(clgthi, A.u16[i] > (uint16_t)i10 ? 0xFFFF : 0)
-RI10_B(clgtbi, A.u8[i] > (uint8_t)i10 ? 0xFF : 0)
+#define RI10_W(name, T, expr) static inline void spu_##name(SpuState* s, int t, int a, int32_t i10) { T A = RT(T, a), I = (T)V32((uint32_t)i10); RT(T, t) = (T)(expr); }
+#define RI10_H(name, T, expr) static inline void spu_##name(SpuState* s, int t, int a, int32_t i10) { T A = RT(T, a), I = (T)V16((uint16_t)i10); RT(T, t) = (T)(expr); }
+#define RI10_B(name, T, expr) static inline void spu_##name(SpuState* s, int t, int a, int32_t i10) { T A = RT(T, a), I = (T)V8((uint8_t)i10); RT(T, t) = (T)(expr); }
+RI10_W(ai, VU32, A + I)
+RI10_H(ahi, VU16, A + I)
+RI10_W(sfi, VU32, I - A)
+RI10_H(sfhi, VU16, I - A)
+RI10_W(andi, VU32, A & I)
+RI10_H(andhi, VU16, A & I)
+RI10_B(andbi, VU8, A & I)
+RI10_W(ori, VU32, A | I)
+RI10_H(orhi, VU16, A | I)
+RI10_B(orbi, VU8, A | I)
+RI10_W(xori, VU32, A ^ I)
+RI10_H(xorhi, VU16, A ^ I)
+RI10_B(xorbi, VU8, A ^ I)
+RI10_W(mpyi, VS32, ((void)A, spu_lo16(s, a) * I))
+RI10_W(mpyui, VU32, (A & V32(0xFFFF)) * (I & V32(0xFFFF)))
+RI10_W(ceqi, VU32, A == I)
+RI10_H(ceqhi, VU16, A == I)
+RI10_B(ceqbi, VU8, A == I)
+RI10_W(cgti, VS32, A > I)
+RI10_H(cgthi, VS16, A > I)
+RI10_B(cgtbi, VS8, A > I)
+RI10_W(clgti, VU32, A > I)
+RI10_H(clgthi, VU16, A > I)
+RI10_B(clgtbi, VU8, A > I)
 
 /* RR */
-#define RR_W(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int b) { PV A = R(a), B = R(b), T = R(t), r; (void)T; SL(i) r.u32[i] = (expr); R(t) = r; }
-#define RR_H(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int b) { PV A = R(a), B = R(b), r; SH(i) r.u16[i] = (uint16_t)(expr); R(t) = r; }
-#define RR_B(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int b) { PV A = R(a), B = R(b), r; SB(i) r.u8[i] = (uint8_t)(expr); R(t) = r; }
-#define RR_D(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int b) { PV A = R(a), B = R(b), r; for (int i = 0; i < 2; ++i) r.u64[i] = (expr); R(t) = r; }
-RR_W(a, A.u32[i] + B.u32[i])
-RR_H(ah, A.u16[i] + B.u16[i])
-RR_W(sf, B.u32[i] - A.u32[i])
-RR_H(sfh, B.u16[i] - A.u16[i])
-RR_W(cg, (uint32_t)(((uint64_t)A.u32[i] + B.u32[i]) >> 32))
-RR_W(bg, B.u32[i] >= A.u32[i] ? 1u : 0u)
-RR_W(addx, A.u32[i] + B.u32[i] + (T.u32[i] & 1))
-RR_W(sfx, B.u32[i] - A.u32[i] - (1 - (T.u32[i] & 1)))
-RR_W(cgx, (uint32_t)(((uint64_t)A.u32[i] + B.u32[i] + (T.u32[i] & 1)) >> 32))
-RR_W(bgx, ((int64_t)B.u32[i] - A.u32[i] - (1 - (T.u32[i] & 1))) >= 0 ? 1u : 0u)
-RR_W(mpy, (uint32_t)((int32_t)(int16_t)A.u32[i] * (int16_t)B.u32[i]))
-RR_W(mpyu, (uint32_t)(uint16_t)A.u32[i] * (uint16_t)B.u32[i])
-RR_W(mpyh, ((A.u32[i] >> 16) * (B.u32[i] & 0xFFFF)) << 16)
-RR_W(mpyhh, (uint32_t)((int32_t)(int16_t)(A.u32[i] >> 16) * (int16_t)(B.u32[i] >> 16)))
-RR_W(mpyhhu, (A.u32[i] >> 16) * (B.u32[i] >> 16))
-RR_W(mpys, (uint32_t)(((int32_t)(int16_t)A.u32[i] * (int16_t)B.u32[i]) >> 16))
-RR_W(mpyhha, (uint32_t)(T.s32[i] + (int32_t)(int16_t)(A.u32[i] >> 16) * (int16_t)(B.u32[i] >> 16)))
-RR_W(mpyhhau, T.u32[i] + (A.u32[i] >> 16) * (B.u32[i] >> 16))
-RR_D(and_, A.u64[i] & B.u64[i])
-RR_D(andc, A.u64[i] & ~B.u64[i])
-RR_D(or_, A.u64[i] | B.u64[i])
-RR_D(orc, A.u64[i] | ~B.u64[i])
-RR_D(xor_, A.u64[i] ^ B.u64[i])
-RR_D(nand, ~(A.u64[i] & B.u64[i]))
-RR_D(nor, ~(A.u64[i] | B.u64[i]))
-RR_D(eqv, ~(A.u64[i] ^ B.u64[i]))
-RR_B(avgb, (A.u8[i] + B.u8[i] + 1) >> 1)
-RR_B(absdb, A.u8[i] > B.u8[i] ? A.u8[i] - B.u8[i] : B.u8[i] - A.u8[i])
-RR_W(ceq, A.u32[i] == B.u32[i] ? ~0u : 0)
-RR_H(ceqh, A.u16[i] == B.u16[i] ? 0xFFFF : 0)
-RR_B(ceqb, A.u8[i] == B.u8[i] ? 0xFF : 0)
-RR_W(cgt, A.s32[i] > B.s32[i] ? ~0u : 0)
-RR_H(cgth, A.s16[i] > B.s16[i] ? 0xFFFF : 0)
-RR_B(cgtb, A.s8[i] > B.s8[i] ? 0xFF : 0)
-RR_W(clgt, A.u32[i] > B.u32[i] ? ~0u : 0)
-RR_H(clgth, A.u16[i] > B.u16[i] ? 0xFFFF : 0)
-RR_B(clgtb, A.u8[i] > B.u8[i] ? 0xFF : 0)
-RR_W(shl, (B.u32[i] & 0x3F) > 31 ? 0 : A.u32[i] << (B.u32[i] & 0x3F))
-RR_H(shlh, (B.u16[i] & 0x1F) > 15 ? 0 : A.u16[i] << (B.u16[i] & 0x1F))
-RR_W(rot, (B.u32[i] & 31) ? (A.u32[i] << (B.u32[i] & 31)) | (A.u32[i] >> (32 - (B.u32[i] & 31))) : A.u32[i])
-RR_H(roth, (B.u16[i] & 15) ? (A.u16[i] << (B.u16[i] & 15)) | (A.u16[i] >> (16 - (B.u16[i] & 15))) : A.u16[i])
-RR_W(rotm, ((0u - B.u32[i]) & 0x3F) > 31 ? 0 : A.u32[i] >> ((0u - B.u32[i]) & 0x3F))
-RR_H(rothm, ((0u - B.u16[i]) & 0x1F) > 15 ? 0 : A.u16[i] >> ((0u - B.u16[i]) & 0x1F))
-RR_W(rotma, (uint32_t)(A.s32[i] >> (((0u - B.u32[i]) & 0x3F) > 31 ? 31 : ((0u - B.u32[i]) & 0x3F))))
-RR_H(rotmah, (uint16_t)(A.s16[i] >> (((0u - B.u16[i]) & 0x1F) > 15 ? 15 : ((0u - B.u16[i]) & 0x1F))))
-static inline void spu_fa(SpuState* s, int t, int a, int b) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] + R(b).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) + spu_in(R(b).f32[i])); R(t) = r; }
-static inline void spu_fs(SpuState* s, int t, int a, int b) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] - R(b).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) - spu_in(R(b).f32[i])); R(t) = r; }
-static inline void spu_fm(SpuState* s, int t, int a, int b) { PV r; SL(i) r.f32[i] = spu_ftz(R(a).f32[i] * R(b).f32[i]); if (spu_wide(&r)) SL(i) r.f32[i] = spu_out(spu_in(R(a).f32[i]) * spu_in(R(b).f32[i])); R(t) = r; }
-static inline void spu_fceq(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = spu_key(R(a).u32[i]) == spu_key(R(b).u32[i]) ? ~0u : 0; R(t) = r; }
-static inline void spu_fcgt(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = spu_key(R(a).u32[i]) > spu_key(R(b).u32[i]) ? ~0u : 0; R(t) = r; }
-static inline void spu_fcmeq(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = spu_key(R(a).u32[i] & 0x7FFFFFFFu) == spu_key(R(b).u32[i] & 0x7FFFFFFFu) ? ~0u : 0; R(t) = r; }
-static inline void spu_fcmgt(SpuState* s, int t, int a, int b) { PV r; SL(i) r.u32[i] = spu_key(R(a).u32[i] & 0x7FFFFFFFu) > spu_key(R(b).u32[i] & 0x7FFFFFFFu) ? ~0u : 0; R(t) = r; }
-static inline void spu_frest(SpuState* s, int t, int a) { PV r; SL(i) r.f32[i] = spu_rcp(R(a).f32[i]); R(t) = r; }
-static inline void spu_frsqest(SpuState* s, int t, int a) { PV r; SL(i) r.f32[i] = spu_rsq(R(a).f32[i]); R(t) = r; }
+#define RR_V(name, T, expr) static inline void spu_##name(SpuState* s, int t, int a, int b) { T A = RT(T, a), B = RT(T, b), T0 = RT(T, t); (void)A; (void)B; (void)T0; RT(T, t) = (T)(expr); }
+#define W1 V32(1)
+RR_V(a, VU32, A + B)
+RR_V(ah, VU16, A + B)
+RR_V(sf, VU32, B - A)
+RR_V(sfh, VU16, B - A)
+RR_V(cg, VU32, (VU32)(A + B < A) & W1)
+RR_V(bg, VU32, (VU32)(B >= A) & W1)
+RR_V(addx, VU32, A + B + (T0 & W1))
+RR_V(sfx, VU32, B - A - (~T0 & W1))
+RR_V(cgx, VU32, ((VU32)(A + B < A) | (VU32)(A + B + (T0 & W1) < A + B)) & W1)
+RR_V(bgx, VU32, ((VU32)(B > A) | ((VU32)(B == A) & T0)) & W1)
+RR_V(mpy, VS32, spu_lo16(s, a) * spu_lo16(s, b))
+RR_V(mpyu, VU32, (A & V32(0xFFFF)) * (B & V32(0xFFFF)))
+RR_V(mpyh, VU32, ((A >> V32(16)) * B) << V32(16))
+RR_V(mpyhh, VS32, spu_hi16(s, a) * spu_hi16(s, b))
+RR_V(mpyhhu, VU32, (A >> V32(16)) * (B >> V32(16)))
+RR_V(mpys, VS32, (spu_lo16(s, a) * spu_lo16(s, b)) >> (VS32)V32(16))
+RR_V(mpyhha, VS32, T0 + spu_hi16(s, a) * spu_hi16(s, b))
+RR_V(mpyhhau, VU32, T0 + (A >> V32(16)) * (B >> V32(16)))
+RR_V(and_, VU64, A & B)
+RR_V(andc, VU64, A & ~B)
+RR_V(or_, VU64, A | B)
+RR_V(orc, VU64, A | ~B)
+RR_V(xor_, VU64, A ^ B)
+RR_V(nand, VU64, ~(A & B))
+RR_V(nor, VU64, ~(A | B))
+RR_V(eqv, VU64, ~(A ^ B))
+RR_V(avgb, VU8, (A | B) - ((A ^ B) >> V8(1)))
+RR_V(absdb, VU8, ((A - B) & (VU8)(A > B)) | ((B - A) & ~(VU8)(A > B)))
+RR_V(ceq, VU32, A == B)
+RR_V(ceqh, VU16, A == B)
+RR_V(ceqb, VU8, A == B)
+RR_V(cgt, VS32, A > B)
+RR_V(cgth, VS16, A > B)
+RR_V(cgtb, VS8, A > B)
+RR_V(clgt, VU32, A > B)
+RR_V(clgth, VU16, A > B)
+RR_V(clgtb, VU8, A > B)
+RR_V(shl, VU32, spu_ushl4(A, B & V32(63)))
+RR_V(shlh, VU16, spu_ushl8(A, B & V16(31)))
+RR_V(rot, VU32, spu_ushl4(A, B & V32(31)) | spu_ushl4(A, (B & V32(31)) - V32(32)))
+RR_V(roth, VU16, spu_ushl8(A, B & V16(15)) | spu_ushl8(A, (B & V16(15)) - V16(16)))
+RR_V(rotm, VU32, spu_ushl4(A, V32(0) - ((V32(0) - B) & V32(63))))
+RR_V(rothm, VU16, spu_ushl8(A, V16(0) - ((V16(0) - B) & V16(31))))
+RR_V(rotma, VU32, spu_sshl4(A, V32(0) - ((V32(0) - B) & V32(63))))
+RR_V(rotmah, VU16, spu_sshl8(A, V16(0) - ((V16(0) - B) & V16(31))))
+#define RR_F(name, T, expr) static inline void spu_##name(SpuState* s, int t, int a, int b) { VF32 A = spu_fin(s, a), B = spu_fin(s, b); RT(T, t) = (T)(expr); }
+#define SPU_ABS(x) ((VF32)((VU32)(x) & V32(0x7FFFFFFFu)))
+RR_F(fa, VF32, A + B)
+RR_F(fs, VF32, A - B)
+RR_F(fm, VF32, (A * B + (VF32){0, 0, 0, 0}))   /* (nothing times something negative is 0, not -0: its sign is looked at) */
+RR_F(fceq, VU32, A == B)
+RR_F(fcgt, VU32, A > B)
+RR_F(fcmeq, VU32, SPU_ABS(A) == SPU_ABS(B))
+RR_F(fcmgt, VU32, SPU_ABS(A) > SPU_ABS(B))
+/* the estimates are the whole answer, which fi (it would refine them) passes on */
+static inline void spu_frest(SpuState* s, int t, int a) { RT(VF32, t) = (VF32){1, 1, 1, 1} / spu_fin(s, a); }
+static inline void spu_frsqest(SpuState* s, int t, int a) { VF32 A = SPU_ABS(spu_fin(s, a)), r; SL(i) r[i] = sqrtf(A[i]); RT(VF32, t) = (VF32){1, 1, 1, 1} / r; }
 static inline void spu_fi(SpuState* s, int t, int a, int b) { (void)a; R(t) = R(b); }
 #define DBL_OP(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int b) { PV A = R(a), B = R(b), T = R(t), r; \
     for (int i = 0; i < 2; ++i) { double x, y, z, v; memcpy(&x, &A.u64[i], 8); memcpy(&y, &B.u64[i], 8); memcpy(&z, &T.u64[i], 8); (void)z; v = (expr); memcpy(&r.u64[i], &v, 8); } R(t) = r; }
@@ -231,68 +278,88 @@ static inline void spu_fesd(SpuState* s, int t, int a) { PV A = R(a), r; for (in
 static inline void spu_frds(SpuState* s, int t, int a) { PV A = R(a), r; memset(&r, 0, 16); for (int i = 0; i < 2; ++i) { double d; memcpy(&d, &A.u64[1 - i], 8); VF(r, 2 * i) = (float)d; } R(t) = r; }
 
 /* RR one operand */
-static inline void spu_orx(SpuState* s, int t, int a) { PV A = R(a), r; memset(&r, 0, 16); VW(r, 0) = A.u32[0] | A.u32[1] | A.u32[2] | A.u32[3]; R(t) = r; }
-static inline void spu_clz_(SpuState* s, int t, int a) { PV r; SL(i) r.u32[i] = spu_clz(R(a).u32[i]); R(t) = r; }
-static inline void spu_cntb(SpuState* s, int t, int a) { PV r; SB(i) r.u8[i] = (uint8_t)__builtin_popcount(R(a).u8[i]); R(t) = r; }
-static inline void spu_sumb(SpuState* s, int t, int a, int b) {
-    PV A = R(a), B = R(b), r;
-    for (int i = 0; i < 4; ++i) {
-        uint32_t sa = 0, sb = 0;
-        for (int k = 0; k < 4; ++k) { sa += VB(A, 4 * i + k); sb += VB(B, 4 * i + k); }
-        VH(r, 2 * i) = (uint16_t)sb; VH(r, 2 * i + 1) = (uint16_t)sa;
-    }
-    R(t) = r;
+static inline void spu_w0(SpuState* s, int t, uint32_t v) { RT(VU32, t) = (VU32){0, 0, 0, v}; }   /* v in the preferred slot, the rest 0 */
+static inline void spu_orx(SpuState* s, int t, int a) { VU64 A = RT(VU64, a); uint64_t x = A[0] | A[1]; spu_w0(s, t, (uint32_t)(x | x >> 32)); }
+static inline void spu_clz_(SpuState* s, int t, int a) { VU32 A = RT(VU32, a), r; SL(i) r[i] = A[i] ? (uint32_t)__builtin_clz(A[i]) : 32; RT(VU32, t) = r; }
+static inline void spu_cntb(SpuState* s, int t, int a) {
+    VU8 x = RT(VU8, a);
+    x = x - ((x >> V8(1)) & V8(0x55));
+    x = (x & V8(0x33)) + ((x >> V8(2)) & V8(0x33));
+    RT(VU8, t) = (x + (x >> V8(4))) & V8(15);
 }
-static inline void spu_xsbh(SpuState* s, int t, int a) { PV r; SH(i) r.s16[i] = (int8_t)R(a).u16[i]; R(t) = r; }
-static inline void spu_xshw(SpuState* s, int t, int a) { PV r; SL(i) r.s32[i] = (int16_t)R(a).u32[i]; R(t) = r; }
-static inline void spu_xswd(SpuState* s, int t, int a) { PV r; for (int i = 0; i < 2; ++i) r.u64[i] = (uint64_t)(int64_t)(int32_t)R(a).u64[i]; R(t) = r; }
-static inline void spu_gb(SpuState* s, int t, int a) { PV A = R(a), r; memset(&r, 0, 16); SL(i) VW(r, 0) |= (VW(A, i) & 1) << (3 - i); R(t) = r; }
-static inline void spu_gbh(SpuState* s, int t, int a) { PV A = R(a), r; memset(&r, 0, 16); SH(i) VW(r, 0) |= (VH(A, i) & 1) << (7 - i); R(t) = r; }
-static inline void spu_gbb(SpuState* s, int t, int a) { PV A = R(a), r; memset(&r, 0, 16); SB(i) VW(r, 0) |= (uint32_t)(VB(A, i) & 1) << (15 - i); R(t) = r; }
-static inline void spu_fsm(SpuState* s, int t, int a) { uint32_t m = VW(R(a), 0); PV r; SL(i) VW(r, i) = (m >> (3 - i)) & 1 ? ~0u : 0; R(t) = r; }
-static inline void spu_fsmh(SpuState* s, int t, int a) { uint32_t m = VW(R(a), 0); PV r; SH(i) VH(r, i) = (m >> (7 - i)) & 1 ? 0xFFFF : 0; R(t) = r; }
-static inline void spu_fsmb(SpuState* s, int t, int a) { uint32_t m = VW(R(a), 0); PV r; SB(i) VB(r, i) = (m >> (15 - i)) & 1 ? 0xFF : 0; R(t) = r; }
+static inline VU32 spu_sum4(VU8 a) { VU16 h = ((VU16)a & V16(0xFF)) + ((VU16)a >> V16(8)); return ((VU32)h & V32(0xFFFF)) + ((VU32)h >> V32(16)); }
+static inline void spu_sumb(SpuState* s, int t, int a, int b) { RT(VU32, t) = spu_sum4(RT(VU8, a)) | (spu_sum4(RT(VU8, b)) << V32(16)); }
+static inline void spu_xsbh(SpuState* s, int t, int a) { RT(VS16, t) = (VS16)(RT(VU16, a) << V16(8)) >> (VS16)V16(8); }
+static inline void spu_xshw(SpuState* s, int t, int a) { RT(VS32, t) = spu_lo16(s, a); }
+static inline void spu_xswd(SpuState* s, int t, int a) { VU64 A = RT(VU64, a); RT(VU64, t) = (VU64){(uint64_t)(int64_t)(int32_t)A[0], (uint64_t)(int64_t)(int32_t)A[1]}; }
+/* the lowest bit of each word, halfword or byte gathered into a number, and spread out again */
+static inline void spu_gb(SpuState* s, int t, int a) { VU64 A = RT(VU64, a) & (VU64){0x0000000100000001ull, 0x0000000100000001ull}; uint64_t x = A[0] | A[1] << 2; spu_w0(s, t, (uint32_t)((x | x >> 31) & 15)); }
+static inline uint32_t spu_gather(VU8 on) {   /* a bit for each byte that is FF */
+    VU8 m = on & (VU8){1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    m = spu_addpb(m, m); m = spu_addpb(m, m); m = spu_addpb(m, m);
+    return ((VU16)m)[0];
+}
+static inline void spu_gbb(SpuState* s, int t, int a) { spu_w0(s, t, spu_gather((VU8)((RT(VU8, a) & V8(1)) != V8(0)))); }
+static inline void spu_gbh(SpuState* s, int t, int a) {
+    VU8 on = (VU8)((RT(VU16, a) & V16(1)) != V16(0)), m = on & (VU8){1, 0, 2, 0, 4, 0, 8, 0, 16, 0, 32, 0, 64, 0, 128, 0};
+    m = spu_addpb(m, m); m = spu_addpb(m, m); m = spu_addpb(m, m); m = spu_addpb(m, m);
+    spu_w0(s, t, m[0]);
+}
+static inline void spu_fsm(SpuState* s, int t, int a) { VU32 K = {1, 2, 4, 8}; RT(VU32, t) = (VU32)((V32(VW(R(a), 0)) & K) != V32(0)); }
+static inline void spu_fsmh(SpuState* s, int t, int a) { VU16 K = {1, 2, 4, 8, 16, 32, 64, 128}; RT(VU16, t) = (VU16)((V16((uint16_t)VW(R(a), 0)) & K) != V16(0)); }
+static inline void spu_fsmb(SpuState* s, int t, int a) {
+    VU8 K = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint32_t m = VW(R(a), 0);
+    VU8 v = (VU8)(VU64){(m & 0xFF) * 0x0101010101010101ull, ((m >> 8) & 0xFF) * 0x0101010101010101ull};
+    RT(VU8, t) = (VU8)((v & K) != V8(0));
+}
 
-/* RI7 shifts and rotates */
-#define RI7_W(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int32_t i7) { PV A = R(a), r; uint32_t sh; (void)sh; SL(i) r.u32[i] = (expr); R(t) = r; }
-#define RI7_H(name, expr) static inline void spu_##name(SpuState* s, int t, int a, int32_t i7) { PV A = R(a), r; SH(i) r.u16[i] = (uint16_t)(expr); R(t) = r; }
-RI7_W(shli, (i7 & 0x3F) > 31 ? 0 : A.u32[i] << (i7 & 0x3F))
-RI7_H(shlhi, (i7 & 0x1F) > 15 ? 0 : A.u16[i] << (i7 & 0x1F))
-RI7_W(roti, (i7 & 31) ? (A.u32[i] << (i7 & 31)) | (A.u32[i] >> (32 - (i7 & 31))) : A.u32[i])
-RI7_H(rothi, (i7 & 15) ? (A.u16[i] << (i7 & 15)) | (A.u16[i] >> (16 - (i7 & 15))) : A.u16[i])
-RI7_W(rotmi, ((0u - (uint32_t)i7) & 0x3F) > 31 ? 0 : A.u32[i] >> ((0u - (uint32_t)i7) & 0x3F))
-RI7_H(rothmi, ((0u - (uint32_t)i7) & 0x1F) > 15 ? 0 : A.u16[i] >> ((0u - (uint32_t)i7) & 0x1F))
-RI7_W(rotmai, (uint32_t)(A.s32[i] >> (((0u - (uint32_t)i7) & 0x3F) > 31 ? 31 : ((0u - (uint32_t)i7) & 0x3F))))
-RI7_H(rotmahi, (uint16_t)(A.s16[i] >> (((0u - (uint32_t)i7) & 0x1F) > 15 ? 15 : ((0u - (uint32_t)i7) & 0x1F))))
+/* RI7 shifts and rotates: by how much is known here */
+#define RI7_V(name, T, V, expr) static inline void spu_##name(SpuState* s, int t, int a, int32_t i7) { T A = RT(T, a); uint32_t n = (uint32_t)i7, m = 0u - (uint32_t)i7; (void)n; (void)m; RT(T, t) = (T)(expr); }
+RI7_V(shli, VU32, V32, (n & 63) > 31 ? V32(0) : A << V32(n & 31))
+RI7_V(shlhi, VU16, V16, (n & 31) > 15 ? V16(0) : A << V16(n & 15))
+RI7_V(roti, VU32, V32, (n & 31) ? (A << V32(n & 31)) | (A >> V32(32 - (n & 31))) : A)
+RI7_V(rothi, VU16, V16, (n & 15) ? (A << V16(n & 15)) | (A >> V16(16 - (n & 15))) : A)
+RI7_V(rotmi, VU32, V32, (m & 63) > 31 ? V32(0) : A >> V32(m & 31))
+RI7_V(rothmi, VU16, V16, (m & 31) > 15 ? V16(0) : A >> V16(m & 15))
+RI7_V(rotmai, VS32, V32, A >> (VS32)V32((m & 63) > 31 ? 31 : m & 31))
+RI7_V(rotmahi, VS16, V16, A >> (VS16)V16((m & 31) > 15 ? 15 : m & 15))
 
 /* quadword shifts / rotates: n is the amount (bits or bytes, already worked out) */
-static inline void spu_qshl_bits(SpuState* s, int t, int a, uint32_t n) { R(t) = spu_setq(spu_q(R(a)) << (n & 7)); }
-static inline void spu_qshl_bytes(SpuState* s, int t, int a, uint32_t n) { n &= 0x1F; R(t) = spu_setq(n > 15 ? 0 : spu_q(R(a)) << (8 * n)); }
-static inline void spu_qrot_bits(SpuState* s, int t, int a, uint32_t n) { n &= 7; spu_u128 x = spu_q(R(a)); R(t) = spu_setq(n ? (x << n) | (x >> (128 - n)) : x); }
-static inline void spu_qrot_bytes(SpuState* s, int t, int a, uint32_t n) { n = (n & 15) * 8; spu_u128 x = spu_q(R(a)); R(t) = spu_setq(n ? (x << n) | (x >> (128 - n)) : x); }
-static inline void spu_qshr_bits(SpuState* s, int t, int a, uint32_t n) { R(t) = spu_setq(spu_q(R(a)) >> (n & 7)); }
-static inline void spu_qshr_bytes(SpuState* s, int t, int a, uint32_t n) { n &= 0x1F; R(t) = spu_setq(n > 15 ? 0 : spu_q(R(a)) >> (8 * n)); }
-
-/* RI8 conversions */
-static inline void spu_cflts(SpuState* s, int t, int a, int i8) {
-    double sc = __builtin_ldexp(1.0, 173 - i8); PV A = R(a), r;
-    SL(i) { double v = (double)spu_in(A.f32[i]) * sc; r.s32[i] = v != v ? 0 : v >= 2147483647.0 ? 0x7FFFFFFF : v <= -2147483648.0 ? (int32_t)0x80000000u : (int32_t)v; }
-    R(t) = r;
+static inline VU8 spu_qby(VU8 a, uint32_t n) { return spu_tbl(a, SPU_IOTA - V8((uint8_t)n)); }   /* up by n bytes (down when it's negative), 0s coming in */
+static inline void spu_qshl_bytes(SpuState* s, int t, int a, uint32_t n) { RT(VU8, t) = spu_qby(RT(VU8, a), n & 31); }
+static inline void spu_qshr_bytes(SpuState* s, int t, int a, uint32_t n) { RT(VU8, t) = spu_qby(RT(VU8, a), 0u - (n & 31)); }
+static inline void spu_qrot_bytes(SpuState* s, int t, int a, uint32_t n) { RT(VU8, t) = spu_tbl(RT(VU8, a), (SPU_IOTA - V8((uint8_t)n)) & V8(15)); }
+static inline VU64 spu_qup(VU64 a, uint32_t n) { return (a << (VU64){n, n}) | ((((VU64)spu_qby((VU8)a, 8)) >> (VU64){1, 1}) >> (VU64){63 - n, 63 - n}); }   /* by n < 64 bits */
+static inline void spu_qshl_bits(SpuState* s, int t, int a, uint32_t n) { RT(VU64, t) = spu_qup(RT(VU64, a), n & 7); }
+static inline void spu_qshr_bits(SpuState* s, int t, int a, uint32_t n) {
+    VU64 A = RT(VU64, a); n &= 7;
+    RT(VU64, t) = (A >> (VU64){n, n}) | ((((VU64)spu_qby((VU8)A, 0u - 8u)) << (VU64){1, 1}) << (VU64){63 - n, 63 - n});
 }
-static inline void spu_cfltu(SpuState* s, int t, int a, int i8) {
-    double sc = __builtin_ldexp(1.0, 173 - i8); PV A = R(a), r;
-    SL(i) { double v = (double)spu_in(A.f32[i]) * sc; r.u32[i] = v != v || v <= 0 ? 0 : v >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)v; }
-    R(t) = r;
+static inline void spu_qrot_bits(SpuState* s, int t, int a, uint32_t n) {
+    VU64 A = RT(VU64, a), B = {A[1], A[0]}; n &= 7;
+    RT(VU64, t) = (A << (VU64){n, n}) | ((B >> (VU64){1, 1}) >> (VU64){63 - n, 63 - n});
 }
-static inline void spu_csflt(SpuState* s, int t, int a, int i8) { double sc = __builtin_ldexp(1.0, i8 - 155); PV A = R(a), r; SL(i) r.f32[i] = (float)((double)A.s32[i] * sc); R(t) = r; }
-static inline void spu_cuflt(SpuState* s, int t, int a, int i8) { double sc = __builtin_ldexp(1.0, i8 - 155); PV A = R(a), r; SL(i) r.f32[i] = (float)((double)A.u32[i] * sc); R(t) = r; }
 
-static inline void spu_link(SpuState* s, int t, uint32_t next) { memset(&R(t), 0, 16); VW(R(t), 0) = next; }
+/* RI8 conversions: times a power of two and rounded toward zero (both ways round, the scale is known here) */
+static inline void spu_cflts(SpuState* s, int t, int a, int i8) { float k = i8 >= 46 ? (float)__builtin_ldexp(1.0, 173 - i8) : 3.4e38f; RT(VS32, t) = spu_toint(spu_fin(s, a) * (VF32){k, k, k, k}); }
+static inline void spu_cfltu(SpuState* s, int t, int a, int i8) { float k = i8 >= 46 ? (float)__builtin_ldexp(1.0, 173 - i8) : 3.4e38f; RT(VU32, t) = spu_touint(spu_fin(s, a) * (VF32){k, k, k, k}); }
+static inline void spu_csflt(SpuState* s, int t, int a, int i8) { float k = (float)__builtin_ldexp(1.0, i8 - 155); VS32 A = RT(VS32, a); VF32 r; SL(i) r[i] = (float)A[i]; RT(VF32, t) = r * (VF32){k, k, k, k}; }
+static inline void spu_cuflt(SpuState* s, int t, int a, int i8) { float k = (float)__builtin_ldexp(1.0, i8 - 155); VU32 A = RT(VU32, a); VF32 r; SL(i) r[i] = (float)A[i]; RT(VF32, t) = r * (VF32){k, k, k, k}; }
+
+static inline void spu_link(SpuState* s, int t, uint32_t next) { spu_w0(s, t, next); }
 /* an indirect branch's E (enable) / D (disable) interrupt flags. Enabling hands back to the runtime at the branch
  * (budget 0: its target), which takes a pending interrupt there, as the interpreter would */
 static inline void spu_ints(SpuState* s, uint32_t w) {
-    if (w & 0x40000) { s->ints = 1; s->budget = 0; }
-    if (w & 0x80000) s->ints = 0;
+    if (w & 0x40000) {
+        /* one waiting already (what the count of the event channel says): back to the runtime, which takes it. Otherwise
+           on, with only a short way until the runtime looks again */
+        uint32_t v = 0;
+        s->ints = 1;
+        s->rchcnt(s, 0, &v);
+        s->budget = v ? 0 : s->budget < 256 ? s->budget : 256;
+    }
+    if (w & 0x80000) { s->ints = 0; s->budget = 4096; }
 }
 #endif /* !__cplusplus */
 

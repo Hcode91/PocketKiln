@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PS3 (inFAMOUS): **much less work for the phone in every frame.** The game's helper programs (visibility, animation, sound) take well under half the processor time they did: all of their code is recompiled now (five modules and part of the sound engine were missed), and their instructions use the phone's vector unit properly. The main code keeps its registers in the phone's own instead of in memory, and loading a vector takes 9 instructions instead of 38. The graphics thread no longer compares the whole city's vertices and textures with memory every frame. The game needs building again for this one.
+- Building: a later change to one part of a player only has the files that use it compiled again, not the whole game. (This update still rebuilds PS3 games in full.)
 - New game: Magic & Mayhem (1998), added from its CD image (pick the .ccd or .cue). Its installer is unpacked without Windows, and its films, CD music, saves and quick battles work. Not yet tried on a phone.
 - PC games: CDs with an InstallShield 5 installer; 1990s .avi films (Indeo, Cinepak); DirectDraw 4; the CD drive reports the whole disc; message boxes show over full-screen DirectDraw games; those games no longer keep a processor core busy while waiting.
 - Fixed: building inFAMOUS on the phone stopped at 21% with "'math.h' file not found".

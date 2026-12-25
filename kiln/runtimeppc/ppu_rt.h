@@ -91,6 +91,40 @@ typedef struct PpuTableEntry { uint32_t addr; PPUFunc fn; } PpuTableEntry;
 extern const PpuTableEntry ppu_table[];
 extern const unsigned ppu_table_n;
 
+#ifdef KILN_PPU_CODE
+/* Recompiled code. The game's memory and the PPU's registers (c, which every function takes as `restrict`) never
+ * overlap, and the C compiler has to know: otherwise each store to the game's memory might have changed a register, and
+ * nothing stays in the phone's own registers from one instruction to the next.
+ * M_ is where the memory is, a local variable in each function (PPU_ENTER makes it). PPU_BACK, before each jump back,
+ * has the compiler take it for a new value: what a loop reads is read again each time round, as it has to be when
+ * another thread is to change it. It costs no instruction. */
+extern uint8_t* const PPUMEM;
+#define PPU_BACK __asm__("" : "+r"(M_));
+#define ld8(a) ppu_ld8(M_, (a))
+#define ld16(a) ppu_ld16(M_, (a))
+#define ld32(a) ppu_ld32(M_, (a))
+#define ld64(a) ppu_ld64(M_, (a))
+#define st8(a, v) ppu_st8(M_, (a), (v))
+#define st16(a, v) ppu_st16(M_, (a), (v))
+#define st32(a, v) ppu_st32(M_, (a), (v))
+#define st64(a, v) ppu_st64(M_, (a), (v))
+#define ldf32(a) ppu_ldf32(M_, (a))
+#define ldf64(a) ppu_ldf64(M_, (a))
+#define stf32(a, f) ppu_stf32(M_, (a), (f))
+#define stf64(a, d) ppu_stf64(M_, (a), (d))
+static inline uint8_t ppu_ld8(const uint8_t* M, uint32_t a) { return M[a]; }
+static inline uint16_t ppu_ld16(const uint8_t* M, uint32_t a) { uint16_t v; memcpy(&v, M + a, 2); return __builtin_bswap16(v); }
+static inline uint32_t ppu_ld32(const uint8_t* M, uint32_t a) { uint32_t v; memcpy(&v, M + a, 4); return __builtin_bswap32(v); }
+static inline uint64_t ppu_ld64(const uint8_t* M, uint32_t a) { uint64_t v; memcpy(&v, M + a, 8); return __builtin_bswap64(v); }
+static inline void ppu_st8(uint8_t* M, uint32_t a, uint32_t v) { M[a] = (uint8_t)v; }
+static inline void ppu_st16(uint8_t* M, uint32_t a, uint32_t v) { uint16_t x = __builtin_bswap16((uint16_t)v); memcpy(M + a, &x, 2); }
+static inline void ppu_st32(uint8_t* M, uint32_t a, uint32_t v) { uint32_t x = __builtin_bswap32(v); memcpy(M + a, &x, 4); }
+static inline void ppu_st64(uint8_t* M, uint32_t a, uint64_t v) { uint64_t x = __builtin_bswap64(v); memcpy(M + a, &x, 8); }
+static inline float ppu_ldf32(const uint8_t* M, uint32_t a) { uint32_t u = ppu_ld32(M, a); float f; memcpy(&f, &u, 4); return f; }
+static inline double ppu_ldf64(const uint8_t* M, uint32_t a) { uint64_t u = ppu_ld64(M, a); double d; memcpy(&d, &u, 8); return d; }
+static inline void ppu_stf32(uint8_t* M, uint32_t a, float f) { uint32_t u; memcpy(&u, &f, 4); ppu_st32(M, a, u); }
+static inline void ppu_stf64(uint8_t* M, uint32_t a, double d) { uint64_t u; memcpy(&u, &d, 8); ppu_st64(M, a, u); }
+#else
 extern uint8_t* PPUMEM;
 
 static inline uint8_t ld8(uint32_t a) { return PPUMEM[a]; }
@@ -114,6 +148,7 @@ static inline void stv(uint32_t a, const PV* v) {
     uint8_t* p = PPUMEM + a;
     for (int i = 0; i < 16; ++i) p[i] = v->u8[15 - i];
 }
+#endif
 
 /* CR helpers: field n's 4 bits from a signed / unsigned compare */
 static inline void cr_set(PPU* c, int n, uint32_t bits) {
@@ -140,7 +175,13 @@ static inline uint64_t mask64(uint32_t mb, uint32_t me) {
 /* function-entry tracing (KILN_PS3_FTRACE): off unless the runtime turns it on */
 extern int ppu_trace_flag;
 void ppu_trace_enter(PPU* c, uint32_t addr);
+#if defined(KILN_PPU_CODE) && defined(KILN_FREESTANDING)
+#define PPU_ENTER(a) uint8_t* M_ = PPUMEM;   /* (the phone's: nothing traces there) */
+#elif defined(KILN_PPU_CODE)
+#define PPU_ENTER(a) uint8_t* M_ = PPUMEM; do { if (__builtin_expect(ppu_trace_flag, 0)) ppu_trace_enter(c, (a)); } while (0)
+#else
 #define PPU_ENTER(a) do { if (__builtin_expect(ppu_trace_flag, 0)) ppu_trace_enter(c, (a)); } while (0)
+#endif
 /* runtime services called by generated code */
 void ppu_call(PPU* c, uint32_t addr);        /* bctrl / an indirect call: the function at addr (or an import) */
 void ppu_jump(PPU* c, uint32_t addr);        /* bctr out of the function: the same, as a tail call */

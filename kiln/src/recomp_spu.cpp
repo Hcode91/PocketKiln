@@ -37,7 +37,7 @@ uint16_t be16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
 int32_t sx(uint32_t v, int bits) { return (int32_t)(v << (32 - bits)) >> (32 - bits); }
 
 constexpr uint32_t LS = 0x40000;
-constexpr uint32_t CHUNK = 0x2000;   // bytes of code per C function (2048 instructions): keeps the phone's compiler quick
+constexpr uint32_t CHUNK_MIN = 0x1000, CHUNK_MAX = 0x3000;   // bytes of code per C function (up to 3072 instructions): keeps the phone's compiler quick
 
 struct Section {
     uint32_t lo = 0, hi = 0;
@@ -96,12 +96,47 @@ struct Gen {
     const Section& sec;
     int id;
     RecompSpuStats& st;
-    std::set<uint32_t> labels;
+    std::set<uint32_t> labels;    // where the C needs one
+    std::set<uint32_t> entries;   // those of them code comes to from outside, or through a register
+    std::set<uint32_t> seeds;     // where find_code found a function or a case that no branch leads to
+    std::vector<uint32_t> cuts;   // where each C function's code begins, and the end
 
     Gen(const Section& s, int i, RecompSpuStats& stats) : sec(s), id(i), st(stats) {}
     uint32_t word(uint32_t a) const { return be32(&sec.bytes[a - sec.lo]); }
     bool inside(uint32_t a) const { return a >= sec.lo && a < sec.hi; }
-    uint32_t chunk_of(uint32_t a) const { return (a - sec.lo) / CHUNK; }
+    uint32_t chunk_of(uint32_t a) const { return cuts.empty() ? 0 : (uint32_t)(std::upper_bound(cuts.begin(), cuts.end() - 1, a) - cuts.begin()) - 1; }
+    // The code cut into C functions where the fewest branches cross (between the program's own functions, as a rule):
+    // a loop across a cut would go through memory for every register, every time round.
+    void cut() {
+        size_t n = (sec.hi - sec.lo) / 4;
+        std::vector<int> d(n + 1, 0);
+        for (uint32_t a = sec.lo; a < sec.hi; a += 4) {
+            if (!code[(a - sec.lo) / 4]) continue;
+            uint32_t w = word(a), op9 = w >> 23;
+            if (op9 != 0x064 && op9 != 0x042 && op9 != 0x040 && op9 != 0x046 && op9 != 0x044) continue;
+            uint32_t t = (a + (sx((w >> 7) & 0xFFFF, 16) << 2)) & (LS - 4);
+            if (!inside(t)) continue;
+            uint32_t x = std::min(a, t), y = std::max(a, t);
+            d[(x - sec.lo) / 4 + 1] += t < a ? 4 : 1;   // (a loop counts for more)
+            d[(y - sec.lo) / 4 + 1 > n ? n : (y - sec.lo) / 4 + 1] -= t < a ? 4 : 1;
+        }
+        std::vector<int> cross(n + 1, 0);   // branches over the place before word i
+        for (size_t i = 1; i <= n; ++i) cross[i] = cross[i - 1] + d[i];
+        std::vector<uint32_t> c{sec.lo};
+        while (sec.hi - c.back() > CHUNK_MAX) {
+            uint32_t best = c.back() + CHUNK_MAX;
+            int cost = 1 << 30;
+            for (uint32_t b = c.back() + CHUNK_MIN; b <= c.back() + CHUNK_MAX && b < sec.hi; b += 4) {
+                uint32_t pw = word(b - 4), po = pw >> 21, p9 = pw >> 23;
+                bool falls = code[(b - 4 - sec.lo) / 4] && !(po == 0x1A8 || p9 == 0x064 || p9 == 0x060);   // runs on into b
+                int k = cross[(b - sec.lo) / 4] * 4 + (falls ? 3 : 0);
+                if (k <= cost) { cost = k; best = b; }
+            }
+            c.push_back(best);
+        }
+        c.push_back(sec.hi);
+        cuts = c;
+    }
     std::string fname() const { return fmt("spu_s%d", id); }
     std::string cname(uint32_t k) const { return fmt("spu_s%d_%u", id, k); }
 
@@ -124,7 +159,11 @@ struct Gen {
             if (!known) known = op11 == 0x00D || op11 == 0x00F || op11 == 0x10D || op11 == 0x00C || op11 == 0x10C || op11 == 0x140 || op11 == 0x1AA ||
                                 op11 == 0x002 || op11 == 0x003 || op11 == 0x001 || op11 == 0x201;
             if (!known) return false;
-            if (op11 == 0x1A8 || op11 == 0x1AA || op9 == 0x064 || op9 == 0x060) return n >= 1;
+            if (op11 == 0x1A8 || op11 == 0x1AA || op9 == 0x064 || op9 == 0x060) {
+                // (a return or a jump alone is code too, when it is one for certain)
+                uint32_t t = (a + (uint32_t)(sx((w >> 7) & 0xFFFF, 16) << 2)) & (LS - 4);
+                return n >= 1 || w == 0x35000000u || (op9 == 0x064 && inside(t) && code[(t - sec.lo) / 4]);
+            }
         }
         return false;
     }
@@ -141,7 +180,7 @@ struct Gen {
                 if (op11 == 0x1A8 || op9 == 0x064 || op9 == 0x060) {
                     uint32_t b = a + 4;
                     for (int pad = 0; pad < 64 && inside(b) && (word(b) == 0x00200000u || word(b) == 0x40200000u || word(b) == 0); ++pad) b += 4;   // lnop, nop, zeros
-                    if (inside(b) && !code[(b - sec.lo) / 4] && runs_as_code(b)) { work.push_back(b); walk(work); more = true; }
+                    if (inside(b) && !code[(b - sec.lo) / 4] && runs_as_code(b)) { seeds.insert(b); work.push_back(b); walk(work); more = true; }
                     // or a switch's table after its jump: offsets from the table to the cases that follow it
                     else if (inside(b) && !code[(b - sec.lo) / 4]) {
                         uint32_t end = sec.hi;
@@ -149,14 +188,14 @@ struct Gen {
                             uint32_t off = word(t), to = b + off;
                             if (off == 0 || (off & 3) || off >= 0x10000 || !inside(to) || to <= t) break;
                             end = std::min(end, to);
-                            if (!code[(to - sec.lo) / 4] && runs_as_code(to)) { work.push_back(to); walk(work); more = true; }
+                            if (!code[(to - sec.lo) / 4] && runs_as_code(to)) { seeds.insert(to); work.push_back(to); walk(work); more = true; }
                         }
                     }
                 }
                 // an address of the section's the code loads (a function called through a pointer)
                 if ((w >> 25) == 0x21 || op9 == 0x081) {   // ila, il
                     uint32_t v = (w >> 25) == 0x21 ? (w >> 7) & 0x3FFFF : (w >> 7) & 0xFFFF;
-                    if (inside(v) && !(v & 3) && !code[(v - sec.lo) / 4] && runs_as_code(v)) { work.push_back(v); walk(work); more = true; }
+                    if (inside(v) && !(v & 3) && !code[(v - sec.lo) / 4] && runs_as_code(v)) { seeds.insert(v); work.push_back(v); walk(work); more = true; }
                 }
             }
             // a table of functions in the data: a word that is the address of something in the section that starts where
@@ -167,7 +206,7 @@ struct Gen {
                 if (!inside(v) || (v & 3) || v == sec.lo || code[(v - sec.lo) / 4]) continue;
                 uint32_t pw = word(v - 4), pop9 = pw >> 23, pop11 = pw >> 21;
                 bool start = !code[(v - 4 - sec.lo) / 4] || pop11 == 0x1A8 || pop9 == 0x064 || pop9 == 0x060 || pw == 0x00200000u || pw == 0x40200000u || pw == 0;
-                if (start && runs_as_code(v)) { work.push_back(v); walk(work); more = true; }
+                if (start && runs_as_code(v)) { seeds.insert(v); work.push_back(v); walk(work); more = true; }
             }
             // what lies between two pieces of code and reads as code all the way: the cases of a switch, reached through
             // a table of offsets
@@ -181,7 +220,7 @@ struct Gen {
                     if (!known) { all = false; break; }
                 }
                 if (all && e < sec.hi) {
-                    for (uint32_t t = a; t < e; t += 4) if (!code[(t - sec.lo) / 4]) { work.push_back(t); walk(work); }
+                    for (uint32_t t = a; t < e; t += 4) if (!code[(t - sec.lo) / 4]) { seeds.insert(t); work.push_back(t); walk(work); }
                     more = true;
                 }
             }
@@ -219,58 +258,99 @@ struct Gen {
         return m;
     }
 
+    // Where code is come to other than by falling into it or by a branch this can follow. What's in a register then has
+    // to be in memory, so the fewer of these, the better the C compiler does: a loop with none inside it keeps its
+    // values in the host's registers. A jump through a register to somewhere that isn't one of these is run by the
+    // interpreter as far as the next that is.
     void find_labels() {
-        for (uint32_t a = sec.lo; a < sec.hi; a += CHUNK) labels.insert(a);
-        // Every instruction can be entered. Code gets to places no direct branch names (a loop closed by bi through a
-        // register, tables of offsets, what a job manager calls), and entered between labels it used to be the
-        // interpreter's as far as the next one: inFAMOUS's jobs ran whole inner loops that way, five million
-        // interpreted instructions for each picture.
-        for (uint32_t a = sec.lo; a < sec.hi; a += 4) if (code[(a - sec.lo) / 4]) labels.insert(a);
+        cut();
+        for (uint32_t a : cuts) if (a < sec.hi) enter(a);
+        for (uint32_t a : sec.roots) enter(a);
+        for (uint32_t a : seeds) enter(a);
+        // addresses in the section's data (tables of cases, and of loops' heads)
+        for (uint32_t a = (sec.lo + 3) & ~3u; a + 4 <= sec.hi; a += 4) if (!code[(a - sec.lo) / 4] && word(a) > 0x400) enter(word(a));
         uint32_t last_ilhu_rt = 999, last_ilhu = 0;
+        // Code that can go anywhere works its addresses out from where it is (a call to the next instruction, and adding to
+        // what that gives): the values registers have, as far as reading straight through tells, to see what comes out.
+        struct Known { bool is = false, addr = false; uint32_t v = 0; } known[128];
         for (uint32_t a = sec.lo; a < sec.hi; a += 4) {
+            if (!code[(a - sec.lo) / 4]) continue;
             uint32_t w = word(a), next = a + 4;
-            uint32_t op9 = w >> 23, op7 = w >> 25, op11 = w >> 21;
-            int32_t rel = sx((w >> 7) & 0xFFFF, 16) << 2;
-            int rt = w & 0x7F;
-            switch (op9) {
-            case 0x064: case 0x042: case 0x040: case 0x046: case 0x044: labels.insert((a + rel) & (LS - 4)); break;
-            case 0x066: labels.insert((a + rel) & (LS - 4)); labels.insert(next); break;
-            case 0x060: labels.insert(rel & (LS - 4)); break;
-            case 0x062: labels.insert(rel & (LS - 4)); labels.insert(next); break;
-            case 0x081: { uint32_t v = (uint32_t)sx((w >> 7) & 0xFFFF, 16); if (inside(v) && !(v & 3)) labels.insert(v); break; }   // il
-            case 0x082: last_ilhu_rt = rt; last_ilhu = ((w >> 7) & 0xFFFF) << 16; break;
-            case 0x0C1: if ((uint32_t)rt == last_ilhu_rt) { uint32_t v = last_ilhu | ((w >> 7) & 0xFFFF); if (inside(v) && !(v & 3)) labels.insert(v); } break;
+            {
+                int t = w & 0x7F, x = (w >> 7) & 0x7F, y = (w >> 14) & 0x7F;
+                uint32_t o9 = w >> 23, o8 = w >> 24, o11 = w >> 21;
+                Known n;
+                if ((w >> 28) >= 8) t = (w >> 21) & 0x7F;
+                else if ((w >> 25) == 0x21) n = {true, true, (w >> 7) & 0x3FFFF};
+                else if (o9 == 0x081) n = {true, false, (uint32_t)sx((w >> 7) & 0xFFFF, 16)};
+                else if (o9 == 0x066 || o9 == 0x062) n = {true, true, next};
+                else if (o8 == 0x1C && known[x].is) n = {true, known[x].addr, known[x].v + (uint32_t)sx((w >> 14) & 0x3FF, 10)};
+                else if (o8 == 0x04 && known[x].is) n = {true, known[x].addr, known[x].v | (uint32_t)sx((w >> 14) & 0x3FF, 10)};
+                else if (o11 == 0x0C0 && known[x].is && known[y].is) n = {true, known[x].addr || known[y].addr, known[x].v + known[y].v};
+                else if (o11 == 0x040 && known[x].is && known[y].is) n = {true, known[x].addr || known[y].addr, known[y].v - known[x].v};
+                bool writes = !(o8 == 0x24 || o9 == 0x041 || o9 == 0x047 || o11 == 0x144 || o11 == 0x10D || (w >> 25) == 0x08 || (w >> 25) == 0x09 || o9 == 0x064 ||
+                                o9 == 0x060 || o9 == 0x042 || o9 == 0x040 || o9 == 0x046 || o9 == 0x044 || o11 == 0x1A8 || (o11 >= 0x128 && o11 <= 0x12B) || o11 == 0x001 || o11 == 0x201);
+                if (writes) { known[t] = n; if (n.is && n.addr) enter(n.v); }
             }
-            if (op7 == 0x21) { uint32_t v = (w >> 7) & 0x3FFFF; if (inside(v) && !(v & 3)) labels.insert(v); }   // ila
-            if (op11 == 0x1A9 || op11 == 0x1AB) labels.insert(next);   // bisl: the return point
-            // a computed jump (not a return through $0): often into an unrolled run of code just after it (Duff's device),
-            // so everything for a while after it can be a target
+            uint32_t op9 = w >> 23, op7 = w >> 25, op8 = w >> 24, op11 = w >> 21;
+            uint32_t rel = (uint32_t)(sx((w >> 7) & 0xFFFF, 16) << 2);
+            int rt = w & 0x7F;
+            uint32_t t = (a + rel) & (LS - 4);
+            switch (op9) {
+            case 0x064: case 0x042: case 0x040: case 0x046: case 0x044:
+                labels.insert(t);
+                if (t <= a || (inside(t) && chunk_of(t) != chunk_of(a))) enter(t);   // a loop's head (where a long run is broken off), or another function's
+                break;
+            case 0x066: enter(t); enter(next); break;
+            case 0x060: enter(rel & (LS - 4)); break;
+            case 0x062: enter(rel & (LS - 4)); enter(next); break;
+            case 0x081: enter((uint32_t)sx((w >> 7) & 0xFFFF, 16)); break;   // il
+            case 0x082: last_ilhu_rt = (uint32_t)rt; last_ilhu = ((w >> 7) & 0xFFFF) << 16; break;
+            case 0x0C1: if ((uint32_t)rt == last_ilhu_rt) enter(last_ilhu | ((w >> 7) & 0xFFFF)); break;
+            }
+            if (op7 == 0x21) enter((w >> 7) & 0x3FFFF);   // ila
+            // a computed jump into the run of code just after it (Duff's device: a loop laid out flat, entered part of the way in)
             if (op11 == 0x1A8 && ((w >> 7) & 0x7F) != 0)
-                for (uint32_t t = next; t < sec.hi && t < next + 0x400; t += 4) labels.insert(t);
-            // places the interpreter hands back to
-            bool exits = op11 == 0x000 || op11 == 0x140 || op11 == 0x00D || op11 == 0x00F || op11 == 0x10D || op11 == 0x00C ||
-                         op11 == 0x1AA || op11 == 0x3D8 || op11 == 0x258 || op11 == 0x2D8;
-            uint32_t op8 = w >> 24;
-            if (op8 == 0x7F || op8 == 0x4F || op8 == 0x5F) exits = true;
-            if (op8 == 0x24 || op9 == 0x041 || op9 == 0x047 || op11 == 0x144) exits = true;   // stores: code may change
-            if (exits) labels.insert(next);
+                for (uint32_t b = next, n = 0; n < 64 && inside(b) && code[(b - sec.lo) / 4]; b += 4, ++n) {
+                    uint32_t x = word(b), x9 = x >> 23, x11 = x >> 21;
+                    if (x9 == 0x064 || x9 == 0x060 || x9 == 0x066 || x9 == 0x062 || x11 == 0x1A8 || x11 == 0x1A9 || x11 == 0x1AB || x9 == 0x042 || x9 == 0x040 || x9 == 0x046 || x9 == 0x044) break;
+                    enter(b);
+                }
+            // what comes after code that doesn't run on: a function of its own, which another section may call (a job
+            // manager's services, reached through a table it makes)
+            if (op11 == 0x1A8 || op9 == 0x064 || op9 == 0x060 || op11 == 0x000 || op11 == 0x140) {
+                uint32_t b = next;
+                while (inside(b) && (word(b) == 0x00200000u || word(b) == 0x40200000u || word(b) == 0x4020007Fu)) b += 4;
+                enter(next); enter(b);
+            }
+            // hints: the target of a branch that comes, given ahead of it (what a loop closed through a register goes back to)
+            if (op7 == 0x08) enter(rel & (LS - 4));
+            if (op7 == 0x09) enter(t);
+            // the return points of calls through registers; and after what the interpreter does (or a channel that waits)
+            if (op11 == 0x1A9 || op11 == 0x1AB || op11 == 0x140 || op11 == 0x00D || op11 == 0x00F || op11 == 0x10D || op11 == 0x00C ||
+                op11 == 0x000)
+                enter(next);
         }
     }
+    void enter(uint32_t a) { if (inside(a) && !(a & 3) && code[(a - sec.lo) / 4]) { labels.insert(a); entries.insert(a); } }
 
     // An address of the section as C: where it is now. D (each function's first line) is how far the section is from
     // where it was built for: 0, or (a SPURS job, position-independent, put wherever there was room) some multiple
     // of 16. Everything relative to pc moves with it: branch targets, return addresses, lqr / stqr. Absolute
     // addresses (bra, lqa, ila) don't, which is what the SPU does too.
     static std::string P(uint32_t a) { return fmt("((0x%05Xu+D)&0x3FFFCu)", a); }
-    // a direct branch to t from inside chunk k; rel: relative to pc (it moves with the section)
-    std::string branch(uint32_t t, uint32_t k, bool rel = true) const {
+    // a direct branch from a to t, inside chunk k; rel: relative to pc (it moves with the section). Only going back is
+    // counted: going forward comes to an end by itself.
+    std::string branch(uint32_t a, uint32_t t, uint32_t k, bool rel = true) const {
         if (!rel) return fmt("{s->pc=0x%05Xu;return;}", t);   // (an absolute target: wherever that is; the runtime finds it)
-        if (inside(t) && chunk_of(t) == k && labels.count(t)) return fmt("{if(--s->budget<0){s->pc=%s;return;}goto L_%05X;}", P(t).c_str(), t);
-        if (inside(t)) return fmt("{s->pc=%s;if(--s->budget<0)return;SPU_TAIL(%s);}", P(t).c_str(), cname(chunk_of(t)).c_str());
+        bool back = t <= a;
+        if (inside(t) && chunk_of(t) == k && labels.count(t)) return back ? fmt("{if(--s->budget<0){s->pc=%s;return;}goto L_%05X;}", P(t).c_str(), t) : fmt("goto L_%05X;", t);
+        if (inside(t) && entries.count(t)) return back ? fmt("{s->pc=%s;if(--s->budget<0)return;SPU_TAIL(%s);}", P(t).c_str(), cname(chunk_of(t)).c_str())
+                                                      : fmt("{s->pc=%s;SPU_TAIL(%s);}", P(t).c_str(), cname(chunk_of(t)).c_str());
         return fmt("{s->pc=%s;return;}", P(t).c_str());
     }
     std::string indirect(const char* target) const {
-        return fmt("{s->pc=(%s)&0x3FFFCu;if(--s->budget<0)return;SPU_TAIL(%s);}", target, fname().c_str());
+        return fmt("{j=(%s)&0x3FFFCu;if(--s->budget<0){s->pc=j;return;}goto J;}", target);
     }
     static std::string back(uint32_t a) { return fmt("{s->pc=%s;return;}", P(a).c_str()); }
 
@@ -294,7 +374,10 @@ struct Gen {
                 {0x5C, "clgti"}, {0x5D, "clgthi"}, {0x5E, "clgtbi"}};
             if (op8 == 0x34) return fmt("spu_ldq(s,VW(R(%d),0)+0x%Xu,%d);", ra, (uint32_t)i10 * 16u, rt);
             if (op8 == 0x24) return fmt("if(ST(VW(R(%d),0)+0x%Xu,%d))%s", ra, (uint32_t)i10 * 16u, rt, back(next).c_str());
-            if (op8 == 0x7F || op8 == 0x4F || op8 == 0x5F) return back(a);
+            // halt if equal / greater: the interpreter reports it
+            if (op8 == 0x7F) return fmt("if(VW(R(%d),0)==0x%Xu)%s", ra, (uint32_t)i10, back(a).c_str());
+            if (op8 == 0x4F) return fmt("if((int32_t)VW(R(%d),0)>%d)%s", ra, i10, back(a).c_str());
+            if (op8 == 0x5F) return fmt("if(VW(R(%d),0)>0x%Xu)%s", ra, (uint32_t)i10, back(a).c_str());
             auto it = ri10.find(op8);
             if (it != ri10.end()) return fmt("spu_%s(s,%d,%d,%d);", it->second, rt, ra, i10);
         }
@@ -303,14 +386,14 @@ struct Gen {
             int32_t rel = sx(i16, 16) << 2;
             uint32_t pcrel = (a + rel) & (LS - 4), abs = rel & (LS - 4);
             switch (op9) {
-            case 0x064: return branch(pcrel, k);
-            case 0x060: return branch(abs, k, false);
-            case 0x066: return fmt("spu_link(s,%d,%s);", rt, P(next).c_str()) + branch(pcrel, k);
-            case 0x062: return fmt("spu_link(s,%d,%s);", rt, P(next).c_str()) + branch(abs, k, false);
-            case 0x042: return fmt("if(VW(R(%d),0)!=0)", rt) + branch(pcrel, k);
-            case 0x040: return fmt("if(VW(R(%d),0)==0)", rt) + branch(pcrel, k);
-            case 0x046: return fmt("if(VH(R(%d),1)!=0)", rt) + branch(pcrel, k);
-            case 0x044: return fmt("if(VH(R(%d),1)==0)", rt) + branch(pcrel, k);
+            case 0x064: return branch(a, pcrel, k);
+            case 0x060: return branch(a, abs, k, false);
+            case 0x066: return fmt("spu_link(s,%d,%s);", rt, P(next).c_str()) + branch(a, pcrel, k);
+            case 0x062: return fmt("spu_link(s,%d,%s);", rt, P(next).c_str()) + branch(a, abs, k, false);
+            case 0x042: return fmt("if(VW(R(%d),0)!=0)", rt) + branch(a, pcrel, k);
+            case 0x040: return fmt("if(VW(R(%d),0)==0)", rt) + branch(a, pcrel, k);
+            case 0x046: return fmt("if(VH(R(%d),1)!=0)", rt) + branch(a, pcrel, k);
+            case 0x044: return fmt("if(VH(R(%d),1)==0)", rt) + branch(a, pcrel, k);
             case 0x081: return fmt("spu_il(s,%d,%d);", rt, sx(i16, 16));
             case 0x083: return fmt("spu_ilh(s,%d,0x%Xu);", rt, i16);
             case 0x082: return fmt("spu_ilhu(s,%d,0x%Xu);", rt, i16);
@@ -355,10 +438,13 @@ struct Gen {
         switch (op11) {
         case 0x001: case 0x201: case 0x002: case 0x003: case 0x1AC: case 0x10C: case 0x3BA: return "";
         // channels: the SPU's own (the MFC, events) here, the host's (mailboxes, signals) and waits by the interpreter
-        case 0x00D: return fmt("{uint32_t v_;if(!s->rdch(s,%d,&v_)){s->pc=%s;return;}memset(&R(%d),0,16);VW(R(%d),0)=v_;}", ra, P(a).c_str(), rt, rt);
-        case 0x00F: return fmt("{uint32_t v_;if(!s->rchcnt(s,%d,&v_)){s->pc=%s;return;}memset(&R(%d),0,16);VW(R(%d),0)=v_;}", ra, P(a).c_str(), rt, rt);
-        case 0x10D: return fmt("{int r_=s->wrch(s,%d,VW(R(%d),0));if(r_!=1){s->pc=r_?%s:%s;return;}}", ra, rt, P(next).c_str(), P(a).c_str());
-        case 0x398: return fmt("memset(&R(%d),0,16);", rt);
+        case 0x00D: return fmt("{uint32_t v_;if(!s->rdch(s,%d,&v_)){s->pc=%s;return;}spu_w0(s,%d,v_);}", ra, P(a).c_str(), rt);
+        case 0x00F: return fmt("{uint32_t v_;if(!s->rchcnt(s,%d,&v_)){s->pc=%s;return;}spu_w0(s,%d,v_);}", ra, P(a).c_str(), rt);
+        case 0x10D: return fmt("{int r_=s->wrch(s,L,%d,VW(R(%d),0));if(r_!=1){s->pc=r_?%s:%s;return;}}", ra, rt, P(next).c_str(), P(a).c_str());
+        case 0x398: return fmt("spu_w0(s,%d,0);", rt);
+        case 0x3D8: return fmt("if(VW(R(%d),0)==VW(R(%d),0))%s", ra, rb, back(a).c_str());
+        case 0x258: return fmt("if((int32_t)VW(R(%d),0)>(int32_t)VW(R(%d),0))%s", ra, rb, back(a).c_str());
+        case 0x2D8: return fmt("if(VW(R(%d),0)>VW(R(%d),0))%s", ra, rb, back(a).c_str());
         case 0x1A8: return fl + indirect(fmt("VW(R(%d),0)", ra).c_str());
         case 0x1A9: case 0x1AB:
             return fmt("{uint32_t t_=VW(R(%d),0);spu_link(s,%d,%s);", ra, rt, P(next).c_str()) + fl + indirect("t_") + "}";
@@ -368,8 +454,8 @@ struct Gen {
         case 0x12B: return fl + fmt("if(VH(R(%d),1)!=0){", rt) + indirect(fmt("VW(R(%d),0)", ra).c_str()) + "}";
         case 0x1C4: return fmt("spu_ldq(s,VW(R(%d),0)+VW(R(%d),0),%d);", ra, rb, rt);
         case 0x144: return fmt("if(ST(VW(R(%d),0)+VW(R(%d),0),%d))%s", ra, rb, rt, back(next).c_str());
-        case 0x1F4: case 0x1F5: case 0x1F6: case 0x1F7: return fmt("R(%d)=spu_ctrl(VW(R(%d),0)+0x%Xu,%d);", rt, ra, ui7, 1 << (op11 - 0x1F4));
-        case 0x1D4: case 0x1D5: case 0x1D6: case 0x1D7: return fmt("R(%d)=spu_ctrl(VW(R(%d),0)+VW(R(%d),0),%d);", rt, ra, rb, 1 << (op11 - 0x1D4));
+        case 0x1F4: case 0x1F5: case 0x1F6: case 0x1F7: return fmt("spu_ctrl(s,%d,VW(R(%d),0)+0x%Xu,%d);", rt, ra, ui7, 1 << (op11 - 0x1F4));
+        case 0x1D4: case 0x1D5: case 0x1D6: case 0x1D7: return fmt("spu_ctrl(s,%d,VW(R(%d),0)+VW(R(%d),0),%d);", rt, ra, rb, 1 << (op11 - 0x1D4));
         case 0x1DB: return fmt("spu_qshl_bits(s,%d,%d,%s);", rt, ra, vb.c_str());
         case 0x1FB: return fmt("spu_qshl_bits(s,%d,%d,0x%Xu);", rt, ra, ui7);
         case 0x1DF: return fmt("spu_qshl_bytes(s,%d,%d,%s);", rt, ra, vb.c_str());
@@ -391,29 +477,32 @@ struct Gen {
     }
 
     void emit(std::string& out) {
-        uint32_t nchunks = (sec.hi - sec.lo + CHUNK - 1) / CHUNK;
+        uint32_t nchunks = (uint32_t)cuts.size() - 1;
         // which lines are code (stores into them send the code back to the runtime to look again)
         std::vector<uint8_t> lm = line_map();
         out += fmt("const uint8_t spu_l%d[] = {", id);
         for (size_t k = 0; k < lm.size(); ++k) out += fmt("%s%u,", k % 32 ? "" : "\n", lm[k]);
         out += "};\n";
-        out += fmt("#define ST(a, t) spu_stq_c(s, (a), (t), 0x%05Xu + D, 0x%05Xu + D, spu_l%d)\n", sec.lo, sec.hi, id);
-        for (uint32_t k = 0; k < nchunks; ++k) out += "static void " + cname(k) + "(SpuState* s);\n";
-        out += "void " + fname() + "(SpuState* s) {\n    uint32_t o = s->pc - s->delta - 0x" + fmt("%05Xu", sec.lo) + ";\n    switch (o / 0x" + fmt("%X", CHUNK) + "u) {\n";
-        for (uint32_t k = 0; k < nchunks; ++k) out += fmt("    case %u: if (o < 0x%Xu) SPU_TAIL(%s); return;\n", k, sec.hi - sec.lo, cname(k).c_str());
-        out += "    }\n}\n";
+        out += fmt("#define ST(a, t) spu_stq_c(s, L, (a), (t), 0x%05Xu + D, 0x%05Xu + D, spu_l%d)\n", sec.lo, sec.hi, id);
+        for (uint32_t k = 0; k < nchunks; ++k) out += "static void " + cname(k) + "(SPU_FN);\n";
+        out += "static void " + fname() + "x(SPU_FN);\n";
+        out += "static void " + fname() + "x(SPU_FN) {\n    uint32_t a = s->pc - s->delta;\n" + fmt("    if (a < 0x%05Xu || a >= 0x%05Xu) return;\n", sec.lo, sec.hi);
+        for (uint32_t k = 0; k < nchunks; ++k) out += fmt("    if (a < 0x%05Xu) SPU_TAIL(%s);\n", cuts[k + 1], cname(k).c_str());
+        out += "}\nvoid " + fname() + "(SpuState* s) { " + fname() + "x(s, s->ls); }\n";
         for (uint32_t k = 0; k < nchunks; ++k) {
-            uint32_t c0 = sec.lo + k * CHUNK, c1 = std::min(sec.hi, c0 + CHUNK);
-            out += "static void " + cname(k) + "(SpuState* s) {\n    const uint32_t D = s->delta;\n    switch (s->pc - D) {\n";
-            for (auto it = labels.lower_bound(c0); it != labels.end() && *it < c1; ++it) out += fmt("    case 0x%05Xu: goto L_%05X;\n", *it, *it);
-            out += "    default: return;\n    }\n";
+            uint32_t c0 = cuts[k], c1 = cuts[k + 1];
+            // J: to j (an address as it is now), here or in another of the section's functions; else the runtime finds it
+            out += "static void " + cname(k) + "(SPU_FN) {\n    const uint32_t D = s->delta;\n    uint32_t j = s->pc;\nJ: switch ((j - D" + fmt(" - 0x%05Xu", c0) + ") >> 2) {\n";
+            for (auto it = entries.lower_bound(c0); it != entries.end() && *it < c1; ++it) out += fmt("    case %u: goto L_%05X;\n", (*it - c0) >> 2, *it);
+            out += "    }\n    s->pc = j;\n" + fmt("    if (j - D - 0x%05Xu < 0x%Xu) return;\n", c0, c1 - c0) + "    SPU_TAIL(" + fname() + "x);\n";
             for (uint32_t a = c0; a < c1; a += 4) {
                 if (labels.count(a)) out += fmt("L_%05X:", a);
                 if (code[(a - sec.lo) / 4]) { out += insn(a, word(a), k); st.instructions++; }
-                else out += back(a);   // not known to be code: the interpreter's
+                else if (a == c0 || code[(a - 4 - sec.lo) / 4]) out += back(a);   // not known to be code: the interpreter's
+                else continue;
                 out += "\n";
             }
-            if (c1 < sec.hi) out += fmt("s->pc=%s;SPU_TAIL(%s);\n", P(c1).c_str(), cname(k + 1).c_str());
+            if (c1 < sec.hi && entries.count(c1)) out += fmt("s->pc=%s;SPU_TAIL(%s);\n", P(c1).c_str(), cname(k + 1).c_str());
             else out += fmt("s->pc=%s;return;\n", P(c1 & (LS - 4)).c_str());
             out += "}\n";
         }

@@ -63,7 +63,7 @@ std::atomic_flag g_line_locks[1024];   // see LineLock (ppu_host.h)
 
 static int rec_rdch(SpuState* s, uint32_t ch, uint32_t* v);
 static int rec_rchcnt(SpuState* s, uint32_t ch, uint32_t* v);
-static int rec_wrch(SpuState* s, uint32_t ch, uint32_t v);
+static int rec_wrch(SpuState* s, uint8_t*, uint32_t ch, uint32_t v);
 const SpuSection* g_spu_sections = nullptr;
 unsigned g_spu_sections_n = 0;
 
@@ -240,7 +240,7 @@ bool SpuCore::ch_write(uint32_t ch, uint32_t v) {
 // in new code over the running code's (a DMA): the code goes back to the runtime
 static int rec_rdch(SpuState* s, uint32_t ch, uint32_t* v) { return ((SpuCore*)s)->ch_read(ch, *v, false) ? 1 : 0; }
 static int rec_rchcnt(SpuState* s, uint32_t ch, uint32_t* v) { ((SpuCore*)s)->ch_count(ch, *v); return 1; }
-static int rec_wrch(SpuState* s, uint32_t ch, uint32_t v) {
+static int rec_wrch(SpuState* s, uint8_t*, uint32_t ch, uint32_t v) {
     SpuCore* c = (SpuCore*)s;
     int cur = c->rec_cur;
     uint32_t epoch = c->load_epoch;
@@ -282,7 +282,7 @@ uint32_t SpuCore::rec_run() {
     }
     // with interrupts on (SPURS code returns with them enabled), only a short way, so the interpreter's loop looks for a
     // pending one often
-    const int32_t B = ints ? 32 : 4096;
+    const int32_t B = ints ? 256 : 4096;
     budget = B;
     const Place& p = places[(size_t)rec_cur];
     delta = p.delta;
@@ -341,6 +341,8 @@ void SpuCore::run_list(uint32_t tag) {
 
 uint32_t SpuCore::pending_events() {
     if ((event_mask & 0x400) && reserved && !(event_stat & 0x400)) {
+        // (looked at without the lock first: this is asked very often, and as a rule nothing has changed)
+        if (!memcmp(PPUMEM + reserve_ea, reserve_data, 128)) return event_stat;
         LineLock g(reserve_ea);
         if (memcmp(PPUMEM + reserve_ea, reserve_data, 128)) { event_stat |= 0x400; reserved = false; }
     }
@@ -424,6 +426,7 @@ static void ctrl_insert(PV& rt, uint32_t addr, int size) {
 static inline uint32_t clz32(uint32_t x) { return x ? __builtin_clz(x) : 32; }
 
 bool SpuCore::run(uint64_t max) {
+    SpuFpMode fp;
     auto set_ints = [this](uint32_t w) {   // the E (bit 13) and D (bit 12) fields of the branch-indirect forms
         if (w & 0x40000) ints = true;
         if (w & 0x80000) ints = false;
@@ -446,10 +449,25 @@ bool SpuCore::run(uint64_t max) {
             // it stopped to be looked at (its branches used up, or interrupts switched), not at an instruction it
             // leaves to the interpreter: straight back in
             if (ran && budget < 0) continue;
+            // or it went on into another section (a job calling the job manager, and the way back)
+            if (ran && rec_cur >= 0 && (pc < places[(size_t)rec_cur].lo || pc >= places[(size_t)rec_cur].hi)) continue;
         }
         if ((++insns & 0xFFFF) == 0) spu_stats(0x10000);
         { static const bool prof = getenv("KILN_SPU_PROF"); if (prof) spu_prof(pc, name.rfind("spurs", 0) != 0); }
         uint32_t w = ls32(pc);
+        // A program's own save or restore of all its registers, written out in local store as a run of stores or loads
+        // (inFAMOUS's jobs that wait do that: some 130 of them at each change of job): one after the other
+        if (rec_on && rec_cur < 0) {
+            uint32_t n9;
+            int k = 0;
+            for (; k < 256 && ((n9 = w >> 23) == 0x061 || n9 == 0x067 || n9 == 0x041 || n9 == 0x047); ++k) {
+                uint32_t at = ((uint32_t)((int32_t)(int16_t)((w >> 7) & 0xFFFF) * 4) + (n9 == 0x067 || n9 == 0x047 ? pc : 0)) & (LS_SIZE - 16);
+                if (n9 & 0x020) ldq(at, r[w & 0x7F]); else stq(at, r[w & 0x7F]);
+                pc = (pc + 4) & (LS_SIZE - 4);
+                w = ls32(pc);
+            }
+            if (k) { insns += (uint64_t)k; continue; }
+        }
         if (g_trace >= 4) log("SPU %s %05X: %08X  r3 %08X r4 %08X r5 %08X", name.c_str(), pc, w, VW(r[3], 0), VW(r[4], 0), VW(r[5], 0));
         uint32_t npc = (pc + 4) & (LS_SIZE - 4);
         int rt = w & 0x7F, ra = (w >> 7) & 0x7F, rb = (w >> 14) & 0x7F;

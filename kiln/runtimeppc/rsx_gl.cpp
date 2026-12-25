@@ -54,6 +54,14 @@ uint64_t mem_hash(uint32_t ea, uint32_t n) {
     uint64_t h = n;
     if (n <= 64 * 1024) {
         uint32_t i = 0;
+        if (n >= 64) {   // four at a time: each waits for its own last multiplication, not for the others'
+            uint64_t a = h, b = h ^ 1, c = h ^ 2, d = h ^ 3;
+            for (; i + 32 <= n; i += 32) {
+                uint64_t v[4]; memcpy(v, p + i, 32);
+                a = mix64(a, v[0]); b = mix64(b, v[1]); c = mix64(c, v[2]); d = mix64(d, v[3]);
+            }
+            h = mix64(mix64(a, b), mix64(c, d));
+        }
         for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, p + i, 8); h = mix64(h, v); }
         for (; i < n; ++i) h = mix64(h, p[i]);
         return h;
@@ -64,6 +72,19 @@ uint64_t mem_hash(uint32_t ea, uint32_t n) {
     for (uint64_t i = 0; i < 4096; ++i) { uint64_t v; memcpy(&v, p + i * step, 8); h = mix64(h, v); }
     return h;
 }
+
+// A few places all over it: what tells whether something that has long stayed the same still does, between full looks
+// (LOOK_ALL_EVERY). What's put in its place instead differs nearly everywhere.
+uint64_t mem_hash_quick(uint32_t ea, uint32_t n) {
+    const uint8_t* p = PPUMEM + ea;
+    if (n < 256) return mem_hash(ea, n);
+    uint64_t h = n, step = (n - 8) / 31;
+    for (uint64_t i = 0; i < 32; ++i) { uint64_t v; memcpy(&v, p + i * step, 8); h = mix64(h, v); }
+    return h;
+}
+// Something that was the same at this many full looks one after the other is looked at in full only every so many frames
+// (not all of them in the same one), and a few places of it in the others.
+const uint32_t LOOKS_SAME = 8, LOOK_ALL_EVERY = 8;
 
 uint16_t to_half(float f) {
     uint32_t x; memcpy(&x, &f, 4);
@@ -335,7 +356,7 @@ bool bind_targets(const Surface& s, bool want_depth, uint32_t& W, uint32_t& H, i
 }
 
 // ---------------------------------------------------------------- textures from memory
-struct GlTex { GLuint tex = 0; uint64_t hash = 0, checked = 0; uint32_t w = 0, h = 0, levels = 1; };
+struct GlTex { GLuint tex = 0; uint64_t hash = 0, quick = 0, checked = 0; uint32_t same = 0; uint32_t w = 0, h = 0, levels = 1; };
 struct TexKey {
     uint32_t ea, w, h, fmt, pitch, remap, mips;
     bool operator==(const TexKey& o) const { return ea == o.ea && mips == o.mips && w == o.w && h == o.h && fmt == o.fmt && pitch == o.pitch && remap == o.remap; }
@@ -567,8 +588,13 @@ GLuint find_texture(int u, float scale[4], uint64_t& params) {
     } else {
         GlTex& g = g_texs[TexKey{t.ea, t.w, t.h, t.fmt, t.pitch, t.remap, t.mips}];
         if (g.checked != g_frame) {
-            uint64_t h = mem_hash(t.ea, tex_bytes(t));
-            if (!g.tex || h != g.hash) { upload_tex(t, g); g.hash = h; }
+            uint32_t n = tex_bytes(t);
+            if (g.same < LOOKS_SAME || (g_frame + (t.ea >> 7)) % LOOK_ALL_EVERY == 0 || mem_hash_quick(t.ea, n) != g.quick) {
+                uint64_t h = mem_hash(t.ea, n);
+                if (!g.tex || h != g.hash) { upload_tex(t, g); g.hash = h; g.same = 0; }
+                else ++g.same;
+                g.quick = mem_hash_quick(t.ea, n);
+            }
             g.checked = g_frame;
         }
         tex = g.tex;
@@ -1439,7 +1465,8 @@ struct Mesh {
     GLenum itype = GL_UNSIGNED_SHORT;
     std::vector<MeshAttr> attrs;
     uint64_t used = 0;       // the frame it was last drawn in
-    uint64_t compared = 0;   // the frame its arrays were last compared with memory in full
+    uint64_t compared = 0;   // the frame its arrays were last compared with memory
+    uint32_t same = 0;       // full comparisons in a row that found nothing changed
 };
 std::unordered_map<uint64_t, Mesh> g_meshes;
 uint64_t g_st_mesh_new = 0, g_st_mesh_sent = 0, g_st_kept_draws = 0, g_st_other_draws = 0;
@@ -1698,9 +1725,12 @@ bool rsx_gl_draw_kept() {
     // its arrays against memory: all of their bytes at the first draw of a frame; at later ones a few vertices, and
     // all again if those differ (a game can't safely change vertices the RSX may still be drawing from, but the check
     // costs little)
+    // Arrays that have long stayed the same (the city's: nearly all of them) are compared in full only now and then
+    bool some = m.compared == g_frame || (m.same >= LOOKS_SAME && (g_frame + m.vao) % LOOK_ALL_EVERY != 0), differs = false;
     for (MeshAttr& at : m.attrs) {
-        if (m.compared == g_frame && hash_attr_quick(at, m.nverts) == at.quick) continue;
+        if (some && hash_attr_quick(at, m.nverts) == at.quick) continue;
         uint64_t h = hash_attr(at, m.nverts);
+        differs |= h != at.hash;
         if (h != at.hash) {
             at.hash = h;
             glBindVertexArray(m.vao); g_now.vao = m.vao;
@@ -1709,6 +1739,7 @@ bool rsx_gl_draw_kept() {
         at.quick = hash_attr_quick(at, m.nverts);
     }
     m.compared = g_frame;
+    if (differs) m.same = 0; else if (!some) ++m.same;
     // the textures
     float ts[64] = {};
     GLuint tex[16] = {};

@@ -47,8 +47,18 @@ uint32_t random_insn() {
     case 1: return 0x21u << 25 | (rnd() & 0x1FFFFFF);   // ila
     case 2: return ri10[rnd() % (sizeof ri10 / 4)] << 24 | (rnd() & 0xFFFFFF);
     case 3: return ri16[rnd() % (sizeof ri16 / 4)] << 23 | (rnd() & 0x7FFFFF);
-    case 4: return (0x1D8u + rnd() % 4) << 22 | (rnd() & 0x3FFFFF);   // conversions
-    default: return rr[rnd() % (sizeof rr / 4)] << 21 | r;
+    case 4: {   // conversions, by the scales that mean something (2^0 to 2^127)
+        uint32_t op = rnd() % 4, i8 = op < 2 ? 46 + rnd() % 128 : 29 + rnd() % 127;
+        return (0x1D8u + op) << 22 | i8 << 14 | (rnd() & 0x3FFF);
+    }
+    default: {
+        uint32_t op = rr[rnd() % (sizeof rr / 4)];
+        // (double precision only now and then, and on its own: which NaN comes out depends on the host compiler, and
+        // what's then worked out from its bits differs without anything being wrong)
+        static const bool dbl = getenv("KILN_FUZZ_DOUBLES") != nullptr;
+        if (!dbl && ((op >= 0x2CC && op <= 0x2CE) || (op >= 0x35C && op <= 0x35F) || op == 0x3B8 || op == 0x3B9)) op = 0x2C4;
+        return op << 21 | r;
+    }
     }
 }
 
@@ -91,7 +101,7 @@ std::string trial(const std::vector<uint32_t>& body, uint32_t seed, const std::s
     for (uint32_t w : words) { code.push_back(w >> 24); code.push_back(w >> 16); code.push_back(w >> 8); code.push_back(w); }
     std::string cpath = dir + "/s.c", so = dir + "/s" + std::to_string(id) + "_" + std::to_string(serial++) + ".so";
     std::ofstream(cpath) << kiln::recomp_spu_section(LO, code, 0);
-    std::string cmd = std::string("cc -O2 -w -shared -fPIC -I") + KILN_RUNTIMEPPC_DIR + " " + cpath + " -o " + so;
+    std::string cmd = std::string("clang -O2 -mssse3 -w -shared -fPIC -I") + KILN_RUNTIMEPPC_DIR + " " + cpath + " -o " + so;
     if (system(cmd.c_str())) return "the C didn't build";
     void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
     auto fn = h ? (void (*)(SpuState*))dlsym(h, "spu_s0") : nullptr;
@@ -122,7 +132,7 @@ std::string trial(const std::vector<uint32_t>& body, uint32_t seed, const std::s
         if (rec->pc >= LO && rec->pc < LO + code.size() && !memcmp(rec->ls + LO, code.data(), code.size())) {
             rec->budget = 1000;
             rec->code_written = 0;
-            fn(rec.get());
+            { SpuFpMode fp; fn(rec.get()); }
         }
         rec->run(1);
     }
@@ -138,13 +148,24 @@ int main(int argc, char** argv) {
     std::string dir = "/tmp/kiln-spu-fuzz";
     if (system(("mkdir -p " + dir).c_str())) return 1;
     int failures = 0;
+    int from = argc > 2 ? atoi(argv[2]) : 0;   // (rounds before this one are only counted through)
     for (int round = 0; round < rounds && failures < 5; ++round) {
         std::vector<uint32_t> body;
         for (int i = 0; i < 256; ++i) body.push_back(random_insn());
         uint32_t seed = rnd();
+        if (round < from) continue;
         std::string bad = trial(body, seed, dir, round);
         if (bad.empty()) continue;
         ++failures;
+        std::fprintf(stderr, "round %d: %s\n", round, bad.c_str());
+        if (getenv("KILN_FUZZ_BODY")) for (size_t k = 0; k < body.size(); ++k) std::fprintf(stderr, "  %zu %08X\n", k, body[k]);
+        if (getenv("KILN_FUZZ_ALL"))   // the first length of it that differs (what differed can be written over again later)
+            for (size_t k = 1; k <= body.size(); ++k) {
+                std::string r = trial(std::vector<uint32_t>(body.begin(), body.begin() + k), seed, dir, round);
+                if (r.empty()) continue;
+                std::fprintf(stderr, "  first at %zu (%08X): %s\n", k - 1, body[k - 1], r.c_str());
+                break;
+            }
         // the shortest run that still differs: its last instruction is the one
         size_t lo = 1, hi = body.size();
         while (lo < hi) {

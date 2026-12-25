@@ -16,6 +16,19 @@ constexpr uint32_t LS_SIZE = 0x40000;
 extern const SpuSection* g_spu_sections;   // the game's recompiled SPU code (set before ps3_boot; may be none)
 extern unsigned g_spu_sections_n;
 
+// The host's floating point as the SPU's while its code runs on this thread: denormals are zero, going in and coming out
+struct SpuFpMode {
+#if defined(__aarch64__)
+    uint64_t was;
+    SpuFpMode() { __asm__("mrs %0, fpcr" : "=r"(was)); if (!(was & (1u << 24))) { uint64_t v = was | 1u << 24; __asm__("msr fpcr, %0" : : "r"(v)); } }
+    ~SpuFpMode() { if (!(was & (1u << 24))) __asm__("msr fpcr, %0" : : "r"(was)); }
+#elif defined(__SSE2__)
+    unsigned was = __builtin_ia32_stmxcsr();
+    SpuFpMode() { __builtin_ia32_ldmxcsr(was | 0x8040); }
+    ~SpuFpMode() { __builtin_ia32_ldmxcsr(was); }
+#endif
+};
+
 struct SpuCore : SpuState {   // r, pc, ls (and what recompiled code needs) are in SpuState
     // MFC command parameters (channels 16-21)
     uint32_t mfc_lsa = 0, mfc_eah = 0, mfc_eal = 0, mfc_size = 0, mfc_tag = 0;

@@ -8,14 +8,19 @@
   "notes": "Recompiled from the PS3's Cell PPU code (and its SPU programs) to native Android code on your phone, and run on PocketKiln's PS3 player, with the RSX drawn on the GPU (OpenGL ES). This is early: it plays the opening movies and reaches the title screen, slowly. The game's EBOOT.BIN is encrypted: decrypt it (RPCS3 or a decrypted dump) and put it in the game's folder as EBOOT.elf before adding the folder. Building it takes a while: the game is about 42,000 functions.",
   "spu_images": [
     "0069CD80:2D80:A00",
+    "00670130:1740:16030",
     "006718B0:2560:16030",
+    "00673EB0:16C0:16030",
     "006755B0:3480:16030",
     "00678AB0:3FD0:16030",
     "0067CA80:480:16030",
     "0067CFB0:370:16030",
     "0067D3B0:B40:16030",
+    "0067DF30:1C40:16030",
     "0067FBB0:900:16030",
-    "00680530:7A0:16030",
+    "00680530:720:16030",
+    "00680CB0:1150:16030",
+    "00681E30:10B0:16030",
     "00682F30:1450:16030"
   ]
 }

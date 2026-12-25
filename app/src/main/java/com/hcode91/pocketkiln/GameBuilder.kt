@@ -94,7 +94,7 @@ object GameBuilder {
         else if (cfg.isPs2) PS2_RECOMP_VERSION
         else if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
     /** The PS3 recompiler's version (kiln/src/recomp_ppu.cpp): raised when what it writes changes. */
-    const val PS3_RECOMP_VERSION = 6
+    const val PS3_RECOMP_VERSION = 7
     /** The PS2 recompiler's version (kiln/src/recomp_ee.cpp): raised when what it writes changes. */
     const val PS2_RECOMP_VERSION = 4
 
@@ -465,7 +465,11 @@ object GameBuilder {
                 val args = mutableListOf(clang.path, "--target=aarch64-linux-android26", optimise(src.name), "-fPIC")
                 if (hidden(src.name)) args += "-fvisibility=hidden"
                 args += flags
-                val fp = sha1Hex(listOf(runtime, compilerId, args.drop(1).joinToString(" "), fileHash(src), headers.forSource(src)).joinToString("\n"))
+                // what went into this file: itself, the headers it includes (not the player's other ones: a change to the
+                // SPU's leaves the PS3's main code as it is), the compiler and its flags. The player as a whole counts only
+                // for a file with a header that isn't here to look at.
+                val from = headers.forSource(src)
+                val fp = sha1Hex(listOf(if (from.isEmpty() || ":-" in from) runtime else "", compilerId, args.drop(1).joinToString(" "), fileHash(src), from).joinToString("\n"))
                 if (obj.exists() && fpFile.exists() && runCatching { fpFile.readText() }.getOrNull() == fp) {
                     kept.incrementAndGet()
                     done.incrementAndGet()
@@ -659,7 +663,8 @@ object GameBuilder {
             val f = File(dir, name)
             if (!f.exists() || !seen.add(name)) return "$name:-"
             val text = f.readText()
-            val h = sha1Hex(name + "\n" + text + "\n" + includes(text).sorted().joinToString("\n") { header(it, seen) })
+            val under = includes(text).sorted().joinToString("\n") { header(it, seen) }
+            val h = sha1Hex(name + "\n" + text + "\n" + under) + if (":-" in under) ":-" else ""
             memo[name] = h
             return h
         }
