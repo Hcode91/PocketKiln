@@ -895,8 +895,10 @@ void flush_draw() {
             return;
         }
         std::vector<uint32_t> idx;
+        // (a draw comes in pieces of up to 256 vertices, whatever the primitive: a piece that starts where the last one ended
+        // goes on with it, in the middle of a triangle too)
         for (size_t k = 0; k < draw_first.size(); ++k) {
-            if (k) idx.push_back(RSX_RESTART);
+            if (k && draw_first[k] != draw_first[k - 1] + draw_count[k - 1]) idx.push_back(RSX_RESTART);
             for (uint32_t i = 0; i < draw_count[k]; ++i) idx.push_back(draw_first[k] + i);
         }
         if (!idx_first.empty()) {
@@ -906,7 +908,7 @@ void flush_draw() {
             bool restart = R(0x1DAC) & 1;
             uint32_t rindex = R(0x1DB0);
             for (size_t k = 0; k < idx_first.size(); ++k) {
-                if (!idx.empty()) idx.push_back(RSX_RESTART);
+                if (!idx.empty() && !(k && idx_first[k] == idx_first[k - 1] + idx_count[k - 1])) idx.push_back(RSX_RESTART);
                 for (uint32_t i = 0; i < idx_count[k]; ++i) {
                     uint32_t j = idx_first[k] + i;
                     uint32_t v = u16 ? r16(ea + 2 * j) : r32(ea + 4 * j);

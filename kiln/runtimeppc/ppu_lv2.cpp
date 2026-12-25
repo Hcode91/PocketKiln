@@ -26,6 +26,38 @@ struct KTimer : KObj {
     uint64_t name = 0, d1 = 0, d2 = 0, next = 0, period = 0;
     bool running = false;
 };
+// sys_timer: a timer connected to an event queue sends it an event at a set time, or every so often (inFAMOUS's sound
+// engine runs on one). One thread serves them all.
+static std::mutex g_timer_m;
+static std::condition_variable g_timer_cv;
+static std::vector<std::shared_ptr<KTimer>> g_timers;   // the running ones
+static void timer_thread() {
+    adopt_host_thread("timers");
+    std::unique_lock<std::mutex> lk(g_timer_m);
+    for (;;) {
+        uint64_t now = now_us(), first = ~0ull;
+        for (size_t i = 0; i < g_timers.size();) {
+            KTimer& t = *g_timers[i];
+            if (t.running && t.next <= now) {
+                if (t.q) t.q->push({t.name, t.d1, t.d2, t.next});
+                if (t.period) {
+                    t.next += t.period;
+                    if (t.next + 100000 < now) t.next = now + t.period;   // (far behind: the missed ones aren't made up)
+                } else t.running = false;
+            }
+            if (!t.running) { g_timers.erase(g_timers.begin() + (ptrdiff_t)i); continue; }
+            first = std::min(first, t.next);
+            ++i;
+        }
+        if (first == ~0ull) g_timer_cv.wait(lk);
+        else if (first > now) g_timer_cv.wait_for(lk, std::chrono::microseconds(first - now));
+    }
+}
+static void timer_stop(const std::shared_ptr<KTimer>& t) {
+    std::lock_guard<std::mutex> g(g_timer_m);
+    t->running = false;
+    for (size_t i = 0; i < g_timers.size(); ++i) if (g_timers[i] == t) { g_timers.erase(g_timers.begin() + (ptrdiff_t)i); break; }
+}
 static std::mutex g_mmap_m;
 static uint32_t g_mmap_next = MEM_MMAP;
 
@@ -82,7 +114,61 @@ static uint64_t lv2_syscall_impl(PPU* c, uint32_t num) {
         w32((uint32_t)a(0), kobj_add(t, KT_TIMER));
         return CELL_OK;
     }
-    case 71: return kobj_remove((uint32_t)a(0)) ? CELL_OK : CELL_ESRCH;
+    case 71: {
+        if (auto t = kobj_get<KTimer>((uint32_t)a(0))) timer_stop(t);
+        return kobj_remove((uint32_t)a(0)) ? CELL_OK : CELL_ESRCH;
+    }
+    case 72: {   // get_information(id, info*{s64 next expiry, u64 period, u32 state})
+        auto t = kobj_get<KTimer>((uint32_t)a(0));
+        if (!t) return CELL_ESRCH;
+        std::lock_guard<std::mutex> g(g_timer_m);
+        uint32_t p = (uint32_t)a(1);
+        w64(p, t->next); w64(p + 8, t->period); w32(p + 16, t->running ? 1 : 0); w32(p + 20, 0);
+        return CELL_OK;
+    }
+    case 73: {   // start(id, first time (0: a period from now), period in us (0: once))
+        auto t = kobj_get<KTimer>((uint32_t)a(0));
+        if (!t) return CELL_ESRCH;
+        if (!a(1) && !a(2)) return CELL_EINVAL;
+        std::lock_guard<std::mutex> g(g_timer_m);
+        if (t->running) return CELL_EBUSY;
+        if (!t->q) return CELL_ENOTCONN;
+        t->period = a(2) ? std::max<uint64_t>(a(2), 100) : 0;
+        t->next = a(1) ? a(1) : now_us() + t->period;
+        t->running = true;
+        g_timers.push_back(t);
+        static bool started = false;
+        if (!started) { started = true; std::thread(timer_thread).detach(); }
+        g_timer_cv.notify_all();
+        return CELL_OK;
+    }
+    case 74: {
+        auto t = kobj_get<KTimer>((uint32_t)a(0));
+        if (!t) return CELL_ESRCH;
+        timer_stop(t);
+        return CELL_OK;
+    }
+    case 75: {   // connect_event_queue(id, queue, name, data1, data2)
+        auto t = kobj_get<KTimer>((uint32_t)a(0));
+        auto q = kobj_get<KEventQueue>((uint32_t)a(1));
+        if (!t || !q) return CELL_ESRCH;
+        std::lock_guard<std::mutex> g(g_timer_m);
+        if (t->q) return CELL_EISCONN;
+        t->q = q;
+        t->name = a(2) ? a(2) : ((uint64_t)1 << 32 | (uint32_t)a(0));
+        t->d1 = a(3); t->d2 = a(4);
+        log("timer %X connected to event queue %X", (uint32_t)a(0), (uint32_t)a(1));
+        return CELL_OK;
+    }
+    case 76: {
+        auto t = kobj_get<KTimer>((uint32_t)a(0));
+        if (!t) return CELL_ESRCH;
+        timer_stop(t);
+        std::lock_guard<std::mutex> g(g_timer_m);
+        if (!t->q) return CELL_ENOTCONN;
+        t->q.reset();
+        return CELL_OK;
+    }
 
     // ---- lwmutex (kernel side of sysPrxForUser's; also used when the game calls the syscalls itself) ----
     case 95: {   // _sys_lwmutex_create(id*, protocol, control, has_name, name)

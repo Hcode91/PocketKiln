@@ -1438,10 +1438,10 @@ void triangulate(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 void make_mesh(Mesh& m, const GlProgram& gp) {
     ++g_st_mesh_new;
     gl_touched();
-    // the index list, as flush_draw makes it
+    // the index list, as flush_draw makes it (pieces that follow on from each other joined)
     std::vector<uint32_t> idx;
     for (size_t k = 0; k < draw_first.size(); ++k) {
-        if (k) idx.push_back(RSX_RESTART);
+        if (k && draw_first[k] != draw_first[k - 1] + draw_count[k - 1]) idx.push_back(RSX_RESTART);
         for (uint32_t i = 0; i < draw_count[k]; ++i) idx.push_back(draw_first[k] + i);
     }
     if (!idx_first.empty()) {
@@ -1451,7 +1451,7 @@ void make_mesh(Mesh& m, const GlProgram& gp) {
         bool restart = R(0x1DAC) & 1;
         uint32_t rindex = R(0x1DB0);
         for (size_t k = 0; k < idx_first.size(); ++k) {
-            if (!idx.empty()) idx.push_back(RSX_RESTART);
+            if (!idx.empty() && !(k && idx_first[k] == idx_first[k - 1] + idx_count[k - 1])) idx.push_back(RSX_RESTART);
             for (uint32_t i = 0; i < idx_count[k]; ++i) {
                 uint32_t j = idx_first[k] + i, v;
                 if (u16) { uint16_t w; memcpy(&w, PPUMEM + ea + 2 * j, 2); v = __builtin_bswap16(w); }
@@ -1845,6 +1845,20 @@ static void dump_draw(const GlProgram& gp, const FpProgram& fp, const Surface& s
         fclose(w);
     }
 }
+// (small draws, the interface's mostly: their vertices, and the texture in unit 0 once)
+static void dump_vertices(const std::vector<int>& arr, const std::vector<V4>& vb, uint32_t n) {
+    if (FILE* o = fopen((dump_dir() + "/verts.txt").c_str(), "a")) {
+        Tex x = tex_state(0);
+        fprintf(o, "draw into %08X, texture %08X\n", R(0x210), x.ea);
+        for (size_t k = 0; k < arr.size(); ++k) {
+            fprintf(o, "  a%d:", arr[k]);
+            for (uint32_t i = 0; i < n && i < 24; ++i) { const V4& v = vb[k * n + i]; fprintf(o, " (%g %g %g %g)", v.x, v.y, v.z, v.w); }
+            fputc('\n', o);
+        }
+        for (int c = 256; c < 268; ++c) fprintf(o, "  c%d %g %g %g %g\n", c, vp_const[c * 4], vp_const[c * 4 + 1], vp_const[c * 4 + 2], vp_const[c * 4 + 3]);
+        fclose(o);
+    }
+}
 static void dump_frame_end() {
     if (g_dumping) { dump_target("end"); g_dumping = false; log("RSX GL: frame written out"); }
     if (g_rsx_dump.exchange(0)) { g_dumping = true; dump_n = 0; dump_ea = 0; }
@@ -1996,6 +2010,7 @@ void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>
         glDisable(GL_CULL_FACE);
     }
     if (g_dumping) dump_draw(*gp, fp, s, ncolor, (uint32_t)tri.size() / 3);
+    if (g_dumping && tri.size() <= 60) dump_vertices(arr, vb, nverts);
     static const char* glog = getenv("KILN_RSX_GL_LOG");   // desktop: from=frame[,count]: each draw of those frames
     if (glog) {
         static uint64_t from = strtoull(glog, nullptr, 10), until = from + (strchr(glog, ',') ? strtoull(strchr(glog, ',') + 1, nullptr, 10) : 1);

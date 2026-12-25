@@ -4,6 +4,11 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PS3: **inFAMOUS gets past its opening into play**: Cole wakes in the crater and the first control prompt comes up. It
+  waited for ever on a black screen because its sound engine runs on a system timer that wasn't there (sys_timer: start,
+  stop, connect to an event queue).
+- PS3 graphics: a draw's pieces of 256 vertices are joined before they are cut into triangles. Long triangle lists came
+  out wrong after the first piece: holes, chequered patches and stray beams across the picture.
 - PS3 graphics: **inFAMOUS's glow, lighting, shadows and fog**. The third and fourth drawing targets' address and pitch
   registers were mixed up, so everything that glows (the blast, lamps, screens, lit windows) was lost. New: the depth
   and stencil buffer read back as a picture (the lighting works out positions and materials from it), shadow maps
