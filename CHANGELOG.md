@@ -4,6 +4,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- HuniePop: sound works (the game's sound engine asks DirectSound for its list of outputs in a way the runtime didn't answer, `DirectSoundEnumerateW`, and stayed silent).
 - HuniePop: fixed the crash straight after starting on the phone (a kind of memory update Mono does on its own generated code that ARM processors refuse at odd addresses).
 - **New, work in progress: HuniePop (GOG), the first old Unity game** (Unity 4, scripts run by Mono). Mono's JIT
   makes x86 code while the game plays, which recompiling ahead of time can't see, so the PC runtime has an x86

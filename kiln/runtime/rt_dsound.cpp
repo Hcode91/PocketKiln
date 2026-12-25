@@ -301,6 +301,24 @@ static void DirectSoundEnumerateA(KCpu* c) {
     }
     ret(c, 2, 0);
 }
+// The same with wide strings (FMOD inside Unity asks this way, and gives up on DirectSound when it's missing).
+static void DirectSoundEnumerateW(KCpu* c) {
+    if (A(0)) {
+        static const uint8_t k_guid[16] = {0x4B, 0x49, 0x4C, 0x4E, 0x53, 0x4E, 0x44, 0x31, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+        uint32_t desc = galloc(64), mod = galloc(32), guid = galloc(16);
+        gputws(desc, u"Primary Sound Driver");
+        gputws(mod, u"");
+        uint32_t go = call_guest(c, A(0), {0, desc, mod, A(1)});
+        if (go) {
+            memcpy(KMEM + guid, k_guid, 16);
+            gputws(desc, u"Speakers");
+            gputws(mod, u"kiln.drv");
+            call_guest(c, A(0), {guid, desc, mod, A(1)});
+        }
+        gfree(desc); gfree(mod); gfree(guid);
+    }
+    ret(c, 2, 0);
+}
 
 #undef A
 
@@ -312,6 +330,8 @@ void register_audio_input() {
     reg_import("dsound.dll", "DirectSoundCreate", DirectSoundCreate8);
     reg_import("dsound.dll", "#2", DirectSoundEnumerateA);
     reg_import("dsound.dll", "DirectSoundEnumerateA", DirectSoundEnumerateA);
+    reg_import("dsound.dll", "#3", DirectSoundEnumerateW);
+    reg_import("dsound.dll", "DirectSoundEnumerateW", DirectSoundEnumerateW);
     for (const char* n : {"#6", "DirectSoundCaptureCreate", "#12", "DirectSoundCaptureCreate8"}) reg_import("dsound.dll", n, DirectSoundCaptureCreate);
     for (const char* n : {"#7", "DirectSoundCaptureEnumerateA", "#8", "DirectSoundCaptureEnumerateW"}) reg_import("dsound.dll", n, DirectSoundCaptureEnumerate);
     g_ds.methods = {{"QueryInterface", 3, DS_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
