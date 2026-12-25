@@ -1257,7 +1257,7 @@ class MainActivity : Activity() {
 
     private fun showPlatforms() {
         val p = sheetPanel()
-        val d = bottomSheet(p)
+        val d = bottomSheet(ScrollView(this).apply { addView(p) })   // more platforms than fit on a screen: it scrolls
         p.addView(Ui.text(this, "Platform", 18f, Ui.TEXT, bold = true).apply { setPadding(dp(8f), 0, 0, dp(8f)) })
         fun row(icon: Int, label: String, sub: String, key: String) = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
