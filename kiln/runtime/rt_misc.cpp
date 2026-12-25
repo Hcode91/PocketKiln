@@ -82,7 +82,10 @@ static void GetAdaptersInfo(KCpu* c) {
     gputs(a + 428 + 20, "255.0.0.0");        // IpAddressList.IpMask
     ret(c, 2, 0);
 }
+bool amstream_create(uint32_t clsid, uint32_t out);   // rt_amstream.cpp
+extern bool g_ddraw_on;                               // rt_ddraw.cpp
 static void CoCreateInstance(KCpu* c) {
+    if (g_ddraw_on && A(0) && A(4) && amstream_create(A(0), A(4))) { ret(c, 5, 0); return; }
     if (A(0) && A(4) && xaudio2_create(A(0), A(4))) { ret(c, 5, 0); return; }
     if (A(4)) wr32(A(4), 0);
     static int told = 0;
@@ -90,6 +93,114 @@ static void CoCreateInstance(KCpu* c) {
         log("CoCreateInstance: no class {%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", rd32(A(0)), rd16(A(0) + 4), rd16(A(0) + 6), rd8(A(0) + 8), rd8(A(0) + 9),
             rd8(A(0) + 10), rd8(A(0) + 11), rd8(A(0) + 12), rd8(A(0) + 13), rd8(A(0) + 14), rd8(A(0) + 15));
     ret(c, 5, 0x80040154u);   // REGDB_E_CLASSNOTREG
+}
+// version.dll: a file's version resource (VS_VERSION_INFO: a tree of { length, value length, text or not, name, value, children })
+static std::string version_block(uint32_t name) {
+    std::string d;
+    if (FILE* f = name ? std::fopen(host_path(gstr(name)).c_str(), "rb") : nullptr) {
+        char b[65536];
+        for (size_t n; (n = std::fread(b, 1, sizeof b, f)) > 0 && d.size() < (64u << 20);) d.append(b, n);
+        std::fclose(f);
+    }
+    std::string key;
+    for (char ch : std::string("VS_VERSION_INFO")) { key += ch; key += '\0'; }
+    size_t at = d.find(key);
+    if (at == std::string::npos || at < 6) return "";
+    size_t len = (uint8_t)d[at - 6] | (uint8_t)d[at - 5] << 8;
+    return at - 6 + len <= d.size() ? d.substr(at - 6, len) : "";
+}
+static void GetFileVersionInfoSizeA(KCpu* c) { if (A(1)) wr32(A(1), 0); ret(c, 2, (uint32_t)version_block(A(0)).size()); }
+static void GetFileVersionInfoA(KCpu* c) {   // (file, 0, size, block)
+    std::string b = version_block(A(0));
+    if (b.empty() || !A(3)) { ret(c, 4, 0); return; }
+    memcpy(KMEM + A(3), b.data(), std::min<size_t>(b.size(), A(2)));
+    ret(c, 4, 1);
+}
+static void VerQueryValueA(KCpu* c) {   // (block, "\\StringFileInfo\\040904B0\\FileVersion", value*, length*)
+    std::string path = A(1) ? gstr(A(1)) : "";
+    uint32_t at = A(0), len, vlen, val;
+    bool text;
+    auto open = [&] {   // the node at [at]: its value's place
+        len = rd16(at); vlen = rd16(at + 2); text = rd16(at + 4) == 1;
+        uint32_t p = at + 6;
+        while (rd16(p)) p += 2;
+        val = (p + 2 - A(0) + 3) / 4 * 4 + A(0);
+    };
+    if (!at) { ret(c, 4, 0); return; }
+    open();
+    for (size_t i = 0; i < path.size();) {
+        if (path[i] == '\\' || path[i] == '/') { ++i; continue; }
+        size_t e = path.find_first_of("\\/", i);
+        if (e == std::string::npos) e = path.size();
+        std::string want = path.substr(i, e - i);
+        i = e;
+        uint32_t end = at + len, k = val + (text ? vlen * 2 : vlen);
+        bool found = false;
+        for (k = (k - A(0) + 3) / 4 * 4 + A(0); k + 6 < end && rd16(k); k += (rd16(k) + 3) / 4 * 4) {
+            std::string n = gwstr_utf8(k + 6);
+            if (n.size() == want.size() && strcasecmp(n.c_str(), want.c_str()) == 0) { found = true; break; }
+        }
+        if (!found) { ret(c, 4, 0); return; }
+        at = k;
+        open();
+    }
+    if (text) {   // the A functions give text in the game's own 8-bit characters
+        std::string v = vlen ? gwstr_utf8(val) : "";
+        static std::map<uint32_t, uint32_t> kept;
+        uint32_t& g = kept[val];
+        if (g) gfree(g);
+        g = galloc((uint32_t)v.size() + 1);
+        gputs(g, v);
+        val = g; vlen = (uint32_t)v.size() + 1;
+    }
+    if (A(2)) wr32(A(2), val);
+    if (A(3)) wr32(A(3), vlen);
+    ret(c, 4, 1);
+}
+// winmm's timers (timeSetEvent): the game's function called every so many milliseconds, on a thread of their own
+struct MmTimer { uint32_t id, ms, fn, user; bool again; std::chrono::steady_clock::time_point due; };
+void bind_main_thread(KCpu* c);   // rt_core.cpp
+static std::mutex g_mmt_mu;
+static std::condition_variable g_mmt_cv;
+static std::map<uint32_t, MmTimer> g_mmt;
+static void mm_timers() {
+    KCpu* c = cpu_new(1u << 20);
+    bind_main_thread(c);
+    std::unique_lock<std::mutex> lk(g_mmt_mu);
+    for (;;) {
+        if (g_mmt.empty()) { g_mmt_cv.wait(lk); continue; }
+        auto it = std::min_element(g_mmt.begin(), g_mmt.end(), [](auto& a, auto& b) { return a.second.due < b.second.due; });
+        auto now = std::chrono::steady_clock::now();
+        if (it->second.due > now) { auto due = it->second.due; g_mmt_cv.wait_until(lk, due); continue; }
+        MmTimer t = it->second;
+        if (t.again) it->second.due = std::max(t.due + std::chrono::milliseconds(t.ms), now); else g_mmt.erase(it);
+        lk.unlock();
+        call_guest(c, t.fn, {t.id, 0, t.user, 0, 0});
+        lk.lock();
+    }
+}
+static void timeSetEvent(KCpu* c) {   // (delay, resolution, function, its data, flags: 1 again and again, 0x30 an event instead)
+    if (!A(2) || (A(4) & 0x30)) { ret(c, 5, 0); return; }
+    static uint32_t next = 0x10;
+    std::lock_guard<std::mutex> lk(g_mmt_mu);
+    if (next == 0x10) std::thread(mm_timers).detach();
+    uint32_t id = ++next, ms = std::max(1u, A(0));
+    g_mmt[id] = {id, ms, A(2), A(3), (A(4) & 1) != 0, std::chrono::steady_clock::now() + std::chrono::milliseconds(ms)};
+    g_mmt_cv.notify_all();
+    ret(c, 5, id);
+}
+static void timeKillEvent(KCpu* c) {
+    std::lock_guard<std::mutex> lk(g_mmt_mu);
+    ret(c, 1, g_mmt.erase(A(0)) ? 0 : 97);   // TIMERR_NOCANDO
+}
+void register_mm_timers() {
+    reg_import("winmm.dll", "timeSetEvent", timeSetEvent);
+    reg_import("winmm.dll", "timeKillEvent", timeKillEvent);
+}
+void register_version_info() {
+    reg_import("version.dll", "GetFileVersionInfoSizeA", GetFileVersionInfoSizeA);
+    reg_import("version.dll", "GetFileVersionInfoA", GetFileVersionInfoA);
+    reg_import("version.dll", "VerQueryValueA", VerQueryValueA);
 }
 static void CoSetProxyBlanket(KCpu* c) { ret(c, 8, 0); }
 static void CoTaskMemFree(KCpu* c) { ret(c, 1, 0); }
@@ -1213,6 +1324,7 @@ static void register_misc_gmotor() {
         {"winmm.dll", "waveInStart", 1, 0},
         {"winmm.dll", "midiOutOpen", 5, 2}, {"winmm.dll", "midiOutClose", 1, 0}, {"winmm.dll", "midiOutShortMsg", 2, 0},
         {"winmm.dll", "midiOutLongMsg", 3, 0}, {"winmm.dll", "midiOutReset", 1, 0}, {"winmm.dll", "midiOutPrepareHeader", 3, 0},
+        {"version.dll", "GetFileVersionInfoSizeA", 2, 0}, {"version.dll", "GetFileVersionInfoA", 4, 0}, {"version.dll", "VerQueryValueA", 4, 0},
         {"winmm.dll", "midiOutUnprepareHeader", 3, 0}, {"winmm.dll", "mciSendCommandA", 4, 0x113},
         // joysticks: none plugged in (touch and pads reach games as keys); JOYERR_UNPLUGGED
         {"winmm.dll", "joyGetNumDevs", 0, 0}, {"winmm.dll", "joyGetDevCapsA", 3, 167}, {"winmm.dll", "joyGetPosEx", 2, 167},
@@ -1311,7 +1423,6 @@ void register_misc_more() {
         // COM and the shell
         {"ole32.dll", "CoInitializeEx", 2, 0}, {"ole32.dll", "StringFromCLSID", 2, 0x80004005u}, {"ole32.dll", "CLSIDFromString", 2, 0x80004005u},
         {"shell32.dll", "ShellExecuteA", 6, 2}, {"shell32.dll", "ShellExecuteW", 6, 2}, {"shell32.dll", "Shell_NotifyIconA", 2, 1},
-        {"version.dll", "GetFileVersionInfoSizeA", 2, 0}, {"version.dll", "GetFileVersionInfoA", 4, 0}, {"version.dll", "VerQueryValueA", 4, 0},
         {"imm32.dll", "ImmGetContext", 1, 0x1C0}, {"imm32.dll", "ImmReleaseContext", 2, 1}, {"imm32.dll", "ImmAssociateContext", 2, 0},
         {"imm32.dll", "ImmCreateContext", 0, 1}, {"imm32.dll", "ImmDestroyContext", 1, 1}, {"imm32.dll", "ImmGetCompositionStringW", 4, 0},
         {"comctl32.dll", "#17", 0, 0}, {"comctl32.dll", "_TrackMouseEvent", 1, 1}, {"msimg32.dll", "TransparentBlt", 11, 1},

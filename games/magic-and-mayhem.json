@@ -1,0 +1,142 @@
+{
+  "id": "magic-and-mayhem",
+  "title": "Magic & Mayhem",
+  "platform": "win32-x86",
+  "exe": "Chaos.exe",
+  "sha1": "25c736a1f371b7e797a1b88c23bfc0e701b58b37",
+  "version": "the 1998 European CD (Virgin Interactive), added from its disc image (.ccd + .img, .cue + .img)",
+  "modules": [
+    "jpeg.dll"
+  ],
+  "gui": {
+    "screen": [
+      640,
+      480
+    ],
+    "ddraw": true
+  },
+  "touch_layout": "strategy",
+  "flat_map": true,
+  "extra_entries_note": "functions the game only passes around by address, and the places the C library's memmove jumps to down a table",
+  "extra_entries": [
+    "0x00404070",
+    "0x0045FAF0",
+    "0x004B58C0",
+    "0x004C3D90",
+    "0x004FCC90",
+    "0x004FE470",
+    "0x004FE760",
+    "0x005222E0",
+    "0x0053C1E0",
+    "0x0057E074",
+    "0x0057E07C",
+    "0x0057E084",
+    "0x0057E08C",
+    "0x0057E094",
+    "0x0057E09C",
+    "0x0057E0A4",
+    "0x0057E0B7",
+    "0x00582684",
+    "0x0058268C",
+    "0x00582694",
+    "0x0058269C",
+    "0x005826A4",
+    "0x005826AC",
+    "0x005826B4",
+    "0x005826C7"
+  ],
+  "gamepad": {
+    "a": "mouse_l",
+    "b": "mouse_r",
+    "x": "enter",
+    "y": "0x2D",
+    "lb": "0x24",
+    "rb": "0x23",
+    "start": "esc",
+    "select": "0x2D"
+  },
+  "notes": "Mythos Games' 1998 real-time strategy game by Julian Gollop (Duel: The Mage Wars in the US). A DirectDraw game at 640x480, 16 bits. Pick the disc's .ccd or .cue file: PocketKiln unpacks the InstallShield 5 installer on the disc (kiln/src/is5.cpp) and keeps the disc's films and music, which stand in for the CD the game asks for. The films (Indeo 4, played through DirectX Media) are decoded by libkilnmovie.so. About 12 pictures a second is the game's own pace. Multiplayer (DirectPlay) isn't available. On the desktop runner: the intro, the campaign's first region, a quick battle against three wizards to its end, and saving and loading.",
+  "fps_buttons": [
+    {
+      "label": "Menu",
+      "key": "esc"
+    },
+    {
+      "label": "Pause",
+      "key": "0x2D"
+    },
+    {
+      "label": "Next",
+      "key": "0x23"
+    }
+  ],
+  "fps_more": [
+    {
+      "label": "Previous",
+      "key": "0x24"
+    },
+    {
+      "label": "Right click",
+      "key": "mouse_r"
+    },
+    {
+      "label": "Enter",
+      "key": "enter"
+    },
+    {
+      "label": "Backspace",
+      "key": "backspace"
+    },
+    {
+      "label": "Shift",
+      "key": "shift"
+    },
+    {
+      "label": "Ctrl",
+      "key": "ctrl"
+    },
+    {
+      "label": "Keyboard",
+      "key": "keyboard"
+    }
+  ],
+  "controls": [
+    {
+      "do": "Tap",
+      "does": "Left click: select a creature or a spell, press the game's buttons, skip a film"
+    },
+    {
+      "do": "Press and hold",
+      "does": "Right click: send the selected creature there, or cast the selected spell there"
+    },
+    {
+      "do": "Drag (one finger)",
+      "does": "Drag with the left button: a box round several creatures, an ingredient onto a talisman, a slider"
+    },
+    {
+      "do": "Drag (two fingers)",
+      "does": "Scroll the map"
+    },
+    {
+      "do": "Menu (Esc)",
+      "does": "Load, save, preferences, quit"
+    },
+    {
+      "do": "Pause (Insert)",
+      "does": "Pause the battle, and again to carry on"
+    },
+    {
+      "do": "Next / Keys: Previous",
+      "does": "The next or the previous creature"
+    },
+    {
+      "do": "Keys: Keyboard",
+      "does": "The phone's keyboard, for naming a saved game"
+    },
+    {
+      "do": "Controller",
+      "does": "Sticks: the pointer. D-pad: scroll the map. A: left click. B: right click. LB / RB: previous / next creature. Y: pause. Start: the menu"
+    }
+  ],
+  "in_progress": true
+}

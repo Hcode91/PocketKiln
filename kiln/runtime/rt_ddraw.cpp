@@ -1,4 +1,4 @@
-// PocketKiln runtime - DirectDraw (1 to 3) for games that draw their own pixels: surfaces in guest memory, flip chains,
+// PocketKiln runtime - DirectDraw (1 to 6) for games that draw their own pixels: surfaces in guest memory, flip chains,
 // palettes, Blt/BltFast with colour fill, stretching and source colour keys, and GDI drawing on a surface. In exclusive
 // mode the front surface is the screen (rt_gui.cpp shows it, converted to 32 bits). Turned on per game ("gui":
 // {"ddraw": true}); without it DirectDrawCreate fails as before, so games that can fall back to GDI still do.
@@ -32,7 +32,7 @@ struct Surf {
     uint32_t dc = 0;                  // GetDC's DC
 };
 
-ComClass g_dd1{"IDirectDraw", {}}, g_dd2{"IDirectDraw2", {}}, g_surf{"IDirectDrawSurface", {}}, g_pal{"IDirectDrawPalette", {}},
+ComClass g_dd1{"IDirectDraw", {}}, g_dd2{"IDirectDraw2", {}}, g_dd4{"IDirectDraw4", {}}, g_surf{"IDirectDrawSurface", {}}, g_pal{"IDirectDrawPalette", {}},
     g_clip{"IDirectDrawClipper", {}};
 std::mutex g_mu;
 int g_mode_w = 640, g_mode_h = 480, g_mode_bpp = 8;
@@ -136,6 +136,7 @@ void DD_QueryInterface(KCpu* c) {
     uint32_t d1 = rd32(iid);
     if (d1 == 0xB3A6F3E0u) { wr32(out, com_new(g_dd2, nullptr)); ret(c, 3, DD_OK); return; }
     if (d1 == 0x6C14DB80u || d1 == 0) { wr32(out, com_new(g_dd1, nullptr)); ret(c, 3, DD_OK); return; }
+    if (d1 == 0x9C59509Au) { wr32(out, com_new(g_dd4, nullptr)); ret(c, 3, DD_OK); return; }   // IDirectDraw4 {9C59509A-39BD-11D1-8C4A-00C04FD930C5}
     log("ddraw: QueryInterface %08X: not offered", d1);
     wr32(out, 0);
     ret(c, 3, E_NOINTERFACE);
@@ -162,21 +163,30 @@ void DD_GetDisplayMode(KCpu* c) {
     write_desc(A(1), s, false);
     ret(c, 2, DD_OK);
 }
-void DD_EnumDisplayModes(KCpu* c) {   // (this, flags, desc, context, callback)
+void enum_modes(KCpu* c, uint32_t desc_size) {   // (this, flags, desc, context, callback)
     uint32_t ctx = A(3), cb = A(4);
     static const int modes[][2] = {{320, 200}, {320, 240}, {640, 400}, {640, 480}, {800, 600}};
-    uint32_t d = galloc(108, true);
+    uint32_t d = galloc(desc_size, true);
     for (int bpp : {8, 16, 32})
         for (auto& m : modes) {
             Surf s;
             s.w = m[0]; s.h = m[1]; s.bpp = bpp; s.pitch = m[0] * bpp / 8;
-            wr32(d, 108);
+            wr32(d, desc_size);
             write_desc(d, s, false);
             wr32(d + 4, 0x1000 | 0x2 | 0x4 | 0x8);
             if (call_guest(c, cb, {d, ctx}) == 0) { gfree(d); ret(c, 5, DD_OK); return; }   // DDENUMRET_CANCEL
         }
     gfree(d);
     ret(c, 5, DD_OK);
+}
+void DD_EnumDisplayModes(KCpu* c) { enum_modes(c, 108); }    // DDSURFACEDESC
+void DD_EnumDisplayModes4(KCpu* c) { enum_modes(c, 124); }   // DDSURFACEDESC2: the same up to a longer end
+void DD_GetDeviceIdentifier(KCpu* c) {   // (this, DDDEVICEIDENTIFIER*, flags)
+    if (uint32_t p = A(1)) {
+        std::memset(hptr(p), 0, 1056);
+        gputs(p, "display.dll"); gputs(p + 512, "PocketKiln display");
+    }
+    ret(c, 3, DD_OK);
 }
 void DD_GetCaps(KCpu* c) {   // DDCAPS: blits, colour fills, colour keys, palettes; video memory to spare
     for (uint32_t p : {A(1), A(2)}) {
@@ -434,9 +444,35 @@ void DirectDrawEnumerateA(KCpu* c) {   // (callback, context): the one display d
 
 }  // namespace
 
+// for rt_amstream.cpp: a surface of the screen's depth, and a picture put on one (scaled if it's another size)
+uint32_t ddraw_new_surface(int w, int h) { return new_surface(w, h, g_mode_bpp >= 16 ? g_mode_bpp : 16, 0x840); }
+void ddraw_put_rgba(uint32_t surface, const uint8_t* rgba, int w, int h) {
+    Surf* s = S(surface);
+    if (!s) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (int y = 0; y < s->h; ++y) {
+        const uint8_t* row = rgba + (size_t)(y * h / s->h) * w * 4;
+        for (int x = 0; x < s->w; ++x) {
+            const uint8_t* p = row + (size_t)(x * w / s->w) * 4;
+            px_set(*s, x, y, s->bpp == 16 ? (uint32_t)((p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3) : (uint32_t)(p[0] << 16 | p[1] << 8 | p[2]));
+        }
+    }
+}
+
+bool g_ddraw_on = false;
+void register_amstream();   // rt_amstream.cpp
+void register_version_info();   // rt_misc.cpp
+void register_mm_timers();
+
 void register_ddraw() {
+    g_ddraw_on = true;
+    register_amstream();
+    register_version_info();
+    register_mm_timers();
     reg_import("ddraw.dll", "DirectDrawCreate", DirectDrawCreate);
     reg_import("ddraw.dll", "DirectDrawEnumerateA", DirectDrawEnumerateA);
+    // (looked for by games that work out which DirectX there is from what its DLLs offer; it isn't used here)
+    reg_import("dinput.dll", "DirectInputCreateA", [](KCpu* c) { if (A(2)) wr32(A(2), 0); ret(c, 4, DDERR_GENERIC); });
     std::vector<ComMethod> dd = {
         {"QueryInterface", 3, DD_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
         {"Compact", 1, nullptr}, {"CreateClipper", 4, DD_CreateClipper}, {"CreatePalette", 5, DD_CreatePalette},
@@ -451,6 +487,12 @@ void register_ddraw() {
     dd[21] = {"SetDisplayMode", 6, DD_SetDisplayMode2};   // IDirectDraw2: refresh rate and flags too
     dd.push_back({"GetAvailableVidMem", 4, DD_GetAvailableVidMem});
     g_dd2.methods = dd;
+    dd[8] = {"EnumDisplayModes", 5, DD_EnumDisplayModes4};
+    dd.push_back({"GetSurfaceFromDC", 3, nullptr, DDERR_NOTFOUND});
+    dd.push_back({"RestoreAllSurfaces", 1, nullptr});
+    dd.push_back({"TestCooperativeLevel", 1, nullptr});
+    dd.push_back({"GetDeviceIdentifier", 3, DD_GetDeviceIdentifier});
+    g_dd4.methods = dd;
     g_surf.methods = {
         {"QueryInterface", 3, SF_QueryInterface}, {"AddRef", 1, com_addref}, {"Release", 1, SF_Release},
         {"AddAttachedSurface", 2, nullptr}, {"AddOverlayDirtyRect", 2, nullptr}, {"Blt", 6, SF_Blt}, {"BltBatch", 4, nullptr},
@@ -464,7 +506,9 @@ void register_ddraw() {
         {"SetColorKey", 3, SF_SetColorKey}, {"SetOverlayPosition", 3, nullptr}, {"SetPalette", 2, SF_SetPalette},
         {"Unlock", 2, SF_Unlock}, {"UpdateOverlay", 6, nullptr}, {"UpdateOverlayDisplay", 2, nullptr},
         {"UpdateOverlayZOrder", 3, nullptr}, {"GetDDInterface", 2, nullptr}, {"PageLock", 2, nullptr},
-        {"PageUnlock", 2, nullptr}, {"SetSurfaceDesc", 3, nullptr}};
+        {"PageUnlock", 2, nullptr}, {"SetSurfaceDesc", 3, nullptr},
+        {"SetPrivateData", 5, nullptr}, {"GetPrivateData", 4, nullptr, DDERR_NOTFOUND}, {"FreePrivateData", 2, nullptr},   // IDirectDrawSurface4
+        {"GetUniquenessValue", 2, nullptr}, {"ChangeUniquenessValue", 1, nullptr}};
     g_pal.methods = {{"QueryInterface", 3, nullptr, E_NOINTERFACE}, {"AddRef", 1, com_addref}, {"Release", 1, com_release},
                      {"GetCaps", 2, nullptr}, {"GetEntries", 5, PL_GetEntries}, {"Initialize", 4, nullptr},
                      {"SetEntries", 5, PL_SetEntries}};

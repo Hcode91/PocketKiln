@@ -1137,6 +1137,14 @@ static void menu_draw();
 static bool (*g_fullscreen_src)(uint32_t* screen, int w, int h) = nullptr;
 static void compose() {
     if (g_fullscreen_src && g_fullscreen_src(g_screen.data(), g_sw, g_sh)) {
+        // a message box is still to be seen and answered over a DirectDraw screen
+        for (uint32_t h : g_z) {
+            Win* w = win(h);
+            if (!w || !w->surf || !(w->style & 0x10000000) || h == g_main || w->cls != "#32770") continue;
+            Rc r = Rc{w->x, w->y, w->x + w->surf->w, w->y + w->surf->h} & Rc{0, 0, g_sw, g_sh};
+            for (int y = r.t; y < r.b; ++y)
+                memcpy(&g_screen[(size_t)y * g_sw + r.l], w->surf->row(y - w->y) + 4 * (r.l - w->x), (size_t)(r.r - r.l) * 4);
+        }
         if (g_menu_open) menu_draw();
         return;
     }
@@ -1155,7 +1163,8 @@ static void present_tick(bool force = false) {
     if (!force && now - g_last_tick < std::chrono::milliseconds(16)) return;
     g_last_tick = now;
     gl_setup();
-    if (now - g_last_full > std::chrono::milliseconds(500)) { g_screen_dirty = true; g_last_full = now; }
+    static const bool driven = getenv("KILN_CONTROL") != nullptr;   // (desktop: every frame drawn, for pictures of any of them)
+    if (driven || now - g_last_full > std::chrono::milliseconds(500)) { g_screen_dirty = true; g_last_full = now; }
     if (g_screen.size() != (size_t)g_sw * g_sh) {   // the display mode changed (DirectDraw)
         g_screen.assign((size_t)g_sw * g_sh, 0);
         glBindTexture(GL_TEXTURE_2D, g_tex);
@@ -3551,6 +3560,17 @@ void gui_set_screen_size(int w, int h) {
     g_screen_dirty = true;
 }
 void gui_post_message(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) { post(h, m, wp, lp); }
+// while a film plays the game reads no messages: this keeps the input coming, and says when the screen has been tapped
+bool gui_film_poll() {
+    kplat::poll();
+    static uint32_t was = ~0u;
+    int x, y;
+    mouse_cursor(&x, &y);
+    uint32_t b = mouse_buttons();
+    bool tapped = (b & 1) && !(was & 1);
+    was = b;
+    return tapped || kplat::quit_requested();
+}
 void gui_frame_ready() { g_screen_dirty = true; present_tick(); }   // a DirectDraw flip: shown at the next tick
 // A DC drawing into a DirectDraw surface's pixels (top-down, `stride` bytes a row); pal: 256 0x00RRGGBB for 8 bits
 uint32_t gui_surface_dc(uint32_t bits, int w, int h, int bpp, int stride, const uint32_t* pal, uint32_t rmask, uint32_t gmask, uint32_t bmask) {

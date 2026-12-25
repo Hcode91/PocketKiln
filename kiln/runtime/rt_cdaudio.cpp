@@ -1,7 +1,9 @@
 // PocketKiln runtime - CD audio through MCI ("cdaudio" devices): games of the 1990s played their music from the CD's
 // audio tracks. The tracks are read from the disc image the game was added from, listed in cdda.toc in the game folder:
 //     image disc.img
-//     track <number> <audio|data> <first sector> <sectors>
+//     disc <where on the disc the image starts, in sectors>
+//     track <number> <audio|data> <first sector in the image> <sectors>
+// (the data track isn't in the image: its first sector is below 0. Without a "disc" line, the disc starts at the image)
 // (raw 2352-byte sectors: 44.1 kHz 16-bit stereo for audio). Playing mixes the PCM into the sound output; MCI_NOTIFY is
 // answered with MM_MCINOTIFY when a play reaches its end.
 // SPDX-License-Identifier: MIT
@@ -21,9 +23,10 @@ namespace krt {
 
 namespace {
 
-struct Track { int n = 0; bool audio = false; uint32_t start = 0, len = 0; };
+struct Track { int n = 0; bool audio = false; int32_t start = 0; uint32_t len = 0; };
 std::vector<Track> g_tracks;
 int g_fd = -1;
+uint32_t g_base = 0;                 // the disc's sectors before the image
 uint32_t g_dev = 0;                  // the open device's id (0: none)
 uint32_t g_format = 0;               // MCI time format: 0 ms, 2 MSF, 10 TMSF
 std::mutex g_mu;
@@ -43,6 +46,7 @@ bool load_toc() {
         std::string k;
         ss >> k;
         if (k == "image") ss >> image;
+        else if (k == "disc") ss >> g_base;
         else if (k == "track") {
             Track t;
             std::string kind;
@@ -62,25 +66,27 @@ const Track* track(int n) {
     return nullptr;
 }
 
-// positions <-> sectors (75 a second), in the current time format
+// positions <-> the image's sectors (75 a second), in the current time format
 uint32_t to_sectors(uint32_t v) {
+    auto in_image = [](uint32_t s) { return s > g_base ? s - g_base : 0; };
     if (g_format == 10) {   // TMSF: track, minutes, seconds, frames from the track's start
         const Track* t = track((int)(v & 0xFF));
         uint32_t off = ((v >> 8) & 0xFF) * 60 * 75 + ((v >> 16) & 0xFF) * 75 + ((v >> 24) & 0xFF);
-        return (t ? t->start : 0) + off;
+        return (uint32_t)std::max<int64_t>(0, (int64_t)(t ? t->start : 0) + off);
     }
-    if (g_format == 2) return (v & 0xFF) * 60 * 75 + ((v >> 8) & 0xFF) * 75 + ((v >> 16) & 0xFF);   // MSF, from the disc start
-    return (uint32_t)((uint64_t)v * 75 / 1000);   // milliseconds
+    if (g_format == 2) return in_image((v & 0xFF) * 60 * 75 + ((v >> 8) & 0xFF) * 75 + ((v >> 16) & 0xFF));   // MSF, from the disc start
+    return in_image((uint32_t)((uint64_t)v * 75 / 1000));   // milliseconds
 }
 uint32_t msf(uint32_t s) { return (s / 4500) | ((s / 75 % 60) << 8) | ((s % 75) << 16); }
-uint32_t from_sectors(uint32_t s, bool is_length) {
+uint32_t from_sectors(int32_t s, bool is_length) {
     if (g_format == 10) {
         if (is_length) return msf(s);   // lengths are MSF in TMSF mode
         const Track* cur = nullptr;
         for (auto& t : g_tracks) if (s >= t.start) cur = &t;
-        uint32_t off = cur ? s - cur->start : s;
+        uint32_t off = (uint32_t)(cur ? s - cur->start : s);
         return (uint32_t)(cur ? cur->n : 1) | (msf(off) << 8);
     }
+    if (!is_length) s += (int32_t)g_base;
     if (g_format == 2) return msf(s);
     return (uint32_t)((uint64_t)s * 1000 / 75);
 }
@@ -148,7 +154,7 @@ uint32_t cdaudio_command(uint32_t m, uint32_t flags, uint32_t p) {
         uint32_t to = 0;
         if ((flags & 8) && p) to = to_sectors(rd32(p + 8));
         else {   // to the end of the disc's audio
-            for (auto& t : g_tracks) to = std::max(to, t.start + t.len);
+            for (auto& t : g_tracks) if (t.audio) to = std::max(to, (uint32_t)t.start + t.len);
         }
         // TMSF "to" a track's start means up to (not into) that track
         g_pos = from;
@@ -167,7 +173,7 @@ uint32_t cdaudio_command(uint32_t m, uint32_t flags, uint32_t p) {
         break;
     case 0x0807:   // MCI_SEEK: MCI_SEEK_PARMS { callback, to }
         g_playing = false;
-        if (flags & 0x100) g_pos = g_tracks.empty() ? 0 : g_tracks.front().start;   // MCI_SEEK_TO_START
+        if (flags & 0x100) g_pos = g_tracks.empty() ? 0 : (uint32_t)std::max(0, g_tracks.front().start);   // MCI_SEEK_TO_START
         else if ((flags & 8) && p) g_pos = to_sectors(rd32(p + 4));
         break;
     case 0x0804:   // MCI_CLOSE
@@ -181,15 +187,15 @@ uint32_t cdaudio_command(uint32_t m, uint32_t flags, uint32_t p) {
         switch (item) {
         case 1:   // MCI_STATUS_LENGTH: a track's, or the disc's
             if (t) v = from_sectors(t->len, true);
-            else { uint32_t end = 0; for (auto& k : g_tracks) end = std::max(end, k.start + k.len); v = from_sectors(end, true); }
+            else { int64_t end = 0; for (auto& k : g_tracks) end = std::max(end, (int64_t)k.start + k.len); v = from_sectors((int32_t)(end + g_base), true); }
             break;
-        case 2: v = t ? from_sectors(t->start, false) : from_sectors(g_pos, false); break;   // MCI_STATUS_POSITION
+        case 2: v = t ? from_sectors(t->start, false) : from_sectors((int32_t)g_pos, false); break;   // MCI_STATUS_POSITION
         case 3: v = (uint32_t)g_tracks.size(); break;   // MCI_STATUS_NUMBER_OF_TRACKS
         case 4: v = g_playing ? 526 : 525; break;       // MCI_STATUS_MODE: playing / stopped
         case 5: case 7: v = 1; break;                   // MEDIA_PRESENT, READY
         case 6: v = g_format; break;                    // TIME_FORMAT
         case 8: {                                       // MCI_STATUS_CURRENT_TRACK
-            for (auto& k : g_tracks) if (g_pos >= k.start) v = (uint32_t)k.n;
+            for (auto& k : g_tracks) if ((int32_t)g_pos >= k.start) v = (uint32_t)k.n;
             break;
         }
         case 0x4001: v = t && t->audio ? 0x440 : 0x441; break;   // MCI_CDA_STATUS_TYPE_TRACK: audio / other

@@ -1,6 +1,7 @@
 // PocketKiln - CD images: CloneCD (.ccd + .img), BIN/CUE (one .bin), and plain .iso
 // SPDX-License-Identifier: MIT
 #include "kiln/disc.h"
+#include "kiln/is5.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -212,14 +213,22 @@ std::string disc_extract(const std::string& path, const std::string& out_dir, co
         FILE* toc = std::fopen((out_dir + "/cdda.toc").c_str(), "w");
         if (toc) {
             std::fprintf(toc, "# PocketKiln CD audio: the disc image (2352-byte sectors) and its tracks: number, kind, first sector, sectors\n");
-            std::fprintf(toc, "image cdda.bin\n");
+            std::fprintf(toc, "image cdda.bin\ndisc %u\n", from);
             for (auto& t : tracks)
                 if (t.audio) std::fprintf(toc, "track %d audio %u %u\n", t.n, t.start - from, t.len);
-                else std::fprintf(toc, "track %d data 0 0\n", t.n);
+                else std::fprintf(toc, "track %d data %lld %u\n", t.n, (long long)t.start - from, t.len);
             std::fclose(toc);
         }
     }
     std::fclose(img);
+    // a game that is still in its installer on the disc: put where the installer would, over the disc's own files
+    // (which stand in for the CD it asks for)
+    std::string cab = beside(out_dir + "/x", "data1.cab");
+    if (!cab.empty() && is5_is(cab)) {
+        err = is5_extract(cab, out_dir, [&](uint64_t d, uint64_t t) { if (progress) progress(d, t); });
+        if (!err.empty()) return err;
+        std::remove(cab.c_str());   // (this copy of it has done its job: no need for the game twice)
+    }
     if (progress) progress(total, total);
     return "";
 }

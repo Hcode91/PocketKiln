@@ -31,7 +31,14 @@ class StrategyControls(
     /** The "point" layout (Avernum 3): a finger is the mouse with the left button held (tap to click, hold or drag
      *  to keep walking towards it), with the same buttons; no camera gestures. */
     private val point: Boolean = false,
+    /** A game seen from a fixed height (Magic & Mayhem): one finger dragged holds the left button (to draw a box round
+     *  your creatures, or carry things), and two fingers dragged scroll the map with the arrow keys. */
+    private val flat: Boolean = false,
 ) : View(context) {
+    private val keyLeft = if (flat) 0x25 else VK_A
+    private val keyUp = if (flat) 0x26 else VK_W
+    private val keyRight = if (flat) 0x27 else VK_D
+    private val keyDown = if (flat) 0x28 else VK_S
     private var pointId = -1
     private var pointDownAt = 0L
     private val pointRelease = Runnable { Kiln.mouseButton(0, false) }
@@ -175,12 +182,21 @@ class StrategyControls(
                     when (mode) {
                         TAP -> if (hypot(f.x - f.x0, f.y - f.y0) > slop) {
                             removeCallbacks(holdRunnable)
+                            if (flat) {   // the button goes down where the finger did, and the pointer moves on once the game has seen it
+                                mode = DRAG
+                                Kiln.mouseTo(f.x0, f.y0)
+                                Kiln.mouseButton(0, true)
+                                dragAt = SystemClock.uptimeMillis()
+                                postDelayed(dragFollow, DRAG_MS)
+                                return true
+                            }
                             mode = PAN
                             panX = f.x0; panY = f.y0
                             panStep(f.x, f.y)
                         }
                         PAN -> panStep(f.x, f.y)
                         HOLD -> Kiln.mouseTo(f.x, f.y)
+                        DRAG -> if (SystemClock.uptimeMillis() - dragAt >= DRAG_MS) Kiln.mouseTo(f.x, f.y)
                     }
                 } else if (free.size == 2 && mode == TWO) moveTwo()
             }
@@ -205,6 +221,7 @@ class StrategyControls(
                             TAP -> if (group == 1 && e.actionMasked != MotionEvent.ACTION_CANCEL) click(f.x0, f.y0)
                             PAN -> panKeys(0, 0)
                             HOLD -> { Kiln.mouseTo(f.x, f.y); Kiln.mouseButton(1, false) }
+                            DRAG -> endDrag(f.x, f.y)
                         }
                         mode = NONE
                         group = 0
@@ -233,13 +250,13 @@ class StrategyControls(
     }
     private fun panKeys(h: Int, v: Int) {
         if (h != panH) {
-            if (panH == 1) Kiln.setKey(VK_D, false); if (panH == -1) Kiln.setKey(VK_A, false)
-            if (h == 1) Kiln.setKey(VK_D, true); if (h == -1) Kiln.setKey(VK_A, true)
+            if (panH == 1) Kiln.setKey(keyRight, false); if (panH == -1) Kiln.setKey(keyLeft, false)
+            if (h == 1) Kiln.setKey(keyRight, true); if (h == -1) Kiln.setKey(keyLeft, true)
             panH = h
         }
         if (v != panV) {
-            if (panV == 1) Kiln.setKey(VK_S, false); if (panV == -1) Kiln.setKey(VK_W, false)
-            if (v == 1) Kiln.setKey(VK_S, true); if (v == -1) Kiln.setKey(VK_W, true)
+            if (panV == 1) Kiln.setKey(keyDown, false); if (panV == -1) Kiln.setKey(keyUp, false)
+            if (v == 1) Kiln.setKey(keyDown, true); if (v == -1) Kiln.setKey(keyUp, true)
             panV = v
         }
         if (h == 0 && v == 0) removeCallbacks(panStop)
@@ -251,6 +268,17 @@ class StrategyControls(
         postDelayed({ Kiln.mouseButton(0, false) }, CLICK_MS)
     }
 
+    // ---- the flat layout's one-finger drag
+    private var dragAt = 0L
+    private val dragFollow = Runnable { if (mode == DRAG) free.values.firstOrNull()?.let { Kiln.mouseTo(it.x, it.y) } }
+    private fun endDrag(x: Float, y: Float) {
+        removeCallbacks(dragFollow)
+        // (a quick flick: the game still gets to see it go down, move and come up, in that order)
+        val wait = DRAG_MS - (SystemClock.uptimeMillis() - dragAt)
+        postDelayed({ Kiln.mouseTo(x, y) }, maxOf(0L, wait))
+        postDelayed({ Kiln.mouseButton(0, false) }, maxOf(0L, wait) + DRAG_MS)
+    }
+
     // ---- two fingers: zoom / rotate with both buttons, or tilt with the middle one
     private fun two(): Triple<Float, Float, Float> {
         val (a, b) = free.values.toList().let { it[0] to it[1] }
@@ -260,13 +288,16 @@ class StrategyControls(
         removeCallbacks(holdRunnable)
         if (mode == PAN) panKeys(0, 0)
         if (mode == HOLD) Kiln.mouseButton(1, false)
+        if (mode == DRAG) { removeCallbacks(dragFollow); Kiln.mouseButton(0, false) }
         mode = TWO
         twoMode = 0
         val (d, a, cy) = two()
         twoD0 = d; twoA0 = a; twoCy0 = cy
         twoLastD = d; twoLastA = a; twoLastCy = cy
+        centre().let { panX = it.first; panY = it.second }
     }
     private fun moveTwo() {
+        if (flat) { centre().let { panStep(it.first, it.second) }; return }
         val (d, a, cy) = two()
         if (twoMode == 0) {
             val spread = kotlin.math.abs(d - twoD0)
@@ -303,6 +334,7 @@ class StrategyControls(
         return ((l[0].x + l[1].x) / 2f) to ((l[0].y + l[1].y) / 2f)
     }
     private fun endTwo() {
+        if (flat) panKeys(0, 0)
         when (twoMode) {
             1 -> { Kiln.mouseButton(0, false); Kiln.mouseButton(1, false) }
             2 -> Kiln.mouseButton(2, false)
@@ -321,6 +353,8 @@ class StrategyControls(
         private val KEYBOARD_KEY = FpsControls.keyCode("keyboard")
         private const val HOLD_MS = 450L
         private const val CLICK_MS = 70L
+        private const val DRAG_MS = 180L         // the flat layout's drag: the pointer rests where it began this long
+        private const val DRAG = 5
         private const val ZOOM_GAIN = 1.2f
         private const val ROTATE_GAIN = 1.2f
         private const val TILT_GAIN = 1.0f

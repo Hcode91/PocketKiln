@@ -33,6 +33,8 @@ data class GameConfig(
      *  click, drag to pan, pinch and twist for the camera, buttons for keys: StrategyControls) or "point" (a finger is the
      *  mouse, with the same buttons: StrategyControls). */
     val touchLayout: String = "sadx",
+    /** The "strategy" layout for a map seen from a fixed height ("flat_map"): arrow keys to scroll, a box with two fingers. */
+    val flatMap: Boolean = false,
     /** Raised when a fix to this game's config changes what it builds into (e.g. a function the analyser missed):
      *  builds from before it offer "Rebuild for Improvements". */
     val buildRev: Int = 0,
@@ -239,6 +241,7 @@ object GameCatalog {
             } ?: emptyList(),
             bundleId = j.optString("bundle_id"),
             touchLayout = j.optString("touch_layout", "sadx"),
+            flatMap = j.optBoolean("flat_map", false),
             rendererAuto = j.optString("renderer_auto", "opengl"),
             buildRev = j.optInt("build_rev", 0),
             requires = j.optJSONArray("requires")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),

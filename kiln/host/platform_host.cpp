@@ -10,7 +10,7 @@
 //   KILN_QUIT_FRAME   ask the game to quit at that frame, as the Quit button does on the phone
 //   KILN_INPUT        "frame:BUTTON:1,frame:BUTTON:0,..."  BUTTON = A B X Y START BACK UP DOWN LEFT RIGHT LB RB, LX LY RX RY (-100..100), LT RT (0..100) or vk<num>
 //   KILN_CONTROL      a file checked every frame for commands while the game runs (it's removed once read), one a line:
-//                     click X Y (surface pixels), move DX DY, rdown/rup BUTTON, key VK, type TEXT, tap VK (typed key), shot (writes <shot dir>/now.png), report (thread report)
+//                     click X Y (surface pixels), rclick X Y, point X Y, move DX DY, rdown/rup BUTTON, key VK, type TEXT, tap VK (typed key), shot (writes <shot dir>/now.png), report (thread report)
 #include "../runtime/platform.h"
 #include "../runtime/perf_flags.h"
 
@@ -144,7 +144,7 @@ static bool g_shot_now = false;
 static void poll_control() {
     static const char* path = getenv("KILN_CONTROL");
     static int click_up = -1, key_up = -1, key_vk = 0;
-    if (click_up == g_frame) g_mouse.buttons &= ~1u;
+    if (click_up == g_frame) g_mouse.buttons &= ~3u;
     if (key_up == g_frame) g_keys[key_vk & 255] = false;
     if (!path) return;
     FILE* f = fopen(path, "r");
@@ -162,6 +162,10 @@ static void poll_control() {
         int vk;
         if (sscanf(l.c_str(), "click %f %f", &x, &y) == 2) {
             g_mouse.abs = true; g_mouse.ax = x; g_mouse.ay = y; g_mouse.buttons |= 1u; click_up = g_frame + 3;
+        } else if (sscanf(l.c_str(), "rclick %f %f", &x, &y) == 2) {
+            g_mouse.abs = true; g_mouse.ax = x; g_mouse.ay = y; g_mouse.buttons |= 2u; click_up = g_frame + 3;
+        } else if (sscanf(l.c_str(), "point %f %f", &x, &y) == 2) {
+            g_mouse.abs = true; g_mouse.ax = x; g_mouse.ay = y;
         } else if (sscanf(l.c_str(), "key %d", &vk) == 1) {
             g_keys[vk & 255] = true; key_vk = vk; key_up = g_frame + 3;
         } else if (sscanf(l.c_str(), "move %f %f", &x, &y) == 2) {   // the mouse moved by (x, y), as a drag to look

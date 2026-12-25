@@ -93,7 +93,7 @@ class GameActivity : Activity() {
         cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
         controls = if (cfg?.touchLayout == "fps") FpsControls(this, cfg?.fpsButtons ?: emptyList(), cfg?.fpsMore ?: emptyList(), cfg?.fpsGestures ?: emptyMap())
         else if (cfg?.touchLayout == "retail") RetailControls(this)
-        else if (cfg?.touchLayout == "strategy") StrategyControls(this, cfg?.fpsButtons ?: emptyList(), cfg?.fpsMore ?: emptyList())
+        else if (cfg?.touchLayout == "strategy") StrategyControls(this, cfg?.fpsButtons ?: emptyList(), cfg?.fpsMore ?: emptyList(), flat = cfg?.flatMap == true)
         else if (cfg?.touchLayout == "point") StrategyControls(this, cfg?.fpsButtons ?: emptyList(), cfg?.fpsMore ?: emptyList(), point = true)
         else if (cfg?.touchLayout == "mouse") MouseControls(this)
         else if (cfg?.touchLayout == "action") ActionControls(this) { b, x, y, rx, ry, lt, rt ->

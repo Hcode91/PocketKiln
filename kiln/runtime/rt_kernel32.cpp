@@ -1442,7 +1442,21 @@ static void cpu_times(uint32_t creation, uint32_t exit_, uint32_t kernel, uint32
 }
 static void GetThreadTimes(KCpu* c) { cpu_times(arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), CLOCK_THREAD_CPUTIME_ID); ret(c, 5, 1); }
 static void GetProcessTimes(KCpu* c) { cpu_times(arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), CLOCK_PROCESS_CPUTIME_ID); ret(c, 5, 1); }
-static void GetTickCount(KCpu* c) { ret(c, 0, (uint32_t)((now_seconds() - g_t0) * 1000.0) + 100000); }
+extern bool g_ddraw_on;   // rt_ddraw.cpp
+static void GetTickCount(KCpu* c) {
+    uint32_t t = (uint32_t)((now_seconds() - g_t0) * 1000.0) + 100000;
+    // A DirectDraw game of the 1990s keeps its speed by asking for the time over and over: after a while of the same
+    // answer it waits for the next one asleep, which is all the same to it and saves the battery
+    if (g_ddraw_on) {
+        static thread_local uint32_t last = 0, same = 0;
+        if (t != last) { if (t - last > 2) same = 0; last = t; }
+        if (++same > 200) {
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+            t = (uint32_t)((now_seconds() - g_t0) * 1000.0) + 100000;
+        }
+    }
+    ret(c, 0, t);
+}
 static void QueryPerformanceCounter(KCpu* c) {
     uint64_t v = (uint64_t)((now_seconds() - g_t0) * 10000000.0);
     wr64(A(0), v);
@@ -1806,7 +1820,7 @@ static void GetTempFileNameA(KCpu* c) {   // (dir, prefix, unique, out)
     ret(c, 4, u);
 }
 static void GetDiskFreeSpaceA(KCpu* c) {
-    if (A(1)) wr32(A(1), 8); if (A(2)) wr32(A(2), 512); if (A(3)) wr32(A(3), 0x100000); if (A(4)) wr32(A(4), 0x200000);
+    if (A(1)) wr32(A(1), 8); if (A(2)) wr32(A(2), 512); if (A(3)) wr32(A(3), 0x40000); if (A(4)) wr32(A(4), 0x70000);   // 1 GB free of 1.75: games of its time count the bytes in 32 bits
     ret(c, 5, 1);
 }
 static void GetDiskFreeSpaceExW(KCpu* c) {
@@ -1814,9 +1828,12 @@ static void GetDiskFreeSpaceExW(KCpu* c) {
     if (A(1)) wr64(A(1), v); if (A(2)) wr64(A(2), v * 2); if (A(3)) wr64(A(3), v);
     ret(c, 4, 1);
 }
-static void GetDriveTypeA(KCpu* c) { ret(c, 1, 3); }   // DRIVE_FIXED
-static void GetDriveTypeW(KCpu* c) { ret(c, 1, 3); }
-static void GetLogicalDrives(KCpu* c) { ret(c, 0, 4); }   // C:
+// A game added from its CD image has the disc's files in its folder, and any drive letter leads there: D: is the CD drive.
+static bool has_cd() { static const bool b = ::access((g_proc.game_dir + "/cdda.toc").c_str(), F_OK) == 0; return b; }
+static uint32_t drive_type(uint32_t letter) { return has_cd() && (letter | 0x20) == 'd' ? 5 : 3; }   // DRIVE_CDROM, DRIVE_FIXED
+static void GetDriveTypeA(KCpu* c) { ret(c, 1, drive_type(A(0) ? rd8(A(0)) : 'c')); }
+static void GetDriveTypeW(KCpu* c) { ret(c, 1, drive_type(A(0) ? rd8(A(0)) : 'c')); }
+static void GetLogicalDrives(KCpu* c) { ret(c, 0, has_cd() ? 12 : 4); }   // C:, and D: with a CD
 static void GetVolumeInformationA(KCpu* c) {
     if (A(1) && A(2)) gputs(A(1), "GAME");
     if (A(3)) wr32(A(3), 0x4B494C4E);
@@ -1872,6 +1889,7 @@ static void VirtualQuery(KCpu* c) {   // MEMORY_BASIC_INFORMATION
 }
 static void GlobalAlloc(KCpu* c) { ret(c, 2, galloc(A(1) ? A(1) : 1, (A(0) & 0x40) != 0)); }
 static void GlobalLock(KCpu* c) { ret(c, 1, A(0)); }
+static void GlobalHandle(KCpu* c) { ret(c, 1, A(0)); }   // (a block is its own handle here)
 static void GlobalUnlock(KCpu* c) { ret(c, 1, 1); }
 static void LocalFree(KCpu* c) { gfree(A(0)); ret(c, 1, 0); }
 static void GlobalMemoryStatus(KCpu* c) {   // MEMORYSTATUS
@@ -2291,12 +2309,46 @@ static void GetPrivateProfileStringA(KCpu* c) {   // (section, key, default, buf
         std::string t = ini_trim(l);
         if (!t.empty() && t[0] == '[') { in = ieq(ini_trim(t.substr(1, t.find(']') - 1)), sec); continue; }
         size_t eq = t.find('=');
-        if (in && eq != std::string::npos && ieq(ini_trim(t.substr(0, eq)), key)) { out = ini_trim(t.substr(eq + 1)); break; }
+        if (in && eq != std::string::npos && ieq(ini_trim(t.substr(0, eq)), key)) {
+            out = ini_trim(t.substr(eq + 1));
+            if (out.size() >= 2 && (out[0] == '"' || out[0] == '\'') && out.back() == out[0]) out = out.substr(1, out.size() - 2);   // quotes around it go
+            break;
+        }
     }
     if (!size) { ret(c, 6, 0); return; }
     if (out.size() > size - 1) out = out.substr(0, size - 1);
     gputs(buf, out);
     ret(c, 6, (uint32_t)out.size());
+}
+static void GetPrivateProfileIntA(KCpu* c) {   // (section, key, default, file)
+    std::string sec = A(0) ? gstr(A(0)) : "", key = A(1) ? gstr(A(1)) : "";
+    uint32_t v = A(2);
+    bool in = false;
+    for (auto& l : ini_lines(host_path(ini_path(A(3))))) {
+        std::string t = ini_trim(l);
+        if (!t.empty() && t[0] == '[') { in = ieq(ini_trim(t.substr(1, t.find(']') - 1)), sec); continue; }
+        size_t eq = t.find('=');
+        if (in && eq != std::string::npos && ieq(ini_trim(t.substr(0, eq)), key)) { v = (uint32_t)std::strtol(ini_trim(t.substr(eq + 1)).c_str(), nullptr, 0); break; }
+    }
+    ret(c, 4, v);
+}
+static void GetPrivateProfileSectionA(KCpu* c) {   // (section, buffer, size, file): its "key=value" lines, each ended by a 0, then one more
+    std::string sec = A(0) ? gstr(A(0)) : "", out;
+    uint32_t buf = A(1), size = A(2);
+    bool in = false;
+    for (auto& l : ini_lines(host_path(ini_path(A(3))))) {
+        std::string t = ini_trim(l);
+        if (!t.empty() && t[0] == '[') { in = ieq(ini_trim(t.substr(1, t.find(']') - 1)), sec); continue; }
+        if (!in || t.empty() || t[0] == ';') continue;
+        size_t eq = t.find('=');
+        if (eq != std::string::npos) t = ini_trim(t.substr(0, eq)) + "=" + ini_trim(t.substr(eq + 1));
+        out += t + '\0';
+    }
+    if (size < 2) { ret(c, 4, 0); return; }
+    uint32_t n = (uint32_t)std::min<size_t>(out.size(), size - 2);
+    for (uint32_t i = 0; i < n; ++i) wr8(buf + i, (uint8_t)out[i]);
+    wr8(buf + n, 0); wr8(buf + n + 1, 0);
+    ret(c, 4, n < out.size() ? size - 2 : n);
 }
 static void WritePrivateProfileStringA(KCpu* c) {   // (section, key, value, file)
     std::string sec = A(0) ? gstr(A(0)) : "", key = A(1) ? gstr(A(1)) : "";
@@ -2765,7 +2817,7 @@ void register_kernel32() {
     R(MoveFileExW); R(GetDiskFreeSpaceExA); R(lstrcpyA); R(lstrcpynA); R(lstrcmpA); R(ExpandEnvironmentStringsA); R(GetUserDefaultLangID);
     R(AreFileApisANSI); R(SetFilePointerEx); R(GetModuleHandleExW); R(ReadFileEx); R(InterlockedExchangeAdd);
     R(TryEnterCriticalSection); R(CreateSemaphoreA); R(ReleaseSemaphore); R(VerSetConditionMask); R(VerifyVersionInfoA);
-    R(GetPrivateProfileStringA); R(WritePrivateProfileStringA);
+    R(GetPrivateProfileStringA); R(WritePrivateProfileStringA); R(GetPrivateProfileIntA); R(GetPrivateProfileSectionA); R(GlobalHandle);
     reg_import("psapi.dll", "GetModuleFileNameExA", GetModuleFileNameExA);
     R(GetStdHandle); R(SetStdHandle); R(WriteConsoleW); R(GetConsoleMode); R(GetConsoleCP);
     R(InitializeCriticalSection); R(InitializeCriticalSectionAndSpinCount); R(EnterCriticalSection); R(LeaveCriticalSection);

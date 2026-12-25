@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New game: Magic & Mayhem (1998), added from its CD image (pick the .ccd or .cue). Its installer is unpacked without Windows, and its films, CD music, saves and quick battles work. Not yet tried on a phone.
+- PC games: CDs with an InstallShield 5 installer; 1990s .avi films (Indeo, Cinepak); DirectDraw 4; the CD drive reports the whole disc; message boxes show over full-screen DirectDraw games; those games no longer keep a processor core busy while waiting.
 - Fixed: building inFAMOUS on the phone stopped at 21% with "'math.h' file not found".
 - PS3 (inFAMOUS): characters no longer have gaps at the knees, elbows and wrists. The game needs building again for this one.
 - PS3 (inFAMOUS): textures use the game's own smaller versions at a distance, so walls, rubble and ground no longer turn to speckle; a pink and blue glow down the right edge is gone; more texture formats are read.

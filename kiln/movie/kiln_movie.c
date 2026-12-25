@@ -1,4 +1,4 @@
-// PocketKiln - libkilnmovie.so: Bink movies decoded with FFmpeg's decoders (LGPL-2.1, built from FFmpeg's source by
+// PocketKiln - libkilnmovie.so: Bink movies, and the .avi films of 1990s PC games (Indeo, Cinepak...), decoded with FFmpeg's decoders (LGPL-2.1, built from FFmpeg's source by
 // tools/android/build_movie.sh as a library of its own), for players that show a game's full-screen movies themselves
 // rather than run the game's own decoder. One call gives the next picture (RGBA) and the sound that goes with it
 // (48 kHz stereo).
@@ -6,6 +6,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/pixdesc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,13 @@ static AVCodecContext* open_stream(AVStream* st) {
     return c;
 }
 
+// the picture formats to_rgba reads: 8-bit planes of Y, U and V at any size, or packed RGB
+static int readable(enum AVPixelFormat p) {
+    if (p == AV_PIX_FMT_PAL8 || p == AV_PIX_FMT_RGB24 || p == AV_PIX_FMT_BGR24 || p == AV_PIX_FMT_RGB555LE) return 1;
+    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(p);
+    return d && d->nb_components == 3 && (d->flags & AV_PIX_FMT_FLAG_PLANAR) && !(d->flags & AV_PIX_FMT_FLAG_RGB) && d->comp[0].depth == 8;
+}
+
 // Opens a movie. NULL when it isn't one this can play. [fps_num]/[fps_den] pictures a second.
 KilnMovie* kiln_movie_open(const char* path, int* width, int* height, int* fps_num, int* fps_den) {
     KilnMovie* m = (KilnMovie*)calloc(1, sizeof *m);
@@ -66,7 +74,7 @@ KilnMovie* kiln_movie_open(const char* path, int* width, int* height, int* fps_n
     m->pkt = av_packet_alloc();
     m->snd_cap = 48000 * 2;   // (two seconds a lane, in samples)
     m->snd = (float*)calloc((size_t)m->snd_cap * 2 * MAX_TRACKS, sizeof(float));
-    if (m->video_stream < 0 || !m->frame || !m->pkt || !m->snd || m->video->pix_fmt != AV_PIX_FMT_YUV420P) { kiln_movie_close(m); return NULL; }
+    if (m->video_stream < 0 || !m->frame || !m->pkt || !m->snd || !readable(m->video->pix_fmt)) { kiln_movie_close(m); return NULL; }
     AVRational r = m->fmt->streams[m->video_stream]->avg_frame_rate;
     if (r.num <= 0 || r.den <= 0) r = (AVRational){30, 1};
     *width = m->video->width; *height = m->video->height; *fps_num = r.num; *fps_den = r.den;
@@ -75,15 +83,30 @@ KilnMovie* kiln_movie_open(const char* path, int* width, int* height, int* fps_n
 
 static inline uint8_t clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
 
-// video-range BT.601 YUV 4:2:0 to RGBA
+// video-range BT.601 YUV (4:2:0, or 4:1:0 from Indeo and so on) to RGBA
 static void to_rgba(const AVFrame* f, uint8_t* out, int w, int h) {
+    int sx = 1, sy = 1;
+    if (f->format == AV_PIX_FMT_PAL8 || f->format == AV_PIX_FMT_RGB24 || f->format == AV_PIX_FMT_BGR24 || f->format == AV_PIX_FMT_RGB555LE) {
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* p = f->data[0] + (ptrdiff_t)y * f->linesize[0];
+            uint8_t* o = out + (size_t)y * w * 4;
+            for (int x = 0; x < w; ++x, o += 4) {
+                if (f->format == AV_PIX_FMT_PAL8) { uint32_t v = ((const uint32_t*)f->data[1])[p[x]]; o[0] = v >> 16; o[1] = v >> 8; o[2] = v; }
+                else if (f->format == AV_PIX_FMT_RGB555LE) { int v = p[2 * x] | p[2 * x + 1] << 8; o[0] = ((v >> 10) & 31) * 255 / 31; o[1] = ((v >> 5) & 31) * 255 / 31; o[2] = (v & 31) * 255 / 31; }
+                else { int b = f->format == AV_PIX_FMT_BGR24; o[0] = p[3 * x + (b ? 2 : 0)]; o[1] = p[3 * x + 1]; o[2] = p[3 * x + (b ? 0 : 2)]; }
+                o[3] = 255;
+            }
+        }
+        return;
+    }
+    av_pix_fmt_get_chroma_sub_sample(f->format, &sx, &sy);
     for (int y = 0; y < h; ++y) {
         const uint8_t* py = f->data[0] + (ptrdiff_t)y * f->linesize[0];
-        const uint8_t* pu = f->data[1] + (ptrdiff_t)(y / 2) * f->linesize[1];
-        const uint8_t* pv = f->data[2] + (ptrdiff_t)(y / 2) * f->linesize[2];
+        const uint8_t* pu = f->data[1] + (ptrdiff_t)(y >> sy) * f->linesize[1];
+        const uint8_t* pv = f->data[2] + (ptrdiff_t)(y >> sy) * f->linesize[2];
         uint8_t* o = out + (size_t)y * w * 4;
         for (int x = 0; x < w; ++x) {
-            int c = (py[x] - 16) * 298 + 128, d = pu[x / 2] - 128, e = pv[x / 2] - 128;
+            int c = (py[x] - 16) * 298 + 128, d = pu[x >> sx] - 128, e = pv[x >> sx] - 128;
             o[0] = clamp8((c + 409 * e) >> 8);
             o[1] = clamp8((c - 100 * d - 208 * e) >> 8);
             o[2] = clamp8((c + 516 * d) >> 8);
@@ -100,6 +123,9 @@ static void keep_sound(KilnMovie* m, int t, const AVFrame* f) {
         float l, r;
         if (f->format == AV_SAMPLE_FMT_FLTP) { l = ((float*)f->extended_data[0])[i]; r = ch == 2 ? ((float*)f->extended_data[1])[i] : l; }
         else if (f->format == AV_SAMPLE_FMT_FLT) { l = ((float*)f->data[0])[i * f->ch_layout.nb_channels]; r = ch == 2 ? ((float*)f->data[0])[i * f->ch_layout.nb_channels + 1] : l; }
+        else if (f->format == AV_SAMPLE_FMT_S16) { const int16_t* s = (int16_t*)f->data[0] + i * f->ch_layout.nb_channels; l = s[0] / 32768.f; r = ch == 2 ? s[1] / 32768.f : l; }
+        else if (f->format == AV_SAMPLE_FMT_S16P) { l = ((int16_t*)f->extended_data[0])[i] / 32768.f; r = ch == 2 ? ((int16_t*)f->extended_data[1])[i] / 32768.f : l; }
+        else if (f->format == AV_SAMPLE_FMT_U8) { const uint8_t* s = f->data[0] + i * f->ch_layout.nb_channels; l = (s[0] - 128) / 128.f; r = ch == 2 ? (s[1] - 128) / 128.f : l; }
         else { l = r = 0; }
         lane[2 * m->snd_n[t]] = l;
         lane[2 * m->snd_n[t] + 1] = r;
