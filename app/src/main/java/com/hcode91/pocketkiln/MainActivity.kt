@@ -506,6 +506,17 @@ class MainActivity : Activity() {
     private fun bottomSheet(content: View): Dialog {
         val d = Dialog(this)
         d.setContentView(content)
+        // Newer Android draws a sheet behind the navigation bar, which covered the last rows of a long sheet with no way
+        // to scroll them into view: the panel is padded by the bar's height, so everything ends above it.
+        val panel = (content as? ScrollView)?.getChildAt(0) ?: content
+        val ownBottom = panel.paddingBottom
+        content.setOnApplyWindowInsetsListener { _, insets ->
+            val bars = if (android.os.Build.VERSION.SDK_INT >= 30)
+                insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()).bottom
+            else @Suppress("DEPRECATION") insets.systemWindowInsetBottom
+            panel.setPadding(panel.paddingLeft, panel.paddingTop, panel.paddingRight, ownBottom + bars)
+            insets
+        }
         d.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
