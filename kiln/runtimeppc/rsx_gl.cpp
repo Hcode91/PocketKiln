@@ -984,16 +984,17 @@ struct Mesh;
 extern std::unordered_map<uint64_t, Mesh> g_meshes;
 extern uint64_t g_st_mesh_new, g_st_mesh_sent, g_st_kept_draws, g_st_other_draws;
 size_t meshes_kept();
+size_t mesh_buffers();
 void stats() {
     static auto last = std::chrono::steady_clock::now();
     static uint64_t last_draws = 0;
     auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::seconds(10)) return;
     double secs = std::chrono::duration<double>(now - last).count();
-    log("RSX GL: %.0f draws a second (%llu from kept meshes, %llu the long way); %zu programs, %zu textures, %zu render targets; %zu meshes kept, %llu made and "
-        "%llu arrays sent again since the last line",
+    log("RSX GL: %.0f draws a second (%llu from kept meshes, %llu the long way); %zu programs, %zu textures, %zu render targets; %zu meshes kept in %zu buffers, %llu made and "
+        "%llu arrays sent since the last line",
         (draws - last_draws) / secs, (unsigned long long)g_st_kept_draws, (unsigned long long)g_st_other_draws, g_progs.size(), g_texs.size(), g_surfs.size(),
-        meshes_kept(), (unsigned long long)g_st_mesh_new, (unsigned long long)g_st_mesh_sent);
+        meshes_kept(), mesh_buffers(), (unsigned long long)g_st_mesh_new, (unsigned long long)g_st_mesh_sent);
     g_st_kept_draws = g_st_other_draws = g_st_mesh_new = g_st_mesh_sent = 0;
     last = now;
     last_draws = draws;
@@ -1077,15 +1078,90 @@ const GlProgram* program_now(const FpNow& f, bool r32out, int nout) {
     return gp;
 }
 
+// Kept meshes' bytes lie together in a few big buffers. A buffer to each array is one or two memory mappings each on
+// Android, and a process may only have 65530: inFAMOUS's city reached that (the driver's mmap fails, then the app's).
+// A piece given back can still be read by draws the GPU hasn't done, so it's used again only once a fence set after
+// it was given back has passed; and so what's written is always memory the GPU isn't reading, and needs no waiting.
+struct Piece { int slab = -1; uint32_t off = 0, size = 0; };
+struct Slab { GLuint buf = 0; uint32_t size = 0; std::map<uint32_t, uint32_t> free; };   // free: offset -> bytes
+constexpr uint32_t SLAB_BYTES = 8u << 20;
+std::vector<Slab> g_slabs;
+struct Retired { GLsync fence = nullptr; std::vector<Piece> pieces; };
+std::vector<Piece> g_retiring;      // given back since the last fence
+std::vector<Retired> g_retired;     // oldest first
+Piece piece_new(const void* data, uint32_t bytes) {
+    Piece p;
+    p.size = (std::max(bytes, 1u) + 63) & ~63u;
+    for (size_t k = 0; k < g_slabs.size() && p.slab < 0; ++k) {
+        Slab& sl = g_slabs[k];
+        for (auto it = sl.free.begin(); it != sl.free.end(); ++it) {
+            if (it->second < p.size) continue;
+            uint32_t off = it->first, left = it->second - p.size;
+            sl.free.erase(it);
+            if (left) sl.free[off + p.size] = left;
+            p.slab = (int)k; p.off = off;
+            break;
+        }
+    }
+    if (p.slab < 0) {
+        Slab sl;
+        sl.size = std::max(SLAB_BYTES, p.size);
+        glGenBuffers(1, &sl.buf);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, sl.buf);
+        glBufferData(GL_COPY_WRITE_BUFFER, sl.size, nullptr, GL_STATIC_DRAW);
+        if (sl.size > p.size) sl.free[p.size] = sl.size - p.size;
+        p.slab = (int)g_slabs.size(); p.off = 0;
+        g_slabs.push_back(std::move(sl));
+    }
+    if (!bytes) return p;
+    // (the copy-write binding: the array and index bindings are the drawing's)
+    glBindBuffer(GL_COPY_WRITE_BUFFER, g_slabs[p.slab].buf);
+    void* to = glMapBufferRange(GL_COPY_WRITE_BUFFER, p.off, bytes, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    bool ok = false;
+    if (to) { memcpy(to, data, bytes); ok = glUnmapBuffer(GL_COPY_WRITE_BUFFER) == GL_TRUE; }
+    if (!ok) glBufferSubData(GL_COPY_WRITE_BUFFER, p.off, bytes, data);
+    return p;
+}
+void piece_give_back(Piece& p) { if (p.slab >= 0) g_retiring.push_back(p); p = Piece{}; }
+void piece_free(const Piece& p) {
+    auto& fr = g_slabs[p.slab].free;
+    auto it = fr.emplace(p.off, p.size).first;
+    auto next = std::next(it);
+    if (next != fr.end() && it->first + it->second == next->first) { it->second += next->second; fr.erase(next); }
+    if (it != fr.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second == it->first) { prev->second += it->second; fr.erase(it); }
+    }
+}
+// once a frame: what the GPU has finished with can be used again
+void pieces_frame() {
+    size_t done = 0;
+    for (; done < g_retired.size(); ++done) {
+        GLenum r = glClientWaitSync(g_retired[done].fence, 0, 0);
+        if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) break;
+        glDeleteSync(g_retired[done].fence);
+        for (const Piece& p : g_retired[done].pieces) piece_free(p);
+    }
+    g_retired.erase(g_retired.begin(), g_retired.begin() + (ptrdiff_t)done);
+    if (g_retiring.empty()) return;
+    Retired r;
+    r.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!r.fence) return;   // (kept for the next frame)
+    r.pieces.swap(g_retiring);
+    g_retired.push_back(std::move(r));
+}
+size_t mesh_buffers() { return g_slabs.size(); }
+
 struct MeshAttr {
     int a = 0;
     uint32_t src = 0, stride = 0, type = 0, size = 0, elem = 0;   // the first vertex's bytes in memory; elem: bytes of each read
-    GLuint vbo = 0;
+    Piece at;                // its vertices, in a slab
     uint64_t hash = 0, quick = 0;   // of all its bytes; of a few vertices' (hash_attr_quick)
 };
 struct Mesh {
     bool other = false;      // one the usual way doesn't draw (rsx_gl_draw does)
-    GLuint vao = 0, ibo = 0;
+    GLuint vao = 0;
+    Piece idx;               // its indices, in a slab
     uint32_t count = 0;      // indices (0: nothing to draw)
     uint32_t nverts = 0;
     GLenum itype = GL_UNSIGNED_SHORT;
@@ -1138,7 +1214,8 @@ AttrForm attr_form(const MeshAttr& m) {
     default: return {GL_FLOAT, GL_FALSE, 3, 12};   // 6: three packed numbers, as floats
     }
 }
-void send_attr(const MeshAttr& m, uint32_t n) {
+// (the mesh's vertex array is the one bound)
+void send_attr(MeshAttr& m, uint32_t n) {
     static std::vector<uint8_t> out;
     AttrForm f = attr_form(m);
     // (GL wants each vertex at a multiple of its type's size: the bytes go 4 to a vertex at least)
@@ -1159,8 +1236,10 @@ void send_attr(const MeshAttr& m, uint32_t n) {
         }
         }
     }
-    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)out.size(), out.data(), GL_DYNAMIC_DRAW);
+    piece_give_back(m.at);
+    m.at = piece_new(out.data(), (uint32_t)out.size());
+    glBindBuffer(GL_ARRAY_BUFFER, g_slabs[m.at.slab].buf);
+    glVertexAttribPointer((GLuint)m.a, f.size, f.type, f.norm, (GLsizei)step, (const void*)(uintptr_t)m.at.off);
     ++g_st_mesh_sent;
 }
 
@@ -1242,34 +1321,31 @@ void make_mesh(Mesh& m, const GlProgram& gp) {
     }
     glGenVertexArrays(1, &m.vao);
     glBindVertexArray(m.vao);
-    glGenBuffers(1, &m.ibo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
     if (m.nverts <= 65536) {
         std::vector<uint16_t> t16(tri.begin(), tri.end());
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(t16.size() * 2), t16.data(), GL_STATIC_DRAW);
+        m.idx = piece_new(t16.data(), (uint32_t)(t16.size() * 2));
         m.itype = GL_UNSIGNED_SHORT;
     } else {
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(tri.size() * 4), tri.data(), GL_STATIC_DRAW);
+        m.idx = piece_new(tri.data(), (uint32_t)(tri.size() * 4));
         m.itype = GL_UNSIGNED_INT;
     }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_slabs[m.idx.slab].buf);
     for (MeshAttr& at : m.attrs) {
-        glGenBuffers(1, &at.vbo);
         at.hash = hash_attr(at, m.nverts);
         at.quick = hash_attr_quick(at, m.nverts);
         send_attr(at, m.nverts);
-        AttrForm f = attr_form(at);
         glEnableVertexAttribArray((GLuint)at.a);
-        glVertexAttribPointer((GLuint)at.a, f.size, f.type, f.norm, (GLsizei)((f.bytes + 3) & ~3u), nullptr);
     }
     m.count = (uint32_t)tri.size();
 }
 void drop_mesh(Mesh& m) {
     if (m.vao) glDeleteVertexArrays(1, &m.vao);
-    if (m.ibo) glDeleteBuffers(1, &m.ibo);
-    for (MeshAttr& at : m.attrs) if (at.vbo) glDeleteBuffers(1, &at.vbo);
+    piece_give_back(m.idx);
+    for (MeshAttr& at : m.attrs) piece_give_back(at.at);
 }
 // once a frame, a part of the kept meshes looked through: those not drawn for 300 frames go
 void forget_old_meshes() {
+    pieces_frame();
     if (g_frame % 64) return;
     bool any = false;
     for (auto it = g_meshes.begin(); it != g_meshes.end();) {
@@ -1349,7 +1425,11 @@ bool rsx_gl_draw_kept() {
     for (MeshAttr& at : m.attrs) {
         if (m.compared == g_frame && hash_attr_quick(at, m.nverts) == at.quick) continue;
         uint64_t h = hash_attr(at, m.nverts);
-        if (h != at.hash) { at.hash = h; send_attr(at, m.nverts); }
+        if (h != at.hash) {
+            at.hash = h;
+            glBindVertexArray(m.vao); g_now.vao = m.vao;
+            send_attr(at, m.nverts);
+        }
         at.quick = hash_attr_quick(at, m.nverts);
     }
     m.compared = g_frame;
@@ -1484,7 +1564,7 @@ bool rsx_gl_draw_kept() {
         if (n.cull != 1) { glEnable(GL_CULL_FACE); n.cull = 1; }
         if (all || n.cface != gf) { glCullFace(gf); n.cface = gf; }
     } else if (n.cull != 0) { glDisable(GL_CULL_FACE); n.cull = 0; }
-    glDrawElements(GL_TRIANGLES, (GLsizei)m.count, m.itype, nullptr);
+    glDrawElements(GL_TRIANGLES, (GLsizei)m.count, m.itype, (const void*)(uintptr_t)m.idx.off);
     tris += m.count / 3;
     ++g_st_kept_draws;
     stats();
