@@ -11,6 +11,7 @@
 #include <GLES3/gl3.h>
 #include <EGL/eglext.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,7 +21,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace ps3 { extern void (*g_audio_sink)(const float* stereo, int frames); }
+namespace ps3 { extern std::atomic<int> g_rsx_dump; extern void (*g_audio_sink)(const float* stereo, int frames); }
 using namespace ps3;
 // the GPU renderer's GL here: a headless EGL context (Mesa) on the RSX thread
 static bool gl_init() {
@@ -103,6 +104,24 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ps3: stopping after %d s\n", secs);
             std::fflush(stderr);
             _exit(0);
+        }).detach();
+    }
+    // KILN_PS3_CONTROL=file: "buttons(hex) milliseconds" written there is pressed (digital1 << 8 | digital2), and the file emptied;
+    // "0 0" writes the next frame out (rsx_gl.cpp, to KILN_RSX_DUMP_DIR)
+    if (const char* cf = getenv("KILN_PS3_CONTROL")) {
+        std::string f = cf;
+        std::thread([f] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                unsigned b = 0, ms = 0;
+                if (FILE* h = std::fopen(f.c_str(), "r")) { int n = std::fscanf(h, "%x %u", &b, &ms); std::fclose(h); if (n != 2) continue; }
+                else continue;
+                if (FILE* h = std::fopen(f.c_str(), "w")) std::fclose(h);
+                if (!ms) { g_rsx_dump = 1; continue; }
+                g_pad_buttons = b;
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                g_pad_buttons = 0;
+            }
         }).detach();
     }
     if (const char* w = getenv("KILN_PS3_WAV")) { g_wav = std::fopen(w, "wb"); if (g_wav) { wav_header(); g_audio_sink = wav_sink; } }

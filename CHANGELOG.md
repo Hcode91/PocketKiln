@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PS3 graphics: **inFAMOUS's glow, lighting, shadows and fog**. The third and fourth drawing targets' address and pitch
+  registers were mixed up, so everything that glows (the blast, lamps, screens, lit windows) was lost. New: the depth
+  and stencil buffer read back as a picture (the lighting works out positions and materials from it), shadow maps
+  compared as the RSX does, the stencil test, and the depth bounds test.
 - PS3: inFAMOUS no longer runs out of memory mappings and closes when the city loads. Its thousands of meshes each had graphics buffers of their own (some 32,000, near Android's limit of 65,530 mappings a process); they now share a few big ones.
 - The list of platforms scrolls: with ten platforms it had grown taller than the screen, and the last ones (J2ME, OUYA / Android) couldn't be reached.
 - A game's sheet (and the other bottom sheets) now ends above the navigation bar: on newer Android the bar covered the last rows, with no way to scroll them into view.

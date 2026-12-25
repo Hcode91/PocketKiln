@@ -35,7 +35,8 @@ int g_state = 0;   // 0 not tried, 1 running, -1 unavailable (software)
 // The usual draws (rsx_gl_draw_kept) send GL only what differs from what it has. Anything else that changes GL's
 // bindings or state says so here, and the next such draw sends everything again.
 bool g_now_ok = false;
-inline void gl_touched() { g_now_ok = false; }
+bool g_stencil_ok = false;   // (give_stencil: GL has what it was last told)
+inline void gl_touched() { g_now_ok = false; g_stencil_ok = false; }
 // the wrap and channel order each texture was last given (by GL name)
 std::unordered_map<GLuint, uint64_t> g_tex_params;
 uint64_t g_surf_gen = 1;   // goes up when a render target is made or replaced
@@ -84,7 +85,12 @@ struct GlSurface {
     uint64_t hash = 0;          // guest memory's bytes when the GL copy last took them
     uint64_t checked = 0;       // frame of the last look at memory
 };
-struct GlDepth { uint32_t ea = 0, pitch = 0, w = 0, h = 0; GLuint tex = 0; };
+struct GlDepth {
+    uint32_t ea = 0, pitch = 0, w = 0, h = 0;
+    GLuint tex = 0;
+    GLuint packed = 0;          // its words (depth << 8 | stencil) as an A8R8G8B8 picture (pack_depth), for programs that read it
+    bool dirty = true;          // drawn into since packed was made
+};
 std::map<uint32_t, GlSurface> g_surfs;
 std::map<uint32_t, GlDepth> g_depths;
 std::map<std::vector<GLuint>, GLuint> g_fbos;
@@ -177,7 +183,11 @@ GlSurface& get_surface(uint32_t ea, uint32_t pitch, uint32_t fmt, uint32_t w, ui
 GlDepth& get_depth(uint32_t ea, uint32_t pitch, uint32_t w, uint32_t h) {
     auto it = g_depths.find(ea);
     if (it != g_depths.end() && it->second.w >= w && it->second.h >= h && it->second.pitch == pitch) return it->second;
-    if (it != g_depths.end()) { drop_fbos_with(it->second.tex); g_tex_params.erase(it->second.tex); glDeleteTextures(1, &it->second.tex); }
+    if (it != g_depths.end()) {
+        drop_fbos_with(it->second.tex); g_tex_params.erase(it->second.tex); glDeleteTextures(1, &it->second.tex);
+        if (it->second.packed) { g_tex_params.erase(it->second.packed); glDeleteTextures(1, &it->second.packed); it->second.packed = 0; }
+        it->second.dirty = true;
+    }
     ++g_surf_gen;
     GlDepth& d = g_depths[ea];
     d.ea = ea; d.pitch = pitch; d.w = std::max(w, d.w); d.h = std::max(h, d.h);
@@ -189,6 +199,79 @@ GlDepth& get_depth(uint32_t ea, uint32_t pitch, uint32_t w, uint32_t h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     return d;
+}
+
+// the draw or clear being done writes the depth buffer at ea
+void depth_written(uint32_t ea) {
+    static uint64_t gen = ~0ull; static uint32_t last = 0; static GlDepth* d = nullptr;
+    if (gen != g_surf_gen || last != ea || !d) {
+        auto it = g_depths.find(ea);
+        d = it == g_depths.end() ? nullptr : &it->second;
+        gen = g_surf_gen; last = ea;
+    }
+    if (d) d->dirty = true;
+}
+GLuint compile(GLenum type, const std::string& src);
+// Games read the depth buffer as a picture: its words are A R G = the depth's 24 bits, B = the stencil (lighting works
+// out where each pixel is from it, and the stencil holds what material it is). Two passes write that from the GL depth
+// texture, which a draw couldn't read itself while it's also being tested against.
+void pack_depth(GlDepth& d) {
+    if (!d.dirty && d.packed) return;
+    d.dirty = false;
+    gl_touched();
+    static GLuint prog[2] = {0, 0}, fbo = 0, vao = 0;
+    if (!fbo) {
+        glGenFramebuffers(1, &fbo);
+        glGenVertexArrays(1, &vao);
+        const char* vs = "#version 300 es\nvoid main() { vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1); gl_Position = vec4(p * 4.0 - 1.0, 0.0, 1.0); }\n";
+        const char* fs[2] = {
+            "#version 300 es\nprecision highp float; precision highp int;\nuniform highp sampler2D t;\nout vec4 o;\n"
+            "void main() { uint z = uint(round(texelFetch(t, ivec2(gl_FragCoord.xy), 0).r * 16777215.0));\n"
+            "o = vec4(float((z >> 8) & 255u), float(z & 255u), 0.0, float(z >> 16)) / 255.0; }\n",
+            "#version 300 es\nprecision highp float; precision highp int;\nuniform highp usampler2D t;\nout vec4 o;\n"
+            "void main() { o = vec4(float(texelFetch(t, ivec2(gl_FragCoord.xy), 0).r) / 255.0); }\n"};
+        for (int k = 0; k < 2; ++k) {
+            GLuint a = compile(GL_VERTEX_SHADER, vs), b = compile(GL_FRAGMENT_SHADER, fs[k]);
+            prog[k] = glCreateProgram();
+            glAttachShader(prog[k], a); glAttachShader(prog[k], b);
+            glLinkProgram(prog[k]);
+            glDeleteShader(a); glDeleteShader(b);
+        }
+    }
+    glActiveTexture(GL_TEXTURE0);
+    if (!d.packed) {
+        d.packed = new_tex(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, d.w, d.h, nullptr);
+        glBindTexture(GL_TEXTURE_2D, d.packed);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        ++g_surf_gen;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d.packed, 0);
+    GLenum b0 = GL_COLOR_ATTACHMENT0;
+    glDrawBuffers(1, &b0);
+    glDisable(GL_RASTERIZER_DISCARD); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, d.w, d.h);
+    glBindVertexArray(vao);
+    glBindTexture(GL_TEXTURE_2D, d.tex);
+    g_tex_params.erase(d.tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    constexpr GLenum DS_MODE = 0x90EA, STENCIL_IX = 0x1901;   // (ES 3.1's names)
+    glUseProgram(prog[0]);
+    glColorMask(GL_TRUE, GL_TRUE, GL_FALSE, GL_TRUE);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    static const bool es31 = [] { GLint a = 0, b = 0; glGetIntegerv(GL_MAJOR_VERSION, &a); glGetIntegerv(GL_MINOR_VERSION, &b); return a > 3 || (a == 3 && b >= 1); }();
+    if (es31) {
+        glTexParameteri(GL_TEXTURE_2D, DS_MODE, STENCIL_IX);
+        glUseProgram(prog[1]);
+        glColorMask(GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glTexParameteri(GL_TEXTURE_2D, DS_MODE, GL_DEPTH_COMPONENT);
+    }
+    GLCHECK("depth read back");
 }
 
 GLuint fbo_for(const std::vector<GLuint>& colors, GLuint depth) {
@@ -324,6 +407,26 @@ void upload_tex(const Tex& t, GlTex& g) {
 GLenum wrap_mode(uint32_t m) { return m == 1 ? GL_REPEAT : m == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE; }
 
 // unit u's texture: its GL name, the wrap and channel order it needs (as g_tex_params keeps them) and what the
+bool shadow_fmt(uint32_t f) { f &= ~0x60u; return f == 0x90 || f == 0x91; }   // DEPTH24_D8 and its float twin
+// the units among [units] whose texture is a shadow map drawn here
+uint32_t shadow_units(uint32_t units) {
+    uint32_t m = 0;
+    for (; units; units &= units - 1) {
+        int u = __builtin_ctz(units);
+        if (!shadow_fmt((R(0x1A00 + 0x20 * u + 4) >> 8) & 0xFF)) continue;
+        Tex t = tex_state(u);
+        if (t.linear && g_depths.count(t.ea)) m |= 1u << u;
+    }
+    return m;
+}
+void pack_depth_units(uint32_t units) {
+    for (; units; units &= units - 1) {
+        Tex t = tex_state(__builtin_ctz(units));
+        if (!t.linear || (t.fmt & ~0x60u) != 0x85) continue;
+        auto it = g_depths.find(t.ea);
+        if (it != g_depths.end() && !g_surfs.count(t.ea)) pack_depth(it->second);
+    }
+}
 // program multiplies coordinates by. The texture is brought up to date with memory (once a frame).
 GLuint find_texture(int u, float scale[4], uint64_t& params) {
     Tex t = tex_state(u);
@@ -333,7 +436,31 @@ GLuint find_texture(int u, float scale[4], uint64_t& params) {
     GLint sw[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA};
     GLuint tex;
     auto sit = g_surfs.find(t.ea);
-    if (sit != g_surfs.end() && t.linear) {   // a render target: its GL copy
+    auto dit = t.linear ? g_depths.find(t.ea) : g_depths.end();
+    if (dit != g_depths.end() && shadow_fmt(t.fmt)) {   // a shadow map: compared with the coordinate's third number
+        GlDepth& d = dit->second;
+        scale[0] = t.unnorm ? 1.f / d.w : (float)t.w / d.w;
+        scale[1] = t.unnorm ? 1.f / d.h : (float)t.h / d.h;
+        // (the RSX asks "memory's value ? the coordinate", GL the other way round: less is greater, and so on)
+        static const uint8_t turned[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+        uint32_t zf = turned[(R(0x1A00 + 0x20 * u + 8) >> 28) & 7];
+        params = 3 | 4 << 4 | 5 << 8 | 6 << 12 | (uint64_t)(t.wrap_s & 15) << 16 | (uint64_t)(t.wrap_t & 15) << 20 | 1ull << 24 | (uint64_t)(zf + 1) << 28;
+        return d.tex;
+    }
+    if (sit == g_surfs.end() && dit != g_depths.end() && (t.fmt & ~0x60u) == 0x85) {   // a depth buffer read as a picture
+        GlDepth& d = dit->second;
+        tex = d.packed;         // (pack_depth_units made it, before the draw's own state was set)
+        GLint src[4] = {GL_ALPHA, GL_RED, GL_GREEN, GL_BLUE};
+        GLint o[4];
+        uint32_t rm = (!t.remap || t.remap == 0xAAE4) ? 0xAAE4 : t.remap;
+        for (int k = 0; k < 4; ++k) {
+            uint32_t sel = (rm >> (2 * k)) & 3, op = (rm >> (8 + 2 * k)) & 3;
+            o[k] = op == 0 ? GL_ZERO : op == 1 ? GL_ONE : src[sel];
+        }
+        sw[0] = o[1]; sw[1] = o[2]; sw[2] = o[3]; sw[3] = o[0];
+        scale[0] = t.unnorm ? 1.f / d.w : (float)t.w / d.w;
+        scale[1] = t.unnorm ? 1.f / d.h : (float)t.h / d.h;
+    } else if (sit != g_surfs.end() && t.linear) {   // a render target: its GL copy
         GlSurface& g = sit->second;
         check_surface(g);
         tex = g.tex;
@@ -380,6 +507,12 @@ void give_tex_params(GLuint tex, uint64_t params) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, name[(params >> 12) & 15]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode((params >> 16) & 15));
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode((params >> 20) & 15));
+    if ((params >> 28) & 15) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_NEVER + (GLint)((params >> 28) & 15) - 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
 }
 // binds unit u's texture; scale: what the program multiplies coordinates by
 void bind_texture(int u, float scale[4]) {
@@ -549,7 +682,19 @@ void fp_split(const FpProgram& p, std::vector<uint32_t>* code, std::vector<float
     }
 }
 
-FpInfo translate_fp(const FpProgram& p, bool r32out, int nout) {
+uint32_t fp_units(const FpProgram& p) {
+    uint32_t m = 0;
+    for (size_t i = 0; i + 4 <= p.w.size();) {
+        uint32_t op = (p.w[i] >> 24) & 63;
+        if (op == 0x17 || op == 0x18 || op == 0x19 || op == 0x2F || op == 0x31) m |= 1u << ((p.w[i] >> 17) & 15);
+        bool c = (p.w[i + 1] & 3) == 2 || (p.w[i + 2] & 3) == 2 || (p.w[i + 3] & 3) == 2;
+        if (p.w[i] & 1) break;
+        i += c ? 8 : 4;
+    }
+    return m;
+}
+// shadow: units whose texture is a shadow map; bounds: the depth bounds test, done against the depth picture in unit bunit
+FpInfo translate_fp(const FpProgram& p, bool r32out, int nout, uint32_t shadow, bool bounds) {
     FpInfo info;
     std::string body;
     uint64_t rused = 0, hused0 = 0, hused1 = 0;
@@ -625,6 +770,7 @@ FpInfo translate_fp(const FpProgram& p, bool r32out, int nout) {
         case 0x17: case 0x18: case 0x19: case 0x2F: case 0x31: {
             uint32_t u = (d0 >> 17) & 15;
             info.units |= 1u << u;
+            if (shadow & (1u << u)) { e = fmt("vec4(shad(t%u, A, u_ts[%u], %s))", u, u, op == 0x18 ? "true" : "false"); break; }
             e = op == 0x18 ? fmt("texp(t%u, A, u_ts[%u])", u, u) : fmt("texture(t%u, A.xy * u_ts[%u].xy)", u, u);
             break;
         }
@@ -679,11 +825,15 @@ FpInfo translate_fp(const FpProgram& p, bool r32out, int nout) {
     std::string s = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
     s += "in vec4 v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11;\nuniform vec4 u_ts[16];\nuniform vec4 u_at;\n";
     if (info.nconst) s += fmt("uniform vec4 u_fc[%d];\n", info.nconst);
-    for (int u = 0; u < 16; ++u) if (info.units & (1u << u)) s += fmt("uniform sampler2D t%d;\n", u);
+    for (int u = 0; u < 16; ++u) if (info.units & (1u << u)) s += fmt(shadow & (1u << u) ? "uniform highp sampler2DShadow t%d;\n" : "uniform sampler2D t%d;\n", u);
     for (int k = 0; k < std::max(nout, 1); ++k) s += fmt("layout(location=%d) out vec4 f%d;\n", k, k);
     s += "vec4 texp(sampler2D t, vec4 a, vec4 sc) { vec2 uv = a.w != 0.0 ? a.xy / a.w : a.xy; return texture(t, uv * sc.xy); }\n";
+    if (shadow) s += "float shad(highp sampler2DShadow t, vec4 a, vec4 sc, bool pr) { vec3 c = pr && a.w != 0.0 ? a.xyz / a.w : a.xyz; return texture(t, vec3(c.xy * sc.xy, c.z)); }\n";
+    if (bounds) s += "uniform highp sampler2D tb;\nuniform vec2 u_bd;\n";
     s += "void main() {\nvec4 vin0 = vec4(gl_FragCoord.xy, gl_FragCoord.z, gl_FragCoord.w);\n"
          "vec4 vin14 = gl_FrontFacing ? vec4(1.0) : vec4(-1.0);\nvec4 cc0 = vec4(0.0), cc1 = vec4(0.0);\n";
+    if (bounds) s += "{ vec4 p = texelFetch(tb, ivec2(gl_FragCoord.xy), 0); float z = (p.a * 255.0 * 65536.0 + p.r * 255.0 * 256.0 + p.g * 255.0) / 16777215.0;\n"
+                     "if (z < u_bd.x || z > u_bd.y) discard; }\n";
     for (int k = 0; k < 64; ++k) if (rused & (1ull << k)) s += fmt("vec4 r%d = vec4(0.0);\n", k);
     for (int k = 0; k < 64; ++k) if (hused0 & (1ull << k)) s += fmt("vec4 h%d = vec4(0.0);\n", k);
     for (int k = 0; k < 64; ++k) if (hused1 & (1ull << k)) s += fmt("vec4 h%d = vec4(0.0);\n", k + 64);
@@ -703,9 +853,11 @@ struct GlProgram {
     GLuint prog = 0;
     GLint u_vs = -1, u_vo = -1, u_fb = -1, u_ts = -1, u_at = -1, u_fc = -1;
     uint32_t inputs = 0, units = 0;
+    int bunit = -1;                     // the depth bounds test: the unit the depth picture goes in
+    GLint u_bd = -1;
     // the uniforms it was last given (rsx_gl_draw_kept sends the ones that differ); known: these are what it has
     mutable bool known = false;
-    mutable float c_vs[4], c_vo[4], c_fb[4], c_at[4], c_ts[64];
+    mutable float c_vs[4], c_vo[4], c_fb[4], c_at[4], c_ts[64], c_bd[2];
     mutable std::vector<float> c_fc;
     GLint u_vc = -1;                    // vcu (see VpInfo::consts)
     std::vector<uint16_t> vc_idx;
@@ -757,7 +909,7 @@ GLuint compile(GLenum type, const std::string& src) {
     return s;
 }
 
-const GlProgram* program_for(const FpProgram& fp, bool r32out, int nout) {
+const GlProgram* program_for(const FpProgram& fp, bool r32out, int nout, uint32_t shadow, bool bounds) {
     // key: both programs' words and what changes their translation
     std::string key;
     uint32_t start = R(0x1EA0);
@@ -770,12 +922,14 @@ const GlProgram* program_for(const FpProgram& fp, bool r32out, int nout) {
     key.append((const char*)code.data(), code.size() * 4);
     key += r32out ? 'R' : 'H';
     key += (char)('0' + nout);
+    key.append((const char*)&shadow, 4);
+    key += bounds ? 'B' : '-';
     auto it = g_progs.find(key);
     if (it != g_progs.end()) return it->second.prog ? &it->second : nullptr;
     GlProgram& gp = g_progs[key];
     gl_touched();
     VpInfo vi = translate_vp(start);
-    FpInfo fi = translate_fp(fp, r32out, nout);
+    FpInfo fi = translate_fp(fp, r32out, nout, shadow, bounds && fp_units(fp) != 0xFFFF);
     GLuint vs = compile(GL_VERTEX_SHADER, vi.glsl), fs = compile(GL_FRAGMENT_SHADER, fi.glsl);
     if (!vs || !fs) { if (vs) glDeleteShader(vs); if (fs) glDeleteShader(fs); return nullptr; }
     GLuint pr = glCreateProgram();
@@ -810,6 +964,11 @@ const GlProgram* program_for(const FpProgram& fp, bool r32out, int nout) {
     glUseProgram(pr);
     for (int u = 0; u < 16; ++u)
         if (gp.units & (1u << u)) glUniform1i(glGetUniformLocation(pr, fmt("t%d", u).c_str()), u);
+    gp.u_bd = glGetUniformLocation(pr, "u_bd");
+    if (gp.u_bd >= 0) {
+        gp.bunit = __builtin_ctz(~gp.units);
+        glUniform1i(glGetUniformLocation(pr, "tb"), gp.bunit);
+    }
     return &gp;
 }
 
@@ -1037,16 +1196,25 @@ inline uint64_t hash_bytes(const uint8_t* p, size_t n, uint64_t h) {
 }
 
 // the fragment program in memory: a hash of its instructions, and its inline constants (as load_fp and fp_split)
-struct FpNow { uint64_t hash = 0; int nconst = 0; float consts[512 * 4]; };
+// the depth bounds test: only where the depth buffer's value lies between two numbers is anything drawn
+bool bounds_on() {
+    if (!(R(0x380) & 1)) return false;
+    if (f32(R(0x384)) <= 0.f && f32(R(0x388)) >= 1.f) return false;
+    Surface s = surface();
+    return s.zpitch && g_depths.count(s.depth_ea);
+}
+struct FpNow { uint64_t hash = 0; uint32_t units = 0; int nconst = 0; float consts[512 * 4]; };
 void scan_fp(FpNow& f) {
     uint32_t sp = R(0x8E4);
     uint32_t ea = ea_of(sp & ~3u, (sp & 3) == 2 ? 1 : 0);
     auto word = [](uint32_t a) { uint32_t v; memcpy(&v, PPUMEM + a, 4); v = __builtin_bswap32(v); return (v << 16) | (v >> 16); };
     uint64_t h = 0x46503A;
     f.nconst = 0;
+    f.units = 0;
     for (int i = 0; i < 4096; ++i) {
         uint32_t d0 = word(ea), d1 = word(ea + 4), d2 = word(ea + 8), d3 = word(ea + 12);
         h = mix64(mix64(h, (uint64_t)d0 << 32 | d1), (uint64_t)d2 << 32 | d3);
+        { uint32_t op = (d0 >> 24) & 63; if (op == 0x17 || op == 0x18 || op == 0x19 || op == 0x2F || op == 0x31) f.units |= 1u << ((d0 >> 17) & 15); }
         ea += 16;
         if (((d1 & 3) == 2) || ((d2 & 3) == 2) || ((d3 & 3) == 2)) {
             if (f.nconst < 512) { for (int k = 0; k < 4; ++k) f.consts[f.nconst * 4 + k] = f32(word(ea + 4 * k)); ++f.nconst; }
@@ -1070,10 +1238,12 @@ uint64_t vp_hash() {
 }
 std::unordered_map<uint64_t, const GlProgram*> g_prog_by_hash;   // (null: one that couldn't be made)
 const GlProgram* program_now(const FpNow& f, bool r32out, int nout) {
-    uint64_t key = mix64(mix64(vp_hash(), f.hash), (uint64_t)r32out << 8 | (uint64_t)nout);
+    uint32_t shadow = shadow_units(f.units);
+    bool bounds = bounds_on();
+    uint64_t key = mix64(mix64(vp_hash(), f.hash), (uint64_t)shadow << 16 | (uint64_t)bounds << 9 | (uint64_t)r32out << 8 | (uint64_t)nout);
     auto it = g_prog_by_hash.find(key);
     if (it != g_prog_by_hash.end()) return it->second;
-    const GlProgram* gp = program_for(load_fp(), r32out, nout);
+    const GlProgram* gp = program_for(load_fp(), r32out, nout, shadow, bounds);
     g_prog_by_hash[key] = gp;
     return gp;
 }
@@ -1376,17 +1546,21 @@ struct GlNow {
 // the render targets found for the surface registers as they are (once a frame, and when a target was made since)
 struct TargetsNow { uint32_t regs[18] = {}; uint64_t frame = 0, gen = 0; bool ok = false; Targets t; } g_tn;
 // a unit's texture, found for its registers as they are
-struct UnitNow { uint32_t regs[7] = {}; uint64_t frame = 0, gen = 0; GLuint tex = 0; float scale[4] = {}; } g_un[16];
+struct UnitNow { uint32_t regs[7] = {}; uint64_t frame = 0, gen = 0; GLuint tex = 0; bool depth = false; float scale[4] = {}; } g_un[16];
 
 }  // namespace
 
+namespace { void give_stencil(bool has_stencil); }
+std::atomic<int> g_rsx_dump{0};   // desktop: 1, the next frame is to be written out (each draw, each pass)
+static bool g_dumping = false;
+static std::string dump_dir() { const char* d = getenv("KILN_RSX_DUMP_DIR"); return d ? d : "."; }
 bool rsx_gl_draw_kept() {
     static const bool off = getenv("KILN_RSX_GL_LOG") != nullptr || getenv("KILN_RSX_PLAIN") != nullptr;   // (desktop: the draw log, or comparing)
-    if (off) return false;
+    if (off || g_dumping) return false;
     Surface s = surface();
     if (!s.w || !s.h || s.swizzled) return true;
     bool depth_test = R(0xA74) != 0, depth_write = R(0xA70) != 0;
-    bool want_depth = depth_test || depth_write;
+    bool want_depth = depth_test || depth_write || (R(0x328) & 1);
     // the targets
     {
         static const uint32_t rg[17] = {0x200, 0x204, 0x208, 0x20C, 0x210, 0x214, 0x218, 0x21C, 0x220, 0x22C, 0x280, 0x284, 0x288, 0x28C, 0x18C, 0x194, 0x198};
@@ -1441,7 +1615,10 @@ bool rsx_gl_draw_kept() {
         uint32_t b = 0x1A00 + 0x20 * u;
         uint32_t now[7] = {R(b), R(b + 4), R(b + 8), R(b + 0xC), R(b + 0x10), R(b + 0x18), R(0x1840 + 4 * u)};
         UnitNow& un = g_un[u];
-        if (un.frame != g_frame || un.gen != g_surf_gen || memcmp(now, un.regs, sizeof now)) {
+        bool look = un.frame != g_frame || un.gen != g_surf_gen || memcmp(now, un.regs, sizeof now);
+        if (look) { Tex t = tex_state(u); un.depth = t.linear && g_depths.count(t.ea); }
+        if (un.depth) { pack_depth_units(1u << u); look = look || un.gen != g_surf_gen; }
+        if (look) {
             memcpy(un.regs, now, sizeof now);
             uint64_t params;
             un.tex = find_texture(u, un.scale, params);
@@ -1459,6 +1636,13 @@ bool rsx_gl_draw_kept() {
         tex[u] = un.tex;
         memcpy(&ts[u * 4], un.scale, 16);
     }
+    uint32_t units = gp->units;
+    if (gp->bunit >= 0) {
+        GlDepth& d = g_depths[s.depth_ea];
+        pack_depth(d);
+        tex[gp->bunit] = d.packed;
+        units |= 1u << gp->bunit;
+    }
     // the scissor (an empty one: nothing drawn)
     uint32_t sch = R(0x8C0), scv = R(0x8C4);
     int cx0 = std::max<int>(s.x, sch & 0xFFFF), cx1 = std::min<int>(s.x + s.w, (sch & 0xFFFF) + (sch >> 16));
@@ -1473,7 +1657,6 @@ bool rsx_gl_draw_kept() {
     if (all) {
         n = GlNow{};
         glEnable(GL_SCISSOR_TEST);
-        glDisable(GL_STENCIL_TEST);
         if (g_depth_clamp) glEnable(0x864F);   // DEPTH_CLAMP_EXT: depth clamped, not clipped (skies just past far)
         glBindBufferBase(GL_UNIFORM_BUFFER, 0, g_vc_ubo);
         // desktop: KILN_RSX_NO_PIXELS draws no pixels, so a software GL's rasterising doesn't hide what the rest costs
@@ -1490,7 +1673,7 @@ bool rsx_gl_draw_kept() {
     if (all || n.prog != gp->prog) { glUseProgram(gp->prog); n.prog = gp->prog; }
     if (all || n.vao != m.vao) { glBindVertexArray(m.vao); n.vao = m.vao; }
     for (int u = 0; u < 16; ++u) {
-        if (!(gp->units & (1u << u)) || (!all && n.tex[u] == tex[u])) continue;
+        if (!(units & (1u << u)) || (!all && n.tex[u] == tex[u])) continue;
         if (n.active != u) { glActiveTexture(GL_TEXTURE0 + u); n.active = u; }
         glBindTexture(GL_TEXTURE_2D, tex[u]);
         n.tex[u] = tex[u];
@@ -1517,6 +1700,10 @@ bool rsx_gl_draw_kept() {
         if (!k || memcmp(vo, gp->c_vo, 16)) { glUniform4fv(gp->u_vo, 1, vo); memcpy(gp->c_vo, vo, 16); }
         if (!k || memcmp(fb, gp->c_fb, 16)) { glUniform4fv(gp->u_fb, 1, fb); memcpy(gp->c_fb, fb, 16); }
         if (!k || memcmp(at, gp->c_at, 16)) { glUniform4fv(gp->u_at, 1, at); memcpy(gp->c_at, at, 16); }
+        if (gp->bunit >= 0) {
+            float bd[2] = {f32(R(0x384)), f32(R(0x388))};
+            if (!k || memcmp(bd, gp->c_bd, 8)) { glUniform2fv(gp->u_bd, 1, bd); memcpy(gp->c_bd, bd, 8); }
+        }
         if (gp->u_ts >= 0 && (!k || memcmp(ts, gp->c_ts, sizeof ts))) { glUniform4fv(gp->u_ts, 16, ts); memcpy(gp->c_ts, ts, sizeof ts); }
         if (gp->u_fc >= 0 && fp.nconst) {
             size_t nf = (size_t)fp.nconst * 4;
@@ -1530,13 +1717,14 @@ bool rsx_gl_draw_kept() {
     // fixed-function state
     int sc[4] = {cx0, cy0, cx1 - cx0, cy1 - cy0};
     if (all || memcmp(sc, n.sc, sizeof sc)) { glScissor(sc[0], sc[1], sc[2], sc[3]); memcpy(n.sc, sc, sizeof sc); }
-    if (has_depth && want_depth) {
+    if (has_depth && (depth_test || depth_write)) {
         uint32_t f = R(0xA6C);
         uint32_t func = depth_test ? (f >= 0x200 && f <= 0x207 ? f : GL_ALWAYS) : GL_ALWAYS;
         if (n.depth != 1) { glEnable(GL_DEPTH_TEST); n.depth = 1; }
         if (n.dfunc != func) { glDepthFunc(func); n.dfunc = func; }
         if (n.dmask != (uint32_t)depth_write) { glDepthMask(depth_write ? GL_TRUE : GL_FALSE); n.dmask = depth_write; }
     } else if (n.depth != 0) { glDisable(GL_DEPTH_TEST); n.depth = 0; }
+    give_stencil(has_depth);
     auto factor = [](uint32_t f) -> GLenum {
         switch (f) {
         case 0: case 1: case 0x300: case 0x301: case 0x302: case 0x303: case 0x304: case 0x305: case 0x306: case 0x307: case 0x308:
@@ -1564,6 +1752,7 @@ bool rsx_gl_draw_kept() {
         if (n.cull != 1) { glEnable(GL_CULL_FACE); n.cull = 1; }
         if (all || n.cface != gf) { glCullFace(gf); n.cface = gf; }
     } else if (n.cull != 0) { glDisable(GL_CULL_FACE); n.cull = 0; }
+    if (has_depth && (depth_write || ((R(0x328) & 1) && ((R(0x32C) | R(0x34C)) & 0xFF)))) depth_written(s.depth_ea);
     glDrawElements(GL_TRIANGLES, (GLsizei)m.count, m.itype, (const void*)(uintptr_t)m.idx.off);
     tris += m.count / 3;
     ++g_st_kept_draws;
@@ -1572,6 +1761,33 @@ bool rsx_gl_draw_kept() {
 }
 
 namespace {
+// the stencil test as the registers say (front faces' at 0x328, back faces' at 0x348 when it's two-sided); the RSX's
+// numbers for comparisons and operations are GL's
+void give_stencil(bool has_stencil) {
+    static const uint32_t rg[16] = {0x328, 0x32C, 0x330, 0x334, 0x338, 0x33C, 0x340, 0x344, 0x348, 0x34C, 0x350, 0x354, 0x358, 0x35C, 0x360, 0x364};
+    static uint32_t have[17];
+    uint32_t now[17];
+    now[16] = has_stencil && (R(0x328) & 1);
+    if (!now[16]) for (int k = 0; k < 16; ++k) now[k] = 0;   // (off: what the rest say doesn't matter)
+    else for (int k = 0; k < 16; ++k) now[k] = R(rg[k]);
+    if (g_stencil_ok && !memcmp(now, have, sizeof now)) return;
+    memcpy(have, now, sizeof now);
+    g_stencil_ok = true;
+    if (!now[16]) { glDisable(GL_STENCIL_TEST); return; }
+    auto func = [](uint32_t f) -> GLenum { return f >= 0x200 && f <= 0x207 ? f : GL_ALWAYS; };
+    auto op = [](uint32_t o) -> GLenum {
+        switch (o) { case 0: case 1: case 0x1E00: case 0x1E01: case 0x1E02: case 0x1E03: case 0x150A: case 0x8507: case 0x8508: return o == 1 ? GL_KEEP : o; }
+        return GL_KEEP;
+    };
+    glEnable(GL_STENCIL_TEST);
+    for (int b = 0; b < 2; ++b) {
+        const uint32_t* q = now + (b && (now[8] & 1) ? 8 : 0);
+        GLenum face = b ? GL_BACK : GL_FRONT;
+        glStencilMaskSeparate(face, q[1] & 0xFF);
+        glStencilFuncSeparate(face, func(q[2]), (GLint)(q[3] & 0xFF), q[4] & 0xFF);
+        glStencilOpSeparate(face, op(q[5]), op(q[6]), op(q[7]));
+    }
+}
 }  // namespace
 
 bool rsx_gl_active() {
@@ -1587,17 +1803,67 @@ bool rsx_gl_active() {
     return g_state > 0;
 }
 
+// a frame written out: each draw's state in draws.txt, each program once, and the colour target after every pass
+static uint32_t dump_ea = 0;
+static int dump_n = 0;
+static void dump_target(const char* why) {
+    if (!dump_ea) return;
+    auto it = g_surfs.find(dump_ea);
+    if (it == g_surfs.end()) return;
+    GlSurface& g = it->second;
+    std::vector<uint8_t> px((size_t)g.w * g.h * 4);
+    GLuint f; glGenFramebuffers(1, &f);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, f);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.tex, 0);
+    glReadPixels(0, 0, g.w, g.h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    glDeleteFramebuffers(1, &f);
+    if (FILE* o = fopen(fmt("%s/p%03d_%08X_%ux%u_%s.rgba", dump_dir().c_str(), dump_n++, dump_ea, g.w, g.h, why).c_str(), "wb")) { fwrite(px.data(), 1, px.size(), o); fclose(o); }
+}
+static void dump_draw(const GlProgram& gp, const FpProgram& fp, const Surface& s, int ncolor, uint32_t ntri) {
+    static FILE* o = nullptr; static std::string od; static uint64_t of = 0;
+    if (!o || od != dump_dir() || of != g_frame) { if (o) fclose(o); od = dump_dir(); of = g_frame; o = fopen((od + "/draws.txt").c_str(), "w"); }
+    static uint32_t ea = 0, k = 0;
+    if (ea != s.color_ea) { dump_target("pass"); ea = s.color_ea; }
+    dump_ea = s.color_ea;
+    std::string t = fmt("%u prog %u tris %u -> %08X %ux%u+%u+%u pitch %u fmt %u n%d z %08X | ztest %u f %X write %u bounds %u %g %g | blend %u %08X %08X %08X cmask %08X | alpha %u %X %X | stencil %u m%X f%X r%X fm%X %X/%X/%X two %u | cull %u %X front %X | sc %08X %08X | vs %g %g %g %g vo %g %g %g %g |",
+        k++, gp.prog, ntri, s.color_ea, s.w, s.h, s.x, s.y, s.pitch, s.fmt, ncolor, s.depth_ea, R(0xA74), R(0xA6C), R(0xA70), R(0x380), f32(R(0x384)), f32(R(0x388)),
+        R(0x310), R(0x314), R(0x318), R(0x320), R(0x324), R(0x304), R(0x308), R(0x30C), R(0x328), R(0x32C), R(0x330), R(0x334), R(0x338), R(0x33C), R(0x340), R(0x344), R(0x348),
+        R(0x183C), R(0x1830), R(0x1834), R(0x8C0), R(0x8C4), f32(R(0xA30)), f32(R(0xA34)), f32(R(0xA38)), f32(R(0xA3C)), f32(R(0xA20)), f32(R(0xA24)), f32(R(0xA28)), f32(R(0xA2C)));
+    for (int u = 0; u < 16; ++u)
+        if (gp.units & (1u << u)) {
+            Tex x = tex_state(u);
+            t += fmt(" t%d:%08X %ux%u f%02X rm%X%s%s", u, x.ea, x.w, x.h, x.fmt, x.remap, g_surfs.count(x.ea) ? " TARGET" : "", g_depths.count(x.ea) ? " DEPTH" : "");
+        }
+    if (gp.u_fc >= 0) { std::vector<float> fc; fp_split(fp, nullptr, &fc); t += " fc"; for (float v : fc) t += fmt(" %g", v); }
+    if (o) { fprintf(o, "%s\n", t.c_str()); fflush(o); }
+    std::string pf = fmt("%s/prog%u.txt", dump_dir().c_str(), gp.prog);
+    if (FILE* q = fopen(pf.c_str(), "r")) fclose(q);
+    else if (FILE* w = fopen(pf.c_str(), "w")) {
+        GLuint sh[2]; GLsizei c = 0; glGetAttachedShaders(gp.prog, 2, &c, sh);
+        for (int i = 0; i < c; ++i) { std::vector<char> b(200000); GLsizei n = 0; glGetShaderSource(sh[i], (GLsizei)b.size(), &n, b.data()); fwrite(b.data(), 1, n, w); fputs("\n========\n", w); }
+        for (uint32_t x : fp.w) fprintf(w, "%08X ", x);
+        fclose(w);
+    }
+}
+static void dump_frame_end() {
+    if (g_dumping) { dump_target("end"); g_dumping = false; log("RSX GL: frame written out"); }
+    if (g_rsx_dump.exchange(0)) { g_dumping = true; dump_n = 0; dump_ea = 0; }
+}
+
 void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>* imm) {
     Surface s = surface();
     if (!s.w || !s.h || s.swizzled) return;
     bool depth_test = R(0xA74) != 0, depth_write = R(0xA70) != 0;
     uint32_t W, H;
     int ncolor = 0;
-    if (!bind_targets(s, depth_test || depth_write, W, H, ncolor)) return;
-    bool has_depth = s.zpitch != 0;
     FpProgram fp = load_fp();
+    pack_depth_units(fp_units(fp));
+    bool bounds = bounds_on();
+    if (bounds) pack_depth(g_depths[s.depth_ea]);
+    if (!bind_targets(s, depth_test || depth_write || (R(0x328) & 1), W, H, ncolor)) return;
+    bool has_depth = s.zpitch != 0;
     bool r32out = (R(0x1D60) & 0x40) != 0;
-    const GlProgram* gp = program_for(fp, r32out, std::max(ncolor, 1));
+    const GlProgram* gp = program_for(fp, r32out, std::max(ncolor, 1), shadow_units(fp_units(fp)), bounds);
     if (!gp) return;
     gl_touched();
     gp->known = false;
@@ -1666,6 +1932,11 @@ void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>
     float ts[16 * 4] = {};
     for (int u = 0; u < 16; ++u) if (gp->units & (1u << u)) bind_texture(u, &ts[u * 4]);
     if (gp->u_ts >= 0) glUniform4fv(gp->u_ts, 16, ts);
+    if (gp->bunit >= 0) {
+        glActiveTexture(GL_TEXTURE0 + gp->bunit);
+        glBindTexture(GL_TEXTURE_2D, g_depths[s.depth_ea].packed);
+        glUniform2f(gp->u_bd, f32(R(0x384)), f32(R(0x388)));
+    }
     bool alpha_test = R(0x304) != 0;
     uint32_t af = R(0x308);
     if (af == 0x207 || af < 0x200 || af > 0x207) alpha_test = false;
@@ -1694,7 +1965,7 @@ void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>
         glDisable(GL_DEPTH_TEST);
     }
     if (g_depth_clamp) glEnable(0x864F);   // DEPTH_CLAMP_EXT: depth clamped, not clipped (skies just past far)
-    glDisable(GL_STENCIL_TEST);
+    give_stencil(has_depth);
     auto factor = [](uint32_t f) -> GLenum {
         switch (f) {
         case 0: case 1: case 0x300: case 0x301: case 0x302: case 0x303: case 0x304: case 0x305: case 0x306: case 0x307: case 0x308:
@@ -1724,6 +1995,7 @@ void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>
     } else {
         glDisable(GL_CULL_FACE);
     }
+    if (g_dumping) dump_draw(*gp, fp, s, ncolor, (uint32_t)tri.size() / 3);
     static const char* glog = getenv("KILN_RSX_GL_LOG");   // desktop: from=frame[,count]: each draw of those frames
     if (glog) {
         static uint64_t from = strtoull(glog, nullptr, 10), until = from + (strchr(glog, ',') ? strtoull(strchr(glog, ',') + 1, nullptr, 10) : 1);
@@ -1739,6 +2011,7 @@ void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>
                 depth_test ? "test" : "", depth_write ? "write" : "", R(0x310) & 1, R(0x324), prim, tx.c_str());
         }
     }
+    if (has_depth && (depth_write || ((R(0x328) & 1) && ((R(0x32C) | R(0x34C)) & 0xFF)))) depth_written(s.depth_ea);
     glDrawElements(GL_TRIANGLES, (GLsizei)tri.size(), GL_UNSIGNED_INT, nullptr);
     tris += tri.size() / 3;
     stats();
@@ -1778,6 +2051,7 @@ void rsx_gl_clear(uint32_t mask) {
     }
     if (depth) {
         uint32_t zv = R(0x1D8C);
+        depth_written(s.depth_ea);
         glDepthMask((mask & 1) ? GL_TRUE : GL_FALSE);
         glStencilMask((mask & 2) ? 0xFF : 0);
         glClearBufferfi(GL_DEPTH_STENCIL, 0, (zv >> 8) / 16777215.f, (GLint)(zv & 0xFF));
@@ -1795,6 +2069,7 @@ bool rsx_gl_present(uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch) {
     }
     present_now(ea, w, h, pitch);
     ++g_frame;
+    dump_frame_end();
     return true;
 }
 
@@ -1807,6 +2082,7 @@ void rsx_gl_poll() {
         Pending p = g_pending_v;
         present_now(p.ea, p.w, p.h, p.pitch);
         ++g_frame;
+        dump_frame_end();
     }
 }
 
