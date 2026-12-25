@@ -929,9 +929,29 @@ static void InitializeCriticalSectionAndSpinCount(KCpu* c) { memset(KMEM + A(0),
 static void EnterCriticalSection(KCpu* c) { cs_get(A(0))->lock(); ret(c, 1, 0); }
 static void LeaveCriticalSection(KCpu* c) { cs_get(A(0))->unlock(); ret(c, 1, 0); }
 static void DeleteCriticalSection(KCpu* c) { ret(c, 1, 0); }
-static void InterlockedIncrement(KCpu* c) { ret(c, 1, __atomic_add_fetch((uint32_t*)(KMEM + A(0)), 1u, __ATOMIC_SEQ_CST)); }
-static void InterlockedDecrement(KCpu* c) { ret(c, 1, __atomic_sub_fetch((uint32_t*)(KMEM + A(0)), 1u, __ATOMIC_SEQ_CST)); }
-static void InterlockedExchange(KCpu* c) { ret(c, 2, __atomic_exchange_n((uint32_t*)(KMEM + A(0)), A(1), __ATOMIC_SEQ_CST)); }
+// An address that isn't a multiple of 4 can't take the processor's atomic instructions on ARM (a bus error), and x86
+// programs do use such addresses: Mono patches a call's target inside its generated code with InterlockedExchange.
+// Those go under one lock.
+static std::mutex g_unaligned_mu;
+template <class F> static uint32_t unaligned_rmw(uint32_t a, F f) {   // f(old) -> new; the old value is returned
+    std::lock_guard<std::mutex> g(g_unaligned_mu);
+    uint32_t old = rd32(a);
+    wr32(a, f(old));
+    return old;
+}
+static void InterlockedIncrement(KCpu* c) {
+    if (A(0) & 3) { ret(c, 1, unaligned_rmw(A(0), [](uint32_t v) { return v + 1; }) + 1); return; }
+    ret(c, 1, __atomic_add_fetch((uint32_t*)(KMEM + A(0)), 1u, __ATOMIC_SEQ_CST));
+}
+static void InterlockedDecrement(KCpu* c) {
+    if (A(0) & 3) { ret(c, 1, unaligned_rmw(A(0), [](uint32_t v) { return v - 1; }) - 1); return; }
+    ret(c, 1, __atomic_sub_fetch((uint32_t*)(KMEM + A(0)), 1u, __ATOMIC_SEQ_CST));
+}
+static void InterlockedExchange(KCpu* c) {
+    uint32_t nv = A(1);
+    if (A(0) & 3) { ret(c, 2, unaligned_rmw(A(0), [nv](uint32_t) { return nv; })); return; }
+    ret(c, 2, __atomic_exchange_n((uint32_t*)(KMEM + A(0)), nv, __ATOMIC_SEQ_CST));
+}
 static void CreateEventA(KCpu* c) {
     EventObj* e = new EventObj();
     e->manual = A(1) != 0;
@@ -1610,6 +1630,7 @@ static void WaitForMultipleObjects(KCpu* c) {   // (count, handles, wait all, ms
 }
 static void InterlockedCompareExchange(KCpu* c) {
     uint32_t want = A(2);
+    if (A(0) & 3) { uint32_t nv = A(1); ret(c, 3, unaligned_rmw(A(0), [want, nv](uint32_t v) { return v == want ? nv : v; })); return; }
     __atomic_compare_exchange_n((uint32_t*)(KMEM + A(0)), &want, A(1), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     ret(c, 3, want);
 }
@@ -2184,7 +2205,11 @@ static void ReadFileEx(KCpu* c) {   // (file, buffer, bytes, OVERLAPPED*, comple
     set_last_error(0);
     ret(c, 5, 1);
 }
-static void InterlockedExchangeAdd(KCpu* c) { ret(c, 2, __atomic_fetch_add((uint32_t*)(KMEM + A(0)), A(1), __ATOMIC_SEQ_CST)); }
+static void InterlockedExchangeAdd(KCpu* c) {
+    uint32_t add = A(1);
+    if (A(0) & 3) { ret(c, 2, unaligned_rmw(A(0), [add](uint32_t v) { return v + add; })); return; }
+    ret(c, 2, __atomic_fetch_add((uint32_t*)(KMEM + A(0)), add, __ATOMIC_SEQ_CST));
+}
 static void TryEnterCriticalSection(KCpu* c) { ret(c, 1, cs_get(A(0))->try_lock() ? 1 : 0); }
 // semaphores
 struct SemObj : KObject {

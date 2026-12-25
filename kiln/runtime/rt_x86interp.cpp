@@ -462,7 +462,7 @@ void interp_run(KCpu* c, uint32_t eip) {
         }
         case ZYDIS_MNEMONIC_CMPXCHG: {   // (lock or not: the runtime's guest threads aren't stopped mid-instruction by each other here)
             uint32_t acc = bits == 32 ? c->eax : reg_get(c, bits == 16 ? ZYDIS_REGISTER_AX : ZYDIS_REGISTER_AL);
-            if (o[0].type == ZYDIS_OPERAND_TYPE_MEMORY && bits == 32) {
+            if (o[0].type == ZYDIS_OPERAND_TYPE_MEMORY && bits == 32 && !(ea & 3)) {   // (unaligned: ARM's atomics can't)
                 uint32_t expect = acc;
                 bool ok = __atomic_compare_exchange_n((uint32_t*)(KMEM + ea), &expect, op_get(c, o[1], ea), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
                 ef = f_sub(sz, acc, expect, (acc - expect));
@@ -477,7 +477,7 @@ void interp_run(KCpu* c, uint32_t eip) {
         }
         case ZYDIS_MNEMONIC_XADD: {
             uint32_t b = op_get(c, o[1], ea), a;
-            if (o[0].type == ZYDIS_OPERAND_TYPE_MEMORY && bits == 32) a = __atomic_fetch_add((uint32_t*)(KMEM + ea), b, __ATOMIC_SEQ_CST);
+            if (o[0].type == ZYDIS_OPERAND_TYPE_MEMORY && bits == 32 && !(ea & 3)) a = __atomic_fetch_add((uint32_t*)(KMEM + ea), b, __ATOMIC_SEQ_CST);
             else { a = op_get(c, o[0], ea); op_set(c, o[0], ea, (a + b) & kmask(sz)); }
             op_set(c, o[1], ea, a);
             ef = f_add(sz, a, b, (a + b) & kmask(sz));
