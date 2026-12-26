@@ -5,7 +5,7 @@
   "exe": "EBOOT.elf",
   "sha1": "e4ada438cffd5fbc816a5476bbdbbbc95f676a1d",
   "version": "BCES00220 (Europe), from your own copy: the game's disc folder (with PS3_GAME and PS3_DISC.SFB) with its decrypted executable saved in it as EBOOT.elf, beside PS3_GAME",
-  "notes": "Recompiled from the PS3's Cell PPU code (and its SPU programs) to native Android code on your phone, and run on PocketKiln's PS3 player, with the RSX drawn on the GPU (OpenGL ES). This is early: it plays the opening movies and reaches the title screen, slowly. The game's EBOOT.BIN is encrypted: decrypt it (RPCS3 or a decrypted dump) and put it in the game's folder as EBOOT.elf before adding the folder. Building it takes a while: the game is about 42,000 functions.",
+  "notes": "Recompiled from the PS3's Cell PPU code (and its SPU programs) to native Android code on your phone, and run on PocketKiln's PS3 player, with the RSX drawn on the GPU (OpenGL ES). Work in progress: it plays from the opening into the city, with its lighting and effects, sound, and saving and loading. Only the early part of the game has been played so far, so expect problems further in, and slowdown in busy scenes. It has touch controls of its own, listed on this page. The game's EBOOT.BIN is encrypted: decrypt it (RPCS3 or a decrypted dump) and put it in the game's folder as EBOOT.elf before adding the folder. Building it takes a while: the game is about 42,000 functions.",
   "spu_images": [
     "0069CD80:2D80:A00",
     "00670130:1740:16030",

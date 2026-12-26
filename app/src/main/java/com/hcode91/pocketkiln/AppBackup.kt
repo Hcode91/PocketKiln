@@ -17,6 +17,9 @@ import kotlin.system.exitProcess
 
 /** Makes and brings in [FullBackup]s of this phone's PocketKiln. The long parts run in [BuildService]. */
 object AppBackup {
+    /** Whether the menu has it: not yet, it hasn't been tried enough on phones to be in a release. */
+    const val OFFERED = false
+
     private const val TAG = "PocketKiln"
     @Volatile private var stopped = false
 

@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+## 0.21.0
+
 - inFAMOUS: the touch controls are now see-through glass rings with icons, with gestures: hold Jump to glide, hold Melee in the air for Thunder Drop, flick up for Shockwave, flick down for Thunder Drop, two-finger tap for the radar, two-finger slide for the d-pad powers. The control editor's buttons no longer cover the controls.
 - inFAMOUS: touch controls of its own. Buttons say what they do; Aim is a tap on and a tap off; Fire, Drain and Power can be held and dragged to turn the camera with the same thumb; a double tap on the left side is the radar pulse. The controls editor and controllers work as before.
 - PS3: far less graphics memory in long sessions: meshes that were drawn once and textures not used for a while are let go. inFAMOUS kept up to 95,000 meshes in over a gigabyte until the phone's driver ran out, which is the likely cause of the huge stretched shapes by the police cars.
@@ -126,13 +128,6 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
   bits are kept). In the runtime: about 230 more Windows functions for the VCL (rt_vcl.cpp), window procedures made
   at run time, timers, D3DX 8's maths, and Direct3D 8 on top of the Direct3D 9 renderer (written, not yet run by a
   game). Programs that aren't Delphi's are recompiled exactly as before.
-- **Back up or import everything.** In the menu: one .zip with every built game, its saves, mods, controls, covers and
-  settings, so moving to another phone doesn't mean building the games again. The backup is read back and checked once
-  saved; an import is unpacked and checked in full before anything changes, goes in when PocketKiln restarts, and can be
-  undone. It works in the background like a build. Including the compiled parts is a choice (bigger, but later updates
-  to a game build faster). Not in it: game folders on the phone's storage (it lists the ones to copy), the Steam sign-in,
-  and converted OUYA / Android games. Graphics drivers added for another phone's chip are left out on import.
-
 - **PS2: crowds drawn without going back and forth between buffers.** SmackDown vs. Raw 2007 draws every figure
   of an entrance's crowd into a small buffer and then onto the frame, hundreds of times a frame; a phone's GPU
   stores and reloads the whole frame at each change of buffer. The draws onto the frame now wait and are drawn

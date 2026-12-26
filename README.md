@@ -2,7 +2,7 @@
 
 # PocketKiln
 
-PocketKiln turns PC and iPhone games you own into **native Android code** using static
+PocketKiln turns PC, iPhone, PS2, PS3 and PS Vita games you own into **native Android code** using static
 recompilation. The game's original machine code is translated to C and compiled to
 ARM64. No emulator or JIT runs the game's code while you play.
 
@@ -55,6 +55,22 @@ gyroscope, microphone and camera map to the phone's, and both screens are shown 
 folder). The game's own HTML5 runs out of its `app.asar` in a web view, with touches turned into a mouse (presses,
 drags, hover), its keyboard shortcuts on a small key bar and Back as Escape; its saves are kept in PocketKiln.
 
+**PS3 games** (new in 0.21.0, work in progress): inFAMOUS. The PS3's PowerPC code and its SPU programs are recompiled
+to native code, and its graphics are drawn on the phone's GPU with OpenGL ES. It plays from the opening into the city,
+with sound and saves, and has touch controls of its own. Only the early part of the game has been played so far.
+You supply the game's disc folder and its executable in decrypted form (`EBOOT.elf`).
+
+**PS2 games** (new in 0.21.0, work in progress): WWE SmackDown vs. Raw 2007 (PAL), from your own disc image. The main
+processor's code and the game's overlays are recompiled, and the graphics are drawn on the GPU. Menus, entrances and
+matches run, with sound and saves; entrances are still slow.
+
+**PS Vita games** (work in progress): Dead or Alive Xtreme 3: Venus, from your own copy with its executable in decrypted
+form (`eboot.elf`). The ARM code is recompiled and the graphics are drawn with OpenGL ES 3.2, or Vulkan as an option.
+
+**More PC games** (new in 0.21.0, work in progress): Alan Wake's American Nightmare and HuniePop (GOG), Magic & Mayhem
+and Virtua Fighter PC (both from their CD images), and the free fan games Power Star Frenzy (Supernova Demo) and
+Power Star Frenzy: Star Archives.
+
 **64-bit Windows games** (new in 0.8.0, first test): NO-SKIN (Steam), a GameMaker game. Its 64-bit
 runner is recompiled from x86-64 and runs on a new 64-bit runtime (Win32, Direct3D 11 on GLES 3 with a
 shader-model-4 → GLSL ES translator, WASAPI, XInput). The game's own code (`data.win`) still runs in
@@ -98,8 +114,6 @@ tap **Play**.
 
 ## Features
 
-- Back up or import everything (in the menu): the built games, saves, mods and settings in one .zip, to move to another
-  phone without building the games again. Game folders on your storage are copied separately.
 - **Touch controls made for the game**: a floating stick wherever your left thumb lands,
   drag on the right to turn the camera, and Jump, Action, Whistle and Pause buttons.
   Controllers work too, and the touch controls hide while one is in use.

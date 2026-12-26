@@ -13,7 +13,7 @@
   "dll_thread_calls": true,
   "create_sends_no_size": true,
   "touch_layout": "mouse",
-  "notes": "Work in progress: the first old Unity game (Unity 4, scripts run by Mono). HuniePop.exe (Unity's player) and mono.dll are recompiled; the game's scripts are compiled to x86 by Mono's JIT while it plays, and that code is run by the runtime's interpreter. Graphics are Direct3D 9, drawn with OpenGL ES. It reaches the title screen and the save menu; sound, saving and how fast it runs on a phone aren't checked yet.",
+  "notes": "Work in progress: the first old Unity game (Unity 4, scripts run by Mono). HuniePop.exe (Unity's player) and mono.dll are recompiled; the game's scripts are compiled to x86 by Mono's JIT while it plays, and that code is run by the runtime's interpreter. Graphics are Direct3D 9, drawn with OpenGL ES. It reaches the title screen and the save menu, with sound; saving and how fast it runs on a phone aren't fully checked yet.",
   "controls": [
     {
       "do": "Tap",

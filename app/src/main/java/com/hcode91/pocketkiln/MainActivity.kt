@@ -1200,7 +1200,7 @@ class MainActivity : Activity() {
             p.addView(menuItem(R.drawable.ic_console, "Virtual controller test") { d.dismiss(); relic.openVirtualPadTest() })
             p.addView(menuItem(R.drawable.ic_report, "Global game log") { d.dismiss(); relic.openGlobalLog() })
             p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
-            p.addView(menuItem(R.drawable.ic_download, "Back up or import everything") { d.dismiss(); backup.show(sheetPanel()) })
+            if (AppBackup.OFFERED) p.addView(menuItem(R.drawable.ic_download, "Back up or import everything") { d.dismiss(); backup.show(sheetPanel()) })
             p.addView(menuItem(R.drawable.ic_info, "OUYA / Android licences") { d.dismiss(); relic.showLicences() })
             p.addView(menuItem(R.drawable.ic_info, "About PocketKiln") { d.dismiss(); showAbout() })
             d.show()
@@ -1209,7 +1209,7 @@ class MainActivity : Activity() {
         p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
         if (!iphone && section != "wiiu") p.addView(menuItem(R.drawable.ic_folder, "Install from an installer (.exe) or CD image") { d.dismiss(); pickInstaller() })
         p.addView(menuItem(R.drawable.ic_account, SteamAccount.accountName(this)?.let { "Steam account: $it" } ?: "Sign in to Steam") { d.dismiss(); showSteamAccount() })
-        p.addView(menuItem(R.drawable.ic_download, "Back up or import everything") { d.dismiss(); backup.show(sheetPanel()) })
+        if (AppBackup.OFFERED) p.addView(menuItem(R.drawable.ic_download, "Back up or import everything") { d.dismiss(); backup.show(sheetPanel()) })
         p.addView(menuItem(R.drawable.ic_share, "Share log") { d.dismiss(); LogReport.share(this, io) })
         if (!Environment.isExternalStorageManager()) p.addView(menuItem(R.drawable.ic_warning, "Allow file access") {
             d.dismiss()
