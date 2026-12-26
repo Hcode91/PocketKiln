@@ -26,6 +26,7 @@ static inline uint32_t u32f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; 
 // ordered the operands, and recompiled code must give the same)
 
 uint64_t gcm_flip_count();
+void gcm_waits(uint64_t& commands_us, uint64_t& show_us);
 static std::atomic<uint64_t> g_rec_branches{0};
 // SPU speed, every 10 s in the log: instructions run (all SPUs) and frames shown
 static std::atomic<uint64_t> g_spu_total{0};
@@ -43,6 +44,12 @@ static void spu_stats(uint64_t add) {
     uint64_t br = g_rec_branches.load();
     log("SPU: %.1f million interpreted instructions and %.1f million recompiled branches a second (all SPUs), %.1f frames a second",
         (t - last_insns) / secs / 1e6, (br - last_br) / secs / 1e6, (f - last_flips) / secs);
+    static uint64_t last_wait = 0, last_show = 0;
+    uint64_t wait = 0, show = 0;
+    gcm_waits(wait, show);
+    if (f > last_flips) log("speed: the rsx thread, ms of each frame: waiting for the game's commands %.1f, showing the picture %.1f",
+                            (wait - last_wait) / 1e3 / (double)(f - last_flips), (show - last_show) / 1e3 / (double)(f - last_flips));
+    last_wait = wait; last_show = show;
     if (f > last_flips) {
         std::string cpu = ps3::cpu_report(f - last_flips);
         if (!cpu.empty()) log("speed: processor time of each frame, ms: %s", cpu.c_str());

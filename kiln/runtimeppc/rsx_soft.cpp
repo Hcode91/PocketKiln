@@ -336,6 +336,7 @@ Tex tex_state(int i) {
     t.fmt = (fmt >> 8) & 0xFF;
     t.linear = (t.fmt & 0x20) != 0;
     t.unnorm = (t.fmt & 0x40) != 0;
+    t.cube = (fmt & 4) != 0;
     t.w = std::max(1u, rect >> 16);
     t.h = std::max(1u, rect & 0xFFFF);
     t.ea = ea_of(R(b), (fmt & 3) == 2 ? 1 : 0);
@@ -995,9 +996,20 @@ void clear_surface(uint32_t mask) {
 }  // namespace rsx
 using namespace rsx;
 
+namespace rsx { uint64_t state_serial = 1; }
+// the registers a run of draws may change and still be drawn in one go (rsx_gl.cpp's Batch): where the arrays and
+// indices are, the draw commands themselves, programs and their constants (looked at with each draw), textures, semaphores
+static bool draw_register(uint32_t m) {
+    return (m >= 0x1680 && m < 0x16C0) || (m >= 0x1710 && m < 0x1780) || (m >= 0x1800 && m < 0x1830) || (m >= 0x1840 && m < 0x1880)
+        || (m >= 0x1A00 && m < 0x1C00) || (m >= 0x1D60 && m < 0x1D78) || m == 0x1DAC || m == 0x1DB0 || m == 0x1E9C || m == 0x1EA0
+        || m == 0x1EFC || m == 0x1FC0 || (m >= 0x1F00 && m < 0x1F80) || (m >= 0xB80 && m < 0xC00) || m == 0x8E4 || m < 0x100;
+}
 void rsx_method(uint32_t m, uint32_t arg) {
     if (m >= 0x10000) return;
-    reg[m >> 2] = arg;
+    if (reg[m >> 2] != arg) {
+        reg[m >> 2] = arg;
+        if (!draw_register(m)) ++state_serial;
+    }
     if (m >= 0xB80 && m < 0xC00) {   // TRANSFORM_PROGRAM
         if (vp_load < 512 * 4) { vp_ucode[vp_load++] = arg; ++vp_ucode_serial; }
         return;

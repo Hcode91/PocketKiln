@@ -546,7 +546,7 @@ std::atomic<uint32_t> g_pad_buttons{0};      // digital1 << 8 | digital2 (PS3 la
 std::atomic<uint32_t> g_pad_sticks{0x80808080};   // RX RY LX LY
 HLE(cellPadGetInfo2) {
     uint32_t p = A32(0);
-    memset(mem(p), 0, 0x8C);
+    memset(mem(p), 0, 0x7C);   // CellPadInfo2: 3 words and 4 lists of 7 (a byte more is the caller's own stack)
     w32(p, 7); w32(p + 4, 1);
     w32(p + 12, 1);          // port 0 connected
     w32(p + 12 + 28, 2);     // port setting: press mode off, sensor off

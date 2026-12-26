@@ -58,6 +58,15 @@ uint32_t gcm_offset_to_ea(uint32_t off, uint32_t location) {
 }
 
 uint64_t gcm_flip_count() { return g_gcm.flips.load(); }
+// what the RSX thread spent waiting, in microseconds: for the game's commands, and in showing the picture (where a
+// driver holds it up when the GPU is behind). For the speed line of the log
+static std::atomic<uint64_t> g_wait_us{0}, g_show_us{0};
+void gcm_waits(uint64_t& commands_us, uint64_t& show_us) { commands_us = g_wait_us.load(); show_us = g_show_us.load(); }
+struct Waited {
+    std::atomic<uint64_t>& to;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~Waited() { to += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); }
+};
 static void do_flip(uint32_t buffer) {
     uint64_t n = ++g_gcm.flips;
     if (g_trace) log("flip buffer %u", buffer);
@@ -93,6 +102,7 @@ static void do_flip(uint32_t buffer) {
     }
     if (buffer < 8) {
         auto& d = g_gcm.disp[buffer];
+        Waited w{g_show_us};
         if (d.width && d.height && !rsx_gl_present(MEM_RSX + d.offset, d.width, d.height, d.pitch) && g_present)
             g_present(PPUMEM + MEM_RSX + d.offset, d.width, d.height, d.pitch);
     }
@@ -144,6 +154,7 @@ static void rsx_thread() {
         rsx_gl_poll();
         uint32_t get = ctrl_get(), put = ctrl_put();
         if (get == put) {
+            Waited w{g_wait_us};
             std::this_thread::sleep_for(std::chrono::microseconds(100));
             continue;
         }
@@ -171,6 +182,7 @@ static void rsx_thread() {
             static std::chrono::steady_clock::time_point since;
             if (stuck_at != get) { stuck_at = get; since = std::chrono::steady_clock::now(); }
             if (std::chrono::steady_clock::now() - since < std::chrono::milliseconds(100)) {
+                Waited w{g_wait_us};
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
                 continue;
             }

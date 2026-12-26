@@ -17,6 +17,7 @@ extern uint32_t reg[0x10000 / 4];   // method registers by (method >> 2)
 inline uint32_t R(uint32_t m) { return reg[m >> 2]; }
 extern uint32_t vp_ucode[512 * 4];
 extern float vp_const[468 * 4];
+extern uint64_t state_serial;      // goes up when a register changes that isn't about what a draw's vertices or programs are
 extern uint64_t vp_const_serial;   // goes up whenever vp_const is written
 extern uint64_t vp_ucode_serial;   // and whenever vp_ucode is
 extern uint32_t vp_const_lo, vp_const_hi;   // the floats of vp_const written since the GL renderer last took them
@@ -30,6 +31,7 @@ struct ImmVtx { V4 a[16]; };
 struct Tex {
     uint32_t ea = 0, w = 1, h = 1, fmt = 0, pitch = 0, remap = 0;
     bool linear = false, enabled = false, unnorm = false;
+    bool cube = false;   // six pictures (+x -x +y -y +z -z), looked up by a direction
     uint32_t wrap_s = 1, wrap_t = 1;
     uint32_t mips = 1;   // levels in memory, one after another
 };
