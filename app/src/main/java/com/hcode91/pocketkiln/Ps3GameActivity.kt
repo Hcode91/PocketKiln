@@ -49,12 +49,15 @@ class Ps3GameActivity : Activity(), SurfaceHolder.Callback {
         window.attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         view = SurfaceView(this)
         view.holder.addCallback(this)
-        val pad = PadControls(this, BUTTONS, stick = true, camera = true, cameraDead = 0.44f) { b, lx, ly, rx, ry, _, _ ->
+        // (the game's own layout if its config has one, else the DualShock 3's buttons)
+        val touch = TouchPad.parse(intent.getStringExtra("touchPad"))
+        val pad = PadControls(this, touch?.buttons ?: BUTTONS, stick = true, camera = true, cameraDead = 0.44f, touch = touch) { b, lx, ly, rx, ry, _, _ ->
             touchButtons = ps3Bits(b)
             touchSticks = intArrayOf(stick(lx), stick(-ly), stick(rx), stick(-ry))
             sendPad()
         }
-        pad.layoutKey = intent.getStringExtra("save")
+        // (what the player has moved in one layout doesn't fit the other: each keeps its own)
+        pad.layoutKey = intent.getStringExtra("save")?.let { if (touch != null) "$it#touch" else it }
         this.pad = pad
         val root = FrameLayout(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)

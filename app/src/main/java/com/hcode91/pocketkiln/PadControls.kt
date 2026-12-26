@@ -40,6 +40,8 @@ class PadControls(
      * before the camera moves at all (its dead zone, 0..1), so slow drags turn it too.
      */
     private val cameraDead: Float = 0f,
+    /** The game's own layout, which [buttons] are from. */
+    private val touch: TouchPad? = null,
     private val onChange: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) -> Unit,
 ) : View(context) {
     private class Btn(val def: GameConfig.PadButton, val bit: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f,
@@ -55,6 +57,25 @@ class PadControls(
 
     private var unit = 0f
     private var stickR = 0f
+
+    // ---- a game's own layout (touch) ----
+    private var on = 0                               // buttons a tap has turned on (Own.toggle)
+    private val aimBit = BITS[touch?.aim?.uppercase()] ?: 0
+    private val doubleBit = BITS[touch?.doubleTap?.uppercase()] ?: 0
+    private val aiming get() = on and aimBit != 0
+    private val until = HashMap<Int, Long>()         // a button let go of, still pressed until then: a short tap could fall
+                                                     // between two of the game's looks at its pad (20 to 30 a second)
+    private val downAt = HashMap<Int, Long>()        // finger -> when it went down on its button
+    private var leftTapAt = 0L                       // the last tap on the left side
+    private var doubleId = -1                        // the finger whose double tap holds doubleBit
+    private var slack = 0f                           // a drag that starts on a button: this far before it turns the camera
+    private fun allUp() { on = 0; until.clear(); downAt.clear(); doubleId = -1; leftTapAt = 0L }
+    private fun linger(bit: Int, since: Long) {
+        val t = since + SHORTEST_MS; val now = android.os.SystemClock.uptimeMillis()
+        if (touch == null || bit == 0 || t <= now) return
+        until[bit] = t
+        postDelayed({ report(); invalidate() }, t - now + 1)
+    }
 
     // pointer -> the button it's on (null: off the buttons)
     private val held = HashMap<Int, Btn?>()
@@ -91,7 +112,7 @@ class PadControls(
     private val dpad get() = btns.filter { it.bit and (UP or DOWN or LEFT or RIGHT) != 0 }
     private fun inDpad(b: Btn) = b.bit and (UP or DOWN or LEFT or RIGHT) != 0
     private val dpadOff get() = custom.containsKey(DPAD_OFF)
-    private fun shown(b: Btn) = !(inDpad(b) && dpadOff)
+    private fun shown(b: Btn) = !(inDpad(b) && dpadOff) && (b.def.own?.aiming != true || aiming || editing)
 
     private fun prefs() = context.getSharedPreferences("pad_layouts", Context.MODE_PRIVATE)
     private fun loadLayout() {
@@ -117,7 +138,7 @@ class PadControls(
     }
     fun startEditing() {
         if (layoutKey == null || editing) return
-        held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f; stopTurning()
+        held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f; stopTurning(); allUp()
         report()
         editing = true; chosen = null; dragId = -1
         invalidate()
@@ -164,6 +185,11 @@ class PadControls(
                 "LEFT" -> { b.cx = unit * 1.2f; b.cy = h - unit * 5.5f; b.r = unit * 0.5f }
                 "RIGHT" -> { b.cx = unit * 2.6f; b.cy = h - unit * 5.5f; b.r = unit * 0.5f }
                 else -> {}
+            }
+            b.def.own?.let { o ->
+                b.r = o.size * unit
+                b.cx = if (o.x < 0) w + o.x * unit else o.x * unit
+                b.cy = if (o.y < 0) h + o.y * unit else o.y * unit
             }
             b.r0 = b.r
             custom[b.def.button.uppercase()]?.let { c ->
@@ -263,15 +289,29 @@ class PadControls(
 
     override fun onDraw(canvas: Canvas) {
         if (editing) drawEditing(canvas)
-        val down = held.values.fold(0) { acc, b -> acc or (b?.bit ?: 0) }
+        val down = pressed()
         for (b in btns) {
             if (!shown(b)) continue
-            val on = down and b.bit != 0
-            fill.color = tint(b.rgb, if (on) 230 else 120)
+            fill.color = tint(b.rgb, if (down and b.bit != 0) 230 else 120)
             canvas.drawCircle(b.cx, b.cy, b.r, fill)
             rim.strokeWidth = b.r * 0.07f
+            if (on and b.bit != 0) { rim.strokeWidth *= 1.6f; rim.color = Color.argb(255, 255, 214, 64) }   // (left on by a tap)
             canvas.drawCircle(b.cx, b.cy, b.r - rim.strokeWidth / 2, rim)
-            if (b.def.icon.isNotEmpty()) ButtonIcons.draw(canvas, b.def.icon, b.cx, b.cy, b.r)
+            rim.color = Color.argb(170, 255, 255, 255)
+            val own = b.def.own
+            if (own != null) {
+                // what it does, as big as fits, and the pad's own button small under it (the game's prompts name that)
+                text.textSize = b.r * 0.44f
+                val wide = text.measureText(b.def.label)
+                if (wide > b.r * 1.66f) text.textSize *= b.r * 1.66f / wide
+                canvas.drawText(b.def.label, b.cx, b.cy + text.textSize * 0.1f, text)
+                if (b.def.icon.isNotEmpty()) ButtonIcons.draw(canvas, b.def.icon, b.cx, b.cy + b.r * 0.48f, b.r * 0.42f)
+                else {
+                    text.textSize = b.r * 0.3f; text.alpha = 170
+                    canvas.drawText(own.sub, b.cx, b.cy + b.r * 0.58f, text)
+                    text.alpha = 235
+                }
+            } else if (b.def.icon.isNotEmpty()) ButtonIcons.draw(canvas, b.def.icon, b.cx, b.cy, b.r)
             else {
                 text.textSize = b.r * if (b.def.label.length > 5) 0.36f else 0.46f
                 canvas.drawText(b.def.label.uppercase(), b.cx, b.cy + text.textSize * 0.35f, text)
@@ -302,7 +342,7 @@ class PadControls(
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> down(e.getPointerId(i), e.getX(i), e.getY(i))
             MotionEvent.ACTION_MOVE -> for (k in 0 until e.pointerCount) move(e.getPointerId(k), e.getX(k), e.getY(k))
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> up(e.getPointerId(i), e.getX(i), e.getY(i))
-            MotionEvent.ACTION_CANCEL -> { held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f; stopTurning() }
+            MotionEvent.ACTION_CANCEL -> { held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f; stopTurning(); allUp() }
         }
         report()
         invalidate()
@@ -311,8 +351,22 @@ class PadControls(
 
     private fun down(id: Int, x: Float, y: Float) {
         val b = buttonAt(x, y)
-        if (b != null) { held[id] = b; return }
+        if (b != null) {
+            held[id] = b
+            val own = b.def.own ?: return
+            downAt[id] = android.os.SystemClock.uptimeMillis()
+            if (own.toggle) { on = on xor b.bit; held[id] = null }
+            // (the game's menus: aiming isn't left on under them)
+            if (b.bit == BITS["START"] || b.bit == BITS["BACK"]) on = 0
+            if (own.turns && camera && camId < 0) { camId = id; camLx = x; camLy = y; camRx = 0f; camRy = 0f; slack = unit * 0.15f; stopTurning() }
+            return
+        }
         held[id] = null
+        slack = 0f
+        if (doubleBit != 0 && x < width * 0.45f) {
+            if (doubleId < 0 && android.os.SystemClock.uptimeMillis() - leftTapAt < 300) { doubleId = id; downAt[id] = android.os.SystemClock.uptimeMillis() }
+            leftTapAt = 0L
+        }
         taps[id] = Tap(x, y, android.os.SystemClock.uptimeMillis())
         if (x < width * 0.45f && stickId < 0) { stickId = id; stickOx = x; stickOy = y; stickX = 0f; stickY = 0f }
         else if (camera && x >= width * 0.45f && camId < 0) { camId = id; camLx = x; camLy = y; camRx = 0f; camRy = 0f; camMx = 0f; camMy = 0f; camAt = android.os.SystemClock.uptimeMillis(); stopTurning() }
@@ -336,7 +390,13 @@ class PadControls(
             return
         }
         if (id == camId && cameraDead > 0f) {
-            val dx = (x - camLx) / unit; val dy = (y - camLy) / unit
+            if (slack > 0f) {
+                if (hypot(x - camLx, y - camLy) < slack) return
+                slack = 0f; camLx = x; camLy = y   // (from here on)
+                return
+            }
+            val fine = if (aiming) touch!!.aimTurn else 1f
+            val dx = (x - camLx) / unit * fine; val dy = (y - camLy) / unit * fine
             camLx = x; camLy = y
             if (dx * owedX < 0) owedX = 0f   // (the other way: at once, not after what was left)
             if (dy * owedY < 0) owedY = 0f
@@ -356,18 +416,24 @@ class PadControls(
         }
         if (held.containsKey(id) && held[id] != null) {   // slide from button to button
             val b = buttonAt(x, y)
-            if (b != null) held[id] = b
+            if (b != null && b.def.own?.toggle != true) held[id] = b
         }
     }
 
     private fun up(id: Int, x: Float, y: Float) {
-        held.remove(id)
+        val was = held.remove(id)
         val t = taps.remove(id)
+        val since = downAt.remove(id)
+        if (was != null && since != null) linger(was.bit, since)
+        if (id == doubleId) { doubleId = -1; if (since != null) linger(doubleBit, since) }
+        else if (doubleBit != 0 && t != null && t.x < width * 0.45f && !t.moved && android.os.SystemClock.uptimeMillis() - t.at < 250)
+            leftTapAt = android.os.SystemClock.uptimeMillis()
         if (id == stickId) { stickId = -1; stickX = 0f; stickY = 0f }
         if (id == camId) { camId = -1; if (cameraDead <= 0f) { camRx = 0f; camRy = 0f } }   // (a swipe's turn is finished)
         // a short touch that didn't move: a click there
         if (t != null && !t.moved && android.os.SystemClock.uptimeMillis() - t.at < 350) {
             onTap?.let { it(t.x, t.y); return }
+            if (touch != null) return   // (a console's game: there is no pointer)
             Kiln.mouseTo(t.x, t.y)
             Kiln.mouseButton(0, true)
             postDelayed({ Kiln.mouseButton(0, false) }, 70)
@@ -401,8 +467,19 @@ class PadControls(
     // the finger stopped moving: the camera stops turning
     private val camStop = Runnable { camRx = 0f; camRy = 0f; report() }
 
+    private fun pressed(): Int {
+        var bits = held.values.fold(on) { acc, b -> acc or (b?.bit ?: 0) }
+        if (doubleId >= 0) bits = bits or doubleBit
+        if (until.isNotEmpty()) {
+            val now = android.os.SystemClock.uptimeMillis()
+            until.values.removeAll { it <= now }
+            for (b in until.keys) bits = bits or b
+        }
+        return bits
+    }
+
     private fun report() {
-        var bits = held.values.fold(0) { acc, b -> acc or (b?.bit ?: 0) }
+        var bits = pressed()
         var lx = 0; var ly = 0
         val dead = 0.3f
         val rx = (camRx * 32767).toInt(); val ry = (-camRy * 32767).toInt()
@@ -450,6 +527,7 @@ class PadControls(
         const val UP = 0x0001; const val DOWN = 0x0002; const val LEFT = 0x0004; const val RIGHT = 0x0008
         const val LT_BIT = 0x10000; const val RT_BIT = 0x20000
         private const val DPAD_OFF = "_DPAD_OFF"   // (in a kept layout: the d-pad taken off)
+        private const val SHORTEST_MS = 110L       // in a game's own layout: the shortest press the game is given
         // with cameraDead: units of drag turned in a second with the stick fully over; the most and least left to turn
         private const val TURN_UNITS = 11f
         private const val OWED_MOST = 9f

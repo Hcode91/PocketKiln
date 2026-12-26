@@ -82,6 +82,8 @@ data class GameConfig(
     /** PS3: SPU code the recompiler doesn't find in the EBOOT by itself ("ea:size:ls" in hex, as the PS3 player's log
      *  names it: "SPU code to recompile"). */
     val spuImages: List<String> = emptyList(),
+    /** The on-screen pad laid out for this game ("touch_pad", as TouchPad reads it); "": the console's own buttons. */
+    val touchPadJson: String = "",
     /** OHRRPGCE games: the key each controller button presses in the game ("A" to "ENTER": Android KEYCODE_ names). */
     val padKeys: Map<String, String> = emptyMap(),
     /** Electron (desktop HTML5) games: the keyboard shortcuts on the key bar, as [["label", "key"], ...] (DOM key names). */
@@ -153,7 +155,9 @@ data class GameConfig(
     val sha1s get() = listOf(sha1) + otherSha1
     /** A button of the "pad" layout: what it does ([label]), its controller button (A, B, X, Y, LB, RB, LT, RT, START,
      *  BACK, LS, RS) and the symbol drawn on it (ButtonIcons; the label when empty). */
-    data class PadButton(val label: String, val button: String, val icon: String)
+    data class PadButton(val label: String, val button: String, val icon: String,
+                         /** In a layout of the game's own (TouchPad): where and how. Null: the usual place. */
+                         val own: TouchPad.Own? = null)
     val isIphone get() = platform.startsWith("iphone")
     /** A PS Vita game: its decrypted eboot.elf recompiled, run from its own folder on the Vita player (libkilnvita.so). */
     val isVita get() = platform == "vita"
@@ -322,6 +326,7 @@ object GameCatalog {
             padStick = j.optBoolean("pad_stick", false),
             padCamera = j.optBoolean("pad_camera", false),
             padCameraMouse = j.optBoolean("pad_camera_mouse", false),
+            touchPadJson = j.optJSONObject("touch_pad")?.toString() ?: "",
             spuImages = j.optJSONArray("spu_images")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
         )
     }

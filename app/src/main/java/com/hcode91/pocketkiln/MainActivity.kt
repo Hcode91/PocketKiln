@@ -2772,6 +2772,7 @@ class MainActivity : Activity() {
                 .putExtra("eboot", File(path, cfg.exe).path)
                 .putExtra("game", path)
                 .putExtra("save", saveDir(cfg).apply { mkdirs() }.path)
+                .putExtra("touchPad", cfg.touchPadJson)
                 .putExtra("logDir", LogReport.prepareRun(this, cfg.id).path))
             return
         }
