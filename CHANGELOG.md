@@ -4,6 +4,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PS3 (inFAMOUS): the see-through pieces of picture that floated about in front of the sky are gone: they were its heat haze, whose small movements to the left and up were taken for huge ones to the right and down.
+- PS3: what the game's helper programs hand to each other and to the graphics is now read in the order it was written on a phone's processor too. That's the likely cause of the huge stretched shapes in inFAMOUS. (PS3 games need a rebuild for all of it.)
+- PS3: the camera turns as far as the finger is dragged, however quick the swipe, and slow drags turn it too.
 - PS3: the GPU's buffers stay open for writing (where the driver can), instead of being opened and closed for every write: on an Adreno 840 that was half of each of inFAMOUS's frames.
 - PS3: fires, smoke and sparks are sent to the GPU the way models are (0.20.0-alpha 842cbab ran inFAMOUS's city at a frame a second on an Adreno 840); the log breaks down where drawing time goes.
 - PS3: inFAMOUS looks as it does on the console: the red sky and its light, reflections, surfaces lit from the right side, fires, smoke, sparks and lightning, and in-game video in its own colours. Shadows are drawn in a few dozen draws instead of thousands, and the log says what the graphics thread waits for.

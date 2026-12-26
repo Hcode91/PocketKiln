@@ -49,7 +49,7 @@ class Ps3GameActivity : Activity(), SurfaceHolder.Callback {
         window.attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         view = SurfaceView(this)
         view.holder.addCallback(this)
-        val pad = PadControls(this, BUTTONS, stick = true, camera = true) { b, lx, ly, rx, ry, _, _ ->
+        val pad = PadControls(this, BUTTONS, stick = true, camera = true, cameraDead = 0.44f) { b, lx, ly, rx, ry, _, _ ->
             touchButtons = ps3Bits(b)
             touchSticks = intArrayOf(stick(lx), stick(-ly), stick(rx), stick(-ry))
             sendPad()

@@ -107,20 +107,21 @@ int main(int argc, char** argv) {
         }).detach();
     }
     // KILN_PS3_CONTROL=file: "buttons(hex) milliseconds" written there is pressed (digital1 << 8 | digital2), and the file emptied;
+    // a third number (hex) is the sticks for as long: RX RY LX LY, a byte each, 80 the middle;
     // "0 0" writes the next frame out (rsx_gl.cpp, to KILN_RSX_DUMP_DIR)
     if (const char* cf = getenv("KILN_PS3_CONTROL")) {
         std::string f = cf;
         std::thread([f] {
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                unsigned b = 0, ms = 0;
-                if (FILE* h = std::fopen(f.c_str(), "r")) { int n = std::fscanf(h, "%x %u", &b, &ms); std::fclose(h); if (n != 2) continue; }
+                unsigned b = 0, ms = 0, st = 0x80808080;
+                if (FILE* h = std::fopen(f.c_str(), "r")) { int n = std::fscanf(h, "%x %u %x", &b, &ms, &st); std::fclose(h); if (n < 2) continue; }
                 else continue;
                 if (FILE* h = std::fopen(f.c_str(), "w")) std::fclose(h);
                 if (!ms) { g_rsx_dump = 1; continue; }
-                g_pad_buttons = b;
+                g_pad_buttons = b; g_pad_sticks = st;
                 std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-                g_pad_buttons = 0;
+                g_pad_buttons = 0; g_pad_sticks = 0x80808080;
             }
         }).detach();
     }

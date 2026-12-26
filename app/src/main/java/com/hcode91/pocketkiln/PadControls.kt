@@ -34,6 +34,12 @@ class PadControls(
     private val camera: Boolean = false,
     /** The camera drag moves the mouse (Kiln.mouseMove) rather than pushing the right stick. */
     private val cameraMouse: Boolean = false,
+    /**
+     * Above 0: a camera drag is a distance to turn, not a speed. The right stick is held over until the camera has
+     * turned as far as the finger went, however quick the swipe was; this is how far the game's stick has to go
+     * before the camera moves at all (its dead zone, 0..1), so slow drags turn it too.
+     */
+    private val cameraDead: Float = 0f,
     private val onChange: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) -> Unit,
 ) : View(context) {
     private class Btn(val def: GameConfig.PadButton, val bit: Int, val rgb: Int, var cx: Float = 0f, var cy: Float = 0f, var r: Float = 0f,
@@ -63,6 +69,8 @@ class PadControls(
     private var camLx = 0f; private var camLy = 0f
     private var camRx = 0f; private var camRy = 0f
     private var camAt = 0L
+    private var owedX = 0f; private var owedY = 0f   // with cameraDead: the drag not turned yet, in units
+    private var owedAt = 0L                          // when the turning was last worked out (0: not turning)
     private var camMx = 0f; private var camMy = 0f   // mouse movement not sent yet (under a count)
 
     // ---- the player's own layout: where they have put each button and how big (edit mode), kept for the game ----
@@ -109,7 +117,7 @@ class PadControls(
     }
     fun startEditing() {
         if (layoutKey == null || editing) return
-        held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f
+        held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f; stopTurning()
         report()
         editing = true; chosen = null; dragId = -1
         invalidate()
@@ -294,7 +302,7 @@ class PadControls(
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> down(e.getPointerId(i), e.getX(i), e.getY(i))
             MotionEvent.ACTION_MOVE -> for (k in 0 until e.pointerCount) move(e.getPointerId(k), e.getX(k), e.getY(k))
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> up(e.getPointerId(i), e.getX(i), e.getY(i))
-            MotionEvent.ACTION_CANCEL -> { held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f }
+            MotionEvent.ACTION_CANCEL -> { held.clear(); taps.clear(); stickId = -1; stickX = 0f; stickY = 0f; camId = -1; camRx = 0f; camRy = 0f; stopTurning() }
         }
         report()
         invalidate()
@@ -307,7 +315,7 @@ class PadControls(
         held[id] = null
         taps[id] = Tap(x, y, android.os.SystemClock.uptimeMillis())
         if (x < width * 0.45f && stickId < 0) { stickId = id; stickOx = x; stickOy = y; stickX = 0f; stickY = 0f }
-        else if (camera && x >= width * 0.45f && camId < 0) { camId = id; camLx = x; camLy = y; camRx = 0f; camRy = 0f; camMx = 0f; camMy = 0f; camAt = android.os.SystemClock.uptimeMillis() }
+        else if (camera && x >= width * 0.45f && camId < 0) { camId = id; camLx = x; camLy = y; camRx = 0f; camRy = 0f; camMx = 0f; camMy = 0f; camAt = android.os.SystemClock.uptimeMillis(); stopTurning() }
     }
 
     private fun move(id: Int, x: Float, y: Float) {
@@ -325,6 +333,15 @@ class PadControls(
             camLx = x; camLy = y
             val ix = camMx.toInt(); val iy = camMy.toInt()
             if (ix != 0 || iy != 0) { Kiln.mouseMove(ix, iy); camMx -= ix; camMy -= iy }
+            return
+        }
+        if (id == camId && cameraDead > 0f) {
+            val dx = (x - camLx) / unit; val dy = (y - camLy) / unit
+            camLx = x; camLy = y
+            if (dx * owedX < 0) owedX = 0f   // (the other way: at once, not after what was left)
+            if (dy * owedY < 0) owedY = 0f
+            owedX = (owedX + dx).coerceIn(-OWED_MOST, OWED_MOST); owedY = (owedY + dy).coerceIn(-OWED_MOST, OWED_MOST)
+            if (owedAt == 0L && hypot(owedX, owedY) > OWED_LEAST) { owedAt = android.os.SystemClock.uptimeMillis(); turnOn(16f) }
             return
         }
         if (id == camId) {
@@ -347,7 +364,7 @@ class PadControls(
         held.remove(id)
         val t = taps.remove(id)
         if (id == stickId) { stickId = -1; stickX = 0f; stickY = 0f }
-        if (id == camId) { camId = -1; camRx = 0f; camRy = 0f }
+        if (id == camId) { camId = -1; if (cameraDead <= 0f) { camRx = 0f; camRy = 0f } }   // (a swipe's turn is finished)
         // a short touch that didn't move: a click there
         if (t != null && !t.moved && android.os.SystemClock.uptimeMillis() - t.at < 350) {
             onTap?.let { it(t.x, t.y); return }
@@ -355,6 +372,30 @@ class PadControls(
             Kiln.mouseButton(0, true)
             postDelayed({ Kiln.mouseButton(0, false) }, 70)
         }
+    }
+
+    // with cameraDead: the stick for what's left to turn, held for [ms]; fully over while there's much, less near the end
+    private fun turnOn(ms: Float) {
+        val m = hypot(owedX, owedY)
+        if (m < OWED_LEAST) { stopTurning(); return }
+        val p = (m / (TURN_UNITS * 0.1f)).coerceAtMost(1f)
+        val push = (cameraDead + (1f - cameraDead) * p) / m
+        camRx = owedX * push; camRy = owedY * push
+        val left = (1f - TURN_UNITS * p * ms / 1000f / m).coerceAtLeast(0f)
+        owedX *= left; owedY *= left
+        removeCallbacks(turnMore); postOnAnimation(turnMore)
+    }
+    private val turnMore = Runnable {
+        val now = android.os.SystemClock.uptimeMillis()
+        val ms = (now - owedAt).coerceIn(1, 50).toFloat()
+        owedAt = now
+        turnOn(ms)
+        report()
+    }
+    private fun stopTurning() {
+        if (cameraDead <= 0f) return
+        owedX = 0f; owedY = 0f; owedAt = 0L; camRx = 0f; camRy = 0f
+        removeCallbacks(turnMore)
     }
 
     // the finger stopped moving: the camera stops turning
@@ -409,6 +450,10 @@ class PadControls(
         const val UP = 0x0001; const val DOWN = 0x0002; const val LEFT = 0x0004; const val RIGHT = 0x0008
         const val LT_BIT = 0x10000; const val RT_BIT = 0x20000
         private const val DPAD_OFF = "_DPAD_OFF"   // (in a kept layout: the d-pad taken off)
+        // with cameraDead: units of drag turned in a second with the stick fully over; the most and least left to turn
+        private const val TURN_UNITS = 11f
+        private const val OWED_MOST = 9f
+        private const val OWED_LEAST = 0.03f
         /** Mouse counts for a drag of one unit (a tenth of the screen's short side), with "pad_camera_mouse" */
         const val MOUSE_PER_UNIT = 120f
         /** A button's bit in the state reported (as named in "pad_buttons"), 0 if unknown. */

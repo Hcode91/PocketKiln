@@ -315,9 +315,14 @@ static void dma(SpuCore& s, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t si
         static std::atomic<int> left{40};
         if (ea < w1 && ea + size > w0 && left-- > 0) log("SPU %s: %s %08X (%X bytes) ls %05X", s.name.c_str(), put ? "PUT" : "GET", ea, size, lsa);
     }
-    if (put) memcpy(PPUMEM + ea, s.ls + lsa, size);
-    else {
+    // (transfers are seen in the order they were asked for, as after the tag waits, fences and barriers of real ones, which
+    // do nothing here: what an SPU puts out before it says so is there when that is read. See r32_after)
+    if (put) {
+        std::atomic_thread_fence(std::memory_order_release);
+        memcpy(PPUMEM + ea, s.ls + lsa, size);
+    } else {
         memcpy(s.ls + lsa, PPUMEM + ea, size);
+        std::atomic_thread_fence(std::memory_order_acquire);
         s.got_bytes += size;
         s.ls_written(lsa, size);
         s.note_load(lsa, ea, size);
@@ -380,6 +385,7 @@ void SpuCore::mfc_cmd(uint32_t cmd) {
             LineLock g(ea);
             memcpy(reserve_data, PPUMEM + ea, 128);
         }
+        std::atomic_thread_fence(std::memory_order_acquire);
         memcpy(ls + (mfc_lsa & (LS_SIZE - 128)), reserve_data, 128);
         ls_written(mfc_lsa & (LS_SIZE - 128), 128);
         reserved = true;
@@ -393,6 +399,7 @@ void SpuCore::mfc_cmd(uint32_t cmd) {
         if (reserved && reserve_ea == ea && !memcmp(PPUMEM + ea, reserve_data, 128)) {
             // only the bytes the SPU changed: a PPU thread's plain store elsewhere in the line at this moment stays
             const uint8_t* now = ls + (mfc_lsa & (LS_SIZE - 128));
+            std::atomic_thread_fence(std::memory_order_release);   // (taking the lock alone lets earlier PUTs come after)
             for (int i = 0; i < 128; ++i) if (now[i] != reserve_data[i]) __atomic_store_n(PPUMEM + ea + i, now[i], __ATOMIC_RELAXED);
             atomic_stat = 0;
         } else {
@@ -404,6 +411,7 @@ void SpuCore::mfc_cmd(uint32_t cmd) {
     case 0xB0: case 0xB8: {   // PUTLLUC / PUTQLLUC
         uint32_t ea = mfc_eal & ~127u;
         LineLock g(ea);
+        std::atomic_thread_fence(std::memory_order_release);
         memcpy(PPUMEM + ea, ls + (mfc_lsa & (LS_SIZE - 128)), 128);
         if (reserved && reserve_ea == ea) reserved = false;
         atomic_stat = 2;

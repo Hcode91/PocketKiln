@@ -42,6 +42,12 @@ inline uint16_t r16(uint32_t a) { uint16_t v; memcpy(&v, PPUMEM + a, 2); return 
 inline void w32(uint32_t a, uint32_t v) { st32(a, v); }
 inline void w64(uint32_t a, uint64_t v) { st64(a, v); }
 inline void w16(uint32_t a, uint16_t v) { st16(a, v); }
+// A word that tells another thread that something else in memory is ready (or done with): the RSX's PUT and GET, its
+// labels, a command that is patched in. The PS3's processors and its MFC keep such things in order where a program asks;
+// a phone's processor moves plain reads and writes past each other freely (a PC's hardly does), and the reader then saw
+// the word before what it stands for: half of a model's vertices, or an old matrix.
+inline uint32_t r32_after(uint32_t a) { return __builtin_bswap32(__atomic_load_n((const uint32_t*)(PPUMEM + a), __ATOMIC_ACQUIRE)); }
+inline void w32_after(uint32_t a, uint32_t v) { __atomic_store_n((uint32_t*)(PPUMEM + a), __builtin_bswap32(v), __ATOMIC_RELEASE); }
 inline std::string rstr(uint32_t a, size_t max = 4096) {
     std::string s;
     if (!a) return s;

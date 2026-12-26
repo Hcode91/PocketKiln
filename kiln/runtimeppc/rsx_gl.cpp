@@ -873,9 +873,19 @@ struct FpWays {
     bool bounds = false;             // the depth bounds test
     bool r32out = false;             // its outputs are the full registers
     bool zout = false;               // it gives the depth too (R1's z)
+    bool parted = false;             // its colour is added with its sign (see signed_blend)
     int alpha = 0;                   // the alpha test: GL's comparison, 0 off. (Built in only where it's on: a program
                                      // that can discard keeps a GPU from testing depth before it runs)
 };
+// The RSX can blend with a colour's bytes as signed numbers (equations F006: added, F005: taken away): 255 is -1, 254 is
+// -2, and a program gives 1 more for what's below 0. GL can't, so such a draw is made twice: what's above 0 added, then
+// what's below 0 taken away (u_at.z: which). inFAMOUS moves the picture about behind its heat haze that way, by a little
+// to either side of a middle of 0.5: added as they are, the -1s were 255s, and the haze had hard-edged pieces of the
+// picture floating in it.
+bool signed_blend() {
+    const uint32_t eq = R(0x320) & 0xFFFF, fmt = R(0x208) & 31;
+    return (R(0x310) & 1) && (eq == 0xF005 || eq == 0xF006) && fmt != 0xB && fmt != 0xC && fmt != 0xD;   // (not the float formats)
+}
 bool bounds_on();
 int alpha_now() { uint32_t f = R(0x308); return R(0x304) && f >= 0x200 && f < 0x207 ? (int)f : 0; }
 FpWays ways_now(uint32_t units) {
@@ -887,6 +897,7 @@ FpWays ways_now(uint32_t units) {
     w.r32out = (R(0x1D60) & 0x40) != 0;
     w.zout = (R(0x1D60) & 0xE) != 0;
     w.alpha = alpha_now();
+    w.parted = signed_blend();
     return w;
 }
 FpInfo translate_fp(const FpProgram& p, int nout, const FpWays& ways) {
@@ -1040,6 +1051,7 @@ FpInfo translate_fp(const FpProgram& p, int nout, const FpWays& ways) {
     s += body;
     s += outs;
     if (nout == 0) s += "f0 = vec4(0.0);\n";
+    if (ways.parted) s += "f0.rgb = clamp(f0.rgb, 0.0, 1.0);\nf0.rgb = max((f0.rgb - step(0.501, f0.rgb)) * u_at.z, 0.0);\n";
     if (ways.alpha) {   // (u_at.y: the reference)
         static const char* pass_if[7] = {"false", "f0.a < u_at.y", "f0.a == u_at.y", "f0.a <= u_at.y", "f0.a > u_at.y", "f0.a != u_at.y", "f0.a >= u_at.y"};
         s += fmt("if (!(%s)) discard;\n", pass_if[ways.alpha - 0x200]);
@@ -1122,7 +1134,7 @@ const GlProgram* program_for(const FpProgram& fp, int nout, FpWays ways) {
     fp_split(fp, &code, nullptr);
     key.append((const char*)code.data(), code.size() * 4);
     key += (char)('0' + nout);
-    const uint32_t w[6] = {ways.signs, ways.shadow, ways.cube, (uint32_t)ways.alpha, ways.bounds, (uint32_t)ways.r32out | (uint32_t)ways.zout << 1};
+    const uint32_t w[6] = {ways.signs, ways.shadow, ways.cube, (uint32_t)ways.alpha, ways.bounds, (uint32_t)ways.r32out | (uint32_t)ways.zout << 1 | (uint32_t)ways.parted << 2};
     key.append((const char*)w, sizeof w);
     auto it = g_progs.find(key);
     if (it != g_progs.end()) return it->second.prog ? &it->second : nullptr;
@@ -1540,7 +1552,7 @@ std::unordered_map<uint64_t, const GlProgram*> g_prog_by_hash;   // (null: one t
 const GlProgram* program_now(const FpNow& f, int nout) {
     const FpWays w = ways_now(f.units);
     uint64_t key = mix64(mix64(vp_hash(), f.hash), (uint64_t)w.signs << 48 | (uint64_t)w.cube << 32 | (uint64_t)w.shadow << 16 | (uint64_t)(w.alpha & 0xF) << 11 | (uint64_t)(w.alpha != 0) << 15
-                         | (uint64_t)w.zout << 10 | (uint64_t)w.bounds << 9 | (uint64_t)w.r32out << 8 | (uint64_t)nout);
+                         | (uint64_t)w.zout << 10 | (uint64_t)w.bounds << 9 | (uint64_t)w.r32out << 8 | (uint64_t)w.parted << 7 | (uint64_t)nout);
     auto it = g_prog_by_hash.find(key);
     if (it != g_prog_by_hash.end()) return it->second;
     const GlProgram* gp = program_for(load_fp(), nout, w);
@@ -2037,6 +2049,13 @@ void batch_add(const GlProgram& gp, Mesh& m) {
 }
 }  // namespace
 
+// GL told for the second part of a signed_blend draw (its alpha was dealt with in the first)
+static void below_zero(const GlProgram& gp, uint32_t cm) {
+    glUniform4f(gp.u_at, 0, (R(0x30C) & 0xFF) / 255.f, -1, 0);
+    glBlendEquation((R(0x320) & 0xFFFF) == 0xF005 ? GL_FUNC_ADD : GL_FUNC_REVERSE_SUBTRACT);
+    glColorMask((cm & 0x00010000) != 0, (cm & 0x00000100) != 0, (cm & 0x00000001) != 0, GL_FALSE);
+}
+
 bool rsx_gl_draw_kept() {
     static const bool off = getenv("KILN_RSX_GL_LOG") != nullptr || getenv("KILN_RSX_PLAIN") != nullptr;   // (desktop: the draw log, or comparing)
     if (off || g_dumping) { batch_end(); return false; }
@@ -2201,7 +2220,7 @@ bool rsx_gl_draw_kept() {
         bool k = gp->known;
         float vs[4] = {f32(R(0xA30)), f32(R(0xA34)), f32(R(0xA38)), f32(R(0xA3C))}, vo[4] = {f32(R(0xA20)), f32(R(0xA24)), f32(R(0xA28)), f32(R(0xA2C))};
         float fb[4] = {(float)tg.W, (float)tg.H, (!g_depth_clamp && has_depth) ? 1.f : 0.f, 0};
-        float at[4] = {0, (R(0x30C) & 0xFF) / 255.f, 0, 0};
+        float at[4] = {0, (R(0x30C) & 0xFF) / 255.f, 1, 0};
         if (!k || memcmp(vs, gp->c_vs, 16)) { glUniform4fv(gp->u_vs, 1, vs); memcpy(gp->c_vs, vs, 16); }
         if (!k || memcmp(vo, gp->c_vo, 16)) { glUniform4fv(gp->u_vo, 1, vo); memcpy(gp->c_vo, vo, 16); }
         if (!k || memcmp(fb, gp->c_fb, 16)) { glUniform4fv(gp->u_fb, 1, fb); memcpy(gp->c_fb, fb, 16); }
@@ -2238,7 +2257,7 @@ bool rsx_gl_draw_kept() {
         }
         return GL_ONE;
     };
-    auto equation = [](uint32_t e) -> GLenum { return e == 0x800A || e == 0x800B || e == 0x8007 || e == 0x8008 ? e : GL_FUNC_ADD; };
+    auto equation = [](uint32_t e) -> GLenum { return e == 0xF005 ? 0x800B : e == 0x800A || e == 0x800B || e == 0x8007 || e == 0x8008 ? e : GL_FUNC_ADD; };
     if (R(0x310) & 1) {
         uint32_t sf = R(0x314), df = R(0x318), eq = R(0x320), kc = R(0x31C);
         if (n.blend != 1) { glEnable(GL_BLEND); n.blend = 1; }
@@ -2266,6 +2285,12 @@ bool rsx_gl_draw_kept() {
     } else {
         Spent spent(SP_DRAW);
         glDrawElements(GL_TRIANGLES, (GLsizei)m.count, m.itype, (const void*)(uintptr_t)m.idx.off);
+        if (signed_blend()) {   // what's below 0
+            below_zero(*gp, cm);
+            glDrawElements(GL_TRIANGLES, (GLsizei)m.count, m.itype, (const void*)(uintptr_t)m.idx.off);
+            gp->c_at[2] = -1;   // (what it was told last; and GL's equation and mask are set again by the next draw)
+            n.beq = ~0u; n.cmask = ~0u;
+        }
     }
     tris += m.count / 3;
     ++g_st_kept_draws;
@@ -2476,7 +2501,7 @@ void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>
         glBindTexture(GL_TEXTURE_2D, g_depths[s.depth_ea].packed);
         glUniform2f(gp->u_bd, f32(R(0x384)), f32(R(0x388)));
     }
-    glUniform4f(gp->u_at, 0, (R(0x30C) & 0xFF) / 255.f, 0, 0);
+    glUniform4f(gp->u_at, 0, (R(0x30C) & 0xFF) / 255.f, 1, 0);
     if (gp->u_fc >= 0) {
         std::vector<float> fc;
         fp_split(fp, nullptr, &fc);
@@ -2509,7 +2534,7 @@ void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>
         }
         return GL_ONE;
     };
-    auto equation = [](uint32_t e) -> GLenum { return e == 0x800A || e == 0x800B || e == 0x8007 || e == 0x8008 ? e : GL_FUNC_ADD; };
+    auto equation = [](uint32_t e) -> GLenum { return e == 0xF005 ? 0x800B : e == 0x800A || e == 0x800B || e == 0x8007 || e == 0x8008 ? e : GL_FUNC_ADD; };
     if (R(0x310) & 1) {
         glEnable(GL_BLEND);
         uint32_t sf = R(0x314), df = R(0x318), eq = R(0x320), kc = R(0x31C);
@@ -2551,6 +2576,7 @@ void rsx_gl_draw(const std::vector<uint32_t>& indices, const std::vector<ImmVtx>
     }
     if (has_depth && (depth_write || ((R(0x328) & 1) && ((R(0x32C) | R(0x34C)) & 0xFF)))) depth_written(s.depth_ea);
     glDrawElements(GL_TRIANGLES, (GLsizei)tri.size(), GL_UNSIGNED_INT, nullptr);
+    if (signed_blend()) { below_zero(*gp, cm); glDrawElements(GL_TRIANGLES, (GLsizei)tri.size(), GL_UNSIGNED_INT, nullptr); }
     tris += tri.size() / 3;
     stats();
 }

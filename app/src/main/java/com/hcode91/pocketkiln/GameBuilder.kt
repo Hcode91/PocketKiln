@@ -94,7 +94,7 @@ object GameBuilder {
         else if (cfg.isPs2) PS2_RECOMP_VERSION
         else if (cfg.isIphone || cfg.isVita) BuildConfig.ARM_RECOMP_VERSION else BuildConfig.RECOMP_VERSION
     /** The PS3 recompiler's version (kiln/src/recomp_ppu.cpp): raised when what it writes changes. */
-    const val PS3_RECOMP_VERSION = 7
+    const val PS3_RECOMP_VERSION = 8
     /** The PS2 recompiler's version (kiln/src/recomp_ee.cpp): raised when what it writes changes. */
     const val PS2_RECOMP_VERSION = 4
 

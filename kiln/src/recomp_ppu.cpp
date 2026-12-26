@@ -384,7 +384,9 @@ struct Ctx {
         }
         case 33: return crop("!(a_|b_)");     // crnor
         case 129: return crop("a_&!b_");      // crandc
-        case 150: return ";";                 // isync
+        // isync: after reading a word that says something is ready, what's read next is read after it (a phone's processor
+        // doesn't keep plain reads in order by itself, nor does the C compiler)
+        case 150: return "__atomic_thread_fence(__ATOMIC_ACQUIRE);";
         case 193: return crop("a_^b_");       // crxor
         case 225: return crop("!(a_&b_)");    // crnand
         case 257: return crop("a_&b_");       // crand

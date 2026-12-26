@@ -42,8 +42,8 @@ static void map_io(uint32_t ea, uint32_t io, uint32_t size) {
 }
 
 // ---------------------------------------------------------------- the RSX thread
-static uint32_t ctrl_put() { return r32(g_gcm.control_addr); }
-static uint32_t ctrl_get() { return r32(g_gcm.control_addr + 4); }
+static uint32_t ctrl_put() { return r32_after(g_gcm.control_addr); }
+static uint32_t ctrl_get() { return r32_after(g_gcm.control_addr + 4); }
 
 void rsx_method(uint32_t m, uint32_t arg);   // rsx_soft.cpp
 bool rsx_gl_active();                        // rsx_gl.cpp
@@ -119,26 +119,26 @@ static void method(uint32_t m, uint32_t arg) {
     }
     rsx_method(m, arg);
     switch (m) {
-    case 0x0050: w32(g_gcm.control_addr + 8, arg); break;                   // SET_REFERENCE
+    case 0x0050: w32_after(g_gcm.control_addr + 8, arg); break;                   // SET_REFERENCE
     case 0x0064: g_gcm.sem_offset_406e = arg; break;                       // SEMAPHORE_OFFSET
     case 0x0068: {                                                          // SEMAPHORE_ACQUIRE
         uint32_t a = g_gcm.label_addr + g_gcm.sem_offset_406e;
         auto t0 = std::chrono::steady_clock::now();
-        while (r32(a) != arg) {
+        while (r32_after(a) != arg) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
             if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) {
-                log("RSX: semaphore %08X stuck at %X (waiting for %X); going on", a, r32(a), arg);
+                log("RSX: semaphore %08X stuck at %X (waiting for %X); going on", a, r32_after(a), arg);
                 break;
             }
         }
         break;
     }
-    case 0x006C: w32(g_gcm.label_addr + g_gcm.sem_offset_406e, arg); break;   // SEMAPHORE_RELEASE
+    case 0x006C: w32_after(g_gcm.label_addr + g_gcm.sem_offset_406e, arg); break;   // SEMAPHORE_RELEASE
     case 0x1D6C: g_gcm.sem_offset_4097 = arg; break;
     case 0x1D70:   // BACK_END_WRITE_SEMAPHORE_RELEASE
-        w32(g_gcm.label_addr + g_gcm.sem_offset_4097, (arg & 0xFF00FF00) | ((arg & 0xFF) << 16) | ((arg >> 16) & 0xFF));
+        w32_after(g_gcm.label_addr + g_gcm.sem_offset_4097, (arg & 0xFF00FF00) | ((arg & 0xFF) << 16) | ((arg >> 16) & 0xFF));
         break;
-    case 0x1D74: w32(g_gcm.label_addr + g_gcm.sem_offset_4097, arg); break;   // TEXTURE_READ_SEMAPHORE_RELEASE
+    case 0x1D74: w32_after(g_gcm.label_addr + g_gcm.sem_offset_4097, arg); break;   // TEXTURE_READ_SEMAPHORE_RELEASE
     case 0xFEAC: do_flip(arg); break;                                       // GCM_FLIP_COMMAND
     case 0xEB00: if (g_gcm.user_handler) call_guest(g_gcm.user_handler, {arg}); break;   // GCM_SET_USER_COMMAND
     case 0xE944: if (g_gcm.queue_handler) call_guest(g_gcm.queue_handler, {1}); break;   // GCM_DRIVER_QUEUE
@@ -163,18 +163,18 @@ static void rsx_thread() {
             log("RSX: GET %08X isn't mapped; stopping the FIFO", get);
             return;
         }
-        uint32_t cmd = r32(ea);
+        uint32_t cmd = r32_after(ea);   // (it may be one patched in just now)
         if (g_trace >= 3) log("RSX %08X: %08X (put %08X)", get, cmd, put);
-        if ((cmd & 0xE0000003) == 0x20000000) { w32(g_gcm.control_addr + 4, cmd & 0x1FFFFFFC); continue; }   // old jump
-        if ((cmd & 3) == 1) { w32(g_gcm.control_addr + 4, cmd & 0xFFFFFFFC); continue; }                       // jump
-        if ((cmd & 3) == 2) { call_stack.push_back(get + 4); w32(g_gcm.control_addr + 4, cmd & 0xFFFFFFFC); continue; }
+        if ((cmd & 0xE0000003) == 0x20000000) { w32_after(g_gcm.control_addr + 4, cmd & 0x1FFFFFFC); continue; }   // old jump
+        if ((cmd & 3) == 1) { w32_after(g_gcm.control_addr + 4, cmd & 0xFFFFFFFC); continue; }                       // jump
+        if ((cmd & 3) == 2) { call_stack.push_back(get + 4); w32_after(g_gcm.control_addr + 4, cmd & 0xFFFFFFFC); continue; }
         if (cmd == 0x00020000) {   // return
             if (call_stack.empty()) { log("RSX: return with no call"); return; }
-            w32(g_gcm.control_addr + 4, call_stack.back());
+            w32_after(g_gcm.control_addr + 4, call_stack.back());
             call_stack.pop_back();
             continue;
         }
-        if (cmd == 0) { w32(g_gcm.control_addr + 4, get + 4); continue; }   // NOP
+        if (cmd == 0) { w32_after(g_gcm.control_addr + 4, get + 4); continue; }   // NOP
         if (cmd == 0xFFFFFFFF) {
             // a jump the game patches in later (to a segment an SPU job builds). Wait for it a while; if it never
             // comes, step over it (what follows is NOPs up to the next segment) so frames keep going
@@ -188,13 +188,13 @@ static void rsx_thread() {
             }
             static int warned = 0;
             if (warned++ < 5) log("RSX: unpatched jump at %08X; stepping over it", get);
-            w32(g_gcm.control_addr + 4, get + 4);
+            w32_after(g_gcm.control_addr + 4, get + 4);
             continue;
         }
         uint32_t count = (cmd >> 18) & 0x7FF, m = cmd & 0xFFFC;
         bool noinc = (cmd & 0x40000000) != 0;
         for (uint32_t i = 0; i < count; ++i) method(noinc ? m : m + 4 * i, r32(ea + 4 + 4 * i));
-        w32(g_gcm.control_addr + 4, get + 4 + 4 * count);
+        w32_after(g_gcm.control_addr + 4, get + 4 + 4 * count);
     }
 }
 
@@ -223,7 +223,7 @@ static uint64_t gcm_callback(PPU* c) {
     uint32_t next = (idx + 1) % g_gcm.fragments;
     uint32_t begin = base + next * 0x8000 + (next == 0 ? 0x1000 : 0);
     uint32_t frag_off = next * 0x8000, frag_end = frag_off + 0x8000;
-    w32(g_gcm.control_addr, cur - base);   // flush: the RSX may read up to the jump
+    w32_after(g_gcm.control_addr, cur - base);   // flush: the RSX may read up to the jump
     w32(cur, 0x20000000 | (begin - base));
     // wait until GET is outside the fragment we're about to write
     for (;;) {
