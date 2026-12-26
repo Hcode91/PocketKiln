@@ -4,6 +4,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PS3: the GPU's buffers stay open for writing (where the driver can), instead of being opened and closed for every write: on an Adreno 840 that was half of each of inFAMOUS's frames.
 - PS3: fires, smoke and sparks are sent to the GPU the way models are (0.20.0-alpha 842cbab ran inFAMOUS's city at a frame a second on an Adreno 840); the log breaks down where drawing time goes.
 - PS3: inFAMOUS looks as it does on the console: the red sky and its light, reflections, surfaces lit from the right side, fires, smoke, sparks and lightning, and in-game video in its own colours. Shadows are drawn in a few dozen draws instead of thousands, and the log says what the graphics thread waits for.
 - PS3 (inFAMOUS): **much less work for the phone in every frame.** The game's helper programs (visibility, animation, sound) take well under half the processor time they did: all of their code is recompiled now (five modules and part of the sound engine were missed), and their instructions use the phone's vector unit properly. The main code keeps its registers in the phone's own instead of in memory, and loading a vector takes 9 instructions instead of 38. The graphics thread no longer compares the whole city's vertices and textures with memory every frame. The game needs building again for this one.
