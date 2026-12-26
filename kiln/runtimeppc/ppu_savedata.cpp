@@ -33,6 +33,9 @@ void mkdirs(const std::string& p) {
 }
 bool is_dir(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode); }
 
+// CellSaveDataCBResult, the callbacks' first argument: {result, progressBarInc, errNeedSizeKB, invalidMsg*, userdata*}. The
+// last is what the game gave the call for itself: inFAMOUS keeps all it knows of its save there.
+
 // scratch guest memory for the structures handed to the callbacks, one block per thread
 uint32_t scratch() {
     thread_local uint32_t blk = 0;
@@ -92,11 +95,12 @@ void fill_list(uint32_t listGet, uint32_t setBuf, const std::vector<std::string>
 }
 
 // the stat callback, then the file callback until the game is done
-uint32_t run_save(const char* what, bool saving, const std::string& d, uint32_t setBuf, uint32_t funcStat, uint32_t funcFile) {
+uint32_t run_save(const char* what, bool saving, const std::string& d, uint32_t setBuf, uint32_t funcStat, uint32_t funcFile, uint32_t user) {
     std::string path = dir_path(d);
     bool exists = is_dir(path);
     uint32_t blk = scratch();
     uint32_t res = blk, get = blk + 0x40, set = blk + 0x700, fget = blk + 0x740, fset = blk + 0x7C0;
+    w32(res + 16, user);
     // CellSaveDataStatGet
     w32(get, 20 * 1024 * 1024);
     w32(get + 4, exists ? 0 : 1);
@@ -175,6 +179,7 @@ uint32_t list_call(PPU* c, bool saving) {
     uint32_t blk = scratch();
     uint32_t res = blk, get = blk + 0x40, set = blk + 0x100;
     fill_list(get, setBuf, saves);
+    w32(res + 16, A32(7));
     call_guest(funcList, {res, get, set});
     int r = (int32_t)r32(res);
     if (r < 0) { log("save data list: callback answered %d", r); return ERR_CBRESULT; }
@@ -188,7 +193,7 @@ uint32_t list_call(PPU* c, bool saving) {
         log("save data list: nothing to %s, as if the player backed out", saving ? "save to" : "load");
         return RET_CANCEL;
     }
-    return run_save(saving ? "save data save" : "save data load", saving, pick, setBuf, funcStat, funcFile);
+    return run_save(saving ? "save data save" : "save data load", saving, pick, setBuf, funcStat, funcFile, A32(7));
 }
 HLE(cellSaveDataListLoad2) { return list_call(c, false); }
 HLE(cellSaveDataListSave2) { return list_call(c, true); }
@@ -201,25 +206,27 @@ HLE(cellSaveDataListAutoLoad) {
     uint32_t blk = scratch();
     uint32_t res = blk, get = blk + 0x40, set = blk + 0x100;
     fill_list(get, setBuf, saves);
+    const uint32_t user = (uint32_t)r64((uint32_t)c->r[1] + 0x70);   // (the ninth argument: on the stack)
+    w32(res + 16, user);
     call_guest(funcFixed, {res, get, set});
     int r = (int32_t)r32(res);
     if (r < 0) { log("save data auto load: fixed callback answered %d", r); return ERR_CBRESULT; }
     std::string d = r32(set) ? rstr(r32(set), 32) : "";
     if (d.empty()) return ERR_PARAM;
     if (!is_dir(dir_path(d)) && A32(1)) log("save data auto load: '%s' not there yet", d.c_str());
-    return run_save("save data auto load", false, d, setBuf, funcStat, funcFile);
+    return run_save("save data auto load", false, d, setBuf, funcStat, funcFile, user);
 }
 // (version, dirName, errDialog, setBuf, funcStat, funcFile, container, userdata)
 HLE(cellSaveDataAutoSave2) {
     std::string d = rstr(A32(1), 32);
     if (d.empty() || !A32(3) || !A32(4) || !A32(5)) return ERR_PARAM;
-    return run_save("save data auto save", true, d, A32(3), A32(4), A32(5));
+    return run_save("save data auto save", true, d, A32(3), A32(4), A32(5), A32(7));
 }
 HLE(cellSaveDataAutoLoad2) {
     std::string d = rstr(A32(1), 32);
     if (d.empty() || !A32(3) || !A32(4) || !A32(5)) return ERR_PARAM;
     if (!is_dir(dir_path(d))) { (void)ERR_NODATA; }
-    return run_save("save data auto load", false, d, A32(3), A32(4), A32(5));
+    return run_save("save data auto load", false, d, A32(3), A32(4), A32(5), A32(7));
 }
 
 }  // namespace

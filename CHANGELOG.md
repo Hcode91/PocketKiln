@@ -4,6 +4,9 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PS3: far less graphics memory in long sessions: meshes that were drawn once and textures not used for a while are let go. inFAMOUS kept up to 95,000 meshes in over a gigabyte until the phone's driver ran out, which is the likely cause of the huge stretched shapes by the police cars.
+- PS3: inFAMOUS saves and loads (its own checkpoints, and Save Game in the pause menu).
+- Magic & Mayhem is in the list now (Windows PC, 32-bit): it had been left hidden.
 - PS3 (inFAMOUS): the see-through pieces of picture that floated about in front of the sky are gone: they were its heat haze, whose small movements to the left and up were taken for huge ones to the right and down.
 - PS3: what the game's helper programs hand to each other and to the graphics is now read in the order it was written on a phone's processor too. That's the likely cause of the huge stretched shapes in inFAMOUS. (PS3 games need a rebuild for all of it.)
 - PS3: the camera turns as far as the finger is dragged, however quick the swipe, and slow drags turn it too.

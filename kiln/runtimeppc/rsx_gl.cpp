@@ -366,7 +366,7 @@ bool bind_targets(const Surface& s, bool want_depth, uint32_t& W, uint32_t& H, i
 }
 
 // ---------------------------------------------------------------- textures from memory
-struct GlTex { GLuint tex = 0; GLenum target = GL_TEXTURE_2D; uint64_t hash = 0, quick = 0, checked = 0; uint32_t same = 0; uint32_t w = 0, h = 0, levels = 1; };
+struct GlTex { GLuint tex = 0; GLenum target = GL_TEXTURE_2D; uint64_t hash = 0, quick = 0, checked = 0; uint32_t same = 0; uint32_t w = 0, h = 0, levels = 1; uint32_t bytes = 0; };   // (bytes: what it takes in GL)
 struct TexKey {
     uint32_t ea, w, h, fmt, pitch, remap, mips;
     bool operator==(const TexKey& o) const { return ea == o.ea && mips == o.mips && w == o.w && h == o.h && fmt == o.fmt && pitch == o.pitch && remap == o.remap; }
@@ -375,6 +375,7 @@ struct TexKeyHash {
     size_t operator()(const TexKey& k) const { return (size_t)mix64(mix64(mix64((uint64_t)k.ea << 32 | k.w, (uint64_t)k.h << 32 | k.fmt), k.pitch), k.remap); }
 };
 std::unordered_map<TexKey, GlTex, TexKeyHash> g_texs;
+uint64_t g_tex_bytes = 0;   // all of g_texs
 
 uint32_t level_bytes(const Tex& t) {
     uint32_t f = t.fmt & ~0x60u;
@@ -492,6 +493,9 @@ void upload_tex(const Tex& t, GlTex& g) {
         if (g.tex) { g_tex_params.erase(g.tex); glDeleteTextures(1, &g.tex); }
         glGenTextures(1, &g.tex);
         g.target = target; g.w = t.w; g.h = t.h; g.levels = n;
+        g_tex_bytes -= g.bytes; g.bytes = 0;
+        for (uint32_t k = 0; k < n; ++k) g.bytes += std::max(t.w >> k, 1u) * std::max(t.h >> k, 1u) * (flt ? 8 : 4) * (t.cube ? 6 : 1);
+        g_tex_bytes += g.bytes;
     }
     glBindTexture(target, g.tex);
     if (make) {
@@ -527,6 +531,21 @@ void upload_tex(const Tex& t, GlTex& g) {
 }
 
 GLenum wrap_mode(uint32_t m) { return m == 1 ? GL_REPEAT : m == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE; }
+
+// Now and then: the textures not drawn with for 600 frames go. A game streams its world's through the same memory, and each
+// place, size and kind there was a texture of its own for good here: inFAMOUS's only ever grew in number.
+void forget_old_textures() {
+    if (g_frame % 64) return;
+    bool any = false;
+    for (auto it = g_texs.begin(); it != g_texs.end();) {
+        GlTex& g = it->second;
+        if (g.checked + 600 >= g_frame) { ++it; continue; }
+        if (g.tex) { g_tex_params.erase(g.tex); glDeleteTextures(1, &g.tex); any = true; }
+        g_tex_bytes -= g.bytes;
+        it = g_texs.erase(it);
+    }
+    if (any) gl_touched();
+}
 
 // unit u's texture: its GL name, the wrap and channel order it needs (as g_tex_params keeps them) and what the
 // a texture that is only a corner of its GL picture (games put small targets in a big one's memory): clamping has to stop
@@ -1360,16 +1379,17 @@ extern uint64_t g_st_mesh_new, g_st_mesh_sent, g_st_kept_draws, g_st_other_draws
 uint64_t g_st_batches = 0, g_st_batched = 0, g_st_unseen = 0;
 size_t meshes_kept();
 size_t mesh_buffers();
+uint64_t mesh_bytes();
 void stats() {
     static auto last = std::chrono::steady_clock::now();
     static uint64_t last_draws = 0;
     auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::seconds(10)) return;
     double secs = std::chrono::duration<double>(now - last).count();
-    log("RSX GL: %.0f draws a second (%llu from kept meshes, %llu the long way); %zu programs, %zu textures, %zu render targets; %zu meshes kept in %zu buffers, %llu made and "
+    log("RSX GL: %.0f draws a second (%llu from kept meshes, %llu the long way); %zu programs, %zu textures (%llu MB), %zu render targets; %zu meshes kept in %zu buffers (%llu MB), %llu made and "
         "%llu arrays sent since the last line",
-        (draws - last_draws) / secs, (unsigned long long)g_st_kept_draws, (unsigned long long)g_st_other_draws, g_progs.size(), g_texs.size(), g_surfs.size(),
-        meshes_kept(), mesh_buffers(), (unsigned long long)g_st_mesh_new, (unsigned long long)g_st_mesh_sent);
+        (draws - last_draws) / secs, (unsigned long long)g_st_kept_draws, (unsigned long long)g_st_other_draws, g_progs.size(), g_texs.size(), (unsigned long long)(g_tex_bytes >> 20), g_surfs.size(),
+        meshes_kept(), mesh_buffers(), (unsigned long long)(mesh_bytes() >> 20), (unsigned long long)g_st_mesh_new, (unsigned long long)g_st_mesh_sent);
     log("RSX GL: %llu of the draws gathered into %llu (%llu of them fell where nothing shows)", (unsigned long long)g_st_batched, (unsigned long long)g_st_batches, (unsigned long long)g_st_unseen);
     {
         static uint64_t last_frame = 0;
@@ -1624,7 +1644,18 @@ void pieces_frame() {
     r.pieces.swap(g_retiring);
     g_retired.push_back(std::move(r));
 }
+// Now and then: big buffers that have had nothing in them since the last look go (the last of them; the pieces name them by number)
+void slabs_frame() {
+    if (g_frame % 256) return;
+    auto empty = [](const Slab& sl) { return sl.free.size() == 1 && sl.free.begin()->second == sl.size; };
+    while (g_slabs.size() > 1 && empty(g_slabs.back()) && empty(g_slabs[g_slabs.size() - 2])) {
+        glDeleteBuffers(1, &g_slabs.back().mem.buf);   // (that closes it too)
+        g_slabs.pop_back();
+        gl_touched();
+    }
+}
 size_t mesh_buffers() { return g_slabs.size(); }
+uint64_t mesh_bytes() { uint64_t n = 0; for (const Slab& sl : g_slabs) n += sl.size; return n; }
 
 struct MeshAttr {
     int a = 0;
@@ -1641,6 +1672,7 @@ struct Mesh {
     GLenum itype = GL_UNSIGNED_SHORT;
     std::vector<MeshAttr> attrs;
     uint64_t used = 0;       // the frame it was last drawn in
+    uint32_t seen = 0;       // how many frames it was drawn in
     uint64_t compared = 0;   // the frame its arrays were last compared with memory
     uint32_t same = 0;       // full comparisons in a row that found nothing changed
     // for a Batch: the triangles' corners and the positions, three numbers each, and the box round them
@@ -1828,13 +1860,18 @@ void drop_mesh(Mesh& m) {
     piece_give_back(m.idx);
     for (MeshAttr& at : m.attrs) piece_give_back(at.at);
 }
-// once a frame, a part of the kept meshes looked through: those not drawn for 300 frames go
+// Now and then the kept meshes are looked through: those not drawn for 300 frames go, and after a few frames already those
+// that were only ever drawn in one or two. inFAMOUS makes up to 400 meshes a picture that never come back (their indices
+// are new every time); kept as long as the rest they came to 95,000 vertex arrays and over a gigabyte, the phone's driver
+// ran out of memory (its error 0505) in the scene where huge stretched shapes were seen.
 void forget_old_meshes() {
     pieces_frame();
-    if (g_frame % 64) return;
+    slabs_frame();
+    forget_old_textures();
+    if (g_frame % 16) return;
     bool any = false;
     for (auto it = g_meshes.begin(); it != g_meshes.end();) {
-        if (it->second.used + 300 < g_frame) { drop_mesh(it->second); it = g_meshes.erase(it); any = true; }
+        if (it->second.used + (it->second.seen <= 2 ? 8 : 300) < g_frame) { drop_mesh(it->second); it = g_meshes.erase(it); any = true; }
         else ++it;
     }
     if (any) gl_touched();
@@ -2098,7 +2135,7 @@ bool rsx_gl_draw_kept() {
         mp = &it->second;
     }
     Mesh& m = *mp;
-    m.used = g_frame;
+    if (m.used != g_frame) { m.used = g_frame; ++m.seen; }
     if (m.other) { ++g_st_other_draws; batch_end(); return false; }
     if (!m.count) return true;
     // its arrays against memory: all of their bytes at the first draw of a frame; at later ones a few vertices, and

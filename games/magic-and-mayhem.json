@@ -137,6 +137,5 @@
       "do": "Controller",
       "does": "Sticks: the pointer. D-pad: scroll the map. A: left click. B: right click. LB / RB: previous / next creature. Y: pause. Start: the menu"
     }
-  ],
-  "in_progress": true
+  ]
 }
