@@ -36,6 +36,14 @@ int g_state = 0;   // 0 not tried, 1 running, -1 unavailable (software)
 // bindings or state says so here, and the next such draw sends everything again.
 bool g_now_ok = false;
 bool g_stencil_ok = false;   // (give_stencil: GL has what it was last told)
+// where the time of drawing goes, for the log: real time, so what a driver makes of a call shows
+enum { SP_WRITE, SP_ONCE, SP_BATCH, SP_MESH, SP_TEX, SP_DEPTH, SP_DRAW, SP_COUNT };
+uint64_t g_spent_ns[SP_COUNT], g_spent_n[SP_COUNT], g_write_other = 0;
+struct Spent {
+    int k; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit Spent(int k) : k(k) {}
+    ~Spent() { g_spent_ns[k] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(); ++g_spent_n[k]; }
+};
 inline void gl_touched() { g_now_ok = false; g_stencil_ok = false; }
 // the wrap and channel order each texture was last given (by GL name)
 std::unordered_map<GLuint, uint64_t> g_tex_params;
@@ -238,6 +246,7 @@ GLuint compile(GLenum type, const std::string& src);
 // texture, which a draw couldn't read itself while it's also being tested against.
 void pack_depth(GlDepth& d) {
     if (!d.dirty && d.packed) return;
+    Spent spent(SP_DEPTH);
     d.dirty = false;
     gl_touched();
     static GLuint prog[2] = {0, 0}, fbo = 0, vao = 0;
@@ -471,6 +480,7 @@ void level_pixels(const Tex& t, std::vector<uint8_t>& px) {
     }
 }
 void upload_tex(const Tex& t, GlTex& g) {
+    Spent spent(SP_TEX);
     uint32_t f = t.fmt & ~0x60u;
     bool flt = f == 0x9A || f == 0x9B || f == 0x9C;
     uint32_t n = tex_levels(t);
@@ -1348,6 +1358,16 @@ void stats() {
         (draws - last_draws) / secs, (unsigned long long)g_st_kept_draws, (unsigned long long)g_st_other_draws, g_progs.size(), g_texs.size(), g_surfs.size(),
         meshes_kept(), mesh_buffers(), (unsigned long long)g_st_mesh_new, (unsigned long long)g_st_mesh_sent);
     log("RSX GL: %llu of the draws gathered into %llu (%llu of them fell where nothing shows)", (unsigned long long)g_st_batched, (unsigned long long)g_st_batches, (unsigned long long)g_st_unseen);
+    {
+        static uint64_t last_frame = 0;
+        const double fr = (double)std::max<uint64_t>(g_frame - last_frame, 1);
+        last_frame = g_frame;
+        static const char* name[SP_COUNT] = {"writing buffers", "effects", "gathered draws", "new meshes", "textures", "depth pictures", "draw calls"};
+        std::string t;
+        for (int k = 0; k < SP_COUNT; ++k) { t += fmt("%s %s %.1f (%.0f)", k ? "," : "", name[k], g_spent_ns[k] / 1e6 / fr, g_spent_n[k] / fr); g_spent_ns[k] = g_spent_n[k] = 0; }
+        log("RSX GL: ms of each frame (times):%s; %llu buffers written the slow way", t.c_str(), (unsigned long long)g_write_other);
+        g_write_other = 0;
+    }
     g_st_batched = g_st_batches = g_st_unseen = 0;
     g_st_kept_draws = g_st_other_draws = g_st_mesh_new = g_st_mesh_sent = 0;
     last = now;
@@ -1458,7 +1478,16 @@ std::vector<Slab> g_slabs;
 struct Retired { GLsync fence = nullptr; std::vector<Piece> pieces; };
 std::vector<Piece> g_retiring;      // given back since the last fence
 std::vector<Retired> g_retired;     // oldest first
-Piece piece_new(const void* data, uint32_t bytes) {
+void slab_write(int slab, uint32_t off, const void* data, uint32_t bytes) {
+    Spent spent(SP_WRITE);
+    // (the copy-write binding: the array and index bindings are the drawing's)
+    glBindBuffer(GL_COPY_WRITE_BUFFER, g_slabs[slab].buf);
+    void* to = glMapBufferRange(GL_COPY_WRITE_BUFFER, off, bytes, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    bool ok = false;
+    if (to) { memcpy(to, data, bytes); ok = glUnmapBuffer(GL_COPY_WRITE_BUFFER) == GL_TRUE; }
+    if (!ok) { ++g_write_other; glBufferSubData(GL_COPY_WRITE_BUFFER, off, bytes, data); }
+}
+Piece piece_new(const void* data, uint32_t bytes) {   // (data null: only the room)
     Piece p;
     p.size = (std::max(bytes, 1u) + 63) & ~63u;
     for (size_t k = 0; k < g_slabs.size() && p.slab < 0; ++k) {
@@ -1482,13 +1511,7 @@ Piece piece_new(const void* data, uint32_t bytes) {
         p.slab = (int)g_slabs.size(); p.off = 0;
         g_slabs.push_back(std::move(sl));
     }
-    if (!bytes) return p;
-    // (the copy-write binding: the array and index bindings are the drawing's)
-    glBindBuffer(GL_COPY_WRITE_BUFFER, g_slabs[p.slab].buf);
-    void* to = glMapBufferRange(GL_COPY_WRITE_BUFFER, p.off, bytes, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-    bool ok = false;
-    if (to) { memcpy(to, data, bytes); ok = glUnmapBuffer(GL_COPY_WRITE_BUFFER) == GL_TRUE; }
-    if (!ok) glBufferSubData(GL_COPY_WRITE_BUFFER, p.off, bytes, data);
+    if (data && bytes) slab_write(p.slab, p.off, data, bytes);
     return p;
 }
 void piece_give_back(Piece& p) { if (p.slab >= 0) g_retiring.push_back(p); p = Piece{}; }
@@ -1664,6 +1687,7 @@ void draw_indices(std::vector<uint32_t>& idx) {
     }
 }
 void make_mesh(Mesh& m, const GlProgram& gp) {
+    Spent spent(SP_MESH);
     ++g_st_mesh_new;
     gl_touched();
     std::vector<uint32_t> idx;
@@ -1766,23 +1790,24 @@ static std::string dump_dir() { const char* d = getenv("KILN_RSX_DUMP_DIR"); ret
 
 // ---- draws whose arrays go forward once every few vertices (particles: a corner's numbers in one array, the
 // particle's own in others that move on every fourth vertex). GL has no such thing for one draw, and they're new every
-// picture, so nothing of them is kept: their vertices are written out into a buffer that is filled from end to end.
+// picture, so nothing of them is kept: their vertices are written out for the one draw.
 namespace {
-struct Ring {
-    GLenum target; GLuint buf = 0; uint32_t size, at = 0;
-    // room for n bytes, which the GPU isn't reading (a full buffer is let go, and GL gives other memory)
-    void put(const void* p, uint32_t n, uint32_t& off) {
-        if (!buf) glGenBuffers(1, &buf);
-        glBindBuffer(target, buf);
-        if (!at || at + n > size) { size = std::max(size, n); glBufferData(target, size, nullptr, GL_STREAM_DRAW); at = 0; }
-        off = at;
-        void* d = glMapBufferRange(target, at, n, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-        if (d) { memcpy(d, p, n); glUnmapBuffer(target); }
-        else glBufferSubData(target, at, n, p);
-        at = (at + n + 63) & ~63u;
+// (Through the kept meshes' slabs, in pieces filled from end to end. A streaming buffer of its own, written by
+// mapping it for every draw, went with about a millisecond of processor time a draw on an Adreno 840; writing to the
+// slabs has been cheap there.)
+constexpr uint32_t ONCE_BYTES = 512u << 10;
+Piece g_once;
+uint32_t g_once_at = 0;
+void once_put(const void* p, uint32_t n, int& slab, uint32_t& off) {
+    if (g_once.slab < 0 || g_once_at + n > g_once.size) {
+        piece_give_back(g_once);
+        g_once = piece_new(nullptr, std::max(ONCE_BYTES, n));
+        g_once_at = 0;
     }
-};
-Ring g_ring_v{GL_ARRAY_BUFFER, 0, 4u << 20}, g_ring_i{GL_ELEMENT_ARRAY_BUFFER, 0, 1u << 20};
+    slab = g_once.slab; off = g_once.off + g_once_at;
+    slab_write(slab, off, p, n);
+    g_once_at = (g_once_at + n + 63) & ~63u;
+}
 GLuint g_ring_vao = 0;
 bool steps_slowly(const GlProgram& gp) {
     for (uint32_t in = gp.inputs; in; in &= in - 1) { uint32_t f = R(0x1740 + 4 * __builtin_ctz(in)); if ((f >> 4 & 15) && f >> 16 > 1) return true; }
@@ -1790,6 +1815,7 @@ bool steps_slowly(const GlProgram& gp) {
 }
 // the draw as a mesh for once (its vertex array is g_ring_vao); false: one for rsx_gl_draw
 bool ring_mesh(Mesh& m, const GlProgram& gp) {
+    Spent spent(SP_ONCE);
     static std::vector<uint32_t> idx, tri;
     static std::vector<V4> v;
     draw_indices(idx);
@@ -1814,9 +1840,19 @@ bool ring_mesh(Mesh& m, const GlProgram& gp) {
     if (!g_ring_vao) glGenVertexArrays(1, &g_ring_vao);
     glBindVertexArray(g_ring_vao);
     g_now.vao = g_ring_vao;
-    uint32_t off, ioff;
-    g_ring_v.put(v.data(), (uint32_t)(v.size() * sizeof(V4)), off);
-    g_ring_i.put(tri.data(), (uint32_t)(tri.size() * 4), ioff);
+    // its vertices, then its indices
+    static std::vector<uint8_t> out;
+    const uint32_t vbytes = (uint32_t)(v.size() * sizeof(V4)), ibytes = (uint32_t)(tri.size() * 4);
+    out.resize(vbytes + ibytes);
+    memcpy(out.data(), v.data(), vbytes);
+    memcpy(out.data() + vbytes, tri.data(), ibytes);
+    int slab;
+    uint32_t off;
+    once_put(out.data(), vbytes + ibytes, slab, off);
+    const uint32_t ioff = off + vbytes;
+    glBindBuffer(GL_ARRAY_BUFFER, g_slabs[slab].buf);
+    static GLuint ibuf = 0;
+    if (ibuf != g_slabs[slab].buf) { ibuf = g_slabs[slab].buf; glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibuf); }
     static uint32_t on = 0;
     uint32_t want = 0;
     for (int k = 0; k < na; ++k) { want |= 1u << arr[k]; glVertexAttribPointer((GLuint)arr[k], 4, GL_FLOAT, GL_FALSE, 16, (const void*)(uintptr_t)(off + (size_t)k * n * 16)); }
@@ -1874,6 +1910,7 @@ const GlProgram* batch_prog() {
 void batch_draw() {
     Batch& b = g_batch;
     if (b.idx.empty()) return;
+    Spent spent(SP_BATCH);
     glUseProgram(b.prog.prog);
     glBindVertexArray(b.vao);
     glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
@@ -2172,7 +2209,10 @@ bool rsx_gl_draw_kept() {
         g_batch.open = true; g_batch.serial = state_serial;
         g_batch.sc[0] = (float)cx0; g_batch.sc[1] = (float)cy0; g_batch.sc[2] = (float)cx1; g_batch.sc[3] = (float)cy1;
         batch_add(*own, m);
-    } else glDrawElements(GL_TRIANGLES, (GLsizei)m.count, m.itype, (const void*)(uintptr_t)m.idx.off);
+    } else {
+        Spent spent(SP_DRAW);
+        glDrawElements(GL_TRIANGLES, (GLsizei)m.count, m.itype, (const void*)(uintptr_t)m.idx.off);
+    }
     tris += m.count / 3;
     ++g_st_kept_draws;
     stats();
