@@ -57,7 +57,7 @@ class Ps3GameActivity : Activity(), SurfaceHolder.Callback {
             sendPad()
         }
         // (what the player has moved in one layout doesn't fit the other: each keeps its own)
-        pad.layoutKey = intent.getStringExtra("save")?.let { if (touch != null) "$it#touch" else it }
+        pad.layoutKey = intent.getStringExtra("save")?.let { if (touch != null) "$it#touch${touch.rev}" else it }
         this.pad = pad
         val root = FrameLayout(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)

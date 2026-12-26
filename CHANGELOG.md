@@ -4,6 +4,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- inFAMOUS: the touch controls are now see-through glass rings with icons, with gestures: hold Jump to glide, hold Melee in the air for Thunder Drop, flick up for Shockwave, flick down for Thunder Drop, two-finger tap for the radar, two-finger slide for the d-pad powers. The control editor's buttons no longer cover the controls.
 - inFAMOUS: touch controls of its own. Buttons say what they do; Aim is a tap on and a tap off; Fire, Drain and Power can be held and dragged to turn the camera with the same thumb; a double tap on the left side is the radar pulse. The controls editor and controllers work as before.
 - PS3: far less graphics memory in long sessions: meshes that were drawn once and textures not used for a while are let go. inFAMOUS kept up to 95,000 meshes in over a gigabyte until the phone's driver ran out, which is the likely cause of the huge stretched shapes by the police cars.
 - PS3: inFAMOUS saves and loads (its own checkpoints, and Save Game in the pause menu).
