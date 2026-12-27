@@ -4,6 +4,10 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New game: **The Thrill of the Fight** (Steam), a VR boxing game played on the phone without a headset (work in progress, not yet tried on a phone). The gloves really travel: jabs, crosses, hooks and uppercuts are buttons, the left thumb walks, a drag looks around, and a tap reaches out and touches that point, menus included. Guard, duck and lean are held.
+- PC games made with 64-bit Unity whose scripts are C# compiled as the game runs (Mono) can work now: PocketKiln runs that code itself.
+- PC games (Direct3D 11): characters bent into shape through stream output are drawn, and what the graphics chip writes isn't read back unless the game asks for it.
+
 ## 0.21.0
 
 - inFAMOUS: the touch controls are now see-through glass rings with icons, with gestures: hold Jump to glide, hold Melee in the air for Thunder Drop, flick up for Shockwave, flick down for Thunder Drop, two-finger tap for the radar, two-finger slide for the d-pad powers. The control editor's buttons no longer cover the controls.

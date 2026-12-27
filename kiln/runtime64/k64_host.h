@@ -131,6 +131,10 @@ void set_thread_name(uint32_t tid, const std::string& name);
 extern std::atomic<uint64_t> g_exceptions_raised;
 void k64_import_jumped_out();
 std::vector<std::pair<uint64_t, uint64_t>> k64_committed_ranges();   // VirtualAlloc'd memory that's committed   // RtlUnwindEx is jumping back into game code: the thread is no longer in an import   // RaiseException calls (C++ throws included), k64_seh.cpp   // for thread reports (k64_core.cpp)   // time spent in Direct3D work since the last call, for the log (k64_d3d11.cpp)   // steam_api64.dll functions made on request (k64_winmore.cpp)
+extern bool g_runtime_code;        // the game makes code as it runs (it has Mono): k64_interp.cpp
+extern bool g_vr;                  // a VR game, played without a headset: k64_openvr.cpp
+void register_openvr();
+void register_mono();             // k64_mono.cpp: what Unity's Mono asks for
 void register_seh();              // k64_seh.cpp: RaiseException, RtlUnwindEx and stack unwinding
 void seh_enable(bool on);         // exceptions are dispatched (games built with resume points: those split over DLLs)
 void set_key_messages(bool on);     // user32: platform keys as WM_KEYDOWN/WM_KEYUP/WM_CHAR (Unreal Engine 4)

@@ -182,6 +182,10 @@ if(KILN_BUILD_RUNTIME)
         runtime64/k64_steam.cpp
         runtime64/k64_winmore.cpp
         runtime64/k64_seh.cpp
+        runtime64/k64_interp.cpp
+        runtime64/k64_mono.cpp
+        runtime64/k64_openvr.cpp
+        runtime64/k64_vrhands.cpp
         runtime64/k64_dxvk.cpp
     )
     target_include_directories(kiln_runtime64 PUBLIC runtime64 runtime include)

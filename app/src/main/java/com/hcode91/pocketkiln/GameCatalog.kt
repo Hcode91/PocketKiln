@@ -84,6 +84,10 @@ data class GameConfig(
     val spuImages: List<String> = emptyList(),
     /** The on-screen pad laid out for this game ("touch_pad", as TouchPad reads it); "": the console's own buttons. */
     val touchPadJson: String = "",
+    /** A VR game played without a headset: the runtime stands in for one (k64_openvr.cpp), and touch moves the player. */
+    val vr: Boolean = false,
+    val vrSpots: String = "",      // where a tapped hand waits ("vr_spots")
+    val registry: String = "",     // settings a game starts with ("registry"): key, name, number lines
     /** OHRRPGCE games: the key each controller button presses in the game ("A" to "ENTER": Android KEYCODE_ names). */
     val padKeys: Map<String, String> = emptyMap(),
     /** Electron (desktop HTML5) games: the keyboard shortcuts on the key bar, as [["label", "key"], ...] (DOM key names). */
@@ -326,6 +330,10 @@ object GameCatalog {
             padStick = j.optBoolean("pad_stick", false),
             padCamera = j.optBoolean("pad_camera", false),
             padCameraMouse = j.optBoolean("pad_camera_mouse", false),
+            vr = j.optBoolean("vr"),
+            vrSpots = j.optString("vr_spots"),
+            registry = j.optJSONArray("registry")?.let { a -> (0 until a.length()).joinToString("\n") { k ->
+                a.getJSONArray(k).let { "${it.getString(0)}\t${it.getString(1)}\t${it.getInt(2)}" } } } ?: "",
             touchPadJson = j.optJSONObject("touch_pad")?.toString() ?: "",
             spuImages = j.optJSONArray("spu_images")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
         )

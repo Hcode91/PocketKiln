@@ -123,7 +123,7 @@ static kplat::Pad g_xi_last;
 FN(XInputGetState) {
     if (A32(0) != 0) { ret(c, 1167); return; }   // ERROR_DEVICE_NOT_CONNECTED
     kplat::Pad p = kplat::pad();
-    if (!p.connected) { ret(c, 1167); return; }
+    if (!p.connected || g_vr) { ret(c, 1167); return; }
     if (p.buttons != g_xi_last.buttons || p.lt != g_xi_last.lt || p.rt != g_xi_last.rt || p.lx != g_xi_last.lx ||
         p.ly != g_xi_last.ly || p.rx != g_xi_last.rx || p.ry != g_xi_last.ry) ++g_xi_packet;
     g_xi_last = p;
@@ -179,7 +179,7 @@ static constexpr uint64_t SOCKET_ERROR = 0xFFFFFFFFu, INVALID_SOCKET = ~0ull;
 // GameMaker's runner carries on without sockets when this fails. Unity's IL2CPP and UE4's libcurl won't start
 // without WSAStartup succeeding, so for those games it succeeds (and sockets themselves still fail, as offline).
 FN(WSAStartup) {
-    if (!game_module("unityplayer.dll") && !game_module("ucrtbase.dll")) { ret(c, 10091); return; }   // WSASYSNOTREADY
+    if (!game_module("unityplayer.dll") && !game_module("ucrtbase.dll") && !g_runtime_code) { ret(c, 10091); return; }   // WSASYSNOTREADY
     uint64_t d = A(1);
     if (d) {
         std::memset((void*)(uintptr_t)d, 0, 408);

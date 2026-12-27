@@ -222,6 +222,7 @@ object Kiln {
 
     /** Whether the player is on touch (button prompts replaced) or a controller. */
     @JvmStatic
+    external fun vrTap64(x: Float, y: Float)
     external fun setTouchMode64(on: Boolean)
 
     /** Index of the next achievement unlocked since the last call, or -1. */

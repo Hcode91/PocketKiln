@@ -99,6 +99,7 @@ class GameActivity : Activity() {
         else if (cfg?.touchLayout == "action") ActionControls(this) { b, x, y, rx, ry, lt, rt ->
             touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
         }
+        else if (cfg?.vr == true) vrControls()
         else if (cfg?.touchLayout == "pad") PadControls(this, cfg?.padButtons ?: emptyList(), null, cfg?.padStick == true, cfg?.padCamera == true, cfg?.padCameraMouse == true) { b, x, y, rx, ry, lt, rt ->
             touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
             padKeysChanged(b or (if (lt > 0) PadControls.LT_BIT else 0) or (if (rt > 0) PadControls.RT_BIT else 0))
@@ -204,6 +205,16 @@ class GameActivity : Activity() {
                     android.system.Os.setenv("DXVK_LOG_LEVEL", "info", true)
                 }
             }
+            cfg?.registry?.takeIf { it.isNotEmpty() }?.let { android.system.Os.setenv("KILN_REGISTRY", it, true) }
+            if (cfg?.vr == true) {
+                // the stand-in headset's picture: the screen's shape, seen as wide as it is in the player's hands and more
+                val m = windowManager.currentWindowMetrics.bounds
+                val wide = maxOf(m.width(), m.height()).toFloat() / minOf(m.width(), m.height())
+                val h = 720; val w = (h * wide).toInt() and 1.inv()
+                android.system.Os.setenv("KILN_VR", "1", true)
+                android.system.Os.setenv("KILN_VR_SPOTS", cfg?.vrSpots ?: "", true)
+                android.system.Os.setenv("KILN_VR_VIEW", "$w,$h,${0.62f * wide},0.62", true)
+            }
             if (win64) Kiln.startGame64(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "", (cfg?.modules ?: emptyList()).toTypedArray(),
@@ -214,6 +225,18 @@ class GameActivity : Activity() {
                 i.getStringExtra("cheats") ?: "", i.getBooleanExtra("perfOverlay", true),
             ) }
         }
+    }
+
+    /** A VR game's touch controls: its own pad ("touch_pad"), a drag to look around, and a tap to reach out to that point. */
+    private fun vrControls(): View {
+        val touch = TouchPad.parse(cfg?.touchPadJson)
+        lateinit var pad: PadControls
+        pad = PadControls(this, touch?.buttons ?: emptyList(), onTap = { x, y -> Kiln.vrTap64(x / pad.width * 2 - 1, y / pad.height * 2 - 1) },
+            stick = true, camera = true, cameraMouse = true, touch = touch) { b, x, y, rx, ry, lt, rt ->
+            touchButtons = b; touchLx = x; touchLy = y; touchRx = rx; touchRy = ry; touchLt = lt; touchRt = rt; push()
+        }
+        pad.layoutKey = "vr:${cfg?.id}#touch${touch?.rev ?: 0}"
+        return pad
     }
 
     private lateinit var typing: TypingView

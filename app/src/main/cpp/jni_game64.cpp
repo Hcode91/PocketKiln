@@ -33,6 +33,7 @@ void gm_touch_ui(const std::vector<std::string>& prompts, const std::string& con
                  const std::vector<std::pair<std::string, std::string>>& lines);
 void gm_touch_mode(bool on);
 void window_input(int vk, int value, int x, int y);
+void vr_tap(float x, float y);
 }
 
 // Bumped when the recompiler's output changes in a way that needs games rebuilt, beyond changes to k64_rt.h
@@ -217,6 +218,10 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Kiln_windowInput64(JNIEnv*, jclass, jint vk, jint value, jint x, jint y) {
     k64::window_input(vk, value, x, y);
 }
+
+// A VR game played without a headset (k64_vrhands.cpp): a tap at x, y of the picture (-1..1, y down): a hand goes there
+extern "C" JNIEXPORT void JNICALL
+Java_com_hcode91_pocketkiln_Kiln_vrTap64(JNIEnv*, jclass, jfloat x, jfloat y) { k64::vr_tap(x, y); }
 
 // Loads the recompiled game library and runs the game on a native thread; logs and crash reports go to [logDir].
 extern "C" JNIEXPORT jboolean JNICALL

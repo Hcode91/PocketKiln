@@ -1,0 +1,51 @@
+{
+  "id": "thrill-of-the-fight-steam",
+  "title": "The Thrill of the Fight (no headset)",
+  "platform": "win64-x64",
+  "exe": "game.exe",
+  "sha1": "c101c5c1bf6a2aca29c5b65796bc437f179062d1",
+  "version": "the PC version (Unity 2019.2, SteamVR)",
+  "steam_app": 494150,
+  "modules": [
+    "UnityPlayer.dll",
+    "MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll"
+  ],
+  "requires": [
+    "UnityPlayer.dll",
+    "MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll",
+    "game_Data/globalgamemanagers",
+    "game_Data/Managed/Assembly-CSharp.dll"
+  ],
+  "vr": true,
+  "vr_spots": "0.41,1.6,0.37;-0.43,1.62,0.37;1.0,1.3,-0.8",
+  "registry": [["HKCU\\Software\\Ian Fitz\\The Thrill of the Fight", "Sensor Placement_h2890343066", 180]],
+  "touch_layout": "pad",
+  "notes": "Work in progress: a VR boxing game played without a headset. Your thumbs move the boxer: the gloves really travel, so how a punch lands is still up to where you stand and look. The game's scripts (C#, compiled as it runs) are handled by PocketKiln's own runtime.",
+  "touch_pad": {
+    "rev": 1,
+    "glass": true,
+    "buttons": [
+      {"button": "X", "label": "Jab", "icon": "fist", "sub": "left", "x": -4.3, "y": -1.5, "size": 0.95},
+      {"button": "B", "label": "Cross", "icon": "fist", "sub": "right", "x": -1.8, "y": -1.5, "size": 0.95},
+      {"button": "LB", "label": "Hook", "icon": "swap", "sub": "left", "x": -4.6, "y": -3.6, "size": 0.8},
+      {"button": "RB", "label": "Hook", "icon": "swap", "sub": "right", "x": -1.5, "y": -3.6, "size": 0.8},
+      {"button": "Y", "label": "Uppercut", "icon": "wing", "sub": "left", "x": -4.1, "y": -5.4, "size": 0.7},
+      {"button": "A", "label": "Uppercut", "icon": "wing", "sub": "right", "x": -2.0, "y": -5.4, "size": 0.7},
+      {"button": "LT", "label": "Guard", "icon": "shield", "sub": "hold", "x": -6.5, "y": -1.5, "size": 0.8},
+      {"button": "RT", "label": "Duck", "icon": "roll", "sub": "hold", "x": -6.4, "y": -3.4, "size": 0.7},
+      {"button": "LEFT", "label": "Lean left", "icon": "back", "sub": "lean", "x": 1.2, "y": -5.6, "size": 0.6},
+      {"button": "RIGHT", "label": "Lean right", "icon": "ok", "sub": "lean", "x": 3.0, "y": -5.6, "size": 0.6}
+    ]
+  },
+  "controls": [
+    {"do": "Left thumb", "does": "Walk around the ring"},
+    {"do": "Drag on the right", "does": "Look around"},
+    {"do": "Tap the picture", "does": "Reach out and touch that point: menus and buttons"},
+    {"do": "First screen", "does": "Walk onto the scale and look at the camera for a second"},
+    {"do": "In your corner", "does": "Walk all the way back, then tap Continue. After a bout, tap Exit"},
+    {"do": "Jab, Cross", "does": "Straight punches, left and right, where you're looking"},
+    {"do": "Hook, Uppercut", "does": "The same with a hook or an uppercut, either hand. Look down for the body"},
+    {"do": "Guard", "does": "Hold to cover up"},
+    {"do": "Duck, Lean", "does": "Hold to get out of the way"}
+  ]
+}

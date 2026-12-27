@@ -396,7 +396,7 @@ static bool g_mouse_msgs = false;
 static uint32_t g_mouse_buttons = 0;
 void set_mouse_messages(bool on) { g_mouse_msgs = on; }
 static void mouse_messages() {
-    if (!g_mouse_msgs || !g_main) return;
+    if (!g_mouse_msgs || !g_main || g_vr) return;      // (a VR game: drags turn the player's head, k64_vrhands.cpp)
     kplat::Mouse m = kplat::mouse_take();
     int x = g_mouse_x, y = g_mouse_y;
     if (m.abs) { x = (int)m.ax; y = (int)m.ay; }

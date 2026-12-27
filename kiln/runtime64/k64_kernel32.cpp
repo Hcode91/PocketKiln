@@ -151,7 +151,9 @@ static uint64_t heap_alloc(uint64_t size, bool zero) {
     if (zero) std::memset((char*)p + 16, 0, size);
     return (uint64_t)p + 16;
 }
-static void heap_free(uint64_t a) { if (a) std::free((void*)(uintptr_t)(a - 16)); }
+// (a pointer that isn't a block's start is refused, as Windows' heap does: Unity 2019 frees its command line's array one
+// entry in)
+static void heap_free(uint64_t a) { if (a && !(a & 15)) std::free((void*)(uintptr_t)(a - 16)); }
 uint64_t local_alloc(uint64_t size, bool zero) { return heap_alloc(size, zero); }   // for blocks freed with LocalFree / HeapFree
 static uint64_t heap_size(uint64_t a) { return a ? *(uint64_t*)(uintptr_t)(a - 16) : 0; }
 static uint64_t heap_realloc(uint64_t a, uint64_t size, bool zero) {
@@ -274,7 +276,7 @@ struct ThreadObj : KObject {
         return ms == 0xFFFFFFFFu ? (cv.wait(lk, pred), true) : cv.wait_for(lk, std::chrono::milliseconds(ms), pred);
     }
 };
-struct TimerObj : EventObj {};
+struct TimerObj : EventObj { std::atomic<uint32_t> set_no{0}; };   // set_no: which SetWaitableTimer it follows
 struct MappingObj : KObject { int fd = -1; uint64_t size = 0; };
 struct FindObj : KObject {
     std::vector<std::string> names;
@@ -283,14 +285,26 @@ struct FindObj : KObject {
     size_t pos = 0;
 };
 
+// running threads by id, for handles made from inside a thread or from its id (they end with it, as the first one does)
+static std::mutex g_tobj_mu;
+static std::unordered_map<uint32_t, ThreadObj*> g_tobj;
+static ThreadObj* thread_object(uint32_t tid) {   // with a reference for the caller's new handle
+    std::lock_guard<std::mutex> lk(g_tobj_mu);
+    auto it = g_tobj.find(tid);
+    if (it == g_tobj.end()) return nullptr;
+    it->second->refs++;
+    return it->second;
+}
 void thread_finished(ThreadObj* obj, uint32_t code) {
     if (!obj) return;
+    { std::lock_guard<std::mutex> lk(g_tobj_mu); g_tobj.erase(current_tid()); }
     { std::lock_guard<std::mutex> lk(obj->mu); obj->done = true; obj->code = code; }
     obj->cv.notify_all();
     if (--obj->refs == 0) delete obj;
 }
 void thread_wait_resume(ThreadObj* obj) {
     if (!obj) return;
+    { std::lock_guard<std::mutex> lk(g_tobj_mu); g_tobj[current_tid()] = obj; }
     std::unique_lock<std::mutex> lk(obj->mu);
     obj->cv.wait(lk, [&] { return !obj->suspended; });
 }
@@ -330,12 +344,25 @@ FN(SetWaitableTimer) {
     auto* t = handle_as<TimerObj>(A(0));
     if (!t) { ret(c, 0); return; }
     int64_t due = (int64_t)m64(A(1));    // 100 ns units; negative = relative
-    int64_t ms = due < 0 ? -due / 10000 : 0;
+    int64_t us = due < 0 ? -due / 10 : 0;
+    const int64_t period = (int32_t)A(2);   // ms: goes off again and again (FMOD's mixer)
     t->reset();
     t->refs++;
-    std::thread([t, ms] { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); t->set(); if (--t->refs == 0) delete t; }).detach();
+    const uint32_t no = ++t->set_no;
+    std::thread([t, us, period, no] {
+        auto at = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+        for (;;) {
+            std::this_thread::sleep_until(at);
+            if (t->set_no.load() != no || t->refs.load() <= 1) break;   // set anew, cancelled, or closed
+            t->set();
+            if (period <= 0) break;
+            at = std::max(at + std::chrono::milliseconds(period), std::chrono::steady_clock::now() - std::chrono::milliseconds(20));
+        }
+        if (--t->refs == 0) delete t;
+    }).detach();
     ret(c, 1);
 }
+FN(CancelWaitableTimer) { if (auto* t = handle_as<TimerObj>(A(0))) ++t->set_no; ret(c, 1); }
 // the same, with wake context and tolerable delay (ignored)
 FN(SetWaitableTimerEx) { SetWaitableTimer(c); }
 
@@ -795,9 +822,11 @@ static void env_set(const std::string& name, const std::string* v) {
         if (lower(it->first) == ln) { g_env.erase(it); break; }
     if (v) g_env[name] = *v;
 }
+std::string vr_game_args();   // k64_openvr.cpp
+static std::string command_line() { return "\"" + std::string(GAME_ROOT) + "\\" + g_proc.exe_rel + "\"" + vr_game_args(); }
 FN(GetCommandLineW) {
     if (!g_cmdline_w) {
-        auto w = utf8_to_utf16("\"" + std::string(GAME_ROOT) + "\\" + g_proc.exe_rel + "\"");
+        auto w = utf8_to_utf16(command_line());
         g_cmdline_w = heap_alloc((w.size() + 1) * 2, true);
         put_wstr(g_cmdline_w, w.size() + 1, w);
     }
@@ -805,7 +834,7 @@ FN(GetCommandLineW) {
 }
 FN(GetCommandLineA) {
     if (!g_cmdline_a) {
-        std::string s = "\"" + std::string(GAME_ROOT) + "\\" + g_proc.exe_rel + "\"";
+        std::string s = command_line();
         g_cmdline_a = heap_alloc(s.size() + 1, true);
         put_str(g_cmdline_a, s.size() + 1, s);
     }
@@ -865,8 +894,16 @@ static std::string module_name(uint64_t h) {
     if (h >= MOD_BASE && (h - MOD_BASE) / 0x100000 < g_mod_names.size()) return g_mod_names[(h - MOD_BASE) / 0x100000];
     return {};
 }
+// VR games' optional helpers (mixed-reality capture, haptic vests, a room acoustics effect): there, and doing nothing. A
+// missing one throws an exception each frame it's asked for.
+static bool vr_empty_dll(const std::string& n) {
+    return g_vr && (n == "liv_mr.dll" || n == "haptic_library.dll" || n == "hardlight.dll" || n == "audiopluginresonanceaudio.dll" ||
+                    n == "audiopluginoculusspatializer.dll");
+}
 // DLLs the game may load that have nothing here: LoadLibrary fails for them, as it would without the DLL
 static bool known_dll(const std::string& n) {
+    if (n == "openvr_api.dll") return g_vr;
+    if (vr_empty_dll(n)) return true;
     static const char* const known[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
         "shell32.dll", "ole32.dll", "oleaut32.dll", "d3d11.dll", "dxgi.dll", "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll",
         "winmm.dll", "ws2_32.dll", "wininet.dll", "dwmapi.dll", "imm32.dll", "version.dll", "comctl32.dll", "comdlg32.dll",
@@ -946,6 +983,7 @@ FN(GetProcAddress) {
         fn = steam_api_function(name);
         if (!fn && name.rfind("Steam", 0) == 0) { fn = [](K64* c) { ret(c, 0); }; stub = true; }
     }
+    if (!fn && vr_empty_dll(dll)) fn = [](K64* c) { ret(c, 0); };
     if (!fn && dll == "libcef.dll" && name.rfind("cef_", 0) == 0) {
         if (name == "cef_api_hash") {
             fn = [](K64* c) {
@@ -1564,6 +1602,19 @@ static uint64_t locale_info(uint32_t type, uint64_t buf, uint64_t cap) {
     return w.size() + 1;
 }
 FN(GetLocaleInfoW) { ret(c, locale_info((uint32_t)A(1), A(2), (uint32_t)A(3))); }
+FN(GetLocaleInfoA) {
+    char wide[512] = {};
+    int n = locale_info((uint32_t)A(1), (uint64_t)(uintptr_t)wide, 256);
+    if (A32(1) & 0x20000000) {   // LOCALE_RETURN_NUMBER: the same four bytes either way
+        if (A32(3) >= 4) std::memcpy((void*)(uintptr_t)A(2), wide, 4);
+        ret(c, 4);
+        return;
+    }
+    const int room = (int)A32(3);
+    if (n > 0 && room && room < n) { ret(c, 0); return; }
+    for (int k = 0; room && k < n; ++k) w8(A(2) + k, wide[2 * k + 1] ? '?' : (uint8_t)wide[2 * k]);
+    ret(c, n);
+}
 FN(GetLocaleInfoEx) { ret(c, locale_info((uint32_t)A(1), A(2), (uint32_t)A(3))); }
 FN(FormatMessageW) {
     uint32_t flags = (uint32_t)A(0), id = (uint32_t)A(2);
@@ -1919,10 +1970,17 @@ struct LiveThreadObj : KObject {
     uint32_t tid = 0;
     bool wait(uint32_t ms) override { if (ms && ms != 0xFFFFFFFFu) std::this_thread::sleep_for(std::chrono::milliseconds(ms)); return false; }
 };
+static uint64_t handle_of_tid(uint32_t tid) {
+    if (ThreadObj* t = thread_object(tid)) return handle_new(t);
+    if (!thread_cpu(tid)) return 0;
+    auto* t = new LiveThreadObj;      // the main thread, or one of the runtime's
+    t->tid = tid;
+    return handle_new(t);
+}
 FN(DuplicateHandle) {
     uint64_t src = A(1), out = A(3);
     uint64_t h = 0;
-    if (src == CURRENT_THREAD) { auto* t = new LiveThreadObj; t->tid = current_tid(); h = handle_new(t); }
+    if (src == CURRENT_THREAD) h = handle_of_tid(current_tid());
     else if (src == CURRENT_PROCESS) h = CURRENT_PROCESS;
     else if (KObject* o = handle_get(src)) { o->refs++; h = handle_new(o); }
     else { set_last_error(ERROR_INVALID_HANDLE); ret(c, 0); return; }
@@ -1949,7 +2007,11 @@ FN(GetThreadId) {
     if (auto* t = handle_as<LiveThreadObj>(h)) { ret(c, t->tid); return; }
     ret(c, 0);
 }
-FN(OpenThread) { set_last_error(ERROR_ACCESS_DENIED); ret(c, 0); }
+FN(OpenThread) {   // (access, inherit, thread id)
+    uint64_t h = handle_of_tid((uint32_t)A(2));
+    if (!h) set_last_error(ERROR_INVALID_PARAMETER);
+    ret(c, h);
+}
 static uint32_t tid_of_handle(uint64_t h) {
     if (h == CURRENT_THREAD) return current_tid();
     if (auto* t = handle_as<ThreadObj>(h)) return t->tid;
@@ -2062,7 +2124,7 @@ void register_kernel32() {
     R(GetProcessHeap); R(HeapAlloc); R(HeapFree); R(HeapReAlloc); R(HeapSize); R(HeapValidate); R(HeapWalk); R(LocalFree);
     R(GlobalAlloc); R(GlobalLock); R(GlobalUnlock); R(GlobalFree); R(VirtualQuery);
     R(CloseHandle); R(WaitForSingleObject); R(WaitForSingleObjectEx); R(CreateEventW); R(CreateEventExW); R(CreateEventExA);
-    R(SetEvent); R(ResetEvent); R(CreateSemaphoreExW); R(CreateWaitableTimerW); R(CreateWaitableTimerExW); R(SetWaitableTimer); R(SetWaitableTimerEx);
+    R(SetEvent); R(ResetEvent); R(CreateSemaphoreExW); R(CreateWaitableTimerW); reg_import("kernel32.dll", "CreateWaitableTimerA", CreateWaitableTimerW); R(CreateWaitableTimerExW); R(SetWaitableTimer); R(SetWaitableTimerEx); R(CancelWaitableTimer);
     R(CreateThread); R(ResumeThread); R(GetExitCodeThread); R(ExitThread); R(FreeLibraryAndExitThread); R(SetThreadPriority); R(SetPriorityClass); R(SetProcessInformation); R(VirtualProtect);
     reg_import("api-ms-win-core-path-l1-1-0.dll", "PathCchCombine", PathCchCombine);
     R(GetCurrentThread); R(GetCurrentThreadId); R(GetCurrentProcess); R(GetCurrentProcessId); R(GetCurrentProcessorNumber);
@@ -2096,7 +2158,7 @@ void register_kernel32() {
     R(SetCurrentDirectoryW); R(SetCurrentDirectoryA); R(GetTempPathW); R(GetTempPathA); R(CreateFileMappingW); R(MapViewOfFile);
     R(GetACP); R(GetOEMCP); R(IsValidCodePage); R(GetCPInfo); R(MultiByteToWideChar); R(WideCharToMultiByte); R(lstrlenA);
     R(LCMapStringW); R(LCMapStringEx); R(CompareStringW); R(CompareStringEx); R(GetStringTypeW); R(GetUserDefaultLCID);
-    R(IsValidLocale); R(EnumSystemLocalesW); R(GetLocaleInfoW); R(GetLocaleInfoEx); R(FormatMessageW); R(FormatMessageA);
+    R(IsValidLocale); R(EnumSystemLocalesW); R(GetLocaleInfoW); R(GetLocaleInfoA); R(GetLocaleInfoEx); R(FormatMessageW); R(FormatMessageA);
     R(RtlCaptureStackBackTrace);
     R(VirtualAlloc); R(VirtualFree); R(WaitForMultipleObjects); R(WaitForMultipleObjectsEx); R(CreateEventA); R(OpenEventA);
     R(CreateMutexA); R(CreateMutexW); R(CreateMutexExW); R(ReleaseMutex); R(ReleaseSemaphore); R(CreateSemaphoreW);

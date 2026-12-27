@@ -255,8 +255,18 @@ struct Fmt { GLenum internal, format, type; int bpp; bool bgra, depth, stencil, 
 // block-compressed textures go to the GPU as they are when the driver takes them (S3TC: BC1-BC3, RGTC: BC4-BC5);
 // otherwise they are decoded to RGBA8 on the CPU. Set once the GL context exists.
 static bool g_has_s3tc = false, g_has_rgtc = false, g_has_bptc = false;
+// Games that light in linear colour (Unity's "Linear" setting) read their pictures through sRGB views, which turn
+// them to linear, and draw into sRGB views, which turn the result back. On for those (VR games, or KILN_SRGB=1) when the
+// driver can switch both per view; other games keep the plain formats they've always had here, where neither happens.
+static bool g_srgb = false, g_has_s3tc_srgb = false;
+#define KGL_FRAMEBUFFER_SRGB 0x8DB9
+#define KGL_TEXTURE_SRGB_DECODE 0x8A48
+#define KGL_SKIP_DECODE 0x8A4A
+static bool srgb_view(uint32_t f) { return f == 29 || f == 91 || f == 93 || f == 72 || f == 75 || f == 78 || f == 99; }
+static bool srgb_typeless(uint32_t f) { return f == 27 || f == 90 || f == 92 || f == 70 || f == 73 || f == 76 || f == 97; }
 static void check_bc_support() {
     GLint n = 0;
+    bool write_control = false, decode = false;
     glGetIntegerv(GL_NUM_EXTENSIONS, &n);
     for (GLint i = 0; i < n; ++i) {
         const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
@@ -264,6 +274,14 @@ static void check_bc_support() {
         if (!std::strcmp(e, "GL_EXT_texture_compression_s3tc")) g_has_s3tc = true;
         if (!std::strcmp(e, "GL_EXT_texture_compression_rgtc")) g_has_rgtc = true;
         if (!std::strcmp(e, "GL_EXT_texture_compression_bptc")) g_has_bptc = true;
+        if (!std::strcmp(e, "GL_EXT_texture_compression_s3tc_srgb") || !std::strcmp(e, "GL_NV_sRGB_formats")) g_has_s3tc_srgb = true;
+        if (!std::strcmp(e, "GL_EXT_sRGB_write_control")) write_control = true;
+        if (!std::strcmp(e, "GL_EXT_texture_sRGB_decode")) decode = true;
+    }
+    const char* want = std::getenv("KILN_SRGB");
+    if (want ? *want == '1' : g_vr) {
+        g_srgb = write_control && decode;
+        log("sRGB views: %s", g_srgb ? "yes" : "this driver can't switch them, colours stay plain");
     }
     log("block-compressed textures: BC1-3 %s, BC4-5 %s, BC6H-7 %s", g_has_s3tc ? "on the GPU" : "decoded on the CPU",
         g_has_rgtc ? "on the GPU" : "decoded on the CPU", g_has_bptc ? "on the GPU" : "decoded on the CPU");
@@ -333,7 +351,7 @@ struct Resource : D3DObj {
 };
 struct Buffer : Resource {
     uint32_t size = 0, usage = 0, bind = 0, cpu = 0, misc = 0, stride = 0;
-    std::vector<uint8_t> data;   // always current; GPU copy updated on demand
+    std::vector<uint8_t> data;   // current unless gpu_newer; GPU copy updated on demand
     GLuint gl = 0;
     uint64_t version = 1;
     size_t valid_lo = 0, valid_hi = 0;   // byte range already uploaded since the data last changed
@@ -343,10 +361,31 @@ struct Buffer : Resource {
     // Last written through Map with DISCARD or NO_OVERWRITE: the game promises not to touch data a draw in flight
     // reads, so writes needn't wait for the GPU (unsynchronized). UpdateSubresource and plain writes clear it.
     bool unsync_ok = false;
+    // The GPU wrote it last (compute, stream output): the GL buffer is the current copy. Read back only when something
+    // here wants the bytes; mostly it's vertices the next draw takes as they are.
+    bool gpu_newer = false;
+    void pull() {
+        if (!gpu_newer) return;
+        gpu_newer = false;
+        ensure_gl(false);
+        glBindBuffer(GL_COPY_READ_BUFFER, gl);
+        if (void* m = glMapBufferRange(GL_COPY_READ_BUFFER, 0, size, GL_MAP_READ_BIT)) {
+            std::memcpy(data.data(), m, size);
+            glUnmapBuffer(GL_COPY_READ_BUFFER);
+        }
+    }
+    void on_gpu() {   // the GL buffer, holding what the buffer holds
+        if (gl) { ensure(0, size); return; }
+        glGenBuffers(1, &gl);
+        glBindBuffer(GL_ARRAY_BUFFER, gl);
+        glBufferData(GL_ARRAY_BUFFER, size, data.data(), GL_DYNAMIC_COPY);
+        valid_lo = 0; valid_hi = size;
+    }
+    void gpu_wrote() { ++version; valid_lo = 0; valid_hi = size; gpu_newer = true; }
     ~Buffer() override { if (gl) { ensure_gl(false); glDeleteBuffers(1, &gl); } }
     uint64_t query(uint32_t d1) override { return d1 == IID_IUnknown || d1 == IID_ID3D11Buffer || d1 == IID_ID3D11Resource ? com : 0; }
     void ensure(size_t lo, size_t hi) {
-        if (!gl) return;
+        if (!gl || gpu_newer) return;
         hi = std::min<size_t>(hi, size);
         if (lo >= hi || (lo >= valid_lo && hi <= valid_hi)) return;
         glBindBuffer(GL_ARRAY_BUFFER, gl);
@@ -370,7 +409,7 @@ struct Buffer : Resource {
         if (hi >= valid_lo && lo <= valid_hi && valid_hi > valid_lo) { valid_lo = std::min(valid_lo, lo); valid_hi = std::max(valid_hi, hi); }
         else { valid_lo = lo; valid_hi = hi; }
     }
-    void changed(bool all) { ++version; if (all) valid_lo = valid_hi = 0; }
+    void changed(bool all) { ++version; if (all) { valid_lo = valid_hi = 0; gpu_newer = false; } }
 };
 struct Texture : Resource {
     uint32_t w = 0, h = 0, mips = 1, array = 1, format = 0, usage = 0, bind = 0, cpu = 0, samples = 1, dim = 2;
@@ -378,6 +417,7 @@ struct Texture : Resource {
     uint32_t misc = 0;
     Fmt f{};
     GLuint gl = 0;
+    bool srgb = false;                // stored as sRGB: its views say whether reading and drawing convert (g_srgb)
     bool swizzled_bgra = false;       // BGRA stored as RGBA with a sampler swizzle (textures never rendered to)
     std::vector<uint8_t> staging;     // CPU copy for staging/dynamic textures (mip 0)
     bool backbuffer = false;
@@ -395,6 +435,7 @@ struct Texture : Resource {
 struct View : D3DObj {
     uint64_t res = 0;   // the resource's COM pointer (held)
     uint32_t mip = 0, layer = 0;
+    uint32_t as = 0;    // the format it's seen in
     ~View() override { if (res && ((ComObj*)(uintptr_t)res)->host) com_release(res); }
     Texture* tex() const { return host<Texture>(res); }
 };
@@ -420,7 +461,10 @@ struct DSV : View { uint64_t query(uint32_t d1) override { return d1 == 0 || d1 
 struct BlendState : D3DObj { uint8_t d[8 + 8 * 32]; };
 struct DepthState : D3DObj { uint8_t d[52]; };
 struct RasterState : D3DObj { uint8_t d[40]; };
-struct SamplerState : D3DObj { GLuint gl = 0; ~SamplerState() override { ensure_gl(false); glDeleteSamplers(1, &gl); } };
+struct SamplerState : D3DObj {
+    GLuint gl = 0, raw = 0;   // raw: the same, sRGB pictures read as they're stored
+    ~SamplerState() override { ensure_gl(false); glDeleteSamplers(1, &gl); if (raw) glDeleteSamplers(1, &raw); }
+};
 struct Query : D3DObj { uint32_t type = 0; };
 
 struct LayoutElem { std::string name; uint32_t index, format, slot, offset, instance, step; };
@@ -433,6 +477,14 @@ struct Shader : D3DObj {
     DxbcShader cs;                     // compute shaders: translated once (UAV formats filled in per dispatch)
     std::map<uint32_t, DxbcShader> vs; // vertex shaders: translated per BGRA input mask
     uint64_t id;
+};
+
+// A vertex shader's outputs written into buffers (Unity bends characters' skin this way): what goes where
+struct StreamOutShader : D3DObj {
+    struct Out { std::string name; uint32_t index = 0, start = 0, count = 0, slot = 0; };
+    std::vector<Out> outs;
+    uint32_t stride[4] = {};
+    uint64_t id = 0;
 };
 
 // ================================================================ device state
@@ -465,6 +517,8 @@ struct State {
     uint64_t sampler[2][16] = {};
     uint64_t rtv[8] = {};
     // compute
+    uint64_t gs = 0, so[4] = {};   // a geometry shader; the stream output buffers
+    uint32_t so_offset[4] = {};
     uint64_t cs = 0;
     uint64_t cs_cb[16] = {};
     uint32_t cs_cb_first[16] = {};
@@ -485,6 +539,7 @@ static State g_st;
 static bool g_gs_on = false;
 static uint32_t g_layer_add = 0;          // added to colour targets' slice while drawing slice by slice
 static Program* g_cur_prog = nullptr;     // the program prepare() set up
+static GLuint g_default_raw = 0;
 static GLuint g_default_sampler = 0, g_nearest_sampler = 0;
 // VAOs belong to the drawing context, even when buffers are shared.
 struct VertexState { GLuint vao = 0; uint32_t enabled = 0; };
@@ -714,7 +769,7 @@ static void upload(Texture* t, uint32_t mip, int x, int y, int w, int h, const u
     }
     if (t->f.bc) {
         GLenum tg = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer : t->target;
-        if (t->f.bc <= 5 && kgl_bc::decode(t->f.bc, tg, t->gl, (int)mip, (int)layer, x, y, w, h, src, pitch, log)) return;
+        if (t->f.bc <= 5 && !t->srgb && kgl_bc::decode(t->f.bc, tg, t->gl, (int)mip, (int)layer, x, y, w, h, src, pitch, log)) return;
         bool bc6 = t->f.bc == 6;
         std::vector<uint8_t> px = bc_decode(bc6 && t->format == 96 ? 6 | 8 : t->f.bc, w, h, src, pitch);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -753,6 +808,14 @@ static bool make_texture(Texture* t) {
     uint32_t storage = t->format == 53 && (t->bind & 0x40) ? 55 : t->format;
     if (!format_of_tex(storage, t->f)) { log("texture format %u isn't supported", t->format); return false; }
     if (!t->mips) { uint32_t m = 1, s = std::max({t->w, t->h, t->dim == 3 ? t->array : 1u}); while (s > 1) { s >>= 1; ++m; } t->mips = m; }
+    if (g_srgb && (srgb_view(storage) || srgb_typeless(storage)) && !(t->bind & 0x80)) {   // (not what compute writes)
+        t->srgb = true;
+        if (t->f.gpu_bc && t->f.bc <= 3) {
+            if (g_has_s3tc_srgb) t->f.internal = t->f.bc == 1 ? 0x8C4D : t->f.bc == 2 ? 0x8C4E : 0x8C4F;
+            else { t->f.gpu_bc = false; t->f.internal = GL_SRGB8_ALPHA8; }
+        } else if (t->f.gpu_bc) t->f.internal = 0x8E8D;   // BC7
+        else t->f.internal = GL_SRGB8_ALPHA8;
+    }
     t->swizzled_bgra = t->f.bgra && !(t->bind & 0x20);
     if (t->usage == 3) { t->staging.assign((size_t)t->w * t->h * t->f.bpp, 0); return true; }   // staging: CPU only
     ensure_gl(false);
@@ -863,6 +926,7 @@ Texture::~Texture() {
     if (gl) glDeleteTextures(1, &gl);
 }
 
+static void srgb_writes(bool on) { if (on) glEnable(KGL_FRAMEBUFFER_SRGB); else glDisable(KGL_FRAMEBUFFER_SRGB); }
 static void bind_targets() {
     ensure_gl(true);
     Texture* colors[8] = {};
@@ -878,6 +942,7 @@ static void bind_targets() {
     Texture* dt = d ? d->tex() : nullptr;
     views[8] = d;
     sc_bind_framebuffer(fbo_for_mrt(colors, ncolors, dt, views));
+    if (g_srgb) srgb_writes(views[0] && srgb_view(views[0]->as));
 }
 
 // ================================================================ shaders and programs
@@ -902,8 +967,14 @@ static bool vertex_format(uint32_t f, GLint& n, GLenum& type, GLboolean& norm, b
     norm = GL_FALSE;
     switch (f) {
     case 2: n = 4; type = GL_FLOAT; return true;
+    case 3: n = 4; type = GL_UNSIGNED_INT; return true;   // R32G32B32A32_UINT: Unity's bone indices
+    case 4: n = 4; type = GL_INT; return true;
     case 6: n = 3; type = GL_FLOAT; return true;
+    case 7: n = 3; type = GL_UNSIGNED_INT; return true;
+    case 17: n = 2; type = GL_UNSIGNED_INT; return true;
+    case 43: n = 1; type = GL_INT; return true;
     case 16: n = 2; type = GL_FLOAT; return true;
+    case 18: n = 2; type = GL_INT; return true;
     case 41: n = 1; type = GL_FLOAT; return true;
     case 42: n = 1; type = GL_UNSIGNED_INT; return true;   // R32_UINT
     case 10: n = 4; type = GL_HALF_FLOAT; return true;
@@ -959,8 +1030,8 @@ static bool use_uniform_blocks(std::string& src, const DxbcShader& shader) {
     return changed;
 }
 
-static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
-    auto key = std::make_tuple(vs->id, ps ? ps->id : 0, bgra);
+static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra, const StreamOutShader* so = nullptr) {
+    auto key = std::make_tuple(vs->id, so ? so->id : ps ? ps->id : 0, bgra);
     auto it = g_programs.find(key);
     if (it != g_programs.end()) return it->second.get();
     auto p = std::make_unique<Program>();
@@ -1014,6 +1085,15 @@ static Program* program_for(Shader* vs, Shader* ps, uint32_t bgra) {
         pr->gl = glCreateProgram();
         glAttachShader(pr->gl, a);
         glAttachShader(pr->gl, b);
+        if (so) {
+            std::vector<std::string> names;
+            for (auto& o : so->outs)
+                for (auto& e : v.outputs)
+                    if (e.index == o.index && strcasecmp(e.name.c_str(), o.name.c_str()) == 0) names.push_back(dxbc_varying(e));
+            std::vector<const char*> list;
+            for (auto& n : names) list.push_back(n.c_str());
+            glTransformFeedbackVaryings(pr->gl, (GLsizei)list.size(), list.data(), GL_INTERLEAVED_ATTRIBS);
+        }
         { PERF(PK_SHADER); glLinkProgram(pr->gl); }
         glDeleteShader(a);
         glDeleteShader(b);
@@ -1174,6 +1254,7 @@ static GLuint buffer_texture(SRV* v, Buffer* b, bool structured) {
     if (create) glTexStorage2D(GL_TEXTURE_2D, 1, f.internal, w, h);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    b->pull();
     auto* src = b->data.data() + v->first * stride;
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, n / w, f.format, f.type, src);
     if (n % w) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, h - 1, n % w, 1, f.format, f.type, src + (n - n % w) * f.bpp);
@@ -1197,7 +1278,8 @@ static void bind_srv_unit(int unit, int t, int dim, uint64_t srv, uint64_t sampl
     }
     glBindTexture(target, id);
     SamplerState* sm = host<SamplerState>(sampler);
-    glBindSampler(unit, buffer || (tx && tx->f.depth) ? g_nearest_sampler : sm ? sm->gl : g_default_sampler);
+    glBindSampler(unit, buffer || (tx && tx->f.depth) ? g_nearest_sampler :
+                        tx && tx->srgb && !srgb_view(v->as) ? (sm ? sm->raw : g_default_raw) : sm ? sm->gl : g_default_sampler);
 }
 
 // Streaming (as the Direct3D 10 renderer does): the part of a dynamic buffer a draw uses goes into a small GL buffer
@@ -1230,9 +1312,14 @@ static GLuint stream_upload(GLenum target, const void* p, size_t n) {
     return b;
 }
 
-static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_vertex, uint32_t instances, bool can_stream = false) {
+// A VR game played on a flat screen: when both eyes are drawn side by side in one texture, nothing shows the right one,
+// so what's drawn there isn't (the texture's size; 0 when it isn't so)
+static uint32_t g_vr_wide = 0, g_vr_high = 0;
+static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_vertex, uint32_t instances, bool can_stream = false,
+                    const StreamOutShader* so = nullptr) {
+    if (!so && g_vr_wide && g_st.vp[0] * 2 == (float)g_vr_wide && g_st.vp[2] * 2 == (float)g_vr_wide && g_st.vp[3] == (float)g_vr_high) return false;
     Shader* vs = host<Shader>(g_st.vs);
-    Shader* ps = host<Shader>(g_st.ps);
+    Shader* ps = so ? nullptr : host<Shader>(g_st.ps);
     InputLayout* il = host<InputLayout>(g_st.layout);
     if (!vs) return false;
     if (d3d_tracing()) {
@@ -1248,7 +1335,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
         if (ds || rs) log("trace %d:     depth func %u write %u stencil %u, cull %u", g_frame_no, ds ? ds->d[8] : 0, ds ? ds->d[4] : 0,
                           ds ? ds->d[12] : 0, rs ? rs->d[4] : 0);
     }
-    Program* pr = program_for(vs, ps, bgra_mask(vs, il));
+    Program* pr = program_for(vs, ps, bgra_mask(vs, il), so);
     if (!pr->ok) {
         static int n = 0;
         if (n++ < 5) log("draw skipped: shader program not usable");
@@ -1260,7 +1347,7 @@ static bool prepare(size_t first_vertex, size_t vertex_count, int32_t base_verte
     glUseProgram(pr->gl);
     g_cur_prog = pr;
     if (!g_frame_no) gl_check("program setup or earlier commands");
-    { PERF(PK_TARGETS); bind_targets(); apply_state(); }
+    if (!so) { PERF(PK_TARGETS); bind_targets(); apply_state(); }
     if (!g_frame_no) gl_check("targets and fixed state");
     // constant buffers
     std::optional<PerfScope> part;
@@ -1410,6 +1497,7 @@ static void draw_indexed(uint32_t count, uint32_t start, int32_t base, uint32_t 
     if (off + count * isz > ib->size) return;
     // the vertex range the indices touch, so only that part of the vertex buffers is uploaded
     uint32_t lo = ~0u, hi = 0;
+    ib->pull();
     const uint8_t* ix = ib->data.data() + off;
     for (uint32_t k = 0; k < count; ++k) {
         uint32_t v = isz == 4 ? ((const uint32_t*)ix)[k] : ((const uint16_t*)ix)[k];
@@ -1797,9 +1885,57 @@ static void dump_shown(int frame) {
     }
 }
 
+// Points drawn with stream output on: nothing on screen, the vertex shader's results go into a buffer. True if it was
+// such a draw. (One buffer, each output whole and in order: what Unity's skinning and its like declare.)
+static bool stream_out(uint32_t first, uint32_t count) {
+    StreamOutShader* so = g_st.so[0] ? host<StreamOutShader>(g_st.gs) : nullptr;
+    if (!so) return false;
+    Buffer* out = host<Buffer>(g_st.so[0]);
+    Shader* vs = host<Shader>(g_st.vs);
+    if (!out || !vs || !count) return true;
+    static int reports = 0;
+    uint32_t sum = 0;
+    bool plain = !so->outs.empty() && g_st.topology == 1;
+    for (auto& o : so->outs) {
+        const DxbcSigElem* e = nullptr;
+        for (auto& [m, d] : vs->vs)
+            for (auto& x : d.outputs)
+                if (x.index == o.index && strcasecmp(x.name.c_str(), o.name.c_str()) == 0) e = &x;
+        if (!e || e->sysval || o.slot || o.start || (int)o.count != __builtin_popcount(e->mask)) plain = false;
+        sum += o.count * 4;
+    }
+    const uint32_t at = g_st.so_offset[0];
+    if (!plain || sum != so->stride[0] || at >= out->size) {
+        if (reports++ < 6) log("stream output not done: %zu outputs, %u of %u bytes, topology %u", so->outs.size(), sum, so->stride[0], g_st.topology);
+        return true;
+    }
+    count = std::min(count, (out->size - at) / sum);
+    out->on_gpu();
+    if (!count || !prepare(first, count, 0, 1, true, so)) return true;
+    if (reports++ < 2) log("stream output: %u points into %u bytes", count, out->size);
+    glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, out->gl, at, (GLsizeiptr)count * sum);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArrays(GL_POINTS, (GLint)(first - g_vshift), (GLsizei)count);
+    glEndTransformFeedback();
+    glDisable(GL_RASTERIZER_DISCARD);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+    out->gpu_wrote();
+    g_st.so_offset[0] = at + count * sum;   // the next draw carries on from there
+    gl_check("stream output");
+    return true;
+}
+FN(Ctx_SOSetTargets) {
+    for (uint32_t k = 0; k < 4; ++k) {
+        g_st.so[k] = k < A32(1) && A(2) ? m64(A(2) + 8 * k) : 0;
+        const uint32_t at = k < A32(1) && A(3) ? m32(A(3) + 4 * k) : 0;
+        if (at != ~0u) g_st.so_offset[k] = at;
+    }
+}
 FN(Ctx_Draw) { PERF(PK_DRAW);
     ensure_gl(true);
     uint32_t n = (uint32_t)A(1), s = (uint32_t)A(2);
+    if (g_st.gs && stream_out(s, n)) return;
     if (n && prepare(s, n, 0, 1, true)) {
         static std::vector<uint32_t> skip;
         skip.clear();
@@ -1820,7 +1956,10 @@ FN(Ctx_DrawInstanced) { PERF(PK_DRAW);
         glDrawArraysInstanced(topology(), first, (GLsizei)n, (GLsizei)inst);
     }
 }
-FN(Ctx_GSSetShader) { g_gs_on = A(1) != 0; }
+FN(Ctx_GSSetShader) {
+    g_st.gs = A(1);
+    g_gs_on = A(1) != 0 && !host<StreamOutShader>(A(1));
+}
 // ================================================================ compute shaders (GLES 3.1)
 #ifndef GL_COMPUTE_SHADER
 #define GL_COMPUTE_SHADER 0x91B9
@@ -1996,14 +2135,8 @@ FN(Ctx_Dispatch) { PERF(PK_DISPATCH);
             gl31().BindImageTexture(slot, bd.t->gl, (GLint)bd.v->mip, layered, 0, access, bd.fmt);
             continue;
         }
-        Buffer* b = bd.b;
-        if (!b->gl) {
-            glGenBuffers(1, &b->gl);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->gl);
-            glBufferData(GL_SHADER_STORAGE_BUFFER, b->size, b->data.data(), GL_DYNAMIC_COPY);
-            b->valid_lo = 0; b->valid_hi = b->size;
-        } else b->ensure(0, b->size);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot, b->gl);
+        bd.b->on_gpu();
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot, bd.b->gl);
     }
     {
         static int reports = 0;
@@ -2012,18 +2145,8 @@ FN(Ctx_Dispatch) { PERF(PK_DISPATCH);
     }
     gl31().DispatchCompute(x, y, z);
     gl31().MemoryBarrier(GL_ALL_BARRIER_BITS);
-    // buffers it wrote: the CPU copy, which everything else is fed from, brought up to date
-    for (auto& bd : bound) {
-        if (!bd.b || !bd.u->written) continue;
-        Buffer* b = bd.b;
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->gl);
-        if (void* m = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b->size, GL_MAP_READ_BIT)) {
-            std::memcpy(b->data.data(), m, b->size);
-            glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-        }
-        ++b->version;
-        b->valid_lo = 0; b->valid_hi = b->size;
-    }
+    for (auto& bd : bound)
+        if (bd.b && bd.u->written) bd.b->gpu_wrote();
     gl_check("Dispatch");
 }
 // a UAV cleared to a value: buffers in their CPU copy, textures through a framebuffer (layer by layer)
@@ -2042,6 +2165,7 @@ template <bool Float> static void clear_uav(K64* c) {
             else w[k] = vals[k];
         }
         size_t first = (size_t)v->first * 4 * (v->format ? words : 1), n = b->size / 4;
+        b->pull();
         auto* d = (uint32_t*)b->data.data();
         for (size_t i = first / 4, k = 0; i < n; ++i, ++k) d[i] = w[k % words];
         b->changed(true);
@@ -2159,6 +2283,10 @@ FN(Ctx_OMSetBlendState) {
     if (A(2)) std::memcpy(g_st.blend_factor, (void*)(uintptr_t)A(2), 16);
     else for (float& f : g_st.blend_factor) f = 1;
 }
+FN(Ctx_OMGetDepthStencilState) {
+    if (A(1)) { w64(A(1), g_st.depth); if (g_st.depth) ++((ComObj*)(uintptr_t)g_st.depth)->refs; }
+    if (A(2)) w32(A(2), g_st.stencil_ref);
+}
 FN(Ctx_OMSetDepthStencilState) { g_st.depth = A(1); g_st.stencil_ref = (uint32_t)A(2); }
 FN(Ctx_RSSetState) { g_st.raster = A(1); }
 FN(Ctx_RSSetViewports) { if (A32(1) && A(2)) std::memcpy(g_st.vp, (void*)(uintptr_t)A(2), 24); }
@@ -2186,6 +2314,7 @@ FN(Ctx_ClearRenderTargetView) {
     else clear_target(v, false);
     if (tile) { const GLenum att = GL_COLOR_ATTACHMENT0; glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &att); }
     glColorMask(1, 1, 1, 1);
+    if (g_srgb) srgb_writes(srgb_view(v->as));
     glClearBufferfv(GL_COLOR, 0, col);
     gl_check("ClearRenderTargetView");
 }
@@ -2220,6 +2349,7 @@ FN(Ctx_Map) { PERF(PK_MAP);
     uint32_t sub = (uint32_t)A(2), type = (uint32_t)A(3);
     uint64_t out = A(5);
     if (Buffer* b = host<Buffer>(res)) {
+        if (type != 4) b->pull();
         w64(out, (uint64_t)(uintptr_t)b->data.data());
         w32(out + 8, b->size); w32(out + 12, b->size);
         if (type == 4) { b->changed(true); b->orphan_next = true; }   // WRITE_DISCARD
@@ -2249,6 +2379,7 @@ FN(Ctx_UpdateSubresource) { PERF(PK_UPDATE);
     if (Buffer* b = host<Buffer>(res)) {
         uint32_t lo = box ? m32(box) : 0, hi = box ? m32(box + 12) : b->size;
         hi = std::min(hi, b->size);
+        if (lo || hi < b->size) b->pull();
         if (lo < hi) std::memcpy(b->data.data() + lo, (void*)(uintptr_t)src, hi - lo);
         b->changed(true);
         b->unsync_ok = false;   // no promise about draws in flight
@@ -2309,6 +2440,11 @@ static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, 
         return;
     }
     if (d->gl && s->gl) {
+        if (g_srgb && s->srgb != d->srgb && s->f.internal != d->f.internal) {   // same bytes, stored under another name
+            typedef void (*CopyImage)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
+            static CopyImage copy_image = (CopyImage)eglGetProcAddress("glCopyImageSubData");
+            if (copy_image) { copy_image(s->gl, s->target, 0, sx, sy, 0, d->gl, d->target, 0, dx, dy, 0, w, h, 1); return; }
+        }
         if (s->f.depth || d->f.depth) {
             // A cache miss binds GL_FRAMEBUFFER, changing both read and draw.
             GLuint src = fbo_for(nullptr, s), dst = fbo_for(nullptr, d);
@@ -2332,7 +2468,7 @@ static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, 
 }
 FN(Ctx_CopyResource) { PERF(PK_COPY);
     Buffer* bd = host<Buffer>(A(1)); Buffer* bs = host<Buffer>(A(2));
-    if (bd && bs) { std::memcpy(bd->data.data(), bs->data.data(), std::min(bd->size, bs->size)); bd->changed(true); return; }
+    if (bd && bs) { bs->pull(); std::memcpy(bd->data.data(), bs->data.data(), std::min(bd->size, bs->size)); bd->changed(true); return; }
     Texture* d = host<Texture>(A(1)); Texture* s = host<Texture>(A(2));
     if (!d || !s) return;
     if (d3d_tracing()) log("trace %d: copy %s -> %s", g_frame_no, trace_tex(s).c_str(), trace_tex(d).c_str());
@@ -2352,6 +2488,8 @@ FN(Ctx_CopySubresourceRegion) { PERF(PK_COPY);
         Buffer* bd = host<Buffer>(A(1)); Buffer* bs = host<Buffer>(A(6));
         if (bd && bs) {
             uint32_t lo = box ? m32(box) : 0, hi = box ? m32(box + 12) : bs->size;
+            bs->pull();
+            if (dx || hi - lo < bd->size) bd->pull();
             if (dx + hi - lo <= bd->size && hi <= bs->size && lo < hi) std::memcpy(bd->data.data() + dx, bs->data.data() + lo, hi - lo);
             bd->changed(true);
         }
@@ -2469,6 +2607,7 @@ template <typename V> static void make_view(K64* c, uint64_t vt) {
     auto* v = new V;
     v->res = res;
     addref(res);
+    v->as = desc && m32(desc) ? m32(desc) : v->tex() ? v->tex()->format : 0;
     if constexpr (std::is_same_v<V, SRV>) {
         v->format = desc ? m32(desc) : 0;
         v->first = desc ? m32(desc + 8) : 0;
@@ -2556,7 +2695,24 @@ FN(Dev_CreateComputeShader) { PERF(PK_SHADER);
     if (out) w64(out, wrap(s, vt_ps));
     ret(c, S_OK);
 }
-FN(Dev_CreateGeometryShaderWithSO) { if (A(9)) w64(A(9), wrap(new D3DObj, vt_ps)); ret(c, S_OK); }
+FN(Dev_CreateGeometryShaderWithSO) {
+    auto* g = new StreamOutShader;
+    g->id = g_next_shader_id++;
+    std::map<uint32_t, uint32_t> size;   // bytes per output slot, as the declaration adds up
+    for (uint32_t i = 0; i < A32(4) && i < 64; ++i) {
+        uint64_t d = A(3) + 24 * (uint64_t)i;   // D3D11_SO_DECLARATION_ENTRY
+        StreamOutShader::Out o;
+        if (m64(d + 8)) o.name = (const char*)(uintptr_t)m64(d + 8);
+        o.index = m32(d + 16);
+        const auto* n = (const uint8_t*)(uintptr_t)(d + 20);
+        o.start = n[0]; o.count = n[1]; o.slot = n[2];
+        size[o.slot] += o.count * 4;
+        g->outs.push_back(o);
+    }
+    for (uint32_t k = 0; k < 4; ++k) g->stride[k] = k < A32(6) && A(5) ? m32(A(5) + 4 * k) : size[k];
+    if (A(9)) w64(A(9), wrap(g, vt_ps));
+    ret(c, S_OK);
+}
 template <typename T, size_t N> static void make_state(K64* c, uint64_t vt) {
     auto* s = new T;
     std::memcpy(s->d, (void*)(uintptr_t)A(1), N);
@@ -2573,20 +2729,27 @@ FN(Dev_CreateSamplerState) {
     uint64_t d = A(1);
     auto* s = new SamplerState;
     ensure_gl(false);
-    glGenSamplers(1, &s->gl);
+    auto make = [&](GLuint& gl) {
+    glGenSamplers(1, &gl);
     uint32_t filter = m32(d);
     bool aniso = (filter & 0x55) == 0x55;
     bool min_lin = aniso || (filter & 0x10), mag_lin = aniso || (filter & 0x04), mip_lin = aniso || (filter & 0x01);
-    glSamplerParameteri(s->gl, GL_TEXTURE_MIN_FILTER, min_lin ? (mip_lin ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST) : (mip_lin ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST));
-    glSamplerParameteri(s->gl, GL_TEXTURE_MAG_FILTER, mag_lin ? GL_LINEAR : GL_NEAREST);
-    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_S, wrap_mode(m32(d + 4)));
-    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_T, wrap_mode(m32(d + 8)));
-    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_R, wrap_mode(m32(d + 12)));
+    glSamplerParameteri(gl, GL_TEXTURE_MIN_FILTER, min_lin ? (mip_lin ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST) : (mip_lin ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST));
+    glSamplerParameteri(gl, GL_TEXTURE_MAG_FILTER, mag_lin ? GL_LINEAR : GL_NEAREST);
+    glSamplerParameteri(gl, GL_TEXTURE_WRAP_S, wrap_mode(m32(d + 4)));
+    glSamplerParameteri(gl, GL_TEXTURE_WRAP_T, wrap_mode(m32(d + 8)));
+    glSamplerParameteri(gl, GL_TEXTURE_WRAP_R, wrap_mode(m32(d + 12)));
     float minlod, maxlod;
     std::memcpy(&minlod, (void*)(uintptr_t)(d + 44), 4);
     std::memcpy(&maxlod, (void*)(uintptr_t)(d + 48), 4);
-    glSamplerParameterf(s->gl, GL_TEXTURE_MIN_LOD, minlod);
-    glSamplerParameterf(s->gl, GL_TEXTURE_MAX_LOD, std::min(maxlod, 1000.0f));
+    glSamplerParameterf(gl, GL_TEXTURE_MIN_LOD, minlod);
+    glSamplerParameterf(gl, GL_TEXTURE_MAX_LOD, std::min(maxlod, 1000.0f));
+    };
+    make(s->gl);
+    if (g_srgb) {
+        make(s->raw);
+        glSamplerParameteri(s->raw, KGL_TEXTURE_SRGB_DECODE, KGL_SKIP_DECODE);
+    }
     flush_if_shared();
     if (A(2)) w64(A(2), wrap(s, vt_sampler));
     ret(c, S_OK);
@@ -2891,10 +3054,67 @@ static void draw_touch_overlay(Texture* bb) {
     gl_check("touch overlay");
 }
 
+// A VR game played without a headset: the picture it last gave for the left eye, shown in place of its window
+static std::mutex g_vr_mu;
+static uint64_t g_vr_picture = 0;
+static float g_vr_part[4] = {0, 0, 1, 1};
+void d3d_vr_picture(uint64_t texture, float u0, float v0, float u1, float v1) {
+    Texture* t = host<Texture>(texture);
+    std::lock_guard<std::mutex> lk(g_vr_mu);
+    g_vr_part[0] = u0; g_vr_part[1] = v0; g_vr_part[2] = u1; g_vr_part[3] = v1;
+    if (texture == g_vr_picture || !t || t->samples > 1) return;
+    log("the eye's picture: %ux%u, DXGI %u, %.2f-%.2f x %.2f-%.2f of it", t->w, t->h, t->format, u0, u1, v0, v1);
+    g_vr_wide = u1 - u0 < 0.75f ? t->w : 0;
+    g_vr_high = t->h;
+    addref(texture);
+    if (g_vr_picture) com_release(g_vr_picture);
+    g_vr_picture = texture;
+}
+// An sRGB picture on the screen, its bytes as they are (whether a blit converts them differs between drivers)
+static void show_as_stored(Texture* t, float u0, float v0, float u1, float v1, int x, int y, int w, int h) {
+    static GLuint prog = 0;
+    static GLint part = -1;
+    static std::map<EGLContext, GLuint> vaos;
+    if (!prog) {
+        GLuint a = compile(GL_VERTEX_SHADER, "#version 300 es\nuniform vec4 part;\nout vec2 uv;\nvoid main() {\n"
+            "    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
+            "    uv = mix(part.xy, part.zw, vec2(c.x, 1.0 - c.y));\n    gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);\n}\n");
+        GLuint b = compile(GL_FRAGMENT_SHADER, "#version 300 es\nprecision highp float;\nuniform sampler2D pic;\nin vec2 uv;\nout vec4 o;\n"
+            "void main() { o = vec4(texture(pic, uv).rgb, 1.0); }\n");
+        prog = glCreateProgram();
+        glAttachShader(prog, a); glAttachShader(prog, b);
+        glLinkProgram(prog);
+        glDeleteShader(a); glDeleteShader(b);
+        part = glGetUniformLocation(prog, "part");
+    }
+    GLuint& vao = vaos[eglGetCurrentContext()];
+    if (!vao) glGenVertexArrays(1, &vao);
+    srgb_writes(false);
+    glUseProgram(prog);
+    glUniform4f(part, u0, v0, u1, v1);
+    glBindVertexArray(vao);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, t->gl);
+    glBindSampler(0, g_default_raw);
+    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_STENCIL_TEST);
+    glViewport(x, y, w, h);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    kgl_sc::forget();   // everything above went round the state cache
+}
 FN(Sc_Present) { PERF(PK_PRESENT);
     ensure_gl(true);
     SwapChain* sc = host<SwapChain>(A(0));
     Texture* bb = sc ? host<Texture>(sc->buffer) : nullptr;
+    int px0 = 0, py0 = 0, pw = bb ? (int)bb->w : 0, ph = bb ? (int)bb->h : 0;   // the part of it that's shown
+    if (bb && g_vr) {
+        std::lock_guard<std::mutex> lk(g_vr_mu);
+        if (Texture* eye = g_vr_picture ? host<Texture>(g_vr_picture) : nullptr) {
+            bb = eye;
+            const float* p = g_vr_part;
+            px0 = (int)lroundf(std::min(p[0], p[2]) * (float)eye->w); pw = (int)lroundf(std::fabs(p[2] - p[0]) * (float)eye->w);
+            py0 = (int)lroundf(std::min(p[1], p[3]) * (float)eye->h); ph = (int)lroundf(std::fabs(p[3] - p[1]) * (float)eye->h);
+        }
+    }
     if (d3d_tracing()) { log("trace %d: %d draws; Present %s", g_frame_no, g_trace_draws, trace_tex(bb).c_str()); g_trace_draws = 0; }
     if (bb) {
         if (!g_frame_no) log("Present: %s context, EGL draw surface %s", t_is_main_gl ? "window" : "shared",
@@ -2905,8 +3125,8 @@ FN(Sc_Present) { PERF(PK_PRESENT);
         glDisable(GL_SCISSOR_TEST);
         int sw = kplat::surface_width(), sh = kplat::surface_height();
         // keep the game's aspect ratio, bars on the sides or top and bottom
-        float s = std::min((float)sw / bb->w, (float)sh / bb->h);
-        int dw = (int)(bb->w * s), dh = (int)(bb->h * s), dx = (sw - dw) / 2, dy = (sh - dh) / 2;
+        float s = std::min((float)sw / pw, (float)sh / ph);
+        int dw = (int)(pw * s), dh = (int)(ph * s), dx = (sw - dw) / 2, dy = (sh - dh) / 2;
         glClearColor(0, 0, 0, 1);
         glColorMask(1, 1, 1, 1);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -2921,7 +3141,8 @@ FN(Sc_Present) { PERF(PK_PRESENT);
                 px[2][2], px[3][0], px[3][1], px[3][2], px[4][0], px[4][1], px[4][2], glCheckFramebufferStatus(GL_READ_FRAMEBUFFER));
             gl_check("reading the back buffer");
         }
-        glBlitFramebuffer(0, 0, (GLint)bb->w, (GLint)bb->h, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        if (bb->srgb) show_as_stored(bb, (float)px0 / bb->w, (float)py0 / bb->h, (float)(px0 + pw) / bb->w, (float)(py0 + ph) / bb->h, dx, dy, dw, dh);
+        else glBlitFramebuffer(px0, py0, px0 + pw, py0 + ph, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         gl_check("Present (blit to the screen)");
         if (g_track) {
             g_building.backbuffer = bb->serial; g_building.bb_w = (int)bb->w; g_building.bb_h = (int)bb->h;
@@ -3107,7 +3328,7 @@ static void setup() {
          {"VSSetSamplers", Ctx_VSSetSamplers}, {"Begin", Ctx_Begin}, {"End", Ctx_End}, {"GetData", Ctx_GetData},
          {"OMSetRenderTargets", Ctx_OMSetRenderTargets}, {"OMSetRenderTargetsAndUnorderedAccessViews", Ctx_OMSetRenderTargets},
          {"OMSetBlendState", Ctx_OMSetBlendState},
-         {"OMSetDepthStencilState", Ctx_OMSetDepthStencilState}, {"RSSetState", Ctx_RSSetState}, {"RSSetViewports", Ctx_RSSetViewports},
+         {"OMSetDepthStencilState", Ctx_OMSetDepthStencilState}, {"OMGetDepthStencilState", Ctx_OMGetDepthStencilState}, {"RSSetState", Ctx_RSSetState}, {"RSSetViewports", Ctx_RSSetViewports},
          {"RSSetScissorRects", Ctx_RSSetScissorRects}, {"CopySubresourceRegion", Ctx_CopySubresourceRegion},
          {"CopyResource", Ctx_CopyResource}, {"UpdateSubresource", Ctx_UpdateSubresource},
          {"CopyStructureCount", ReturnZero}, {"ResolveSubresource", ReturnZero},
@@ -3119,7 +3340,7 @@ static void setup() {
          {"HSSetShaderResources", ReturnZero}, {"DSSetShaderResources", ReturnZero}, {"CSSetShaderResources", Ctx_CSSetShaderResources},
          {"HSSetSamplers", ReturnZero}, {"DSSetSamplers", ReturnZero}, {"CSSetSamplers", Ctx_CSSetSamplers},
          {"HSSetConstantBuffers", ReturnZero}, {"DSSetConstantBuffers", ReturnZero}, {"CSSetConstantBuffers", Ctx_CSSetConstantBuffers},
-         {"CSSetUnorderedAccessViews", Ctx_CSSetUnorderedAccessViews}, {"SOSetTargets", ReturnZero}, {"SetPredication", ReturnZero},
+         {"CSSetUnorderedAccessViews", Ctx_CSSetUnorderedAccessViews}, {"SOSetTargets", Ctx_SOSetTargets}, {"SetPredication", ReturnZero},
          {"OMGetRenderTargets", Ctx_OMGetRenderTargets}, {"ClearState", Ctx_ClearState}, {"Flush", Ctx_Flush},
          {"GetType", Ctx_GetType}, {"GetContextFlags", ReturnZero}, {"VSSetConstantBuffers1", Ctx_VSSetConstantBuffers1},
          {"PSSetConstantBuffers1", Ctx_PSSetConstantBuffers1}, {"CSSetConstantBuffers1", Ctx_CSSetConstantBuffers1}, {"DiscardResource", ReturnZero}, {"DiscardView", ReturnZero}});
@@ -3217,7 +3438,17 @@ FN(D3D11CreateDevice) {
     if (pctx) { addref(g_context); w64(pctx, g_context); }
     log("D3D11 device created (OpenGL ES %s)", (const char*)glGetString(GL_VERSION));
     static bool checked = false;
-    if (!checked) { checked = true; check_bc_support(); }
+    if (!checked) {
+        checked = true;
+        check_bc_support();
+        if (g_srgb) {
+            glGenSamplers(1, &g_default_raw);
+            glSamplerParameteri(g_default_raw, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glSamplerParameteri(g_default_raw, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glSamplerParameteri(g_default_raw, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glSamplerParameteri(g_default_raw, KGL_TEXTURE_SRGB_DECODE, KGL_SKIP_DECODE);
+        }
+    }
     ret(c, S_OK);
 }
 FN(D3D11CreateDeviceAndSwapChain) {

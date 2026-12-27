@@ -36,6 +36,26 @@ static std::string reg_file() { return g_proc.save_dir + "/registry.txt"; }
 static void reg_load() {
     if (g_reg_loaded) return;
     g_reg_loaded = true;
+    // settings the game starts with here until the player changes them (the config's "registry"): KILN_REGISTRY holds
+    // "key<TAB>name<TAB>number" lines
+    if (const char* e = std::getenv("KILN_REGISTRY")) {
+        std::string all = e;
+        for (size_t p = 0; p < all.size();) {
+            size_t n = std::min(all.find('\n', p), all.size());
+            std::string l = all.substr(p, n - p);
+            p = n + 1;
+            size_t a = l.find('\t'), b = a == std::string::npos ? a : l.find('\t', a + 1);
+            if (b == std::string::npos) continue;
+            RegValue v;
+            v.type = 4;      // REG_DWORD
+            v.name = l.substr(a + 1, b - a - 1);
+            uint32_t num = (uint32_t)std::strtol(l.c_str() + b + 1, nullptr, 10);
+            for (int k = 0; k < 4; ++k) v.data.push_back((uint8_t)(num >> (8 * k)));
+            const std::string key = lower(l.substr(0, a));
+            g_reg_keys[key] = true;
+            g_reg[key][lower(v.name)] = v;
+        }
+    }
     FILE* f = std::fopen(reg_file().c_str(), "r");
     if (!f) return;
     char line[1 << 16];

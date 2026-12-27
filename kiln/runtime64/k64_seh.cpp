@@ -89,6 +89,18 @@ static Ctx from_guest(uint64_t p) {
     return x;
 }
 
+// for k64_interp.cpp: the resume points' list (an unwind Mono does itself drops those of the functions it leaves), and
+// CONTEXTs for exceptions raised by code made at run time
+void* seh_top_get() { return t_top; }
+void seh_top_set(void* top) { t_top = (K64EhFrame*)top; }
+void seh_context_make(const K64* c, uint64_t rip, uint64_t at) { Ctx x = from_cpu(c); x.rip = rip; to_guest(x, at); }
+uint64_t seh_context_take(K64* c, uint64_t at) {
+    Ctx x = from_guest(at);
+    std::memcpy(c->r, x.r, sizeof c->r);
+    std::memcpy(c->x, x.x, sizeof c->x);
+    return x.rip;
+}
+
 // ---------------------------------------------------------------- virtual unwinding (RtlVirtualUnwind)
 static int slots(uint8_t op, uint8_t info) {
     switch (op) {

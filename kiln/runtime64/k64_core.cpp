@@ -182,10 +182,16 @@ static K64Func find_func(uint64_t va) {
 
 static constexpr uint64_t RET_MAGIC = 0xFEEDFACEDEADBEEFull;   // return address of host -> guest calls
 
+// k64_interp.cpp: code the game makes as it runs (Mono's JIT); off unless the game has Mono among its modules
+void interp_enable();
+void interp_run(K64* c, uint64_t rip);
+K64Func find_function(uint64_t va) { return find_func(va); }
+
 static void dispatch(K64* c, uint64_t t, const char* how) {
     if (is_thunk(t)) { run_thunk(c, t); return; }
     if (K64Func f = find_func(t)) { f(c); return; }
     if (dxvk_owns(t)) { dxvk_call(c, t); c->r[4] += 8; return; }   // a DXVK object's method: as a host function
+    if (g_runtime_code && t >= 0x10000 && t != RET_MAGIC && !game_module_at(t)) { interp_run(c, t); return; }
     fatal("%s to %#llx, which isn't a known function (return address %#llx)", how, (unsigned long long)t,
           (unsigned long long)m64(c->r[4]));
 }
@@ -1126,6 +1132,8 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     register_d3d11();
     register_winmore();
     register_seh();
+    register_mono();
+    register_openvr();
     seh_enable(g_mods.size() > 1);
     register_steam(save_dir);
     // a GameMaker game: its sprites, so taps can be matched to what's drawn under them
@@ -1249,6 +1257,7 @@ int run_game(const std::string& exe, const std::string& game_dir, const std::str
     log("%s: image %#llx-%#llx, entry %#llx, %zu modules, %llu functions", g_proc.exe_name.c_str(), (unsigned long long)g_proc.image_base,
         (unsigned long long)(g_proc.image_base + g_proc.image_size), (unsigned long long)g_proc.entry, g_mods.size(),
         (unsigned long long)k64_nfuncs);
+    for (GuestModule* m : g_mods) if (lower(m->file).find("mono-2.0") != std::string::npos && !g_runtime_code) interp_enable();
     // the exe's DLLs (what it imports, and theirs), then the exe's own TLS callbacks
     for (auto& d : g_mods[0]->deps)
         if (GuestModule* dm = mod_by_name(d)) if (!init_module(dm)) fatal("%s failed to load", dm->file.c_str());
