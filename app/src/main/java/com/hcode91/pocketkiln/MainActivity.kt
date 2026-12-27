@@ -1840,7 +1840,7 @@ class MainActivity : Activity() {
                     // an OHRRPGCE game: any version of its .rpg (the player upgrades older games as it loads them)
                     if (hash in cfg.sha1s || (cfg.isGodot && GodotPack.madeWith(dest, cfg.godotVersion)) || cfg.isOhr || cfg.isWiiuWeb) {
                         // other files the game needs from its folder (a GameMaker game's data.win)
-                        val missing = cfg.requires.filter { dir.findFile(it) == null }
+                        val missing = cfg.requires.filter { findPath(dir, it) == null }
                         if (missing.isNotEmpty()) {
                             dest.delete()
                             ui.post {
@@ -1857,7 +1857,7 @@ class MainActivity : Activity() {
                             // build made from the old ones must go
                             val files = (listOf(hash) + cfg.requires.map { r ->
                                 post("Checking $r…")
-                                hashOf(dir.findFile(r)!!.uri)
+                                hashOf(findPath(dir, r)!!.uri)
                             }).joinToString(",")
                             if (prefs.getString("files_${cfg.id}", null) != files) {
                                 File(gameDir(cfg.id), GameBuilder.LIB_NAME).delete()
