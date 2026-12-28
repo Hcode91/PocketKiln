@@ -3254,7 +3254,7 @@ class MainActivity : Activity() {
         private const val REQ_CONTROLS_EXPORT = 10
         private const val REQ_CONTROLS_IMPORT = 11
         private const val REQ_JAR = 12
-        private const val REQ_XNA = 62
+        private const val REQ_XNA = 15
         private const val REQ_VITA_DLC = 13
         private const val REQ_VK_DRIVER = 14
         private const val REQ_CHEAT_TABLE = 61

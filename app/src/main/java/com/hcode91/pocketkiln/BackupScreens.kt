@@ -95,6 +95,7 @@ class BackupScreens(private val a: Activity, private val io: Executor, private v
 
     /** A file picked for [show]'s buttons; false if [request] isn't one of them. */
     fun picked(request: Int, uri: Uri): Boolean {
+        if (!AppBackup.OFFERED) return false   // never asked for: a file picked for something else mustn't be written over
         when (request) {
             REQ_EXPORT -> { val with = parts; run(BuildManager.Job.BACKUP, "Backing up everything") { AppBackup.export(app, uri, with, it) } }
             REQ_IMPORT -> AlertDialog.Builder(a).setTitle("Import this backup?")
