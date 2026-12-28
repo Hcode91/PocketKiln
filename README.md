@@ -266,7 +266,8 @@ Indie games sold on the Xbox 360 were C# programs made with Microsoft's XNA. Poc
 2. Tap **+** and pick the game's Xbox 360 package (one file with a long name and no extension), or the .zip it's in.
 3. It's ready to play: nothing is compiled. Saves are ordinary files (Back Up Saves).
 
-Set up so far: The Legend of the Dragonflame High School. `tools/android/build_xna.sh` fetches the runtime and compiles the
+Set up so far: The Legend of the Dragonflame High School (XNA 3.1) and Who's Gonna Get The Girl (XNA 4.0, made with
+Action Game Maker). `tools/android/build_xna.sh` fetches the runtime and compiles the
 XNA; `kiln-run-xna` runs a game on a desktop.
 
 ## J2ME (Java phone) games

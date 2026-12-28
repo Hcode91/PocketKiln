@@ -1,0 +1,31 @@
+{
+  "id": "xna-whos-gonna-get-the-girl",
+  "title": "Who's Gonna Get The Girl",
+  "platform": "xna",
+  "exe": "584E07D1/WhosGGTGirl.exe",
+  "sha1": "32c1886e4a590f8be762c824cf89a41735ab7a58",
+  "version": "the Xbox Live Indie Games version (Edition 1)",
+  "notes": "An Xbox Live Indie Game, added from its Xbox 360 package (or a .zip with it in). A comedy choose-your-own-adventure for grown-ups, made with Action Game Maker: its own C# program runs on the .NET runtime in PocketKiln, with PocketKiln's own XNA. Nothing is compiled. Its 3D version needs red/blue glasses. The gallery's pictures are kept as you unlock them.",
+  "touch_layout": "pad",
+  "pad_buttons": [
+    {"label": "A", "button": "A", "x": -1.0, "y": -0.95, "size": 0.8},
+    {"label": "B", "button": "B", "x": -1.0, "y": 7.55, "size": 0.75},
+    {"label": "X", "button": "X", "x": -1.0, "y": 5.95, "size": 0.75},
+    {"label": "Y", "button": "Y", "x": -1.0, "y": 4.35, "size": 0.75},
+    {"label": "LB", "button": "LB", "x": 1.0, "y": 2.85, "size": 0.7},
+    {"label": "LT", "button": "LT", "x": 1.0, "y": 1.15, "size": 0.7},
+    {"label": "RB", "button": "RB", "x": -1.0, "y": 2.75, "size": 0.7},
+    {"label": "RT", "button": "RT", "x": -1.0, "y": 1.15, "size": 0.7},
+    {"label": "Start", "button": "START", "x": 1.0, "y": 5.7, "size": 0.55},
+    {"label": "Back", "button": "BACK", "x": 1.0, "y": 4.35, "size": 0.55}
+  ],
+  "pad_note": "The game's own controls: each answer shows the button that picks it (A, B, X, Y, LB, LT, RB); A goes on; d-pad for the menu and the gallery; Start on the title; Back and A together end the game.",
+  "controls": [
+    {"do": "A", "does": "Go on; OK in menus"},
+    {"do": "A, B, X, Y, LB, LT, RB", "does": "Pick the answer with that button beside it"},
+    {"do": "D-pad", "does": "Move through the menu and the gallery"},
+    {"do": "B", "does": "Back, in menus"},
+    {"do": "Start", "does": "Start, on the title screen"},
+    {"do": "Back and A together", "does": "End the game and return to the title"}
+  ]
+}

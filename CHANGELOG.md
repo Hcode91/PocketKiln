@@ -4,6 +4,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New Xbox Live Indie Game: **Who's Gonna Get The Girl**, a comedy choose-your-own-adventure made with Action Game Maker. PocketKiln's XNA now does XNA 4.0 games too: their colours, content files with a game's own kinds of data, fonts, saves, and the Xbox 360's XMA sound. Not yet tried on a phone.
 - PS3 games have their trophies: names, descriptions and pictures from the trophy set in your own copy of the game, a pop-up as each is unlocked, and the list on the game's page and in the pause menu (back gesture). inFAMOUS has 50. The game doesn't need building again.
 - The Legend of the Dragonflame High School has ten achievements, after the ones Part 1 has in the game's later collection: the eight story bosses, a hidden fight, and one for the rest. Progress saved before counts.
 - New kind of game: **Xbox Live Indie Games** (made with Microsoft's XNA). Their own C# code runs on the .NET runtime in the app with PocketKiln's own XNA; there's nothing to build. First game: **The Legend of the Dragonflame High School** (Ryuuen Koukou Densetsu), added from its Xbox 360 package or the .zip it came in. Not yet tried on a phone.

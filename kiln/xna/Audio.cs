@@ -39,7 +39,7 @@ namespace Microsoft.Xna.Framework.Audio
     public class AudioEngine : IDisposable
     {
         internal readonly Dictionary<string, WaveBank> banks = new Dictionary<string, WaveBank>(StringComparer.OrdinalIgnoreCase);
-        internal readonly List<AudioCategory> categories = new List<AudioCategory>();
+        internal readonly List<Category> categories = new List<Category>();
         internal readonly List<Cue> playing = new List<Cue>();
         public const int ContentVersion = 45;
         public AudioEngine(string settingsFile)
@@ -53,15 +53,15 @@ namespace Microsoft.Xna.Framework.Audio
             {
                 b.At += 6;
                 parents[i] = b.U16();
-                categories.Add(new AudioCategory(this, Bytes.Volume(b.U8())));
+                categories.Add(new Category(this, Bytes.Volume(b.U8())));
                 b.At++;
             }
             for (int i = 0; i < n; i++) if (parents[i] < n && parents[i] != i) categories[i].parent = categories[parents[i]];
-            b.Go(b.Go(49).U32());
+            b.Go(b.Go(57).U32());
             for (int i = 0; i < n; i++) categories[i].name = b.Text();
         }
         public AudioEngine(string settingsFile, TimeSpan lookAhead, string renderer) : this(settingsFile) { }
-        public AudioCategory GetCategory(string name) => categories.Find(c => c.name == name) ?? throw new InvalidOperationException("No sound category \"" + name + "\".");
+        public AudioCategory GetCategory(string name) => new AudioCategory(categories.Find(c => c.name == name) ?? throw new InvalidOperationException("No sound category \"" + name + "\"."));
         public void Update() => playing.RemoveAll(c => { c.Look(); return c.IsStopped; });
         public void SetGlobalVariable(string name, float value) { }
         public float GetGlobalVariable(string name) => 0;
@@ -69,12 +69,28 @@ namespace Microsoft.Xna.Framework.Audio
         public void Dispose() => IsDisposed = true;
     }
 
-    public class AudioCategory
+    /// <summary>A category as games hold it.</summary>
+    public struct AudioCategory : IEquatable<AudioCategory>
     {
-        internal string name; internal AudioCategory parent; readonly AudioEngine engine; readonly float authored; float set = 1;
-        internal AudioCategory(AudioEngine e, float volume) { engine = e; authored = volume; }
+        readonly Category c;
+        internal AudioCategory(Category c) { this.c = c; }
+        public string Name => c.name;
+        public void SetVolume(float volume) => c.SetVolume(volume);
+        public void Pause() => c.Pause();
+        public void Resume() => c.Resume();
+        public void Stop(AudioStopOptions options) => c.Stop(options);
+        public bool Equals(AudioCategory o) => c == o.c;
+        public override bool Equals(object o) => o is AudioCategory a && a.c == c;
+        public override int GetHashCode() => c?.GetHashCode() ?? 0;
+        public static bool operator ==(AudioCategory a, AudioCategory b) => a.c == b.c;
+        public static bool operator !=(AudioCategory a, AudioCategory b) => a.c != b.c;
+    }
+    internal sealed class Category
+    {
+        internal string name; internal Category parent; readonly AudioEngine engine; readonly float authored; float set = 1;
+        internal Category(AudioEngine e, float volume) { engine = e; authored = volume; }
         internal float Now => authored * set * (parent?.Now ?? 1);
-        internal bool Within(AudioCategory c) => this == c || parent != null && parent.Within(c);
+        internal bool Within(Category c) => this == c || parent != null && parent.Within(c);
         public string Name => name;
         IEnumerable<Cue> Mine() => engine.playing.FindAll(c => c.category != null && c.category.Within(this));
         public void SetVolume(float volume) { set = volume; foreach (var c in Mine()) c.Level(); }
@@ -85,7 +101,7 @@ namespace Microsoft.Xna.Framework.Audio
 
     public class WaveBank : IDisposable
     {
-        struct Entry { public uint format, from, length, loopFrom, loopLength; }
+        struct Entry { public uint format, frames, from, length, loopFrom, loopLength; }
         readonly Entry[] entries; readonly int[] waves; readonly string path; readonly bool big;
         internal readonly string name;
         public WaveBank(AudioEngine engine, string file) : this(engine, file, 0, 0) { }
@@ -112,8 +128,8 @@ namespace Microsoft.Xna.Framework.Audio
             entries = new Entry[n]; waves = new int[n];
             for (int i = 0; i < n; i++)
             {
-                b.Go(seg[2] + (long)i * size); b.U32();
-                entries[i] = new Entry { format = b.U32(), from = seg[8] + b.U32(), length = b.U32(), loopFrom = b.U32(), loopLength = b.U32() };
+                b.Go(seg[2] + (long)i * size);
+                entries[i] = new Entry { frames = b.U32() >> 4, format = b.U32(), from = seg[8] + b.U32(), length = b.U32(), loopFrom = b.U32(), loopLength = b.U32() };
             }
             engine.banks[name] = this;
         }
@@ -126,9 +142,17 @@ namespace Microsoft.Xna.Framework.Audio
             var e = entries[i];
             int tag = (int)(e.format & 3), channels = (int)(e.format >> 2 & 7), rate = (int)(e.format >> 5 & 0x3FFFF);
             bool wide = e.format >> 31 != 0;
-            if (tag != 0 || channels < 1 || channels > 2) { Host.Log("sound " + i + " of " + name + " is of a kind (" + tag + ", " + channels + " channels) PocketKiln can't play yet"); return waves[i] = -1; }
+            if (tag > 1 || channels < 1 || channels > 2) { Host.Log("sound " + i + " of " + name + " is of a kind (" + tag + ", " + channels + " channels) PocketKiln can't play yet"); return waves[i] = -1; }
             var d = new byte[e.length];
             using (var s = File.OpenRead(path)) { s.Position = e.from; s.ReadExactly(d); }
+            if (tag == 1)   // XMA2, the Xbox 360's own compression
+            {
+                var x = new short[checked((int)e.frames * channels)];
+                int got;
+                fixed (byte* a = d) fixed (short* q = x) got = Host.Xma(a, d.Length, channels, rate, q, (int)e.frames);
+                if (got <= 0) { Host.Log("sound " + i + " of " + name + " couldn't be decoded"); return waves[i] = -1; }
+                fixed (short* q = x) return waves[i] = Host.Wave(q, got, channels, rate);
+            }
             var p = new short[wide ? d.Length / 2 : d.Length];
             for (int k = 0; k < p.Length; k++)
                 p[k] = !wide ? (short)(d[k] - 128 << 8) : (short)(big ? d[2 * k] << 8 | d[2 * k + 1] : d[2 * k + 1] << 8 | d[2 * k]);
@@ -226,7 +250,7 @@ namespace Microsoft.Xna.Framework.Audio
     public sealed class Cue : IDisposable
     {
         readonly SoundBank bank; readonly SoundBank.Sound sound; readonly List<(int voice, float volume)> voices = new List<(int, float)>();
-        internal readonly AudioCategory category;
+        internal readonly Category category;
         internal Cue(SoundBank b, string name, SoundBank.Sound s)
         { bank = b; Name = name; sound = s; category = s.category < b.engine.categories.Count ? b.engine.categories[s.category] : null; }
         public string Name { get; }

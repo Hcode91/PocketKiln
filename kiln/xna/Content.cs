@@ -49,26 +49,11 @@ namespace Microsoft.Xna.Framework.Content
             byte[] d;
             using (var s = OpenStream(name)) using (var m = new MemoryStream()) { s.CopyTo(m); d = m.ToArray(); }
             if (d.Length < 10 || d[0] != 'X' || d[1] != 'N' || d[2] != 'B') throw new ContentLoadException("\"" + name + "\" isn't an XNA content file.");
-            bool xbox = d[3] == 'x';
             byte[] body;
             if ((d[5] & 0x80) != 0) body = Unpack(d, name);
             else { body = new byte[d.Length - 10]; Array.Copy(d, 10, body, 0, body.Length); }
-            var r = new BinaryReader(new MemoryStream(body), Encoding.UTF8);
-            var readers = new string[Int7(r)];
-            for (int i = 0; i < readers.Length; i++) { readers[i] = r.ReadString(); r.ReadInt32(); }
-            Int7(r);   // shared resources
-            int k = Int7(r);
-            if (k == 0) return null;
-            string reader = readers[k - 1].Split(',')[0];
-            if (reader == "Microsoft.Xna.Framework.Content.Texture2DReader") return Picture(r, xbox, name);
-            throw new ContentLoadException("\"" + name + "\" needs " + reader + ", which PocketKiln can't read yet.");
-        }
-
-        static int Int7(BinaryReader r)
-        {
-            int v = 0, at = 0; byte b;
-            do { b = r.ReadByte(); v |= (b & 127) << at; at += 7; } while ((b & 128) != 0);
-            return v;
+            using var r = new ContentReader(this, new MemoryStream(body), name, d[3] == 'x', d[4]);
+            return r.Asset();
         }
 
         // LZX in pieces, each with its size in front (big-endian; 0xFF, the piece's unpacked size and its size for an odd one)
@@ -92,17 +77,23 @@ namespace Microsoft.Xna.Framework.Content
             return to;
         }
 
-        Texture2D Picture(BinaryReader r, bool xbox, string name)
+        internal Texture2D Picture(ContentReader r)
         {
+            bool xbox = r.xbox; string name = r.AssetName;
             int format = r.ReadInt32(), w = r.ReadInt32(), h = r.ReadInt32(), levels = r.ReadInt32();
             var d = r.ReadBytes(r.ReadInt32());   // the full-size picture; the smaller copies after it aren't used
+            for (int i = 1; i < levels; i++) r.ReadBytes(r.ReadInt32());
+            if (r.version >= 5) format = format switch { 0 => 1, 4 => 28, 5 => 30, 6 => 32, _ => 1000 + format };   // XNA 4.0 numbers them afresh
             var to = new byte[w * h * 4];
             switch ((SurfaceFormat)format)
             {
                 case SurfaceFormat.Color: case SurfaceFormat.Bgr32:
                     if (d.Length < to.Length) throw new ContentLoadException("\"" + name + "\" is damaged.");
                     for (int i = 0; i < to.Length; i += 4)
-                        if (xbox) { to[i] = d[i + 1]; to[i + 1] = d[i + 2]; to[i + 2] = d[i + 3]; to[i + 3] = d[i]; }   // A R G B
+                        if (r.version >= 5)   // XNA 4.0's colour: R G B A, and the other way round on the Xbox
+                            if (xbox) { to[i] = d[i + 3]; to[i + 1] = d[i + 2]; to[i + 2] = d[i + 1]; to[i + 3] = d[i]; }
+                            else { to[i] = d[i]; to[i + 1] = d[i + 1]; to[i + 2] = d[i + 2]; to[i + 3] = d[i + 3]; }
+                        else if (xbox) { to[i] = d[i + 1]; to[i + 1] = d[i + 2]; to[i + 2] = d[i + 3]; to[i + 3] = d[i]; }   // A R G B
                         else { to[i] = d[i + 2]; to[i + 1] = d[i + 1]; to[i + 2] = d[i]; to[i + 3] = d[i + 3]; }        // B G R A
                     if (format == (int)SurfaceFormat.Bgr32) for (int i = 3; i < to.Length; i += 4) to[i] = 255;
                     break;

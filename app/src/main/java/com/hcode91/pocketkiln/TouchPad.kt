@@ -25,6 +25,10 @@ class TouchPad(val buttons: List<GameConfig.PadButton>, val aim: String, val aim
                    val aimIcon: String, val hold: String)
 
     companion object {
+        /** Where a button of the usual pad ("pad_buttons") goes, if its config says: "x", "y" and "size" as above. */
+        fun place(b: JSONObject): Own? = if (!b.has("x")) null else
+            Own(b.getDouble("x").toFloat(), b.getDouble("y").toFloat(), b.getDouble("size").toFloat(), "", false, false, false, "", "")
+
         /** Null if there is none (or it can't be read: the usual pad then). */
         fun parse(json: String?): TouchPad? {
             if (json.isNullOrEmpty()) return null

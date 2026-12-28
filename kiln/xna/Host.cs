@@ -30,6 +30,7 @@ namespace Microsoft.Xna.Framework
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int Lzx(byte* data, int size, byte* to, int length);
         // sound: a wave (16-bit samples, copied), and voices playing waves
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int Wave(short* samples, int frames, int channels, int rate);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int Xma(byte* data, int size, int channels, int rate, short* to, int most);   // frames, or -1
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int Voice(int wave, int loops, float volume, float pitch, int loopFrom, int loopFrames);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void VoiceSet(int voice, int what, float value);   // 0 pause, 1 resume, 2 stop, 3 volume
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int VoicePlaying(int voice);
@@ -44,6 +45,15 @@ namespace Microsoft.Xna.Framework
             try
             {
                 Directory.SetCurrentDirectory(GameDir());
+                // errors the game catches itself and says nothing about: the first few go in the log
+                int told = 0;
+                AppDomain.CurrentDomain.FirstChanceException += (sender, x) =>
+                {
+                    if (told >= 20) return;
+                    told++;
+                    string at = x.Exception.StackTrace ?? "";
+                    Log("(" + x.Exception.GetType().Name + ": " + x.Exception.Message + (at.Length > 0 ? " " + at.Split('\n')[0].Trim() : "") + ")");
+                };
                 var main = System.Reflection.Assembly.LoadFrom(exe).EntryPoint;
                 if (main == null) { Log("the game's program has nowhere to start"); return 1; }
                 object r = main.Invoke(null, main.GetParameters().Length == 0 ? null : new object[] { new string[0] });

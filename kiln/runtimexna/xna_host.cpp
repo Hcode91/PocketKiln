@@ -273,6 +273,17 @@ int Wave(int16_t* samples, int frames, int channels, int rate) {
     return (int)g_sounds.size() - 1;
 }
 
+// The Xbox 360's XMA sounds: FFmpeg's decoder, in libkilnmovie.so with the movies'
+int Xma(const uint8_t* data, int size, int channels, int rate, int16_t* to, int most) {
+    static int (*decode)(const uint8_t*, int, int, int, int16_t*, int) = [] {
+        void* h = dlopen("libkilnmovie.so", RTLD_NOW);
+        void* f = h ? dlsym(h, "kiln_xma_decode") : nullptr;
+        if (!f) log("the game's XMA sounds can't be played: %s", dlerror());
+        return (int (*)(const uint8_t*, int, int, int, int16_t*, int))f;
+    }();
+    return decode ? decode(data, size, channels, rate, to, most) : -1;
+}
+
 int Voice(int wave, int loops, float volume, float pitch, int from, int count) {
     std::lock_guard<std::mutex> l(g_mix);
     if (wave <= 0 || wave >= (int)g_sounds.size()) return 0;
@@ -405,7 +416,7 @@ int run(const Options& o) {
     const struct { const char* name; const void* fn; } calls[] = {
         {"GameDir", (void*)GameDir}, {"SaveDir", (void*)SaveDir}, {"Trial", (void*)Trial}, {"Log", (void*)Log}, {"GlInit", (void*)GlInit},
         {"BackBuffer", (void*)BackBuffer}, {"Present", (void*)Present}, {"Quit", (void*)Quit}, {"Clear", (void*)Clear}, {"TexCreate", (void*)TexCreate},
-        {"TexDelete", (void*)TexDelete}, {"Quads", (void*)Quads}, {"Pad", (void*)Pad}, {"Key", (void*)Key}, {"Lzx", (void*)Lzx}, {"Wave", (void*)Wave},
+        {"TexDelete", (void*)TexDelete}, {"Quads", (void*)Quads}, {"Pad", (void*)Pad}, {"Key", (void*)Key}, {"Lzx", (void*)Lzx}, {"Wave", (void*)Wave}, {"Xma", (void*)Xma},
         {"Voice", (void*)Voice}, {"VoiceSet", (void*)VoiceSet}, {"VoicePlaying", (void*)VoicePlaying},
         {"AchievementRule", (void*)AchievementRule}, {"Unlocked", (void*)Unlocked}, {"Unlock", (void*)Unlock},
     };

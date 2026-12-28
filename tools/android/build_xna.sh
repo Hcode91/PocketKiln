@@ -39,7 +39,8 @@ for f in "$RT"/native/System.Private.CoreLib.dll "$RT"/lib/net8.0/*.dll; do
   case "$SKIP" in *" $n "*) ;; *) cp "$f" "$ASSETS/dotnet/$n.dll";; esac
 done
 
-# PocketKiln's XNA: one library with all of it, and one under the other name games ask for, which points to the first
+# PocketKiln's XNA: one library with all of it, and one under each of the other names games ask for (which types are
+# where changed between XNA's versions), which point to the first
 SDK=$("$DOTNET" --list-sdks | tail -1 | sed 's/^\([^ ]*\) \[\(.*\)\]$/\2\/\1/')
 csc() {
   "$DOTNET" exec "$SDK/Roslyn/bincore/csc.dll" -nologo -noconfig -nostdlib -deterministic -optimize -unsafe -langversion:12 \
@@ -48,7 +49,9 @@ csc() {
 refs=()
 for f in "$RT"/native/System.Private.CoreLib.dll "$RT"/lib/net8.0/System*.dll "$RT"/lib/net8.0/netstandard.dll; do refs+=("-r:$f"); done
 csc "${refs[@]}" -out:"$ASSETS/dotnet/Microsoft.Xna.Framework.dll" $(ls kiln/xna/*.cs | grep -v /Forward.cs)
-csc "${refs[@]}" -r:"$ASSETS/dotnet/Microsoft.Xna.Framework.dll" -out:"$ASSETS/dotnet/Microsoft.Xna.Framework.Game.dll" kiln/xna/Forward.cs
+for n in Game Graphics Storage Xact GamerServices; do
+  csc "${refs[@]}" -r:"$ASSETS/dotnet/Microsoft.Xna.Framework.dll" -out:"$ASSETS/dotnet/Microsoft.Xna.Framework.$n.dll" kiln/xna/Forward.cs
+done
 
 mkdir -p "$ASSETS/licenses"
 cp "$WORK/$VERSION/LICENSE.TXT" "$ASSETS/licenses/dotnet-MIT.txt"

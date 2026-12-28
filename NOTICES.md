@@ -14,7 +14,7 @@ the sources linked below.
 | AndroidX / Kotlin standard library | Apache-2.0 | https://developer.android.com, https://kotlinlang.org |
 | OpenAL Soft 1.24.1, the iPhone games' sound (a separate shared library, unmodified) | LGPL-2.1-or-later | https://github.com/kcat/openal-soft |
 | vkd3d-shader 2.2, HLSL shader compiling and preprocessing for D3DX (a separate shared library, unmodified; its API headers in `third_party/vkd3d`) | LGPL-2.1-or-later | https://gitlab.winehq.org/wine/vkd3d |
-| FFmpeg n7.1.1, its Bink video and sound decoders and demuxer only: PS3 games' full-screen movies (inside `libkilnmovie.so`, a separate shared library with `kiln/movie/kiln_movie.c`; FFmpeg unmodified) | LGPL-2.1-or-later | https://ffmpeg.org |
+| FFmpeg n7.1.1, a few of its decoders only: Bink for PS3 games' full-screen movies, 1990s .avi films, and the Xbox 360's XMA sound (inside `libkilnmovie.so`, a separate shared library with `kiln/movie/kiln_movie.c`; FFmpeg unmodified) | LGPL-2.1-or-later | https://ffmpeg.org |
 | 989snd from OpenGOAL (the OpenGOAL Team / Ziemas): Sony's SCREAM sound driver for PS2 games' sound effects (`third_party/989snd`, changes listed in its README) | ISC | https://github.com/open-goal/jak-project |
 | Khronos EGL/GLES headers (iPhone player) | MIT | https://github.com/KhronosGroup |
 | ANGLE EGL extension headers (`Platform.h`, `eglext_angle.h`, iPhone player) | BSD-3-Clause | https://chromium.googlesource.com/angle/angle |
@@ -74,7 +74,7 @@ Licences), together with the exact Termux package versions each build contains.
 The LGPL libraries (OpenAL Soft, vkd3d-shader and libiconv) are unmodified, separate shared libraries
 (`libopenal.so`, `libvkd3d-shader.so`, `libtx_iconv.so`), so they can be replaced. OpenAL Soft is built from its
 1.24.1 tag (`tools/android/build_openal.sh`); vkd3d-shader from its vkd3d-2.2 tag (`tools/android/build_vkd3d.sh`); libiconv's source is in termux-packages, at the
-version listed in the app. `libkilnmovie.so` is built from FFmpeg's n7.1.1 tag with only the Bink decoders
+version listed in the app. `libkilnmovie.so` is built from FFmpeg's n7.1.1 tag with only the decoders it needs
 (`tools/android/build_movie.sh`), and can be replaced the same way.
 
 clang, lld and their libraries are unmodified Termux builds; only their file names and the names

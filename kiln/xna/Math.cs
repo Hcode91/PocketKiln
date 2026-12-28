@@ -24,6 +24,8 @@ namespace Microsoft.Xna.Framework
         public static Vector2 Min(Vector2 a, Vector2 b) => new Vector2(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y));
         public static Vector2 Max(Vector2 a, Vector2 b) => new Vector2(Math.Max(a.X, b.X), Math.Max(a.Y, b.Y));
         public static Vector2 Clamp(Vector2 v, Vector2 lo, Vector2 hi) => Min(Max(v, lo), hi);
+        public static Vector2 Transform(Vector2 v, Matrix m) => new Vector2(v.X * m.M11 + v.Y * m.M21 + m.M41, v.X * m.M12 + v.Y * m.M22 + m.M42);
+        public static Vector2 TransformNormal(Vector2 v, Matrix m) => new Vector2(v.X * m.M11 + v.Y * m.M21, v.X * m.M12 + v.Y * m.M22);
         public static Vector2 Add(Vector2 a, Vector2 b) => a + b;
         public static Vector2 Subtract(Vector2 a, Vector2 b) => a - b;
         public static Vector2 Multiply(Vector2 a, float k) => a * k;
