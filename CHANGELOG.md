@@ -4,6 +4,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- The Legend of the Dragonflame High School has ten achievements, after the ones Part 1 has in the game's later collection: the eight story bosses, a hidden fight, and one for the rest. Progress saved before counts.
 - New kind of game: **Xbox Live Indie Games** (made with Microsoft's XNA). Their own C# code runs on the .NET runtime in the app with PocketKiln's own XNA; there's nothing to build. First game: **The Legend of the Dragonflame High School** (Ryuuen Koukou Densetsu), added from its Xbox 360 package or the .zip it came in. Not yet tried on a phone.
 - New game: **The Thrill of the Fight** (Steam), a VR boxing game played on the phone without a headset (work in progress, not yet tried on a phone). The gloves really travel: jabs, crosses, hooks and uppercuts are buttons, the left thumb walks, a drag looks around, and a tap reaches out and touches that point, menus included. Guard, duck and lean are held.
 - PC games made with 64-bit Unity whose scripts are C# compiled as the game runs (Mono) can work now: PocketKiln runs that code itself.

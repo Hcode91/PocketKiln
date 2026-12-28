@@ -192,8 +192,9 @@ data class GameConfig(
     val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; isPs3 -> "ps3"; isPs2 -> "ps2"; isElectron -> "web"; isXna -> "xna"; else -> "pc" }
 }
 
-/** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position. */
-data class Achievement(val name: String, val desc: String, val api: String = "")
+/** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position.
+ *  [rule]: what has to be true in an XNA game (kiln/xna/Achievements.cs). */
+data class Achievement(val name: String, val desc: String, val api: String = "", val rule: String = "")
 
 object GameCatalog {
     fun load(context: Context): List<GameConfig> {
@@ -247,7 +248,7 @@ object GameCatalog {
                 o.keys().asSequence().associateWith { k -> o.getJSONObject(k).optString("name", k) }
             } ?: emptyMap(),
             achievements = j.optJSONObject("achievements")?.optJSONArray("list")?.let { a ->
-                (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc"), it.optString("api")) } }
+                (0 until a.length()).map { k -> a.getJSONObject(k).let { Achievement(it.getString("name"), it.optString("desc"), it.optString("api"), it.optString("rule")) } }
             } ?: emptyList(),
             bundleId = j.optString("bundle_id"),
             touchLayout = j.optString("touch_layout", "sadx"),

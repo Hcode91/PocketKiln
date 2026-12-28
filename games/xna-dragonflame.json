@@ -27,5 +27,19 @@
     {"do": "Kick (Y)", "does": "Kick; throws what you hold"},
     {"do": "Back (B)", "does": "Back, in shops"},
     {"do": "Pause (Start)", "does": "Pause menu: carry on, save, or save and quit; starts the game on the title"}
-  ]
+  ],
+  "achievements": {
+    "list": [
+      {"name": "Conquered Black Dragon High School", "desc": "Beat Kotaro in Dragon King Town.", "rule": "player.highstage >= 5"},
+      {"name": "Conquered Otogi High School", "desc": "Beat Momotaro at Fairy Tale Park.", "rule": "player.highstage >= 8"},
+      {"name": "Conquered Ninja Gakuen School", "desc": "Beat Hanzo on the Ninja Big Bridge.", "rule": "player.highstage >= 11"},
+      {"name": "Guardian of Hell", "desc": "Beat the guard in front of Hell's High School.", "rule": "player.highstage >= 14"},
+      {"name": "First Block of Hell", "desc": "Beat Yaksha on the first floor.", "rule": "player.highstage >= 15"},
+      {"name": "Second Block of Hell", "desc": "Beat Wind and Thunder on the second floor.", "rule": "player.highstage >= 16"},
+      {"name": "Third Block of Hell", "desc": "Beat Asura on the third floor.", "rule": "player.highstage >= 17"},
+      {"name": "Conquered Hell High School", "desc": "Beat Enma on the roof.", "rule": "player.highstage >= 18"},
+      {"name": "Part Time Job", "desc": "Go back to the shopping district, find Kotaro at his part-time job, and beat him.", "rule": "player.bearf >= 1"},
+      {"name": "The Legend of the Dragonflame High School", "desc": "Unlock all the others.", "rule": "all"}
+    ]
+  }
 }

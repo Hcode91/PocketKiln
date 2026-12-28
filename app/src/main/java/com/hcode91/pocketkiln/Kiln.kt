@@ -109,10 +109,10 @@ object Kiln {
 
     /**
      * Runs an XNA game ([exe], its Content folder in [gameDir]) on the .NET runtime in the app's library folder
-     * [nativeDir], with the .NET libraries and PocketKiln's XNA from [libs].
+     * [nativeDir], with the .NET libraries and PocketKiln's XNA from [libs]. [achievements]: each one's rule.
      */
     @JvmStatic
-    external fun startXna(nativeDir: String, libs: String, exe: String, gameDir: String, saveDir: String, logDir: String, trial: Boolean): Boolean
+    external fun startXna(nativeDir: String, libs: String, exe: String, gameDir: String, saveDir: String, logDir: String, trial: Boolean, achievements: Array<String>): Boolean
 
     /** Loads a recompiled 64-bit game library [lib] and runs the game on a native thread. Logs go to [logDir]. */
     @JvmStatic

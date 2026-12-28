@@ -136,12 +136,14 @@ extern "C" int kiln_menu_tap(float, float);
 extern "C" int kiln_is_paused();
 extern "C" int kiln_poll_achievement();
 extern "C" int kiln_poll_achievement64();
+namespace kxna { int poll_achievement(); }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_hcode91_pocketkiln_Kiln_isPaused(JNIEnv*, jclass) { return kiln_is_paused() != 0; }
 extern "C" JNIEXPORT jint JNICALL
 Java_com_hcode91_pocketkiln_Kiln_pollAchievement(JNIEnv*, jclass) {
-    int i = kiln_poll_achievement();   // only one of the two runtimes runs a game
-    return i >= 0 ? i : kiln_poll_achievement64();
+    int i = kiln_poll_achievement();   // only one of the runtimes runs a game
+    if (i < 0) i = kiln_poll_achievement64();
+    return i >= 0 ? i : kxna::poll_achievement();
 }
 // A 32-bit game's Steam achievement API names, in list order (rt_achieve.cpp); before startGame
 extern "C" JNIEXPORT void JNICALL

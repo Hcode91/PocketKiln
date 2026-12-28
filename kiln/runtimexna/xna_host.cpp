@@ -17,8 +17,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -334,10 +337,38 @@ void* GameDir() { return m.string_new(m.domain_get(), g_o.game_dir.c_str()); }
 void* SaveDir() { return m.string_new(m.domain_get(), g_o.save_dir.c_str()); }
 int Trial() { return g_o.trial; }
 void Log(void* s) { log("%s", text(s).c_str()); }
+
+// ---------------------------------------------------------------- achievements: kept in the save folder as PC games' are
+std::mutex g_ach_mu;
+std::set<int> g_unlocked;
+std::deque<int> g_new;   // for the app's pop-up
+
+void read_unlocked() {
+    if (FILE* f = std::fopen((g_o.save_dir + "/achievements.txt").c_str(), "r")) {
+        char line[64];
+        while (std::fgets(line, sizeof line, f)) { int i; if (std::sscanf(line, "%d", &i) == 1) g_unlocked.insert(i); }
+        std::fclose(f);
+    }
+}
+void* AchievementRule(int i) {
+    return i >= 0 && i < (int)g_o.achievements.size() ? m.string_new(m.domain_get(), g_o.achievements[i].c_str()) : nullptr;
+}
+int Unlocked(int i) { return g_unlocked.count(i) != 0; }
+void Unlock(int i) {
+    if (!g_unlocked.insert(i).second) return;
+    log("achievement unlocked: %d", i);
+    if (FILE* f = std::fopen((g_o.save_dir + "/achievements.txt").c_str(), "a")) {
+        std::fprintf(f, "%d %lld\n", i, (long long)std::time(nullptr));
+        std::fclose(f);
+    } else log("couldn't write achievements.txt");
+    std::lock_guard<std::mutex> lk(g_ach_mu);
+    g_new.push_back(i);
+}
 } // namespace
 
 int run(const Options& o) {
     g_o = o;
+    read_unlocked();
     void* lib = dlopen(o.runtime.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!lib) { log("couldn't load the .NET runtime: %s", dlerror()); return 1; }
     bool ok = get(lib, m.monovm_initialize, "monovm_initialize") & get(lib, m.jit_init, "mono_jit_init") &
@@ -376,6 +407,7 @@ int run(const Options& o) {
         {"BackBuffer", (void*)BackBuffer}, {"Present", (void*)Present}, {"Quit", (void*)Quit}, {"Clear", (void*)Clear}, {"TexCreate", (void*)TexCreate},
         {"TexDelete", (void*)TexDelete}, {"Quads", (void*)Quads}, {"Pad", (void*)Pad}, {"Key", (void*)Key}, {"Lzx", (void*)Lzx}, {"Wave", (void*)Wave},
         {"Voice", (void*)Voice}, {"VoiceSet", (void*)VoiceSet}, {"VoicePlaying", (void*)VoicePlaying},
+        {"AchievementRule", (void*)AchievementRule}, {"Unlocked", (void*)Unlocked}, {"Unlock", (void*)Unlock},
     };
     for (auto& c : calls) m.add_internal_call((std::string("Microsoft.Xna.Framework.Host::") + c.name).c_str(), c.fn);
 
@@ -393,6 +425,14 @@ int run(const Options& o) {
     if (g_mixer.joinable()) g_mixer.join();
     log("the game ended (%d)", rc);
     return rc;
+}
+
+int poll_achievement() {
+    std::lock_guard<std::mutex> lk(g_ach_mu);
+    if (g_new.empty()) return -1;
+    const int i = g_new.front();
+    g_new.pop_front();
+    return i;
 }
 
 } // namespace kxna

@@ -192,11 +192,12 @@ namespace Microsoft.Xna.Framework
                         owed -= step; total += step; t.TotalGameTime = total;
                         t.IsRunningSlowly = steps > 0;
                         Update(t);
+                        Achievements.Check(this);
                         if (++steps == 5) { owed = TimeSpan.Zero; break; }   // too slow to catch up: the game slows down instead
                     }
                     t.ElapsedGameTime = TimeSpan.FromTicks(step.Ticks * steps);
                 }
-                else { total += real; t.ElapsedGameTime = real; t.TotalGameTime = total; Update(t); }
+                else { total += real; t.ElapsedGameTime = real; t.TotalGameTime = total; Update(t); Achievements.Check(this); }
                 if (exiting) break;
                 if (skipDraw) { skipDraw = false; continue; }
                 if (BeginDraw()) { Draw(t); EndDraw(); }

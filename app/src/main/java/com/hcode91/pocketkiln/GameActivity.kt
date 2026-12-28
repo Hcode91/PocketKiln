@@ -218,6 +218,7 @@ class GameActivity : Activity() {
             if (i.getBooleanExtra("xna", false)) Kiln.startXna(
                 applicationInfo.nativeLibraryDir, i.getStringExtra("dotnet")!!, i.getStringExtra("exe")!!, File(i.getStringExtra("exe")!!).parent!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "", i.getBooleanExtra("trial", false),
+                (cfg?.achievements ?: emptyList()).map { it.rule }.toTypedArray(),
             ) else if (win64) Kiln.startGame64(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "", (cfg?.modules ?: emptyList()).toTypedArray(),

@@ -33,6 +33,10 @@ namespace Microsoft.Xna.Framework
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int Voice(int wave, int loops, float volume, float pitch, int loopFrom, int loopFrames);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void VoiceSet(int voice, int what, float value);   // 0 pause, 1 resume, 2 stop, 3 volume
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int VoicePlaying(int voice);
+        // achievements: the rule of the i-th (null past the last), whether it's unlocked already, and unlocking it
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern string AchievementRule(int index);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int Unlocked(int index);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void Unlock(int index);
 
         /// <summary>Runs the game's program (called by xna_host.cpp). What stops it with an error goes in the log.</summary>
         internal static int Start(string exe)

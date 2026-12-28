@@ -30,7 +30,7 @@ void* game_thread(void* p) {
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_hcode91_pocketkiln_Kiln_startXna(JNIEnv* env, jclass, jstring native, jstring libs, jstring exe, jstring gameDir, jstring saveDir,
-                                          jstring logDir, jboolean trial) {
+                                          jstring logDir, jboolean trial, jobjectArray achievements) {
     const std::string logs = jstr(env, logDir);
     if (!logs.empty()) {
         kxna::log_set_file((logs + "/game.log").c_str());
@@ -44,6 +44,11 @@ Java_com_hcode91_pocketkiln_Kiln_startXna(JNIEnv* env, jclass, jstring native, j
     o->game_dir = jstr(env, gameDir);
     o->save_dir = jstr(env, saveDir);
     o->trial = trial;
+    for (jsize i = 0, n = env->GetArrayLength(achievements); i < n; i++) {
+        auto s = (jstring)env->GetObjectArrayElement(achievements, i);
+        o->achievements.push_back(jstr(env, s));
+        env->DeleteLocalRef(s);
+    }
     setenv("HOME", o->save_dir.c_str(), 0);   // (.NET looks for a home folder)
     pthread_attr_t at;
     pthread_attr_init(&at);

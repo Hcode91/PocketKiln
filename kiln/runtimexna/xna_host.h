@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <string>
+#include <vector>
 
 namespace kxna {
 struct Options {
@@ -11,9 +12,12 @@ struct Options {
     std::string exe;        // the game's .exe
     std::string game_dir;   // where its Content folder is
     std::string save_dir;
+    std::vector<std::string> achievements;   // each one's rule (kiln/xna/Achievements.cs)
     bool trial = false;     // the Xbox package's licence says it's the trial
 };
 int run(const Options& o);
+/** The next newly unlocked achievement, or -1. */
+int poll_achievement();
 void log(const char* fmt, ...);
 void log_set_file(const char* path);
 }
