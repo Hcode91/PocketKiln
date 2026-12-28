@@ -12,11 +12,11 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${KILN_RT_HEADER}
 file(READ ${KILN_RT_HEADER} KILN_RT_H)
 configure_file(${CMAKE_CURRENT_LIST_DIR}/rt_header.cpp.in ${CMAKE_BINARY_DIR}/rt_header.cpp @ONLY)
 
-add_library(pocketkiln SHARED jni.cpp jni_game.cpp platform_android.cpp crash.cpp ${CMAKE_BINARY_DIR}/rt_header.cpp)
+add_library(pocketkiln SHARED jni.cpp jni_game.cpp jni_xna.cpp platform_android.cpp crash.cpp ${CMAKE_BINARY_DIR}/rt_header.cpp)
 target_include_directories(pocketkiln PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../../../kiln/runtime)
 target_link_libraries(pocketkiln PRIVATE
     kiln_core
-    -Wl,--whole-archive kiln_runtime kiln_runtime64 -Wl,--no-whole-archive
+    -Wl,--whole-archive kiln_runtime kiln_runtime64 kiln_runtimexna -Wl,--no-whole-archive
     Zydis EGL GLESv3 aaudio android log dl)
 
 # ---------------------------------------------------------------- iPhone games

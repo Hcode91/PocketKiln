@@ -215,7 +215,10 @@ class GameActivity : Activity() {
                 android.system.Os.setenv("KILN_VR_SPOTS", cfg?.vrSpots ?: "", true)
                 android.system.Os.setenv("KILN_VR_VIEW", "$w,$h,${0.62f * wide},0.62", true)
             }
-            if (win64) Kiln.startGame64(
+            if (i.getBooleanExtra("xna", false)) Kiln.startXna(
+                applicationInfo.nativeLibraryDir, i.getStringExtra("dotnet")!!, i.getStringExtra("exe")!!, File(i.getStringExtra("exe")!!).parent!!,
+                i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "", i.getBooleanExtra("trial", false),
+            ) else if (win64) Kiln.startGame64(
                 i.getStringExtra("lib")!!, i.getStringExtra("exe")!!, i.getStringExtra("gameDir")!!,
                 i.getStringExtra("saveDir")!!, i.getStringExtra("logDir") ?: "", (cfg?.modules ?: emptyList()).toTypedArray(),
             ) else Kiln.setCheatTable(i.getStringExtra("cheatTable") ?: "").let { Kiln.startGame(

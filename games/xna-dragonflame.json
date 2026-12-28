@@ -1,0 +1,31 @@
+{
+  "id": "xna-dragonflame",
+  "title": "The Legend of the Dragonflame High School",
+  "platform": "xna",
+  "exe": "584E07D1/dragonflame.exe",
+  "sha1": "f9b5a96796bbe478647939a10dbc0cd36fe4481d",
+  "version": "the Xbox Live Indie Games version (world)",
+  "notes": "An Xbox Live Indie Game, added from its Xbox 360 package or the .zip it came in. Its own C# program runs on the .NET runtime in PocketKiln, with PocketKiln's own XNA. Nothing is compiled. For English: on the title screen, go down to LANGUAGE and press right. Saves stay in PocketKiln.",
+  "touch_layout": "pad",
+  "pad_stick": true,
+  "pad_buttons": [
+    {"label": "Jump", "button": "A", "icon": "jump"},
+    {"label": "Punch", "button": "X", "icon": "fist"},
+    {"label": "Kick", "button": "Y", "icon": "bolt"},
+    {"label": "Back", "button": "B", "icon": "back"},
+    {"label": "Pause", "button": "START", "icon": "pause"},
+    {"label": "Up", "button": "UP"},
+    {"label": "Down", "button": "DOWN"},
+    {"label": "Left", "button": "LEFT"},
+    {"label": "Right", "button": "RIGHT"}
+  ],
+  "pad_note": "The game's own controls: stick or d-pad move (double-tap to dash), A jump and OK, X punch (and pick up), Y kick (and throw), B back, Start pause and save.",
+  "controls": [
+    {"do": "Stick / D-pad", "does": "Move, and move through menus (double-tap left or right to dash)"},
+    {"do": "Jump (A)", "does": "Jump; OK in menus and dialogue"},
+    {"do": "Punch (X)", "does": "Punch; picks things up"},
+    {"do": "Kick (Y)", "does": "Kick; throws what you hold"},
+    {"do": "Back (B)", "does": "Back, in shops"},
+    {"do": "Pause (Start)", "does": "Pause menu: carry on, save, or save and quit; starts the game on the title"}
+  ]
+}

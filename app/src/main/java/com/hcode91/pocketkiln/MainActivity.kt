@@ -91,7 +91,7 @@ class MainActivity : Activity() {
         val id = getSharedPreferences(PREFS, MODE_PRIVATE).getString("variant_${cfg.id}", null)
         return variants(cfg).firstOrNull { it.id == id } ?: cfg
     }
-    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "web" -> "PC HTML5 games"; "ps2" -> "PS2"; "vita" -> "PS Vita"; "ps3" -> "PS3"; "android" -> "OUYA / Android"; "j2me" -> "J2ME (Java phones)"; else -> "Windows PC" }
+    private fun sectionName(s: String) = when (s) { "iphone" -> "iPhone"; "pc64" -> "Windows PC (64-bit)"; "wiiu" -> "Wii U"; "web" -> "PC HTML5 games"; "ps2" -> "PS2"; "vita" -> "PS Vita"; "ps3" -> "PS3"; "android" -> "OUYA / Android"; "j2me" -> "J2ME (Java phones)"; "xna" -> "Xbox Live Indie Games"; else -> "Windows PC" }
 
     private fun dp(v: Float) = Ui.dpi(this, v)
 
@@ -246,6 +246,8 @@ class MainActivity : Activity() {
             cfg.isWiiuWeb -> if (gameFolder(cfg)?.let { File(it, cfg.exe).exists() } == true) State.READY else State.NOT_ADDED
             // an Electron game runs out of its app.asar (kept in the app when it came in an AppImage): nothing to build
             cfg.isElectron -> if (electronAsar(cfg) != null) State.READY else State.NOT_ADDED
+            // an XNA indie game runs on the .NET runtime in the app once its package is unpacked: nothing to build
+            cfg.isXna -> if (File(xnaDir(cfg), cfg.exe).isFile) State.READY else State.NOT_ADDED
             BuildManager.isBuilding(cfg.id) -> State.BUILDING
             GameBuilder.unfinished(this, cfg.id, gameDir(cfg.id)) != null -> State.PAUSED
             gameLibrary(cfg) != null -> State.READY
@@ -255,7 +257,7 @@ class MainActivity : Activity() {
     }
 
     private fun name(cfg: GameConfig) = cfg.title.substringBefore(" (").trim()
-    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else if (cfg.isPs3) "PS3" else if (cfg.isPs2) "PS2" else if (cfg.isJ2me) "J2ME" else "PC" }
+    private fun edition(cfg: GameConfig) = cfg.title.substringAfter("(", "").substringBefore(")").ifBlank { if (cfg.isIphone) "iPhone" else if (cfg.isVita) "PS Vita" else if (cfg.isPs3) "PS3" else if (cfg.isPs2) "PS2" else if (cfg.isXna) "Xbox indie" else if (cfg.isJ2me) "J2ME" else "PC" }
     private fun platformName(cfg: GameConfig) = sectionName(cfg.section)
 
     private fun stateText(s: State) = when (s) {
@@ -269,7 +271,7 @@ class MainActivity : Activity() {
 
     private fun refreshLibrary() {
         grid.removeAllViews()
-        platformIcon.setImageResource(when (section) { "iphone", "j2me" -> R.drawable.ic_phone; "wiiu", "vita", "ps2", "ps3", "android" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
+        platformIcon.setImageResource(when (section) { "iphone", "j2me" -> R.drawable.ic_phone; "wiiu", "vita", "ps2", "ps3", "android", "xna" -> R.drawable.ic_console; else -> R.drawable.ic_pc })
         platformLabel.text = sectionName(section)
         if (androidGames) { refreshAndroidLibrary(); return }
         val list = shown
@@ -609,8 +611,8 @@ class MainActivity : Activity() {
         val first = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) }
         when (s) {
             State.NOT_ADDED -> {
-                p.addView(Ui.button(this, if (cfg.isIphone) "Add .ipa" else if (cfg.isJ2me) "Add .jar" else "Add Game Folder", R.drawable.ic_folder, true) {
-                    d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me)
+                p.addView(Ui.button(this, if (cfg.isIphone) "Add .ipa" else if (cfg.isJ2me) "Add .jar" else if (cfg.isXna) "Add Game File" else "Add Game Folder", R.drawable.ic_folder, true) {
+                    d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me, cfg.isXna)
                 }, first)
                 // a game that's on Steam: straight from the player's own Steam account
                 if (cfg.steamApp != 0 && !cfg.isIphone) {
@@ -631,7 +633,7 @@ class MainActivity : Activity() {
             State.READY -> {
                 p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); play(cfg) }, first)
                 p.addView(Ui.button(this, "Add to Home Screen", R.drawable.ic_add, false) { pinShortcut(cfg) }, gap())
-                if (!cfg.isIphone && !cfg.isConsole && !cfg.isPlayerGame) {
+                if (!cfg.isIphone && !cfg.isConsole && (!cfg.isPlayerGame || cfg.isXna)) {
                     val (profiles, active) = ControlProfiles.load(this, cfg.id)
                     p.addView(Ui.button(this, if (profiles.size > 1) "Controls: $active" else "Control Profiles", R.drawable.ic_build, false) {
                         ControlsMenu(this, cfg.id, cfg.title, controlsHost).show()
@@ -672,8 +674,8 @@ class MainActivity : Activity() {
                     .setNegativeButton("Cancel", null).show()
             }, gap())
         }
-        if (s != State.NOT_ADDED) p.addView(Ui.button(this, if (cfg.isIphone) "Change .ipa" else if (cfg.isJ2me) "Change .jar" else "Change Game Folder", R.drawable.ic_folder, false) {
-            d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me)
+        if (s != State.NOT_ADDED) p.addView(Ui.button(this, if (cfg.isIphone) "Change .ipa" else if (cfg.isJ2me) "Change .jar" else if (cfg.isXna) "Change Game File" else "Change Game Folder", R.drawable.ic_folder, false) {
+            d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me, cfg.isXna)
         }, gap())
 
         if (s != State.NOT_ADDED) {
@@ -1284,6 +1286,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_console, "PS3", "${count("ps3")} · from your game's disc folder (with a decrypted EBOOT.elf)", "ps3"))
         p.addView(row(R.drawable.ic_console, "PS Vita", "${count("vita")} · from your game's folder (decrypted eboot.elf)", "vita"))
         p.addView(row(R.drawable.ic_phone, "J2ME (Java phones)", "${count("j2me")} · from your game's .jar", "j2me"))
+        p.addView(row(R.drawable.ic_console, "Xbox Live Indie Games (XNA)", "${count("xna")} · from your game's Xbox 360 package (or its .zip)", "xna"))
         // OUYA and other old 32-bit Android games (from PocketRelic): converted, not recompiled
         val androidCount = relic.games().size.let { n -> "$n ${if (n == 1) "game" else "games"}" }
         p.addView(row(R.drawable.ic_console, "OUYA / Android (32-bit)", "$androidCount · from your game's original .apk", "android"))
@@ -1402,8 +1405,12 @@ class MainActivity : Activity() {
     private fun pickFolder() = startActivityForResult(
         Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra("android.content.extra.SHOW_ADVANCED", true), REQ_TREE)
 
-    private fun pickGame(forIphone: Boolean = iphone, forJar: Boolean = section == "j2me") {
+    private fun pickGame(forIphone: Boolean = iphone, forJar: Boolean = section == "j2me", forXna: Boolean = section == "xna") {
         if (androidGames) { relic.pickApk(); return }
+        if (forXna) {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_XNA)
+            return
+        }
         if (forJar) {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_JAR)
             return
@@ -1527,6 +1534,7 @@ class MainActivity : Activity() {
             }
             REQ_IPA -> importIpa(uri)
             REQ_JAR -> importJar(uri)
+            REQ_XNA -> importXna(uri)
             REQ_VITA_DLC -> dlcTarget?.let { installVitaDlc(it, uri) }
             REQ_VK_DRIVER -> {
                 val r = runCatching { VulkanDriver.install(this, uri) }
@@ -2422,6 +2430,61 @@ class MainActivity : Activity() {
      * Adds an iPhone game: unpacks the .ipa's app into the game's folder (it stays on this phone) and
      * recognises it by its bundle identifier. The app's iTunes artwork becomes the cover.
      */
+    private fun xnaDir(cfg: GameConfig) = File(gameDir(cfg.id), "xna")
+
+    /** Adds an XNA indie game from its Xbox 360 package (or a .zip with it inside): unpacked into the game's folder. */
+    private fun importXna(uri: Uri) {
+        setBusy("Unpacking the game…")
+        io.execute {
+            val picked = File(filesDir, "games/.import.xbox")
+            val inner = File(filesDir, "games/.import.package")
+            val out = File(filesDir, "games/.import.xna")
+            val result = runCatching {
+                picked.parentFile?.mkdirs()
+                contentResolver.openInputStream(uri)!!.use { i -> picked.outputStream().use { i.copyTo(it) } }
+                out.deleteRecursively()
+                out.mkdirs()
+                val g = XnaPackage.unpack(XnaPackage.find(picked, inner), out)
+                val hash = sha1(File(out, g.exe))
+                val cfg = catalog.filter { it.isXna }.firstOrNull { hash in it.sha1s && it.exe.equals(g.exe, true) }
+                    ?: error("${g.title.ifEmpty { "This" }} is an XNA indie game, but not one PocketKiln has been set up for yet.\n\n${g.exe.substringAfterLast('/')}\nSHA-1: $hash")
+                val dir = xnaDir(cfg)
+                dir.deleteRecursively()
+                if (!out.renameTo(dir)) error("Couldn't move the game into place.")
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("tree_${cfg.id}", uri.toString()).putString("path_${cfg.id}", dir.path)
+                    .putBoolean("trial_${cfg.id}", g.trial).apply()
+                cfg
+            }
+            picked.delete(); inner.delete(); out.deleteRecursively()
+            ui.post {
+                setIdle()
+                result.onSuccess { cfg -> section = "xna"; refreshLibrary(); showSheet(cfg) }
+                    .onFailure { e ->
+                        AlertDialog.Builder(this).setTitle("Can't add this game").setMessage(e.message ?: e.toString())
+                            .setPositiveButton("OK", null).show()
+                    }
+            }
+        }
+    }
+
+    private fun playXna(cfg: GameConfig) {
+        setBusy("Starting…")
+        io.execute {
+            val libs = runCatching { XnaPackage.libraries(this) }.getOrNull()
+            ui.post {
+                setIdle()
+                if (libs == null) {
+                    AlertDialog.Builder(this).setTitle("Can't start this game")
+                        .setMessage("This copy of PocketKiln was built without the .NET runtime XNA games need, or there's no room left on the phone to unpack it.")
+                        .setPositiveButton("OK", null).show()
+                    return@post
+                }
+                saveDir(cfg).mkdirs()
+                startPc(cfg, File(""), xnaDir(cfg).path, getSharedPreferences(PREFS, MODE_PRIVATE))
+            }
+        }
+    }
+
     /** Adds a J2ME game from its .jar: recognised by its SHA-1, copied into the game's folder to be built. */
     private fun importJar(uri: Uri) {
         setBusy("Checking the .jar…")
@@ -2707,6 +2770,7 @@ class MainActivity : Activity() {
         if (cfg.isWiiuWeb) { playWiiu(cfg); return }
         if (cfg.isElectron) { playElectron(cfg); return }
         if (cfg.isJ2me) { playJ2me(cfg); return }
+        if (cfg.isXna) { playXna(cfg); return }
         val lib = gameLibrary(cfg) ?: return
         if (cfg.isIphone) {
             val app = iosApp(cfg) ?: return
@@ -2793,6 +2857,11 @@ class MainActivity : Activity() {
                 .putExtra("renderer", if (prefs.getBoolean("vulkan_${cfg.id}", false)) "vulkan" else "opengl"))
             return
         }
+        startPc(cfg, lib, path, prefs)
+    }
+
+    /** Starts a game in the game process, asking first if another one is running there. */
+    private fun startPc(cfg: GameConfig, lib: File, path: String, prefs: android.content.SharedPreferences) {
         val running = runningPcGame()
         if (running != null && running.first != cfg.id) {
             // one PC game at a time: the other one has to close first
@@ -3065,6 +3134,9 @@ class MainActivity : Activity() {
         startActivity(Intent(this, GameActivity::class.java)
             .putExtra("gameId", cfg.id)
             .putExtra("win64", cfg.isWin64)
+            .putExtra("xna", cfg.isXna)
+            .putExtra("trial", prefs.getBoolean("trial_${cfg.id}", false))
+            .putExtra("dotnet", File(filesDir, "dotnet").path)
             .putExtra("lib", lib.path)
             .putExtra("exe", File(path, cfg.exe).path)
             .putExtra("gameDir", path)
@@ -3182,6 +3254,7 @@ class MainActivity : Activity() {
         private const val REQ_CONTROLS_EXPORT = 10
         private const val REQ_CONTROLS_IMPORT = 11
         private const val REQ_JAR = 12
+        private const val REQ_XNA = 62
         private const val REQ_VITA_DLC = 13
         private const val REQ_VK_DRIVER = 14
         private const val REQ_CHEAT_TABLE = 61

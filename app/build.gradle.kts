@@ -105,6 +105,11 @@ android {
     // it takes the place of the Maven package's copy, which only runs games packed inside the APK.
     val godotLibs = file("godot-libs")
     if (godotLibs.exists()) sourceSets["main"].jniLibs.srcDir(godotLibs)
+    // XNA indie games: Microsoft's .NET runtime (Mono) and PocketKiln's own XNA, put there by tools/android/build_xna.sh
+    val dotnetLibs = file("dotnet-libs")
+    if (dotnetLibs.exists()) sourceSets["main"].jniLibs.srcDir(dotnetLibs)
+    val dotnetAssets = file("dotnet-assets")
+    if (dotnetAssets.exists()) sourceSets["main"].assets.srcDir(dotnetAssets)
     packaging {
         jniLibs {
             useLegacyPackaging = true

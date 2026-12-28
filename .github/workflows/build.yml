@@ -115,6 +115,11 @@ jobs:
           (cd third_party/rgss-player/arm64-v8a && sha256sum -c ../SHA256SUMS)
           bash tools/android/stage_rgss_libs.sh third_party/rgss-player/arm64-v8a app/rgss-libs/arm64-v8a
 
+      # XNA indie games: Microsoft's .NET runtime (Mono) for Android from NuGet, pinned by hash, and PocketKiln's own XNA
+      # (kiln/xna) compiled with the runner's .NET SDK
+      - name: .NET runtime and XNA for indie games
+        run: bash tools/android/build_xna.sh build-xna app/dotnet-libs/arm64-v8a app/dotnet-assets
+
       - name: iPhone recompiler self-test
         run: |
           cmake -S kiln -B build-host -DCMAKE_BUILD_TYPE=Release

@@ -107,6 +107,13 @@ object Kiln {
     @JvmStatic
     external fun runtime64IdBeforeMemoryOrder(): String
 
+    /**
+     * Runs an XNA game ([exe], its Content folder in [gameDir]) on the .NET runtime in the app's library folder
+     * [nativeDir], with the .NET libraries and PocketKiln's XNA from [libs].
+     */
+    @JvmStatic
+    external fun startXna(nativeDir: String, libs: String, exe: String, gameDir: String, saveDir: String, logDir: String, trial: Boolean): Boolean
+
     /** Loads a recompiled 64-bit game library [lib] and runs the game on a native thread. Logs go to [logDir]. */
     @JvmStatic
     external fun startGame64(lib: String, exe: String, gameDir: String, saveDir: String, logDir: String, dlls: Array<String>): Boolean

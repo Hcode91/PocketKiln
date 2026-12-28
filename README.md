@@ -257,6 +257,18 @@ The ☰ menu's **DISCOVER** browses an OUYA community server. The phone must sti
 Gen 2 in the Galaxy S23); some newer 64-bit-only phones can't, except for games the beta GameMaker engine runs. Games'
 own purchase checks are always left unchanged. This part is GPL-3.0 (see [NOTICES.md](NOTICES.md)).
 
+## Xbox Live Indie Games (XNA)
+
+Indie games sold on the Xbox 360 were C# programs made with Microsoft's XNA. PocketKiln runs a game's own program on the
+.NET runtime (Mono) with an XNA of its own (`kiln/xna` and `kiln/runtimexna`), which reads the Xbox kinds of picture and sound:
+
+1. Open the platform list and pick **Xbox Live Indie Games (XNA)**.
+2. Tap **+** and pick the game's Xbox 360 package (one file with a long name and no extension), or the .zip it's in.
+3. It's ready to play: nothing is compiled. Saves are ordinary files (Back Up Saves).
+
+Set up so far: The Legend of the Dragonflame High School. `tools/android/build_xna.sh` fetches the runtime and compiles the
+XNA; `kiln-run-xna` runs a game on a desktop.
+
 ## J2ME (Java phone) games
 
 Old Java phone games (J2ME / MIDP) play on PocketKiln's own J2ME runtime, written for the app

@@ -88,6 +88,9 @@ which documents that format; no innoextract code is included.
 InstallShield 3 installers (`kiln/src/is3.cpp`, PocketKiln's own code) are unpacked with blast by Mark Adler
 (zlib licence, `third_party/blast`), which decompresses PKWARE DCL "implode" data.
 
+Xbox Live Indie Games run on Microsoft's .NET runtime for Android (Mono, MIT licence), unmodified from its NuGet package
+(`tools/android/build_xna.sh`). The XNA they were written for is PocketKiln's own code (`kiln/xna`): none of Microsoft's is included.
+
 MPEG-1 videos in windowed PC games' MCI video windows are decoded with pl_mpeg by Dominic Szablewski (MIT licence,
 `third_party/pl_mpeg`).
 

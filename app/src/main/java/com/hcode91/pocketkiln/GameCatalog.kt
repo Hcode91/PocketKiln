@@ -142,8 +142,10 @@ data class GameConfig(
     data class J2meButton(val label: String, val key: String, val place: String, val pad: String)
     /** A J2ME (Java phone) game: its .jar converted to Android code and run on PocketKiln's J2ME runtime. */
     val isJ2me get() = platform == "j2me"
-    /** Added from a single file rather than a game folder: an iPhone .ipa or a J2ME .jar. */
-    val fromFile get() = isIphone || isJ2me
+    /** An Xbox Live Indie Game (XNA): its C# program runs on the .NET runtime in the app with PocketKiln's own XNA. */
+    val isXna get() = platform == "xna"
+    /** Added from a single file rather than a game folder: an iPhone .ipa, a J2ME .jar or an Xbox 360 package. */
+    val fromFile get() = isIphone || isJ2me || isXna
     /** Built from the game's folder (exe and DLLs) rather than a copy of the exe. */
     val hasModules get() = modules.isNotEmpty()
     val hasServer get() = serverJson.isNotEmpty()
@@ -185,9 +187,9 @@ data class GameConfig(
     /** A desktop HTML5 game packaged with Electron: runs out of its app.asar in the web player in the app. */
     val isElectron get() = platform == "electron"
     /** Runs as it is on a player in the app: nothing to build, no PC options or mods. */
-    val isPlayerGame get() = isGodot || isOhr || isRgss || isWiiuWeb || isElectron
+    val isPlayerGame get() = isGodot || isOhr || isRgss || isWiiuWeb || isElectron || isXna
     /** The library section it's listed in: "pc", "pc64", "iphone", "wiiu", "vita", "ps3" or "web". */
-    val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; isPs3 -> "ps3"; isPs2 -> "ps2"; isElectron -> "web"; else -> "pc" }
+    val section get() = when { isIphone -> "iphone"; isJ2me -> "j2me"; isWin64 -> "pc64"; isWiiuWeb -> "wiiu"; isVita -> "vita"; isPs3 -> "ps3"; isPs2 -> "ps2"; isElectron -> "web"; isXna -> "xna"; else -> "pc" }
 }
 
 /** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position. */
