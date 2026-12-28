@@ -12,19 +12,22 @@
     };
 
     // ---- saves: localStorage, mirrored to the save folder (restored when the web view's own copy is gone)
+    var timer = 0, idb = {};
     try {
         var saved = host ? host.loadStorage() : '';
-        if (saved && window.localStorage.length === 0) {
-            var o = JSON.parse(saved);
-            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) window.localStorage.setItem(k, o[k]);
+        if (saved) {
+            var o = JSON.parse(saved), put = window.localStorage.length === 0;
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) {
+                if (k.indexOf('@idb:') === 0) idb[k] = o[k];
+                else if (put) window.localStorage.setItem(k, o[k]);
+            }
         }
     } catch (e) { }
-    var timer = 0;
     function flush() {
         timer = 0;
         if (!host) return;
         try {
-            var o = {};
+            var o = Object.assign({}, idb);
             for (var i = 0; i < localStorage.length; i++) { var key = localStorage.key(i); o[key] = localStorage.getItem(key); }
             host.saveStorage(JSON.stringify(o));
         } catch (e) { }
@@ -37,6 +40,31 @@
     document.addEventListener('visibilitychange', function () { if (document.hidden) flush(); });
     window.addEventListener('pagehide', flush);
     window.kilnFlush = flush;
+
+    // a Construct game's saves are in IndexedDB (written from a worker, so they're looked at now and then): copied into
+    // the same file, as "@idb:<database>". start.html puts them back.
+    function copyDatabases() {
+        if (!host || !window.indexedDB || !indexedDB.databases) return;
+        indexedDB.databases().then(function (list) {
+            list.filter(function (d) { return /^c3-localstorage-/.test(d.name); }).forEach(function (d) {
+                var q = indexedDB.open(d.name);
+                q.onsuccess = function () {
+                    var db = q.result, store = db.objectStoreNames[0], entries = [];
+                    if (!store) { db.close(); return; }
+                    var c = db.transaction(store).objectStore(store).openCursor();
+                    c.onerror = function () { db.close(); };
+                    c.onsuccess = function () {
+                        var at = c.result;
+                        if (at) { entries.push([at.key, at.value]); at.continue(); return; }
+                        var copy = JSON.stringify({ version: db.version, store: store, entries: entries });
+                        db.close();
+                        if (entries.length && idb['@idb:' + d.name] !== copy) { idb['@idb:' + d.name] = copy; flush(); }
+                    };
+                };
+            });
+        }, function () { });
+    }
+    setInterval(copyDatabases, 3000);
 
     // ---- touches as a mouse: one finger moves, presses, drags and hovers; text boxes keep their own touches
     var over = null, downAt = null, moved = false, pressed = null;
@@ -93,11 +121,16 @@
     document.addEventListener('touchcancel', end, { passive: false, capture: true });
 
     // ---- the game's keyboard shortcuts on a key bar (KilnKeys: [[label, key], ...], set by the player)
+    var NUMBERS = { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Escape: 27, Enter: 13, Shift: 16, Control: 17, Alt: 18, Tab: 9, Backspace: 8, ' ': 32 };
     window.kilnKey = function (key, down) {
         var code = key.length === 1 ? 'Key' + key.toUpperCase() : key === ' ' ? 'Space' : key;
         var target = document.activeElement && document.activeElement !== document.body ? document.activeElement : window;
-        target.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', { key: key, code: code, bubbles: true, cancelable: true,
-            shiftKey: key === 'Shift' && down }));
+        var ev = new KeyboardEvent(down ? 'keydown' : 'keyup', { key: key, code: code, bubbles: true, cancelable: true,
+            shiftKey: key === 'Shift' && down });
+        // (the old numbers, which a made event has as 0 and Construct goes by)
+        var n = NUMBERS[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+        ['keyCode', 'which'].forEach(function (p) { Object.defineProperty(ev, p, { get: function () { return n; } }); });
+        target.dispatchEvent(ev);
     };
     function keyBar() {
         var keys = window.KilnKeys;

@@ -52,9 +52,11 @@ update). Wii U web games were written for the Nintendo Web Framework; PocketKiln
 a web view with a stand-in for the framework, written for PocketKiln: the GamePad's buttons, touch screen,
 gyroscope, microphone and camera map to the phone's, and both screens are shown together.
 
-**PC HTML5 games (Electron)** (new, first test): PokéPath TD, from its Linux `.AppImage` (or its Windows install
+**PC HTML5 games** (new, first test): PokéPath TD, from its Linux `.AppImage` (or its Windows install
 folder). The game's own HTML5 runs out of its `app.asar` in a web view, with touches turned into a mouse (presses,
 drags, hover), its keyboard shortcuts on a small key bar and Back as Escape; its saves are kept in PocketKiln.
+Easy as Pi (a Construct 3 game in a small WebView2 program) is added from its `.zip` as downloaded or its unpacked folder,
+with an on-screen pad pressing the game's keys.
 
 **PS3 games** (new in 0.21.0, work in progress): inFAMOUS. The PS3's PowerPC code and its SPU programs are recompiled
 to native code, and its graphics are drawn on the phone's GPU with OpenGL ES. It plays from the opening into the city,

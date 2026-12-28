@@ -1,0 +1,22 @@
+{
+  "id": "easy-as-pi",
+  "title": "Easy as Pi",
+  "platform": "electron",
+  "exe": "www/index.html",
+  "web_name": "EasyasPi",
+  "sha1": "",
+  "version": "the game's Windows version from its itch.io page (the .zip as it is, or its unpacked folder); any version is accepted",
+  "notes": "SnugPig's speedrunning game (3.14 seconds a level), made with Construct 3 as a website in a small Windows program; there's no Android version. It runs as it is in PocketKiln's web player: nothing is compiled. The game is copied into the app when it's added.",
+  "pad_buttons": [
+    {"label": "Restart", "button": "A", "icon": "roll"},
+    {"label": "Menu", "button": "BACK", "icon": "menu"}
+  ],
+  "pad_keys": {"A": "r", "BACK": "z"},
+  "controls": [
+    {"do": "Left side: slide your thumb", "does": "Move, in eight directions. The menu is a room too: go right, through the arrow, to play"},
+    {"do": "Restart", "does": "Starts the level again at once (R)"},
+    {"do": "Menu", "does": "Back to the menu (Z)"},
+    {"do": "Back gesture", "does": "Pauses: edit the on-screen controls, or quit"},
+    {"do": "Controller", "does": "Its stick or d-pad moves, as on a PC"}
+  ]
+}

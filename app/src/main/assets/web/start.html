@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>body{background:#000}</style><script>
+// PocketKiln - before the game's page: its saves in IndexedDB (Construct's Local Storage) are put back from the save
+// folder's copy, for databases the web view doesn't have; and all its saves, when that copy was changed from outside
+// (saves imported in the app). Then the game.
+// SPDX-License-Identifier: MIT
+(async function () {
+    try {
+        var saved = JSON.parse((window.KilnHost && KilnHost.loadStorage()) || '{}');
+        var all = !!(window.KilnHost && KilnHost.importedStorage());
+        if (all) {
+            localStorage.clear();
+            for (var n in saved) if (n.indexOf('@idb:') !== 0) localStorage.setItem(n, saved[n]);
+        }
+        for (var k in saved) if (k.indexOf('@idb:') === 0) await new Promise(function (done) {
+            var copy = JSON.parse(saved[k]), fresh = false;
+            var q = indexedDB.open(k.slice(5), copy.version);
+            q.onupgradeneeded = function (e) { if (e.oldVersion === 0) { fresh = true; q.result.createObjectStore(copy.store); } };
+            q.onerror = q.onblocked = done;
+            q.onsuccess = function () {
+                var db = q.result;
+                if (!fresh && !all) { db.close(); done(); return; }
+                var t = db.transaction(copy.store, 'readwrite'), s = t.objectStore(copy.store);
+                s.clear();
+                copy.entries.forEach(function (e) { s.put(e[1], e[0]); });
+                t.oncomplete = t.onerror = t.onabort = function () { db.close(); done(); };
+            };
+        });
+    } catch (e) { console.warn('saves: ' + e); }
+    location.replace('/index.html');
+})();
+</script></head><body></body></html>

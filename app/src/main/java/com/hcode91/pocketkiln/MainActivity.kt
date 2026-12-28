@@ -612,7 +612,7 @@ class MainActivity : Activity() {
         when (s) {
             State.NOT_ADDED -> {
                 p.addView(Ui.button(this, if (cfg.isIphone) "Add .ipa" else if (cfg.isJ2me) "Add .jar" else if (cfg.isXna) "Add Game File" else "Add Game Folder", R.drawable.ic_folder, true) {
-                    d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me, cfg.isXna)
+                    d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me, cfg.isXna, cfg.isElectron)
                 }, first)
                 // a game that's on Steam: straight from the player's own Steam account
                 if (cfg.steamApp != 0 && !cfg.isIphone) {
@@ -675,7 +675,7 @@ class MainActivity : Activity() {
             }, gap())
         }
         if (s != State.NOT_ADDED) p.addView(Ui.button(this, if (cfg.isIphone) "Change .ipa" else if (cfg.isJ2me) "Change .jar" else if (cfg.isXna) "Change Game File" else "Change Game Folder", R.drawable.ic_folder, false) {
-            d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me, cfg.isXna)
+            d.dismiss(); pickGame(cfg.isIphone, cfg.isJ2me, cfg.isXna, cfg.isElectron)
         }, gap())
 
         if (s != State.NOT_ADDED) {
@@ -1208,7 +1208,7 @@ class MainActivity : Activity() {
             d.show()
             return
         }
-        p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else "Add game folder") { d.dismiss(); pickGame() })
+        p.addView(menuItem(R.drawable.ic_folder, if (iphone) "Add iPhone game (.ipa)" else if (section == "web") "Add game (.zip or folder)" else "Add game folder") { d.dismiss(); pickGame() })
         if (!iphone && section != "wiiu") p.addView(menuItem(R.drawable.ic_folder, "Install from an installer (.exe) or CD image") { d.dismiss(); pickInstaller() })
         p.addView(menuItem(R.drawable.ic_account, SteamAccount.accountName(this)?.let { "Steam account: $it" } ?: "Sign in to Steam") { d.dismiss(); showSteamAccount() })
         if (AppBackup.OFFERED) p.addView(menuItem(R.drawable.ic_download, "Back up or import everything") { d.dismiss(); backup.show(sheetPanel()) })
@@ -1281,7 +1281,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_pc, "Windows PC (64-bit)", "${count("pc64")} · from your game folder", "pc64"))
         p.addView(row(R.drawable.ic_phone, "iPhone (32-bit ARM)", "${count("iphone")} · from your .ipa files", "iphone"))
         p.addView(row(R.drawable.ic_console, "Wii U (HTML5 games)", "${count("wiiu")} · from your game's dump folder", "wiiu"))
-        p.addView(row(R.drawable.ic_pc, "PC HTML5 games (Electron)", "${count("web")} · from your game's folder (its Linux .AppImage or Windows install)", "web"))
+        p.addView(row(R.drawable.ic_pc, "PC HTML5 games", "${count("web")} · from your game's .zip or folder (its Linux .AppImage or Windows version)", "web"))
         p.addView(row(R.drawable.ic_console, "PS2", "${count("ps2")} · from your game's disc image (.iso)", "ps2"))
         p.addView(row(R.drawable.ic_console, "PS3", "${count("ps3")} · from your game's disc folder (with a decrypted EBOOT.elf)", "ps3"))
         p.addView(row(R.drawable.ic_console, "PS Vita", "${count("vita")} · from your game's folder (decrypted eboot.elf)", "vita"))
@@ -1405,10 +1405,18 @@ class MainActivity : Activity() {
     private fun pickFolder() = startActivityForResult(
         Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra("android.content.extra.SHOW_ADVANCED", true), REQ_TREE)
 
-    private fun pickGame(forIphone: Boolean = iphone, forJar: Boolean = section == "j2me", forXna: Boolean = section == "xna") {
+    private fun pickGame(forIphone: Boolean = iphone, forJar: Boolean = section == "j2me", forXna: Boolean = section == "xna", forWeb: Boolean = section == "web") {
         if (androidGames) { relic.pickApk(); return }
         if (forXna) {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_XNA)
+            return
+        }
+        if (forWeb) {   // as downloaded, or unpacked
+            AlertDialog.Builder(this).setTitle("Add a PC HTML5 game")
+                .setItems(arrayOf("A .zip, as downloaded", "A folder (unpacked, or with an .AppImage in it)")) { _, k ->
+                    if (k == 0) startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_WEB_ZIP)
+                    else pickFolder()
+                }.show()
             return
         }
         if (forJar) {
@@ -1547,6 +1555,7 @@ class MainActivity : Activity() {
             REQ_IPA -> importIpa(uri)
             REQ_JAR -> importJar(uri)
             REQ_XNA -> importXna(uri)
+            REQ_WEB_ZIP -> importWebZip(uri)
             REQ_VITA_DLC -> dlcTarget?.let { installVitaDlc(it, uri) }
             REQ_VK_DRIVER -> {
                 val r = runCatching { VulkanDriver.install(this, uri) }
@@ -1827,6 +1836,24 @@ class MainActivity : Activity() {
                             ?: continue
                         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("tree_${cfg.id}", dir.uri.toString())
                             .putString("path_${cfg.id}", base).putString("disc_${cfg.id}", iso.name).apply()
+                        found += cfg
+                        continue
+                    }
+                    if (cfg.webName.isNotEmpty()) {
+                        // Construct 3's Windows package: the website beside the .exe, copied into the app
+                        val www = dir.findFile("www")?.takeIf { it.isDirectory } ?: continue
+                        val name = dir.findFile("package.json")?.let { f -> contentResolver.openInputStream(f.uri)?.use { it.readBytes().toString(Charsets.UTF_8) } }
+                        if (WebPackage.nameIn(name ?: "") != cfg.webName) continue
+                        post("Copying the game…")
+                        val out = File(gameDir(cfg.id), "www.new")
+                        val ok = runCatching {
+                            out.deleteRecursively()   // (what an add that was cut short left)
+                            copyFolder(www, out)
+                            putWeb(cfg, out)
+                        }.onFailure { e -> ui.post { setIdle(); AlertDialog.Builder(this).setTitle("Can't add this game").setMessage("${e.message}").setPositiveButton("OK", null).show() } }.isSuccess
+                        if (!ok) return@execute
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("tree_${cfg.id}", dir.uri.toString())
+                            .putString("path_${cfg.id}", gameDir(cfg.id).path).apply()
                         found += cfg
                         continue
                     }
@@ -3034,7 +3061,51 @@ class MainActivity : Activity() {
 
     /** An Electron game's app.asar: taken out of its AppImage into the app, or in its Windows folder. */
     private fun electronAsar(cfg: GameConfig): File? =
+        if (cfg.webName.isNotEmpty()) File(gameDir(cfg.id), "www").takeIf { File(it, "index.html").isFile } else
         File(gameDir(cfg.id), "app.asar").takeIf { it.isFile } ?: gameFolder(cfg)?.let { File(it, cfg.exe) }?.takeIf { it.isFile }
+
+    /** The website just copied to [fresh] becomes the game's (in place of one there from before). */
+    private fun putWeb(cfg: GameConfig, fresh: File) {
+        if (!File(fresh, "index.html").isFile) throw java.io.IOException("There's no index.html in it.")
+        val www = File(gameDir(cfg.id), "www")
+        www.deleteRecursively()
+        if (!fresh.renameTo(www)) throw java.io.IOException("Couldn't move the game into place.")
+    }
+    private fun copyFolder(from: DocumentFile, to: File) {
+        to.mkdirs()
+        for (f in from.listFiles()) {
+            val name = f.name ?: continue
+            if (f.isDirectory) copyFolder(f, File(to, name))
+            else contentResolver.openInputStream(f.uri)!!.use { WebPackage.put(to, name, it) }
+        }
+    }
+    /** A PC HTML5 game in the .zip it's downloaded as. */
+    private fun importWebZip(uri: Uri) {
+        setBusy("Unpacking the game…")
+        io.execute {
+            val picked = File(filesDir, "games/.import.webzip")
+            val result = runCatching {
+                picked.parentFile?.mkdirs()
+                contentResolver.openInputStream(uri)!!.use { i -> picked.outputStream().use { i.copyTo(it) } }
+                val name = runCatching { WebPackage.nameOf(picked) }.getOrElse { error("That isn't a .zip PocketKiln can read.") }
+                    ?: error("There's no HTML5 game in that .zip (a www folder with index.html, and package.json beside it).")
+                val cfg = catalog.firstOrNull { it.webName.isNotEmpty() && it.webName == name }
+                    ?: error("\"$name\" is an HTML5 game, but not one PocketKiln has been set up for yet.")
+                val out = File(gameDir(cfg.id), "www.new")
+                out.deleteRecursively()
+                WebPackage.unpack(picked, out)
+                putWeb(cfg, out)
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("tree_${cfg.id}", uri.toString()).putString("path_${cfg.id}", gameDir(cfg.id).path).apply()
+                cfg
+            }
+            picked.delete()
+            ui.post {
+                setIdle()
+                result.onSuccess { cfg -> section = "web"; refreshLibrary(); showSheet(cfg) }
+                    .onFailure { e -> AlertDialog.Builder(this).setTitle("Can't add this game").setMessage(e.message ?: e.toString()).setPositiveButton("OK", null).show() }
+            }
+        }
+    }
 
     /** Takes app.asar out of an Electron game's Linux AppImage (on the io thread) into the game's folder in the app. */
     private fun extractAsar(cfg: GameConfig, uri: Uri) {
@@ -3268,6 +3339,7 @@ class MainActivity : Activity() {
         private const val REQ_CONTROLS_IMPORT = 11
         private const val REQ_JAR = 12
         private const val REQ_XNA = 15
+        private const val REQ_WEB_ZIP = 16
         private const val REQ_VITA_DLC = 13
         private const val REQ_VK_DRIVER = 14
         private const val REQ_CHEAT_TABLE = 61

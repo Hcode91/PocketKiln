@@ -97,6 +97,8 @@ data class GameConfig(
     /** Electron games: the file the game comes as, when its name has its version in it (a regex, matched without case):
      *  the Linux AppImage. Its app.asar is taken out of it when the game is added. */
     val exePattern: String = "",
+    /** PC HTML5 games in Construct 3's Windows package (see WebPackage): the name in its package.json. */
+    val webName: String = "",
     /** PS2 games: the executable the disc boots ("SLES_544.89"), the code overlays' archive on the disc (Yuke's
      *  BIN.PAC) and the overlays in it that aren't recompiled (the online ones). */
     val ps2Boot: String = "",
@@ -316,6 +318,7 @@ object GameCatalog {
             padKeys = j.optJSONObject("pad_keys")?.let { o -> o.keys().asSequence().associateWith { o.getString(it) } } ?: emptyMap(),
             webKeys = j.optJSONArray("web_keys") ?: org.json.JSONArray(),
             exePattern = j.optString("exe_pattern"),
+            webName = j.optString("web_name"),
             ps2Boot = j.optJSONObject("ps2")?.optString("boot") ?: "",
             ps2Overlays = j.optJSONObject("ps2")?.optString("overlays") ?: "",
             ps2Skip = j.optJSONObject("ps2")?.optJSONArray("skip_overlays")?.let { a -> (0 until a.length()).joinToString(",") { a.getString(it) } } ?: "",

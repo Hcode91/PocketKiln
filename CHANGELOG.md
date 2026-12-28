@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New game: **Easy as Pi** (itch.io, Windows version), in PC HTML5 games. Nothing to build: add the `.zip` as downloaded, or its unpacked folder. An on-screen pad moves, with Restart and Menu buttons, all of which can be moved and resized (back gesture, Edit on-screen controls). Not yet tried on a phone.
+- PC HTML5 games made with Construct: their saves are copied to the game's save folder, so save backups have them, and importing saves works for PC HTML5 games.
 - New game: **Sunless Sea: Zubmariner** (GOG), work in progress and not yet tried on a phone. Unity 5.5 with Direct3D 11. Steering buttons for the left thumb, taps for everything else, and the game's own larger UI size from the start.
 - **Old Unity games (HuniePop, Sunless Sea): their scripts run many times faster.** The code Mono makes while the game plays is now read once into blocks instead of one instruction at a time, and the busy parts are translated to ARM64 (`rt_x86jit.inc`). Checked against the old interpreter with tens of thousands of random programs, every register, flag and memory byte compared.
 - Old Unity games keep their settings (volume, text size, resolution): Unity stores them in the Windows registry, with decimals in a form the runtime didn't know.
