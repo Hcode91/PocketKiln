@@ -193,8 +193,9 @@ data class GameConfig(
 }
 
 /** [api] is the Steam API name the game unlocks it by (64-bit games); the 32-bit runtime finds SADX's by position.
- *  [rule]: what has to be true in an XNA game (kiln/xna/Achievements.cs). */
-data class Achievement(val name: String, val desc: String, val api: String = "", val rule: String = "")
+ *  [rule]: what has to be true in an XNA game (kiln/xna/Achievements.cs).
+ *  [grade] and [hidden] (what it is stays a secret until it's unlocked): a PS3 trophy's (Trophies). */
+data class Achievement(val name: String, val desc: String, val api: String = "", val rule: String = "", val grade: String = "", val hidden: Boolean = false)
 
 object GameCatalog {
     fun load(context: Context): List<GameConfig> {
@@ -206,7 +207,7 @@ object GameCatalog {
         val tried = GameDetect.configs(context.filesDir)
             .mapNotNull { f -> runCatching { parse(f.readText()) }.getOrNull() }
             .filter { t -> bundled.none { t.sha1 in it.sha1s } }
-        return (bundled + tried).map { withSteamList(context, it) }.sortedBy { it.title }
+        return (bundled + tried).map { if (it.isPs3) Trophies.with(context, it) else withSteamList(context, it) }.sortedBy { it.title }
     }
 
     /** A Steam game whose config has no achievement list: the list fetched from Steam with the player's account, if any. */

@@ -199,6 +199,7 @@ uint64_t spu_syscall(PPU* c, uint32_t num, bool& handled);   // ppu_spu_thread.c
 bool spu_image_from_elf(uint32_t img, uint32_t elf);         // sys_spu_image from an SPU ELF in guest memory
 using HleFn = uint64_t (*)(PPU* c);
 void hle_register(const char* name, HleFn fn);
+int trophy_poll();   // ppu_trophy.cpp: the next newly unlocked trophy (its place in the set), or -1
 void hle_init();
 void hle_bind(const std::string& name, uint32_t index);   // import slot index -> handler
 uint32_t hle_opd_for(const std::string& module, const std::string& name);   // a descriptor for an import

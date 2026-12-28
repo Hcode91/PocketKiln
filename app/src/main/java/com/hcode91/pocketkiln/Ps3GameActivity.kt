@@ -22,6 +22,7 @@ class Ps3GameActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeStart(library: String, eboot: String, game: String, save: String, log: String)
     private external fun nativeSurface(surface: android.view.Surface?)
     private external fun nativePause(paused: Boolean)
+    private external fun nativePollTrophy(): Int
     private external fun nativePad(buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int)
 
     private var started = false
@@ -32,9 +33,23 @@ class Ps3GameActivity : Activity(), SurfaceHolder.Callback {
     override fun onBackPressed() {
         val p = pad ?: return finish()
         if (started) nativePause(true)
-        p.pauseMenu(this, quit = { finish() }, closed = { if (started) nativePause(false); hideBars() })
+        val closed = { if (started) nativePause(false); hideBars() }
+        val c = cfg?.takeIf { it.achievements.isNotEmpty() }
+        val save = intent.getStringExtra("save")
+        val trophies = if (c == null || save == null) null else "Trophies" to { Achievements.showList(this, c, File(save), closed) }
+        p.pauseMenu(this, quit = { finish() }, extra = trophies, closed = closed)
     }
     private lateinit var view: SurfaceView
+
+    // the game's trophies: a pop-up as each is unlocked
+    private var cfg: GameConfig? = null
+    private var popup: Achievements.Popup? = null
+    private val tick = object : Runnable {
+        override fun run() {
+            if (started) while (true) { val i = nativePollTrophy(); if (i < 0) break; popup?.show(i) }
+            view.postDelayed(this, 250)
+        }
+    }
 
     // the on-screen pad's state and a controller's, combined
     private var touchButtons = 0
@@ -76,6 +91,9 @@ class Ps3GameActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         setContentView(root)
+        cfg = intent.getStringExtra("gameId")?.let { id -> GameCatalog.load(this).firstOrNull { it.id == id } }
+        popup = cfg?.let { Achievements.Popup(root, it) }
+        view.post(tick)
         hideBars()
     }
 

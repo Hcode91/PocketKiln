@@ -612,7 +612,7 @@ class PadControls(
      * The menu a player's Back opens over a game played with this pad: back to the game, rearranging the on-screen
      * buttons, putting them back, and leaving. [closed] runs when the menu (and any editing) is over.
      */
-    fun pauseMenu(activity: android.app.Activity, quit: () -> Unit, closed: () -> Unit) {
+    fun pauseMenu(activity: android.app.Activity, quit: () -> Unit, extra: Pair<String, () -> Unit>? = null, closed: () -> Unit) {
         if (editing) { stopEditing(); return }
         val items = mutableListOf<Pair<String, () -> Unit>>("Back to the game" to {})
         var toEdit = false
@@ -620,6 +620,8 @@ class PadControls(
             items += "Edit on-screen controls" to { toEdit = true; onEditDone = closed; startEditing() }
             if (custom.isNotEmpty()) items += "Reset on-screen controls" to { resetLayout() }
         }
+        // (a screen of the game's own player: the game stays paused, and it calls closed itself)
+        extra?.let { (name, open) -> items += name to { toEdit = true; open() } }
         items += "Quit" to quit
         android.app.AlertDialog.Builder(activity)
             .setTitle("Paused")

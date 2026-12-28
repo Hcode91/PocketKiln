@@ -229,6 +229,10 @@ Java_com_hcode91_pocketkiln_Ps3GameActivity_nativeSurface(JNIEnv* env, jobject, 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Ps3GameActivity_nativePause(JNIEnv*, jobject, jboolean paused) { g_paused = paused; }
 
+// The next trophy unlocked since the last one asked for (its place in the set), or -1
+extern "C" JNIEXPORT jint JNICALL
+Java_com_hcode91_pocketkiln_Ps3GameActivity_nativePollTrophy(JNIEnv*, jobject) { return trophy_poll(); }
+
 // buttons: CELL_PAD digital1 << 8 | digital2; sticks 0..255 (128 centred)
 extern "C" JNIEXPORT void JNICALL
 Java_com_hcode91_pocketkiln_Ps3GameActivity_nativePad(JNIEnv*, jobject, jint buttons, jint lx, jint ly, jint rx, jint ry) {

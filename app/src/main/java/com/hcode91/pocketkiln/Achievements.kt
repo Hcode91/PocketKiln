@@ -58,7 +58,7 @@ object Achievements {
 
     // ---- pictures: downloaded once from Steam's public achievements page, then kept on the phone ----
 
-    private fun iconDir(c: Context, cfg: GameConfig) = File(c.filesDir, "achievement_icons/${cfg.id}")
+    fun iconDir(c: Context, cfg: GameConfig) = File(c.filesDir, "achievement_icons/${cfg.id}")
     private fun iconFile(c: Context, cfg: GameConfig, i: Int) = File(iconDir(c, cfg), "$i.jpg")
 
     fun icon(c: Context, cfg: GameConfig, i: Int): Bitmap? =
@@ -150,6 +150,10 @@ object Achievements {
         setStroke(dp(c, 2.5f).toInt(), if (lit) ORANGE else Color.argb(90, 255, 255, 255))
     }
 
+    private fun gradeColour(g: String) = when (g) {
+        "Platinum" -> Color.rgb(190, 225, 255); "Gold" -> GOLD; "Silver" -> Color.rgb(215, 220, 230); else -> Color.rgb(225, 150, 95)
+    }
+
     /** The full list: every achievement, unlocked ones bright with their date, locked ones dimmed. */
     fun showList(activity: Activity, cfg: GameConfig, saveDir: File, onClose: () -> Unit = {}) {
         val got = unlocked(saveDir)
@@ -163,7 +167,7 @@ object Achievements {
         }
         val header = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         header.addView(TextView(c).apply {
-            text = "Achievements"
+            text = if (cfg.isPs3) "Trophies" else "Achievements"
             setTextColor(Color.WHITE); textSize = 26f; setTypeface(typeface, Typeface.BOLD_ITALIC)
             setShadowLayer(6f, 0f, 3f, Color.BLACK)
         }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -206,12 +210,12 @@ object Achievements {
             row.addView(View(c), LinearLayout.LayoutParams(dp(c, 12f).toInt(), 1))
             val texts = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
             texts.addView(TextView(c).apply {
-                text = a.name
+                text = if (a.hidden && !lit) "Hidden trophy" else a.name
                 setTextColor(if (lit) Color.WHITE else Color.argb(170, 255, 255, 255))
                 textSize = 17f; setTypeface(typeface, Typeface.BOLD)
             })
             texts.addView(TextView(c).apply {
-                text = a.desc
+                text = if (a.hidden && !lit) "Unlock it to see what it is." else a.desc
                 setTextColor(if (lit) Color.rgb(210, 230, 255) else Color.argb(130, 255, 255, 255))
                 textSize = 14f
             })
@@ -220,6 +224,12 @@ object Achievements {
                 setTextColor(ORANGE); textSize = 12f
             })
             row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+            if (a.grade.isNotEmpty()) row.addView(TextView(c).apply {
+                text = a.grade
+                textSize = 13f; setTypeface(typeface, Typeface.BOLD)
+                setTextColor(gradeColour(a.grade)); alpha = if (lit) 1f else 0.6f
+                setPadding(dp(c, 12f).toInt(), 0, dp(c, 4f).toInt(), 0)
+            })
             list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(c, 10f).toInt() })
         }
         root.addView(ScrollView(c).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -267,7 +277,7 @@ object Achievements {
             box.addView(View(c), LinearLayout.LayoutParams(dp(c, 12f).toInt(), 1))
             val texts = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
             texts.addView(TextView(c).apply {
-                text = "Achievement unlocked"
+                text = if (cfg.isPs3) "${a.grade} trophy unlocked".trim() else "Achievement unlocked"
                 setTextColor(GOLD); textSize = 12f; setTypeface(typeface, Typeface.BOLD)
             })
             texts.addView(TextView(c).apply {

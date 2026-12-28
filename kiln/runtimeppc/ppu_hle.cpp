@@ -21,6 +21,7 @@ void gcm_register();   // ppu_gcm.cpp
 void audio_register(); // ppu_audio.cpp
 void spurs_register(); // ppu_spurs.cpp
 void savedata_register();   // ppu_savedata.cpp
+void trophy_register();     // ppu_trophy.cpp
 
 static std::mutex g_hle_m;
 static std::map<std::string, HleFn> g_hle_by_name;
@@ -579,18 +580,7 @@ HLE(cellNetCtlGetInfo) { (void)c; return 0x80130106; }       // CELL_NET_CTL_ERR
 HLE(inet_addr) { (void)c; return 0xFFFFFFFF; }
 
 // ================================================================ NP / trophies
-HLE(sceNpTrophyCreateContext) { w32(A32(0), 1); return CELL_OK; }
-HLE(sceNpTrophyCreateHandle) { w32(A32(0), 1); return CELL_OK; }
-HLE(sceNpTrophyRegisterContext) {   // (ctx, handle, statusCb, arg, options): report "installed"
-    if (A32(2)) call_guest(A32(2), {A(0), 6 /* SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE */, 0, 0, A(3)});
-    return CELL_OK;
-}
-HLE(sceNpTrophyUnlockTrophy) {
-    log("trophy unlocked: %d", (int)A(2));
-    if (A32(3)) w32(A32(3), 0xFFFFFFFF);
-    return CELL_OK;
-}
-HLE(sceNpTrophyGetTrophyUnlockState) { memset(mem(A32(2)), 0, 16); if (A32(3)) w32(A32(3), 0); return CELL_OK; }
+// (ppu_trophy.cpp)
 
 // ================================================================ cellSpurs (placeholder until the SPU side exists)
 static uint32_t g_spurs_next = 1;
@@ -641,8 +631,7 @@ void hle_init() {
                           "getsockopt", "setsockopt", "sys_net_open_dump"})
         hle_register(n, net_fail);
 
-    R(sceNpTrophyCreateContext); R(sceNpTrophyCreateHandle); R(sceNpTrophyRegisterContext); R(sceNpTrophyUnlockTrophy);
-    R(sceNpTrophyGetTrophyUnlockState);
+    trophy_register();
     for (const char* n : {"sceNpTrophyInit", "sceNpTrophyTerm", "sceNpTrophyDestroyContext", "sceNpTrophyDestroyHandle", "sceNpInit",
                           "sceNpTerm", "sceNpDrmIsAvailable"})
         hle_register(n, hle_ok);

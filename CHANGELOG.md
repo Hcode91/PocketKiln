@@ -4,6 +4,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- PS3 games have their trophies: names, descriptions and pictures from the trophy set in your own copy of the game, a pop-up as each is unlocked, and the list on the game's page and in the pause menu (back gesture). inFAMOUS has 50. The game doesn't need building again.
 - The Legend of the Dragonflame High School has ten achievements, after the ones Part 1 has in the game's later collection: the eight story bosses, a hidden fight, and one for the rest. Progress saved before counts.
 - New kind of game: **Xbox Live Indie Games** (made with Microsoft's XNA). Their own C# code runs on the .NET runtime in the app with PocketKiln's own XNA; there's nothing to build. First game: **The Legend of the Dragonflame High School** (Ryuuen Koukou Densetsu), added from its Xbox 360 package or the .zip it came in. Not yet tried on a phone.
 - New game: **The Thrill of the Fight** (Steam), a VR boxing game played on the phone without a headset (work in progress, not yet tried on a phone). The gloves really travel: jabs, crosses, hooks and uppercuts are buttons, the left thumb walks, a drag looks around, and a tap reaches out and touches that point, menus included. Guard, duck and lean are held.

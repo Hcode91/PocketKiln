@@ -1455,11 +1455,23 @@ class MainActivity : Activity() {
         play(cfg)
     }
 
+    /** PS3 games' trophies, read from their folders the first time they can be (a game added before there were any too). */
+    private fun readTrophies() {
+        if (!Environment.isExternalStorageManager()) return
+        val games = catalog.filter { it.isPs3 && it.achievements.isEmpty() }.mapNotNull { c -> gameFolder(c)?.let { c to it } }
+        if (games.isEmpty()) return
+        io.execute {
+            val new = games.count { (c, dir) -> runCatching { Trophies.read(this, c, dir) }.getOrDefault(false) }
+            if (new > 0) ui.post { catalog = GameCatalog.load(this); if (buildScreen == null) refreshLibrary() }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         accessBanner.visibility = if (Environment.isExternalStorageManager()) View.GONE else View.VISIBLE
         BuildManager.listen(buildWatcher)
         backup.resumed()
+        readTrophies()
         if (buildScreen == null) refreshLibrary()
         playedPc?.let { playedPc = null; if (!BuildManager.busy) askToBuildUnpacked(it) }
         pushSteamStats()
@@ -1893,7 +1905,7 @@ class MainActivity : Activity() {
                 ui.post { setIdle(); showWrongVersion(wrong) }
             } else if (m.isWin64 || m.hasModules || m.isPlayerGame || m.isConsole) {
                 // these recompilers read the game when it's built; nothing to analyse first
-                ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m) }
+                ui.post { setIdle(); section = m.section; refreshLibrary(); showSheet(m); if (m.isPs3) readTrophies() }
             } else {
                 runAnalysis(m)
             }
@@ -2833,6 +2845,7 @@ class MainActivity : Activity() {
             // the PS3 player has a process of its own (Ps3GameActivity)
             startActivity(Intent(this, Ps3GameActivity::class.java)
                 .putExtra("library", lib.path)
+                .putExtra("gameId", cfg.id)
                 .putExtra("eboot", File(path, cfg.exe).path)
                 .putExtra("game", path)
                 .putExtra("save", saveDir(cfg).apply { mkdirs() }.path)
