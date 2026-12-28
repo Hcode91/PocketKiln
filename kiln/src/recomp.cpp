@@ -632,6 +632,9 @@ std::string FuncEmitter::emit_vec(const Insn& i) {
     for (int k = 0; k < nv; ++k)
         if (i.o[k].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) imm = (uint32_t)i.o[k].imm.value.u;
 
+    if (m == ZYDIS_MNEMONIC_MOVDQ2Q && dst >= 0 && src >= 0) return fmt("c->mm[%d]=c->xmm[%d].q[0];", dst, src);
+    if (m == ZYDIS_MNEMONIC_MOVQ2DQ && dst >= 0 && src >= 0) return fmt("c->xmm[%d].q[0]=c->mm[%d];c->xmm[%d].q[1]=0;", dst, src, dst);
+
     // MMX <-> SSE conversions (the source can be memory, so these may have no mm operand)
     {
         auto i32 = [](const std::string& x, bool trunc) {   // out of range or NaN: 80000000h, as the CPU gives
@@ -662,7 +665,9 @@ std::string FuncEmitter::emit_vec(const Insn& i) {
     // Fast inline paths for the most common moves
     if (!mmx) {
         if ((m == ZYDIS_MNEMONIC_MOVAPS || m == ZYDIS_MNEMONIC_MOVUPS || m == ZYDIS_MNEMONIC_MOVDQA ||
-             m == ZYDIS_MNEMONIC_MOVDQU || m == ZYDIS_MNEMONIC_MOVAPD || m == ZYDIS_MNEMONIC_MOVUPD)) {
+             m == ZYDIS_MNEMONIC_MOVDQU || m == ZYDIS_MNEMONIC_MOVAPD || m == ZYDIS_MNEMONIC_MOVUPD ||
+             m == ZYDIS_MNEMONIC_MOVNTDQ || m == ZYDIS_MNEMONIC_MOVNTPS || m == ZYDIS_MNEMONIC_MOVNTPD ||
+             m == ZYDIS_MNEMONIC_LDDQU || m == ZYDIS_MNEMONIC_MOVNTDQA)) {
             if (mk == 1) return fmt("rd128(ea,&c->xmm[%d]);", dst);
             if (mk == 0) return fmt("wr128(ea,&c->xmm[%d]);", src);
             return fmt("c->xmm[%d]=c->xmm[%d];", dst, src);

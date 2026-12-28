@@ -1,0 +1,69 @@
+{
+  "id": "sunless-sea-gog",
+  "title": "Sunless Sea: Zubmariner (GOG)",
+  "platform": "win32-x86",
+  "exe": "Sunless Sea.exe",
+  "sha1": "4d1a4fa21f3fc6ef47b6e25b31fedc158197c323",
+  "version": "the GOG version with the Zubmariner expansion (2.2.11.3212, Unity 5.5.1)",
+  "modules": [
+    "Sunless Sea_Data/Mono/mono.dll"
+  ],
+  "requires": [
+    "Sunless Sea_Data/Mono/mono.dll",
+    "Sunless Sea_Data/globalgamemanagers",
+    "Sunless Sea_Data/Managed/Sunless.Game.dll"
+  ],
+  "runtime_code": true,
+  "stop_threads": true,
+  "dll_thread_calls": true,
+  "create_sends_no_size": true,
+  "registry": {
+    "HKCU\\Software\\Failbetter Games\\Sunless Sea\\UIScale_h186351137": "dword8:3ff4cccccccccccd"
+  },
+  "registry_note": "The game's own UI size (Options, 1 as it comes): larger from the start, for a phone's screen. What the player picks later is kept.",
+  "notes": "Work in progress: Unity 5.5 (32-bit) with Direct3D 11, drawn with OpenGL ES; its scripts are compiled to x86 by Mono as it plays, and PocketKiln translates the busy parts to ARM64. The first start unpacks the game's pictures and the first new game reads its whole story, which takes a while; later starts are quicker. Achievements and cloud saves (GOG Galaxy) aren't there.",
+  "touch_layout": "point",
+  "touch_steer": true,
+  "fps_buttons": [
+    { "label": "Menu", "key": "esc" },
+    { "label": "Use", "key": "E" },
+    { "label": "Target", "key": "tab" },
+    { "label": "Dive", "key": "T" },
+    { "label": "Buy 10", "key": "shift" }
+  ],
+  "fps_more": [
+    { "label": "Pause", "key": "space" },
+    { "label": "Chart", "key": "M" },
+    { "label": "Gazetteer", "key": "G" },
+    { "label": "Lights", "key": "L" },
+    { "label": "Zee-bat", "key": "Z" },
+    { "label": "Repair", "key": "R" },
+    { "label": "Full power", "key": "F" },
+    { "label": "Horn", "key": "H" },
+    { "label": "Deck gun", "key": "1" },
+    { "label": "Forward gun", "key": "2" },
+    { "label": "Aft gun", "key": "3" },
+    { "label": "Item 1", "key": "4" },
+    { "label": "Item 2", "key": "5" },
+    { "label": "Item 3", "key": "6" },
+    { "label": "Scroll up", "key": "wheel_up" },
+    { "label": "Scroll down", "key": "wheel_down" },
+    { "label": "Right click", "key": "mouse_r" },
+    { "label": "Keyboard", "key": "keyboard" }
+  ],
+  "gamepad": { "a": "mouse_l", "b": "esc", "x": "E", "y": "tab", "lb": "1", "rb": "2", "lt": "L", "rt": "F", "start": "space", "select": "M", "l3": "Z", "r3": "R" },
+  "controls": [
+    { "do": "Tap", "does": "Click there: story choices, tabs, shops, and the game's own buttons" },
+    { "do": "Hold and drag", "does": "The mouse button held: scroll text, drag officers and cargo into place, move the chart" },
+    { "do": "▲ ▼", "does": "Engine faster or slower, one step a press: ▲ twice for full speed, ▼ again for astern" },
+    { "do": "◀ ▶", "does": "Hold to turn the ship. A thumb can slide between the four" },
+    { "do": "Menu", "does": "The main menu: save, load, options" },
+    { "do": "Use", "does": "The button above the game's bar: launch, dock, or whatever it offers where you are" },
+    { "do": "Target", "does": "Pick an enemy to fire on. Then tap a weapon, or use Keys" },
+    { "do": "Dive", "does": "Submerge or surface, once you have the Zubmarine" },
+    { "do": "Buy 10", "does": "Hold it while you tap to buy or sell ten at a time" },
+    { "do": "Keys", "does": "The rest: pause, chart, lights, zee-bat, repairs, full power, horn, guns and items, scrolling, and the phone's keyboard for names" },
+    { "do": "Text size", "does": "Options in the game's menu has UI Size and Font Size" },
+    { "do": "Controller", "does": "Sticks: the pointer. D-pad: steer (arrow keys). A: click. B: menu. X: use. Y: target. LB, RB: deck and forward gun. Start: pause. Select: chart. All can be changed in the controls menu" }
+  ]
+}

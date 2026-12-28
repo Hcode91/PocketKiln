@@ -988,8 +988,8 @@ static std::string reg_root(const std::string& r) {
     return l;
 }
 // What the game writes (RegSetValueEx) is kept in the game's save folder, so its options last between runs, as
-// they would in the Windows registry. Only for games whose config gives registry values (the others keep writes
-// accepted and forgotten). One value a line: key path, tab, value name, tab, value.
+// they would in the Windows registry. Only for games whose config gives registry values, and Unity's (their
+// PlayerPrefs live there); the others keep writes accepted and forgotten. One value a line: key path, tab, value name, tab, value.
 static bool g_reg_writable = false;
 static std::string reg_file() { return g_proc.save_dir.empty() ? std::string() : g_proc.save_dir + "/kiln_registry.txt"; }
 static void reg_save_locked() {
@@ -1024,7 +1024,11 @@ void registry_configure(const std::map<std::string, std::string>& values) {
     for (auto& [path, v] : values) {
         size_t a = path.find('\\'), b = path.rfind('\\');
         if (a == std::string::npos || b <= a) continue;
-        g_reg[reg_root(path.substr(0, a)) + reg_lower(path.substr(a, b - a))][reg_lower(path.substr(b + 1))] = v;
+        const std::string root = reg_root(path.substr(0, a));
+        auto& vals = g_reg[root + reg_lower(path.substr(a, b - a))];
+        // (a setting of the player's own, HKCU, is only a first value: what the game saved since stays)
+        if (root == "hkcu" && vals.count(reg_lower(path.substr(b + 1)))) continue;
+        vals[reg_lower(path.substr(b + 1))] = v;
         log("registry: %s = \"%s\"", path.c_str(), v.c_str());
     }
 }
@@ -1088,6 +1092,16 @@ static void reg_query(KCpu* c, bool wide) {
         ret(c, 6, 0);
         return;
     }
+    if (val.compare(0, 7, "dword8:") == 0) {   // a REG_DWORD of 8 bytes, as Unity writes its floats
+        if (A(3)) wr32(A(3), 4);
+        uint32_t have = A(5) ? rd32(A(5)) : 0;
+        if (A(5)) wr32(A(5), 8);
+        if (!A(4)) { ret(c, 6, 0); return; }
+        if (have < 8) { ret(c, 6, 234); return; }
+        wr64(A(4), strtoull(val.c_str() + 7, nullptr, 16));
+        ret(c, 6, 0);
+        return;
+    }
     if (val.compare(0, 4, "bin:") == 0) {   // REG_BINARY (as the game wrote it)
         std::vector<uint8_t> b;
         for (size_t i = 4; i + 1 < val.size(); i += 2) b.push_back((uint8_t)strtoul(val.substr(i, 2).c_str(), nullptr, 16));
@@ -1148,6 +1162,11 @@ static void reg_set(KCpu* c, bool wide) {
     uint32_t type = A(3), data = A(4), size = A(5);
     std::string v;
     if ((type == 1 || type == 2) && data) v = wide ? gwstr_utf8(data, size / 2) : gstr(data, size);
+    else if (type == 4 && data && size == 8) {   // (Unity keeps a float as a REG_DWORD of 8 bytes: a double)
+        char q[24];
+        snprintf(q, sizeof q, "%016llx", (unsigned long long)rd64(data));
+        v = std::string("dword8:") + q;
+    }
     else if (type == 4 && data && size >= 4) v = "dword:" + std::to_string(rd32(data));
     else { static const char* hx = "0123456789abcdef"; v = "bin:"; for (uint32_t i = 0; data && i < size; ++i) { v += hx[rd8(data + i) >> 4]; v += hx[rd8(data + i) & 15]; } }
     if (v.find('\n') != std::string::npos || v.find('\t') != std::string::npos) v = v.substr(0, v.find_first_of("\n\t"));
@@ -1157,16 +1176,18 @@ static void reg_set(KCpu* c, bool wide) {
 }
 static void RegSetValueExA(KCpu* c) { reg_set(c, false); }
 static void RegSetValueExW(KCpu* c) { reg_set(c, true); }
-static void RegDeleteValueA(KCpu* c) {
+static void reg_delete_value(KCpu* c, bool wide) {
     if (!g_reg_writable) { ret(c, 2, 2); return; }
     std::lock_guard<std::mutex> lk(g_reg_mu);
     auto k = g_reg_open.find(A(0));
     if (k == g_reg_open.end()) { ret(c, 2, 2); return; }
     auto key = g_reg.find(k->second);
-    size_t erased = key == g_reg.end() ? 0 : key->second.erase(reg_lower(A(1) ? gstr(A(1)) : std::string()));
+    size_t erased = key == g_reg.end() ? 0 : key->second.erase(reg_lower(A(1) ? (wide ? gwstr_utf8(A(1)) : gstr(A(1))) : std::string()));
     if (erased) reg_save_locked();
     ret(c, 2, erased ? 0 : 2);
 }
+static void RegDeleteValueA(KCpu* c) { reg_delete_value(c, false); }
+static void RegDeleteValueW(KCpu* c) { reg_delete_value(c, true); }
 static void GetUserNameAny(KCpu* c, bool wide) {
     std::string n = "Player";
     if (A(1) && rd32(A(1)) <= n.size()) { wr32(A(1), (uint32_t)n.size() + 1); set_last_error(122); ret(c, 2, 0); return; }
@@ -1472,6 +1493,7 @@ void register_misc() {
     }
     register_more();
     register_unity();
+    reg_import("advapi32.dll", "RegDeleteValueW", RegDeleteValueW);
     reg_import("imm32.dll", "ImmDisableIME", ImmDisableIME);
     reg_import("advapi32.dll", "RegQueryValueExW", RegQueryValueExW2);
     reg_import("advapi32.dll", "RegOpenKeyW", RegOpenKeyW);

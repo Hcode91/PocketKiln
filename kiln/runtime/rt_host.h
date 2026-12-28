@@ -125,6 +125,7 @@ uint32_t com_refcount(uint32_t obj);
 KCpu* cpu_new(uint32_t stack_size);
 KCpu* cpu_current();
 uint32_t create_thread(uint32_t start, uint32_t param, bool suspended, uint32_t* tid);
+[[noreturn]] void exit_thread(uint32_t code);   // ends the calling thread, as ExitThread does
 uint32_t resume_thread(uint32_t handle);  // returns the previous suspend count
 uint32_t suspend_thread(uint32_t handle);
 

@@ -196,12 +196,12 @@ static uint32_t size_class(uint32_t n) {
     return c;
 }
 
-bool interp_fault(uint32_t guest_addr);   // rt_x86interp.cpp
+bool interp_fault(uint32_t guest_addr, void* context);   // rt_x86interp.cpp
 static void crash_context(void* uc);
 static void on_segv(int sig, siginfo_t* si, void* uc) {
     uintptr_t a = (uintptr_t)si->si_addr;
     uintptr_t base = (uintptr_t)KMEM;
-    if (a >= base && a < base + 0x100000000ull && interp_fault((uint32_t)(a - base))) return;   // (it doesn't come back)
+    if (a >= base && a < base + 0x100000000ull && interp_fault((uint32_t)(a - base), uc)) return;   // (it doesn't come back)
     if (a >= base && a < base + 0x100000000ull)
         log("SIGNAL %d: guest memory access at guest address 0x%08X", sig, (uint32_t)(a - base));
     else
@@ -1187,6 +1187,26 @@ struct ThreadObj : KObject {
 void game_modules_thread(KCpu* c, uint32_t reason);   // rt_start.cpp
 static thread_local ThreadObj* t_self_thread = nullptr;
 
+// The thread that runs this has ended (its function returned, or it called ExitThread): whoever waits for it goes on.
+static void thread_ended(ThreadObj* t, uint32_t code) {
+    game_modules_thread(t->cpu, 3);
+    bool free_it;
+    {
+        std::lock_guard<std::mutex> lk(t->mu);
+        t->exit_code = code;
+        t->done = true;
+        t->cv.notify_all();
+        free_it = t->closed;
+    }
+    t_self_thread = nullptr;
+    if (free_it) delete t;
+}
+// ExitThread: the C library ends every thread it started this way
+void exit_thread(uint32_t code) {
+    if (t_self_thread) thread_ended(t_self_thread, code);
+    pthread_exit(nullptr);
+}
+
 static void* thread_main(void* p) {
     ThreadObj* t = (ThreadObj*)p;
     t_self_thread = t;
@@ -1197,18 +1217,7 @@ static void* thread_main(void* p) {
     bind_thread(t->cpu);
     stop_register(t->cpu, false);
     game_modules_thread(t->cpu, 2);
-    uint32_t r = call_guest(t->cpu, t->start, {t->param});
-    game_modules_thread(t->cpu, 3);
-    bool free_it;
-    {
-        std::lock_guard<std::mutex> lk(t->mu);
-        t->exit_code = r;
-        t->done = true;
-        t->cv.notify_all();
-        free_it = t->closed;
-    }
-    t_self_thread = nullptr;
-    if (free_it) delete t;
+    thread_ended(t, call_guest(t->cpu, t->start, {t->param}));
     return nullptr;
 }
 

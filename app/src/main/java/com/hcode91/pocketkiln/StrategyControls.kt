@@ -34,6 +34,9 @@ class StrategyControls(
     /** A game seen from a fixed height (Magic & Mayhem): one finger dragged holds the left button (to draw a box round
      *  your creatures, or carry things), and two fingers dragged scroll the map with the arrow keys. */
     private val flat: Boolean = false,
+    /** Steering for the left thumb (Sunless Sea): faster and slower, with left and right between them, on W A S D.
+     *  Sized for the empty strip a 16:9 game leaves beside its picture on a phone. */
+    private val steer: Boolean = false,
 ) : View(context) {
     private val keyLeft = if (flat) 0x25 else VK_A
     private val keyUp = if (flat) 0x26 else VK_W
@@ -47,6 +50,7 @@ class StrategyControls(
     private val buttons = buttonSpec.map { (l, k) -> Btn(l, FpsControls.keyCode(k)) }
     private val more = moreSpec.map { (l, k) -> Btn(l, FpsControls.keyCode(k)) }
     private val keysBtn = Btn("Keys", KEYS)
+    private val steering = if (steer) listOf(Btn("▲", VK_W), Btn("◀", VK_A), Btn("▶", VK_D), Btn("▼", VK_S)) else emptyList()
     private var panelOpen = false
     private val panel = RectF()
 
@@ -88,6 +92,15 @@ class StrategyControls(
             b.rect.set(w - bw - 0.18f * unit, y, w - 0.18f * unit, y + bh)
             y += bh + gap
         }
+        if (steer) {   // bottom left
+            val sw = 1.8f * unit; val g = 0.1f * unit; val left = 0.06f * unit
+            val rowsH = floatArrayOf(1.0f * unit, 1.5f * unit, 1.0f * unit)
+            var top = h - 0.45f * unit - rowsH.sum() - 2 * g
+            steering[0].rect.set(left, top, left + sw, top + rowsH[0]); top += rowsH[0] + g
+            steering[1].rect.set(left, top, left + (sw - g) / 2, top + rowsH[1])
+            steering[2].rect.set(left + (sw + g) / 2, top, left + sw, top + rowsH[1]); top += rowsH[1] + g
+            steering[3].rect.set(left, top, left + sw, top + rowsH[2])
+        }
         layoutPanel()
         text.textSize = 0.3f * unit
     }
@@ -108,6 +121,12 @@ class StrategyControls(
 
     override fun onDraw(canvas: Canvas) {
         for (b in buttons + keysBtn) drawBtn(canvas, b, if (b === keysBtn && panelOpen) Color.argb(150, 60, 110, 190) else Color.argb(90, 30, 34, 40))
+        if (steer) {
+            val was = text.textSize
+            text.textSize = 0.5f * unit
+            for (b in steering) drawBtn(canvas, b, Color.argb(80, 30, 34, 40))
+            text.textSize = was
+        }
         if (panelOpen) {
             canvas.drawRoundRect(panel, 0.2f * unit, 0.2f * unit, panelPaint)
             for (b in more) drawBtn(canvas, b, Color.argb(110, 46, 58, 74))
@@ -124,7 +143,7 @@ class StrategyControls(
 
     private fun buttonAt(x: Float, y: Float): Btn? {
         if (panelOpen) more.firstOrNull { it.rect.contains(x, y) }?.let { return it }
-        return (buttons + keysBtn).firstOrNull { it.rect.contains(x, y) }
+        return (buttons + keysBtn + steering).firstOrNull { it.rect.contains(x, y) }
     }
 
     private fun press(b: Btn, down: Boolean) {
@@ -171,6 +190,12 @@ class StrategyControls(
                 }
             }
             MotionEvent.ACTION_MOVE -> {
+                if (steer) for (k in 0 until e.pointerCount) {   // a thumb slides from one steering button to another
+                    val now = held[e.getPointerId(k)] ?: continue
+                    if (now !in steering) continue
+                    val to = steering.firstOrNull { it.rect.contains(e.getX(k), e.getY(k)) } ?: continue
+                    if (to !== now) { press(now, false); held[e.getPointerId(k)] = to; press(to, true) }
+                }
                 if (point) {
                     val i = e.findPointerIndex(pointId)
                     if (i >= 0) Kiln.mouseTo(e.getX(i), e.getY(i))

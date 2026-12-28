@@ -1530,7 +1530,7 @@ static void RtlUnwind(KCpu* c) {
     c->esp = esp0; c->ebx = ebx; c->esi = esi; c->edi = edi; c->ebp = ebp;
     ret(c, 4, rv);
 }
-static void ExitThread(KCpu* c) { log("ExitThread(%u)", A(0)); pthread_exit(nullptr); }
+static void ExitThread(KCpu* c) { log("ExitThread(%u)", A(0)); exit_thread(A(0)); }
 // fiber-local storage maps onto TLS
 static void FlsAlloc(KCpu* c) { uint32_t s = g_tls_next.fetch_add(1); ret(c, 1, s < 64 ? s : 0xFFFFFFFFu); }
 static void FlsGetValue(KCpu* c) { uint32_t i = A(0); ret(c, 1, i < 64 ? rd32(tls_slot(i)) : 0); }
@@ -2617,7 +2617,7 @@ static void FindFirstFileExA(KCpu* c) {   // (name, info level, data, search op,
     fill_find(A(2), f);
     ret(c, 6, handle_new(f));
 }
-static void FreeLibraryAndExitThread(KCpu* c) { log("FreeLibraryAndExitThread(%u)", A(1)); pthread_exit(nullptr); }
+static void FreeLibraryAndExitThread(KCpu* c) { log("FreeLibraryAndExitThread(%u)", A(1)); exit_thread(A(1)); }
 static void GetDiskFreeSpaceW(KCpu* c) {
     if (A(1)) wr32(A(1), 8); if (A(2)) wr32(A(2), 512); if (A(3)) wr32(A(3), 0x100000); if (A(4)) wr32(A(4), 0x200000);
     ret(c, 5, 1);

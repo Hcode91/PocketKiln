@@ -4,7 +4,8 @@
 
 PocketKiln turns PC, iPhone, PS2, PS3 and PS Vita games you own into **native Android code** using static
 recompilation. The game's original machine code is translated to C and compiled to
-ARM64. No emulator or JIT runs the game's code while you play.
+ARM64. No emulator or JIT runs the game's code while you play (only code a game makes for itself as it runs, such as an
+old Unity game's scripts, is translated then).
 
 Recompiled games stay in the app's private storage and launch from the app's library.
 
@@ -74,6 +75,10 @@ scripts, compiled as the game runs, are handled by an x86-64 interpreter in the 
 **More PC games** (new in 0.21.0, work in progress): Alan Wake's American Nightmare and HuniePop (GOG), Magic & Mayhem
 and Virtua Fighter PC (both from their CD images), and the free fan games Power Star Frenzy (Supernova Demo) and
 Power Star Frenzy: Star Archives.
+
+**Sunless Sea: Zubmariner** (GOG, work in progress): a 32-bit Unity 5.5 game. Unity's player and Mono are recompiled; the
+game's C# scripts, which Mono compiles to x86 while the game plays, are run by the runtime, with the busy parts translated
+to ARM64 as they're found (`kiln/runtime/rt_x86jit.inc`). HuniePop's scripts run the same way.
 
 **64-bit Windows games** (new in 0.8.0, first test): NO-SKIN (Steam), a GameMaker game. Its 64-bit
 runner is recompiled from x86-64 and runs on a new 64-bit runtime (Win32, Direct3D 11 on GLES 3 with a

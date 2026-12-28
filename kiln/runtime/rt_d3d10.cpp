@@ -380,7 +380,7 @@ struct Texture : Resource {
     std::vector<Pending> pending;    // uploads made off the GL thread, waiting for it (under g_defer_mu)
     GLenum target = GL_TEXTURE_2D;   // GL_TEXTURE_2D_ARRAY for arrays, GL_TEXTURE_CUBE_MAP for cubes, GL_TEXTURE_3D
     bool swizzled_bgra = false;
-    uint32_t staging = 0;            // guest copy of mip 0 for staging and dynamic textures (row pitch w * bpp)
+    uint32_t staging = 0;            // guest copy for staging and dynamic textures: the levels one after another (moff)
     bool backbuffer = false;
     uint64_t serial = g_next_serial++;
     ~Texture() override;
@@ -390,8 +390,15 @@ struct Texture : Resource {
     uint32_t mw(uint32_t m) const { return std::max(1u, w >> m); }
     uint32_t mh(uint32_t m) const { return std::max(1u, h >> m); }
     uint32_t md(uint32_t m) const { return std::max(1u, depth >> m); }
-    uint32_t pitch() const { return f.bc ? ((w + 3) / 4) * (f.bc == 1 || f.bc == 4 ? 8 : 16) : w * f.bpp; }
-    uint32_t staging_size() const { return f.bc ? pitch() * ((h + 3) / 4) : w * h * f.bpp; }
+    uint32_t bsize() const { return f.bc == 1 || f.bc == 4 ? 8 : 16; }
+    uint32_t pitch(uint32_t m = 0) const { return f.bc ? ((mw(m) + 3) / 4) * bsize() : mw(m) * f.bpp; }
+    uint32_t rows(uint32_t m = 0) const { return f.bc ? (mh(m) + 3) / 4 : mh(m); }
+    uint32_t moff(uint32_t m) const { uint32_t o = 0; for (uint32_t k = 0; k < m; ++k) o += (pitch(k) * rows(k) + 15) & ~15u; return o; }
+    uint32_t staging_size() const { return moff(mips); }
+    // the guest address of the pixel (or block) at x, y of level m
+    uint32_t at(uint32_t m, int x, int y) const {
+        return staging + moff(m) + (f.bc ? (uint32_t)(y / 4) * pitch(m) + (uint32_t)(x / 4) * bsize() : (uint32_t)y * pitch(m) + (uint32_t)x * f.bpp);
+    }
 };
 struct View : D10Obj {
     uint32_t res = 0;   // the resource (held)
@@ -1612,17 +1619,17 @@ static void Dev_UpdateSubresource(KCpu* c) {   // (this, resource, subresource, 
         if (box) { x = (int)rd32(box); y = (int)rd32(box + 4); w = (int)rd32(box + 12) - x; h = (int)rd32(box + 16) - y; }
         if (w > 0 && h > 0 && src) {
             if (t->needs_gl) upload(t, mip, layer, x, y, w, h, hptr(src), pitch);
-            else if (t->staging && !mip && !layer && !t->f.bc)
+            else if (t->staging && !layer && !t->f.bc)
                 for (int r = 0; r < h; ++r)
-                    std::memcpy(hptr(t->staging) + ((size_t)(y + r) * t->w + x) * t->f.bpp, hptr(src) + (size_t)r * pitch, (size_t)w * t->f.bpp);
+                    std::memcpy(hptr(t->at(mip, x, y + r)), hptr(src) + (size_t)r * pitch, (size_t)w * t->f.bpp);
         }
     }
     ret(c, 7, 0);
 }
-static void read_back(Texture* src, int sx, int sy, int w, int h, uint8_t* dst, size_t pitch, bool to_bgra) {
+static void read_back(Texture* src, uint32_t mip, int sx, int sy, int w, int h, uint8_t* dst, size_t pitch, bool to_bgra) {
     if (src->f.gpu_bc || src->target != GL_TEXTURE_2D) return;
     if (kplat::perf(kplat::PERF_SKIP_READBACK)) return;   // "Skip reading pixels back": the game keeps its last copy
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(src, nullptr));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(src, nullptr, mip));
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     std::vector<uint8_t> tmp((size_t)w * h * 4);
     glReadPixels(sx, sy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
@@ -1636,8 +1643,10 @@ static void read_back(Texture* src, int sx, int sy, int w, int h, uint8_t* dst, 
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 }
-static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, int w, int h) {
+// (dsub and ssub: which level, and layer of an array or face of a cube, as Direct3D numbers them)
+static void copy_region(Texture* d, uint32_t dsub, int dx, int dy, Texture* s, uint32_t ssub, int sx, int sy, int w, int h) {
     if (!s || !d || w <= 0 || h <= 0) return;
+    const uint32_t dm = dsub % d->mips, dl = dsub / d->mips, sm = ssub % s->mips, sl = ssub / s->mips;
     if (!on_gl_thread() && (s->needs_gl || d->needs_gl)) {
         static int n = 0;
         if (n++ < 5) log("copy between GPU textures off the GL thread: skipped");
@@ -1647,11 +1656,11 @@ static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, 
     realize(d);
     if (tracing()) log("  copy %ux%u fmt %u usage %u%s -> %ux%u fmt %u usage %u%s: %dx%d", s->w, s->h, s->format, s->usage, s->backbuffer ? " (back buffer)" : "",
                        d->w, d->h, d->format, d->usage, d->backbuffer ? " (back buffer)" : "", w, h);
-    if (s->f.gpu_bc || d->f.gpu_bc || s->target != GL_TEXTURE_2D || d->target != GL_TEXTURE_2D) {
+    if (d->needs_gl && s->needs_gl && (s->f.gpu_bc || d->f.gpu_bc || s->target != GL_TEXTURE_2D || d->target != GL_TEXTURE_2D)) {
         typedef void (*CopyImage)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
         static CopyImage copy_image = (CopyImage)eglGetProcAddress("glCopyImageSubData");
         if (copy_image && s->gl && d->gl && s->f.internal == d->f.internal && s->target == d->target)
-            copy_image(s->gl, s->target, 0, sx, sy, 0, d->gl, d->target, 0, dx, dy, 0, w, h, 1);
+            copy_image(s->gl, s->target, (GLint)sm, sx, sy, (GLint)sl, d->gl, d->target, (GLint)dm, dx, dy, (GLint)dl, w, h, 1);
         return;
     }
     if (d->needs_gl && s->needs_gl) {
@@ -1660,13 +1669,13 @@ static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, 
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_for(nullptr, d));
             glBlitFramebuffer(sx, sy, sx + w, sy + h, dx, dy, dx + w, dy + h, GL_DEPTH_BUFFER_BIT | (s->f.stencil ? GL_STENCIL_BUFFER_BIT : 0), GL_NEAREST);
         } else {
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(s, nullptr));
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(s, nullptr, sm));
             glBindTexture(GL_TEXTURE_2D, d->gl);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, dx, dy, sx, sy, w, h);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, (GLint)dm, dx, dy, sx, sy, w, h);
         }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     } else if (!d->needs_gl && s->needs_gl && d->f.bpp == 4 && d->staging) {
-        read_back(s, sx, sy, w, h, hptr(d->staging) + ((size_t)dy * d->w + dx) * 4, (size_t)d->w * 4, d->f.bgra);
+        read_back(s, sm, sx, sy, w, h, hptr(d->at(dm, dx, dy)), d->pitch(dm), d->f.bgra);
     } else if (d->needs_gl && !s->needs_gl && s->staging) {
         if (tracing()) {
             const float* f = (const float*)(hptr(s->staging) + ((size_t)sy * s->w + sx) * s->f.bpp);
@@ -1674,10 +1683,10 @@ static void copy_region(Texture* d, int dx, int dy, Texture* s, int sx, int sy, 
             for (size_t i = 0; i < n; ++i) nz += f[i] != 0;
             log("    staging %#x: %zu of %zu words set; first %g %g %g %g; box from %d,%d", s->staging, nz, n, f[0], f[1], f[2], f[3], sx, sy);
         }
-        upload(d, 0, 0, dx, dy, w, h, hptr(s->staging) + ((size_t)sy * s->w + sx) * s->f.bpp, s->w * s->f.bpp);
+        upload(d, dm, dl, dx, dy, w, h, hptr(s->at(sm, sx, sy)), s->pitch(sm));
     } else if (!d->needs_gl && !s->needs_gl && d->staging && s->staging && !d->f.bc) {
         for (int r = 0; r < h; ++r)
-            std::memcpy(hptr(d->staging) + ((size_t)(dy + r) * d->w + dx) * d->f.bpp, hptr(s->staging) + ((size_t)(sy + r) * s->w + sx) * s->f.bpp, (size_t)w * s->f.bpp);
+            std::memcpy(hptr(d->at(dm, dx, dy + r)), hptr(s->at(sm, sx, sy + r)), (size_t)w * s->f.bpp);
     }
 }
 static void Dev_CopyResource(KCpu* c) {   // (this, dst, src)
@@ -1685,7 +1694,13 @@ static void Dev_CopyResource(KCpu* c) {   // (this, dst, src)
     if (bd && bs) { std::memcpy(bd->data(), bs->data(), std::min(bd->size, bs->size)); bd->changed(); }
     else {
         Texture* d = H<Texture>(A(1)); Texture* s = H<Texture>(A(2));
-        if (d && s) copy_region(d, 0, 0, s, 0, 0, (int)std::min(d->w, s->w), (int)std::min(d->h, s->h));
+        if (d && s) {   // every level (and layer): the two are alike
+            const bool alike = d->mips == s->mips && d->array == s->array && d->depth == 1 && s->depth == 1 && !d->f.depth && !s->f.depth;
+            for (uint32_t k = 0; k < (alike ? d->mips * d->array : 1); ++k) {
+                const uint32_t m = k % d->mips;
+                copy_region(d, k, 0, 0, s, k, 0, 0, (int)std::min(d->mw(m), s->mw(m)), (int)std::min(d->mh(m), s->mh(m)));
+            }
+        }
     }
     ret(c, 3, 0);
 }
@@ -1701,9 +1716,10 @@ static void Dev_CopySubresourceRegion(KCpu* c) {   // (this, dst, dst sub, x, y,
             bd->changed();
         }
     } else {
-        int sx = 0, sy = 0, w = (int)s->w, h = (int)s->h;
+        const uint32_t dsub = A(2), ssub = A(7);
+        int sx = 0, sy = 0, w = (int)s->mw(ssub % s->mips), h = (int)s->mh(ssub % s->mips);
         if (box) { sx = (int)rd32(box); sy = (int)rd32(box + 4); w = (int)rd32(box + 12) - sx; h = (int)rd32(box + 16) - sy; }
-        copy_region(d, (int)dx, (int)dy, s, sx, sy, w, h);
+        copy_region(d, dsub, (int)dx, (int)dy, s, ssub, sx, sy, w, h);
     }
     ret(c, 9, 0);
 }
@@ -1715,7 +1731,7 @@ static void Dev_GenerateMips(KCpu* c) {
 }
 static void Dev_ResolveSubresource(KCpu* c) {   // multisampling isn't used here: a plain copy
     Texture* d = H<Texture>(A(1)); Texture* s = H<Texture>(A(3));
-    if (d && s) copy_region(d, 0, 0, s, 0, 0, (int)std::min(d->w, s->w), (int)std::min(d->h, s->h));
+    if (d && s) copy_region(d, A(2), 0, 0, s, A(4), 0, 0, (int)std::min(d->mw(A(2) % d->mips), s->mw(A(4) % s->mips)), (int)std::min(d->mh(A(2) % d->mips), s->mh(A(4) % s->mips)));
     ret(c, 6, 0);
 }
 static void Dev_ClearState(KCpu* c) { g_st = State(); ret(c, 1, 0); }
@@ -1762,10 +1778,8 @@ static void Dev_CreateTexture2D(KCpu* c) {   // (this, D3D10_TEXTURE2D_DESC*, D3
                 uint32_t sd = init + 12 * (l * t->mips + m);
                 if (!rd32(sd)) continue;
                 if (t->needs_gl) upload(t, m, l, 0, 0, (int)t->mw(m), (int)t->mh(m), hptr(rd32(sd)), rd32(sd + 4));
-                else if (!m && !l && t->staging) {
-                    uint32_t rows = t->f.bc ? (t->h + 3) / 4 : t->h;
-                    for (uint32_t r = 0; r < rows; ++r) std::memcpy(hptr(t->staging) + (size_t)r * t->pitch(), hptr(rd32(sd)) + (size_t)r * rd32(sd + 4), t->pitch());
-                }
+                else if (!l && t->staging)
+                    for (uint32_t r = 0; r < t->rows(m); ++r) std::memcpy(hptr(t->at(m, 0, 0)) + (size_t)r * t->pitch(m), hptr(rd32(sd)) + (size_t)r * rd32(sd + 4), t->pitch(m));
             }
     }
     if (out) wr32(out, o);
@@ -2067,14 +2081,16 @@ static void Buf_GetDesc(KCpu* c) {
 static void Tex_Map(KCpu* c) {   // (this, subresource, map type, flags, D3D10_MAPPED_TEXTURE2D*)
     Texture* t = H<Texture>(A(0));
     uint32_t out = A(4);
-    if (!t || !t->staging || A(1)) { if (out) wr32(out, 0); ret(c, 5, E_INVALIDARG); return; }
-    if (out) { wr32(out, t->staging); wr32(out + 4, t->pitch()); }
+    const uint32_t m = A(1);
+    if (!t || !t->staging || m >= t->mips) { if (out) wr32(out, 0); ret(c, 5, E_INVALIDARG); return; }
+    if (out) { wr32(out, t->at(m, 0, 0)); wr32(out + 4, t->pitch(m)); }
     if (tracing()) log("  map %ux%u fmt %u type %u from %#x", t->w, t->h, t->format, A(2), rd32(c->esp));
     ret(c, 5, S_OK);
 }
 static void Tex_Unmap(KCpu* c) {
     Texture* t = H<Texture>(A(0));
-    if (t && t->needs_gl && t->staging) upload(t, 0, 0, 0, 0, (int)t->w, (int)t->h, hptr(t->staging), t->pitch());
+    const uint32_t m = A(1);
+    if (t && t->needs_gl && t->staging && m < t->mips) upload(t, m, 0, 0, 0, (int)t->mw(m), (int)t->mh(m), hptr(t->at(m, 0, 0)), t->pitch(m));
     ret(c, 2, 0);
 }
 static void Tex_GetDesc(KCpu* c) {

@@ -4,6 +4,12 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- New game: **Sunless Sea: Zubmariner** (GOG), work in progress and not yet tried on a phone. Unity 5.5 with Direct3D 11. Steering buttons for the left thumb, taps for everything else, and the game's own larger UI size from the start.
+- **Old Unity games (HuniePop, Sunless Sea): their scripts run many times faster.** The code Mono makes while the game plays is now read once into blocks instead of one instruction at a time, and the busy parts are translated to ARM64 (`rt_x86jit.inc`). Checked against the old interpreter with tens of thousands of random programs, every register, flag and memory byte compared.
+- Old Unity games keep their settings (volume, text size, resolution): Unity stores them in the Windows registry, with decimals in a form the runtime didn't know.
+- PC games with Direct3D 10 or 11: a picture's smaller sizes are copied to their own places. They went over the picture itself, leaving small copies in its corner, or nothing at all of an icon.
+- PC games: a thread that ended through `ExitThread` never counted as finished, so a game waiting for it stopped for good.
+- PC games: `movntdq` and a few related instructions are translated.
 - New Xbox Live Indie Game: **Who's Gonna Get The Girl**, a comedy choose-your-own-adventure made with Action Game Maker. PocketKiln's XNA now does XNA 4.0 games too: their colours, content files with a game's own kinds of data, fonts, saves, and the Xbox 360's XMA sound. Not yet tried on a phone.
 - PS3 games have their trophies: names, descriptions and pictures from the trophy set in your own copy of the game, a pop-up as each is unlocked, and the list on the game's page and in the pause menu (back gesture). inFAMOUS has 50. The game doesn't need building again.
 - The Legend of the Dragonflame High School has ten achievements, after the ones Part 1 has in the game's later collection: the eight story bosses, a hidden fight, and one for the rest. Progress saved before counts.
