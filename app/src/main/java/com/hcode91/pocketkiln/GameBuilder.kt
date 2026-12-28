@@ -104,6 +104,9 @@ object GameBuilder {
     /** A build step failed; [exitCode] is the tool's exit code when a tool failed (128 + a signal when it crashed), else 0. */
     class Failed(message: String, val exitCode: Int = 0) : Exception(message)
 
+    /** The compiler said so, or was killed or crashed (which is how running out often looks). */
+    private fun outOfMemory(e: Failed) = e.exitCode >= 128 || "out of memory" in (e.message ?: "").lowercase()
+
     @Volatile private var cancelled = false
     @Volatile private var pausing = false
     private val running = HashSet<Process>()
@@ -246,6 +249,9 @@ object GameBuilder {
         else emptyList()
     }
 
+    /** A C file with one giant function in it (kiln/src/recomp64.cpp names them so). */
+    private fun isGiant(name: String) = Regex("""k64_(.*_)?big_\d+\.c""").matches(name)
+
     /** Builds a 64-bit Windows game: the same steps, with the x86-64 recompiler and the 64-bit runtime (also in libpocketkiln.so). */
     fun build64(ctx: Context, cfg: GameConfig, gameDir: File, exe: File, dataWin: File?, progress: (String, Int) -> Unit): String {
         if (!exe.exists()) throw Failed("The game's ${cfg.exe} is missing. Add the game folder again.")
@@ -264,9 +270,10 @@ object GameBuilder {
             flags = listOf("-mno-outline-atomics", "-nostdinc", "-DKILN_FREESTANDING") + rcpcFlags,
             // the recompiled functions (the exe's k64_funcs_NNN.c, a DLL's k64_<dll>_funcs_NNN.c) are only called from
             // the game library itself; its tables stay visible
-            hidden = { it.startsWith("k64_funcs_") || (it.startsWith("k64_") && it.contains("_funcs_")) || it.startsWith("gm_native_") },
+            hidden = { it.startsWith("k64_funcs_") || (it.startsWith("k64_") && (it.contains("_funcs_") || isGiant(it))) || it.startsWith("gm_native_") },
             // the game's scripts as C: long chains of calls and branches, very slow to optimise for little gain
-            optimise = { name -> if (name.startsWith("gm_native_") && name != "gm_native_table.c") "-O0" else "-O2" },
+            // (and one giant function on its own takes gigabytes to optimise)
+            optimise = { name -> if (name.startsWith("gm_native_") && name != "gm_native_table.c" || isGiant(name)) "-O0" else "-O2" },
             linkWith = listOf("libpocketkiln.so"), system = true,
             runtime = Kiln.runtime64Id())
     }
@@ -477,24 +484,36 @@ object GameBuilder {
                     return@submit obj
                 }
                 fpFile.delete()   // no fingerprint unless the new file is complete
-                val need = (src.length() * (if (optimise(src.name) == "-O0") 10 else 60) / (1024 * 1024)).toInt().coerceIn(150, budgetMb)
+                val need = (src.length() * (if (isGiant(src.name)) 120 else if (optimise(src.name) == "-O0") 10 else 60) / (1024 * 1024)).toInt().coerceIn(150, budgetMb)
                 thermal.enter { checkCancelled(); status() }
                 try {
-                    memory.acquire(need)
-                    try {
-                        checkCancelled()
-                        val part = File(objDir, obj.name + ".tmp")
-                        run(args + listOf("-w", "-I", gen.path, "-c", src.path, "-o", part.path), env, tmp, "Compiling ${src.name}")
-                        if (!part.renameTo(obj)) throw Failed("Couldn't save ${obj.name}.")
-                        val fpPart = File(objDir, fpFile.name + ".tmp")
-                        fpPart.writeText(fp)
-                        fpPart.renameTo(fpFile)
-                        done.incrementAndGet()
-                        status()
-                        obj
-                    } finally {
-                        memory.release(need)
+                    val part = File(objDir, obj.name + ".tmp")
+                    val rest = listOf("-w", "-I", gen.path, "-c", src.path, "-o", part.path)
+                    val compile = { mb: Int, a: List<String> ->
+                        memory.acquire(mb)
+                        try { checkCancelled(); run(a + rest, env, tmp, "Compiling ${src.name}") } finally { memory.release(mb) }
                     }
+                    try {
+                        compile(need, args)
+                    } catch (e: Failed) {
+                        if (cancelled || !outOfMemory(e)) throw e
+                        // again with nothing else compiling, then without optimising
+                        Log.w(TAG, "build: ${src.name} ran out of memory or crashed (${e.exitCode}), trying it alone")
+                        try {
+                            compile(budgetMb, args)
+                        } catch (e: Failed) {
+                            if (cancelled || !outOfMemory(e) || "-O2" !in args) throw e
+                            Log.w(TAG, "build: ${src.name} doesn't fit in memory, compiling it without optimising")
+                            compile(budgetMb, args.map { if (it == "-O2") "-O0" else it })
+                        }
+                    }
+                    if (!part.renameTo(obj)) throw Failed("Couldn't save ${obj.name}.")
+                    val fpPart = File(objDir, fpFile.name + ".tmp")
+                    fpPart.writeText(fp)
+                    fpPart.renameTo(fpFile)
+                    done.incrementAndGet()
+                    status()
+                    obj
                 } finally {
                     thermal.leave()
                 }

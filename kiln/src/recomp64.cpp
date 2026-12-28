@@ -1690,15 +1690,30 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
     // bodies
     std::string cur;
     uint64_t cur_insns = 0, done = 0;
+    bool big = false;   // the file being written is one giant function's (below)
     auto flush = [&]() -> bool {
         if (cur.empty()) return true;
         char name[64];
-        std::snprintf(name, sizeof name, "funcs_%03llu.c", (unsigned long long)st.files);
+        std::snprintf(name, sizeof name, "%s_%03llu.c", big ? "big" : "funcs", (unsigned long long)st.files);
         if (!write_file(pre + name, "#include \"" + decls + "\"\n" + cur)) return false;
         st.files++;
         cur.clear();
         cur_insns = 0;
         return true;
+    };
+    // A function far bigger than the rest (Mono's own compiler has two of 60,000 and more instructions) takes gigabytes
+    // to optimise, more than a phone gives. It gets a file of its own, k64_..big_NNN.c, which is compiled without
+    // optimising; there every block's address variable would have its own place on the stack, so they share one.
+    constexpr size_t kBig = 40000;
+    auto share_ea = [](std::string body) {
+        const std::string decl = "uint64_t ea=", first = "uint64_t fa=0,";
+        std::string out;
+        out.reserve(body.size());
+        size_t at = 0;
+        for (size_t k; (k = body.find(decl, at)) != std::string::npos; at = k + 9) out.append(body, at, k - at);
+        out.append(body, at, std::string::npos);
+        if (size_t k = out.find(first); k != std::string::npos) out.insert(k, "uint64_t ea=0;(void)ea;");
+        return out;
     };
     // selective: buckets by function order, each a fixed run of functions, so a file's set never shifts
     const uint64_t per_bucket = opt.selective ? (funcs.size() + opt.buckets - 1) / std::max<uint32_t>(opt.buckets, 1) : 0;
@@ -1717,9 +1732,12 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
                 continue;
             }
         }
+        const bool huge = !opt.selective && f->insns().size() >= kBig;
+        if (huge) { if (!flush()) return false; big = true; }
         if (opt.eh && eh.frames.count(va)) {
             // the body under another name, and a function that sets the resume point around it
             std::string body = f->emit(st, opt.hooks);
+            if (huge) body = share_ea(std::move(body));
             std::string name = fname(va), inner = "eb_" + name.substr(2);
             // (kept apart: inlined into the function that calls _setjmp, it would be compiled far worse)
             body.replace(0, 5 + name.size(), "static __attribute__((noinline)) void " + inner);
@@ -1727,11 +1745,12 @@ bool recompile64(const Pe64Image& pe, const Recomp64Options& opt, Recomp64Stats&
             cur += "void " + name + "(K64* c){K64EhFrame e_;k64_eh_enter(c,&e_);if(_setjmp(e_.jb))k64_eh_resume(c,&e_);else " + inner +
                    "(c);k64_eh_leave(c,&e_);}\n";
         } else
-        cur += f->emit(st, opt.hooks);
+        cur += huge ? share_ea(f->emit(st, opt.hooks)) : f->emit(st, opt.hooks);
         cur_insns += f->insns().size();
         st.instructions += f->insns().size();
         st.functions++;
-        if (!opt.selective && cur_insns >= opt.insns_per_file && !flush()) return false;
+        if (!opt.selective && (huge || cur_insns >= opt.insns_per_file) && !flush()) return false;
+        big = false;
         if (opt.progress && ++done % 2000 == 0) opt.progress("writing", done, funcs.size());
     }
     if (!flush()) return false;
