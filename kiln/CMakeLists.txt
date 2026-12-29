@@ -31,6 +31,7 @@ add_library(kiln_core STATIC
     src/recomp_ppu.cpp
     src/rpl.cpp
     src/recomp_espresso.cpp
+    src/latte.cpp
     src/recomp_spu.cpp
     src/recomp_ee.cpp
     src/ps2iso.cpp
