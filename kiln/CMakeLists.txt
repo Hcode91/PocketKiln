@@ -29,6 +29,8 @@ add_library(kiln_core STATIC
     src/recomp16.cpp
     src/ps3elf.cpp
     src/recomp_ppu.cpp
+    src/rpl.cpp
+    src/recomp_espresso.cpp
     src/recomp_spu.cpp
     src/recomp_ee.cpp
     src/ps2iso.cpp
@@ -90,6 +92,8 @@ if(KILN_BUILD_TOOLS AND NOT ANDROID)
     add_executable(kiln-recomp64 tools/kiln_recomp64.cpp)
     target_link_libraries(kiln-recomp64 PRIVATE kiln_core)
     add_executable(kiln-recomp16 tools/kiln_recomp16.cpp)
+    add_executable(kiln-recomp-espresso tools/kiln_recomp_espresso.cpp)
+    target_link_libraries(kiln-recomp-espresso PRIVATE kiln_core)
     add_executable(kiln-recomp-ppu tools/kiln_recomp_ppu.cpp)
     target_link_libraries(kiln-recomp-ppu PRIVATE kiln_core)
     add_executable(kiln-recomp-ee tools/kiln_recomp_ee.cpp)

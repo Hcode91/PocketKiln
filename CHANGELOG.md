@@ -4,6 +4,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- First piece of Wii U support, not usable in the app yet: a loader for Wii U programs (RPX/RPL) and a recompiler that turns their code into native code, with a tool that checks it against an emulated processor.
+
 ## 0.22.0
 
 - New game: **Easy as Pi** (itch.io, Windows version), in PC HTML5 games. Nothing to build: add the `.zip` as downloaded, or its unpacked folder. An on-screen pad moves, with Restart and Menu buttons, all of which can be moved and resized (back gesture, Edit on-screen controls).
