@@ -4,19 +4,21 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
-- New game: **Easy as Pi** (itch.io, Windows version), in PC HTML5 games. Nothing to build: add the `.zip` as downloaded, or its unpacked folder. An on-screen pad moves, with Restart and Menu buttons, all of which can be moved and resized (back gesture, Edit on-screen controls). Not yet tried on a phone.
+## 0.22.0
+
+- New game: **Easy as Pi** (itch.io, Windows version), in PC HTML5 games. Nothing to build: add the `.zip` as downloaded, or its unpacked folder. An on-screen pad moves, with Restart and Menu buttons, all of which can be moved and resized (back gesture, Edit on-screen controls).
 - PC HTML5 games made with Construct: their saves are copied to the game's save folder, so save backups have them, and importing saves works for PC HTML5 games.
-- New game: **Sunless Sea: Zubmariner** (GOG), work in progress and not yet tried on a phone. Unity 5.5 with Direct3D 11. Steering buttons for the left thumb, taps for everything else, and the game's own larger UI size from the start.
+- New game: **Sunless Sea: Zubmariner** (GOG), work in progress. Unity 5.5 with Direct3D 11. Steering buttons for the left thumb, taps for everything else, and the game's own larger UI size from the start.
 - **Old Unity games (HuniePop, Sunless Sea): their scripts run many times faster.** The code Mono makes while the game plays is now read once into blocks instead of one instruction at a time, and the busy parts are translated to ARM64 (`rt_x86jit.inc`). Checked against the old interpreter with tens of thousands of random programs, every register, flag and memory byte compared.
 - Old Unity games keep their settings (volume, text size, resolution): Unity stores them in the Windows registry, with decimals in a form the runtime didn't know.
 - PC games with Direct3D 10 or 11: a picture's smaller sizes are copied to their own places. They went over the picture itself, leaving small copies in its corner, or nothing at all of an icon.
 - PC games: a thread that ended through `ExitThread` never counted as finished, so a game waiting for it stopped for good.
 - PC games: `movntdq` and a few related instructions are translated.
-- New Xbox Live Indie Game: **Who's Gonna Get The Girl**, a comedy choose-your-own-adventure made with Action Game Maker. PocketKiln's XNA now does XNA 4.0 games too: their colours, content files with a game's own kinds of data, fonts, saves, and the Xbox 360's XMA sound. Not yet tried on a phone.
+- New Xbox Live Indie Game: **Who's Gonna Get The Girl**, a comedy choose-your-own-adventure made with Action Game Maker. PocketKiln's XNA now does XNA 4.0 games too: their colours, content files with a game's own kinds of data, fonts, saves, and the Xbox 360's XMA sound.
 - PS3 games have their trophies: names, descriptions and pictures from the trophy set in your own copy of the game, a pop-up as each is unlocked, and the list on the game's page and in the pause menu (back gesture). inFAMOUS has 50. The game doesn't need building again.
 - The Legend of the Dragonflame High School has ten achievements, after the ones Part 1 has in the game's later collection: the eight story bosses, a hidden fight, and one for the rest. Progress saved before counts.
-- New kind of game: **Xbox Live Indie Games** (made with Microsoft's XNA). Their own C# code runs on the .NET runtime in the app with PocketKiln's own XNA; there's nothing to build. First game: **The Legend of the Dragonflame High School** (Ryuuen Koukou Densetsu), added from its Xbox 360 package or the .zip it came in. Not yet tried on a phone.
-- New game: **The Thrill of the Fight** (Steam), a VR boxing game played on the phone without a headset (work in progress, not yet tried on a phone). The gloves really travel: jabs, crosses, hooks and uppercuts are buttons, the left thumb walks, a drag looks around, and a tap reaches out and touches that point, menus included. Guard, duck and lean are held.
+- New kind of game: **Xbox Live Indie Games** (made with Microsoft's XNA). Their own C# code runs on the .NET runtime in the app with PocketKiln's own XNA; there's nothing to build. First game: **The Legend of the Dragonflame High School** (Ryuuen Koukou Densetsu), added from its Xbox 360 package or the .zip it came in.
+- New game: **The Thrill of the Fight** (Steam), a VR boxing game played on the phone without a headset (work in progress). The gloves really travel: jabs, crosses, hooks and uppercuts are buttons, the left thumb walks, a drag looks around, and a tap reaches out and touches that point, menus included. Guard, duck and lean are held.
 - PC games made with 64-bit Unity whose scripts are C# compiled as the game runs (Mono) can work now: PocketKiln runs that code itself.
 - Building games: a giant function that takes gigabytes to optimise is compiled without optimising, and a file that runs out of memory is tried again on its own, then without optimising, before the build gives up.
 - PC games (Direct3D 11): characters bent into shape through stream output are drawn, and what the graphics chip writes isn't read back unless the game asks for it.

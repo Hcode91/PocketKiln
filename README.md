@@ -52,7 +52,7 @@ update). Wii U web games were written for the Nintendo Web Framework; PocketKiln
 a web view with a stand-in for the framework, written for PocketKiln: the GamePad's buttons, touch screen,
 gyroscope, microphone and camera map to the phone's, and both screens are shown together.
 
-**PC HTML5 games** (new, first test): PokéPath TD, from its Linux `.AppImage` (or its Windows install
+**PC HTML5 games**: PokéPath TD, from its Linux `.AppImage` (or its Windows install
 folder). The game's own HTML5 runs out of its `app.asar` in a web view, with touches turned into a mouse (presses,
 drags, hover), its keyboard shortcuts on a small key bar and Back as Escape; its saves are kept in PocketKiln.
 Easy as Pi (a Construct 3 game in a small WebView2 program) is added from its `.zip` as downloaded or its unpacked folder,
@@ -70,7 +70,7 @@ matches run, with sound and saves; entrances are still slow.
 **PS Vita games** (work in progress): Dead or Alive Xtreme 3: Venus, from your own copy with its executable in decrypted
 form (`eboot.elf`). The ARM code is recompiled and the graphics are drawn with OpenGL ES 3.2, or Vulkan as an option.
 
-**VR games without a headset** (work in progress): The Thrill of the Fight (Steam, your own copy). A stand-in headset gives
+**VR games without a headset** (new in 0.22.0, work in progress): The Thrill of the Fight (Steam, your own copy). A stand-in headset gives
 the game a head and two gloves, worked out from the touch controls, and shows the picture flat on the screen. Its C#
 scripts, compiled as the game runs, are handled by an x86-64 interpreter in the runtime.
 
@@ -78,7 +78,7 @@ scripts, compiled as the game runs, are handled by an x86-64 interpreter in the 
 and Virtua Fighter PC (both from their CD images), and the free fan games Power Star Frenzy (Supernova Demo) and
 Power Star Frenzy: Star Archives.
 
-**Sunless Sea: Zubmariner** (GOG, work in progress): a 32-bit Unity 5.5 game. Unity's player and Mono are recompiled; the
+**Sunless Sea: Zubmariner** (GOG, new in 0.22.0, work in progress): a 32-bit Unity 5.5 game. Unity's player and Mono are recompiled; the
 game's C# scripts, which Mono compiles to x86 while the game plays, are run by the runtime, with the busy parts translated
 to ARM64 as they're found (`kiln/runtime/rt_x86jit.inc`). HuniePop's scripts run the same way.
 
