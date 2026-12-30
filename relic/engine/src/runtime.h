@@ -80,6 +80,7 @@ public:
     std::function<void(Cpu &)> on_interrupt;         // the CPU left its run loop (Cpu::interrupt or a fault)
     std::function<void(Cpu &)> linux_syscall;        // "svc 0" in the game's own code (number in r7)
     std::function<std::string(const std::string &)> map_path;  // file paths the game opens
+    std::function<void(const std::string &tag, const std::string &text)> on_game_log;  // lines the game logs
     void add_cpu(Cpu *c);
     void remove_cpu(Cpu *c);
     void invalidate_code(gaddr start, uint32_t size);  // the game wrote new code

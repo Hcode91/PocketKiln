@@ -21,7 +21,22 @@ import kotlin.math.hypot
  * button from several places (an on-screen button and a controller button, say) counted, so letting go of one doesn't
  * release the other. [viewSize] gives the game view's size in pixels, for actions at a point of the screen.
  */
-class ActionRunner(private val viewSize: () -> Pair<Int, Int>, private val padChanged: () -> Unit) {
+class ActionRunner(private val viewSize: () -> Pair<Int, Int>, private val out: Out = KilnOut, private val padChanged: () -> Unit) {
+    /** Where the actions go: the recompiled game ([KilnOut]), or another engine's own input. */
+    interface Out {
+        fun setKey(vk: Int, down: Boolean)
+        fun mouseTo(x: Float, y: Float)
+        fun mouseButton(button: Int, down: Boolean)
+        fun mouseWheel(dir: Int)
+    }
+    object KilnOut : Out {
+        override fun setKey(vk: Int, down: Boolean) = Kiln.setKey(vk, down)
+        override fun mouseTo(x: Float, y: Float) = Kiln.mouseTo(x, y)
+        override fun mouseButton(button: Int, down: Boolean) = Kiln.mouseButton(button, down)
+        override fun mouseWheel(dir: Int) = Kiln.mouseWheel(dir)
+    }
+
+
     private val main = Handler(Looper.getMainLooper())
     private val keyCount = IntArray(256)
     private val mouseCount = IntArray(3)
@@ -38,27 +53,27 @@ class ActionRunner(private val viewSize: () -> Pair<Int, Int>, private val padCh
         when (b) {
             Binding.None -> {}
             is Binding.Pad -> { padCount[b.button] = (padCount[b.button] ?: 0) + 1; pad() }
-            is Binding.Key -> if (keyCount[b.vk]++ == 0) Kiln.setKey(b.vk, true)
-            is Binding.Mouse -> if (mouseCount[b.button]++ == 0) Kiln.mouseButton(b.button, true)
-            is Binding.Wheel -> Kiln.mouseWheel(b.dir)
+            is Binding.Key -> if (keyCount[b.vk]++ == 0) out.setKey(b.vk, true)
+            is Binding.Mouse -> if (mouseCount[b.button]++ == 0) out.mouseButton(b.button, true)
+            is Binding.Wheel -> out.mouseWheel(b.dir)
             is Binding.Tap -> {
                 val (x, y) = px(b.x, b.y)
                 val button = if (b.fingers == 2) 1 else 0
-                Kiln.mouseTo(x, y)
-                Kiln.mouseButton(button, true)
-                main.postDelayed({ Kiln.mouseButton(button, mouseCount[button] > 0) }, TAP_MS)
+                out.mouseTo(x, y)
+                out.mouseButton(button, true)
+                main.postDelayed({ out.mouseButton(button, mouseCount[button] > 0) }, TAP_MS)
             }
             is Binding.Hold -> {
                 val (x, y) = px(b.x, b.y)
-                Kiln.mouseTo(x, y)
-                if (mouseCount[0]++ == 0) Kiln.mouseButton(0, true)
+                out.mouseTo(x, y)
+                if (mouseCount[0]++ == 0) out.mouseButton(0, true)
             }
             is Binding.Swipe -> swipe(b)
             is Binding.Pinch -> {
                 val (x, y) = px(b.x, b.y)
-                Kiln.mouseTo(x, y)
+                out.mouseTo(x, y)
                 // a pinch is the mouse wheel there, a click at a time so the game sees each one
-                for (k in 0 until PINCH_CLICKS) main.postDelayed({ Kiln.mouseWheel(if (b.out) 1 else -1) }, k * 40L)
+                for (k in 0 until PINCH_CLICKS) main.postDelayed({ out.mouseWheel(if (b.out) 1 else -1) }, k * 40L)
             }
         }
     }
@@ -66,9 +81,9 @@ class ActionRunner(private val viewSize: () -> Pair<Int, Int>, private val padCh
     fun release(b: Binding) {
         when (b) {
             is Binding.Pad -> { padCount[b.button] = ((padCount[b.button] ?: 0) - 1).coerceAtLeast(0); pad() }
-            is Binding.Key -> if (keyCount[b.vk] > 0 && --keyCount[b.vk] == 0) Kiln.setKey(b.vk, false)
-            is Binding.Mouse -> if (mouseCount[b.button] > 0 && --mouseCount[b.button] == 0) Kiln.mouseButton(b.button, false)
-            is Binding.Hold -> if (mouseCount[0] > 0 && --mouseCount[0] == 0) Kiln.mouseButton(0, false)
+            is Binding.Key -> if (keyCount[b.vk] > 0 && --keyCount[b.vk] == 0) out.setKey(b.vk, false)
+            is Binding.Mouse -> if (mouseCount[b.button] > 0 && --mouseCount[b.button] == 0) out.mouseButton(b.button, false)
+            is Binding.Hold -> if (mouseCount[0] > 0 && --mouseCount[0] == 0) out.mouseButton(0, false)
             else -> {} // taps, swipes, pinches and the wheel finish by themselves
         }
     }
@@ -82,8 +97,8 @@ class ActionRunner(private val viewSize: () -> Pair<Int, Int>, private val padCh
     /** Lets go of everything (leaving the game, switching profile). */
     fun releaseAll() {
         main.removeCallbacksAndMessages(null)
-        for (vk in 0 until 256) if (keyCount[vk] > 0) { keyCount[vk] = 0; Kiln.setKey(vk, false) }
-        for (m in 0 until 3) if (mouseCount[m] > 0) { mouseCount[m] = 0; Kiln.mouseButton(m, false) }
+        for (vk in 0 until 256) if (keyCount[vk] > 0) { keyCount[vk] = 0; out.setKey(vk, false) }
+        for (m in 0 until 3) if (mouseCount[m] > 0) { mouseCount[m] = 0; out.mouseButton(m, false) }
         padCount.clear()
         pad()
     }
@@ -101,12 +116,12 @@ class ActionRunner(private val viewSize: () -> Pair<Int, Int>, private val padCh
         val (x0, y0) = px(b.x, b.y)
         val (x1, y1) = px(b.toX, b.toY)
         val steps = (b.ms / STEP_MS).toInt().coerceAtLeast(2)
-        Kiln.mouseTo(x0, y0)
-        Kiln.mouseButton(0, true)
+        out.mouseTo(x0, y0)
+        out.mouseButton(0, true)
         for (k in 1..steps) main.postDelayed({
             val t = k.toFloat() / steps
-            Kiln.mouseTo(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-            if (k == steps) main.postDelayed({ Kiln.mouseButton(0, mouseCount[0] > 0) }, STEP_MS)
+            out.mouseTo(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+            if (k == steps) main.postDelayed({ out.mouseButton(0, mouseCount[0] > 0) }, STEP_MS)
         }, k * STEP_MS)
     }
 

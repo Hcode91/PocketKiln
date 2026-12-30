@@ -194,6 +194,10 @@ void register_unity_shims(Runtime &rt, const std::map<std::string, std::string> 
     rt.def("ftruncate", [res](Cpu &c) { res(c, ::ftruncate(static_cast<int>(c.arg(0)), c.arg(1))); });
     rt.def("truncate", [path, res](Cpu &c) { res(c, ::truncate(path(c.arg(0)).c_str(), c.arg(1))); });
     rt.def("utime", ok);
+    rt.def("utimes", ok);
+    rt.def("fchmod", ok);
+    rt.def("fchown", ok);
+    rt.def("dup", [res](Cpu &c) { res(c, ::dup(static_cast<int>(c.arg(0)))); });
     rt.def("isatty", ok);
     rt.def("sendfile", fail);
     rt.def("writev", [&rt, res](Cpu &c) {
@@ -217,6 +221,11 @@ void register_unity_shims(Runtime &rt, const std::map<std::string, std::string> 
     rt.def("isdigit", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isdigit(static_cast<int>(c.arg(0)))); });
     rt.def("isspace", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isspace(static_cast<int>(c.arg(0)))); });
     rt.def("isxdigit", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isxdigit(static_cast<int>(c.arg(0)))); });
+    rt.def("islower", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::islower(static_cast<int>(c.arg(0)))); });
+    rt.def("isupper", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isupper(static_cast<int>(c.arg(0)))); });
+    rt.def("ispunct", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::ispunct(static_cast<int>(c.arg(0)))); });
+    rt.def("iscntrl", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::iscntrl(static_cast<int>(c.arg(0)))); });
+    rt.def("strcspn", [&rt](Cpu &c) { c.ret(static_cast<uint32_t>(std::strcspn(S(0), S(1)))); });
     rt.def("tolower", [](Cpu &c) { c.ret(c.arg(0) < 128 ? static_cast<uint32_t>(::tolower(static_cast<int>(c.arg(0)))) : c.arg(0)); });
     rt.def("toupper", [](Cpu &c) { c.ret(c.arg(0) < 128 ? static_cast<uint32_t>(::toupper(static_cast<int>(c.arg(0)))) : c.arg(0)); });
     rt.def("strcasestr", [&rt](Cpu &c) { const char *r = ::strcasestr(S(0), S(1)); c.ret(r ? rt.mem.guest(r) : 0); });
@@ -313,6 +322,10 @@ void register_unity_shims(Runtime &rt, const std::map<std::string, std::string> 
     rt.def("roundf", [](Cpu &c) { c.retf(roundf(c.argf(0))); });
     rt.def("truncf", [](Cpu &c) { c.retf(truncf(c.argf(0))); });
     rt.def("fabsf", [](Cpu &c) { c.retf(fabsf(c.argf(0))); });
+    rt.def("fminf", [](Cpu &c) { c.retf(fminf(c.argf(0), c.argf(1))); });
+    rt.def("fmaxf", [](Cpu &c) { c.retf(fmaxf(c.argf(0), c.argf(1))); });
+    rt.def("fmaf", [](Cpu &c) { c.retf(fmaf(c.argf(0), c.argf(1), c.argf(2))); });
+    rt.def("nextafterf", [](Cpu &c) { c.retf(nextafterf(c.argf(0), c.argf(1))); });
     rt.def("frexp", [&rt](Cpu &c) { int e; double r = frexp(c.argd(0), &e); rt.mem.write32(c.arg(2), static_cast<uint32_t>(e)); c.retd(r); });
     rt.def("ldexp", [](Cpu &c) { c.retd(ldexp(c.argd(0), static_cast<int>(c.arg(2)))); });
     rt.def("isnan", [](Cpu &c) { c.ret(std::isnan(c.argd(0))); });

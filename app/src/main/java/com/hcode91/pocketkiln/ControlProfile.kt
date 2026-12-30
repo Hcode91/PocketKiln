@@ -268,6 +268,14 @@ object Keys {
         else -> 0
     }
 
+    /** The Android key code of a Windows key, or 0. */
+    fun codeFor(vk: Int): Int = CODES[vk] ?: 0
+    private val CODES: Map<Int, Int> by lazy {
+        val m = HashMap<Int, Int>()
+        for (code in 1..KeyEvent.getMaxKeyCode()) { val vk = vkFor(code); if (vk != 0) m.putIfAbsent(vk, code) }
+        m
+    }
+
     /** Whether a key event comes from a keyboard (not a controller): the d-pad keys of a controller stay controller. */
     fun fromKeyboard(e: KeyEvent) = e.source and android.view.InputDevice.SOURCE_KEYBOARD == android.view.InputDevice.SOURCE_KEYBOARD &&
         e.source and android.view.InputDevice.SOURCE_GAMEPAD != android.view.InputDevice.SOURCE_GAMEPAD &&

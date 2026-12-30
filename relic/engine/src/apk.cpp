@@ -75,4 +75,16 @@ std::vector<uint8_t> Apk::read(const std::string &name) const {
     return out;
 }
 
+bool Apk::stored(const std::string &name, uint32_t &offset, uint32_t &size) const {
+    auto it = entries_.find(name);
+    if (it == entries_.end() || it->second.method != 0) return false;
+    std::ifstream f(path_, std::ios::binary);
+    uint8_t lh[30];
+    f.seekg(it->second.local_offset);
+    if (!f.read(reinterpret_cast<char *>(lh), 30)) return false;
+    offset = it->second.local_offset + 30 + rd<uint16_t>(lh + 26) + rd<uint16_t>(lh + 28);
+    size = it->second.size;
+    return true;
+}
+
 }  // namespace po

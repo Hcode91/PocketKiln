@@ -194,6 +194,26 @@ bool UnityGame::boot() {
     java_ = std::make_unique<JavaWorld>(rt);
     prefs_load();
     install_java();
+    return start();
+}
+
+bool UnityGame::start() {
+    Cpu &c = main_->cpu();
+    rt.on_game_log = [this](const std::string &, const std::string &text) {
+        // Games built with a "log" achievement platform instead of a store's say what they unlock (Back to Bed):
+        // "Grant achievement: Name (id)", "Increase Achievement Progress for Name (id) by 10".
+        size_t at = text.find("[Log Achievements] ");
+        if (at == std::string::npos) { if (text.rfind("Show Achievements UI", 0) == 0 && platform.show_achievements) platform.show_achievements(); return; }
+        size_t open = text.find('(', at), close = text.find(')', open == std::string::npos ? at : open);
+        if (open == std::string::npos || close == std::string::npos) return;
+        std::string id = text.substr(open + 1, close - open - 1), rest = text.substr(close + 1);
+        if (text.compare(at + 19, 6, "Grant ") == 0) { achievement(id, 100, true); return; }
+        size_t by = rest.find("by ");
+        if (by == std::string::npos) return;
+        std::string v = rest.substr(by + 3);
+        for (char &ch : v) if (ch == ',') ch = '.';
+        achievement(id, std::strtof(v.c_str(), nullptr), text.compare(at + 19, 4, "Set ") == 0);
+    };
     try {
         for (const char *lib : {"libmain.so", "libmono.so", "libunity.so"})
             if (!open_library(lib, c)) { rt.stop(StopReason::Exit, std::string("this game has no 32-bit ") + lib); return false; }
@@ -238,7 +258,7 @@ void UnityGame::resize(int width, int height) {
     egl.width = width;
     egl.height = height;
     uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
-    native("nativeResize", {w, h, w, h});
+    native("nativeResize", {w, h, view_w_ ? static_cast<uint32_t>(view_w_) : w, view_h_ ? static_cast<uint32_t>(view_h_) : h});
 }
 
 void UnityGame::resume() {
@@ -271,7 +291,42 @@ bool UnityGame::frame() {
     if (quit_ || rt.stop_reason != StopReason::None) return false;
     if (!running_ || !surface_ok_ || video_) return true;
     if (!(native("nativeRender") & 0xff)) quit_ = true;
+    if (platform.scene && !quit_ && rt.stop_reason == StopReason::None && ++frames_ % 8 == 0) {
+        int s = loaded_scene();
+        if (s != scene_) { scene_ = s; platform.scene(s); }
+    }
     return !quit_ && rt.stop_reason == StopReason::None;
+}
+
+// Asks the game's own Mono which scene is loaded: UnityEngine.Application.loadedLevel.
+int UnityGame::loaded_scene() {
+    if (scene_method_ == 1) return -1;
+    auto fn = [this](const char *name) -> gaddr {
+        for (Module &m : rt.modules) if (gaddr a = m.find(name)) return a;
+        return 0;
+    };
+    Cpu &cpu = main_->cpu();
+    if (!scene_method_) {
+        scene_method_ = 1;  // not there
+        gaddr loaded = fn("mono_image_loaded"), cls = fn("mono_class_from_name"), method = fn("mono_class_get_method_from_name");
+        mono_invoke_ = fn("mono_runtime_invoke");
+        mono_unbox_ = fn("mono_object_unbox");
+        if (!loaded || !cls || !method || !mono_invoke_ || !mono_unbox_) return -1;
+        auto str = [this](const char *s) {
+            uint32_t n = static_cast<uint32_t>(std::strlen(s)) + 1;
+            gaddr p = rt.malloc(n);
+            std::memcpy(rt.mem.ptr<char>(p), s, n);
+            return p;
+        };
+        gaddr image = static_cast<gaddr>(cpu.call(loaded, {str("UnityEngine")}));
+        gaddr app = image ? static_cast<gaddr>(cpu.call(cls, {image, str("UnityEngine"), str("Application")})) : 0;
+        gaddr m = app ? static_cast<gaddr>(cpu.call(method, {app, str("get_loadedLevel"), 0})) : 0;
+        if (!m) { rt.log("the game doesn't tell which scene it's in"); return -1; }
+        scene_method_ = m;
+    }
+    gaddr boxed = static_cast<gaddr>(cpu.call(mono_invoke_, {scene_method_, 0, 0, 0}));
+    gaddr v = boxed ? static_cast<gaddr>(cpu.call(mono_unbox_, {boxed})) : 0;
+    return v ? static_cast<int>(rt.mem.read32(v)) : -1;
 }
 
 void UnityGame::close() {
@@ -439,7 +494,7 @@ void UnityGame::install_java() {
     const std::string U = "UnityPlayer.";
     j.on(U + "Location_IsServiceEnabledByUser", num(0));
     for (const char *n : {"Location_SetDesiredAccuracy", "Location_SetDistanceFilter", "Location_StartUpdatingLocation", "Location_StopUpdatingLocation",
-                          "closeCamera", "disableLogger", "executeGLThreadJobs", "forwardMotionEventToDalvik", "setScreenSize", "setHideInputField",
+                          "closeCamera", "disableLogger", "executeGLThreadJobs", "forwardMotionEventToDalvik", "setHideInputField",
                           "setSoftInputStr", "startActivityIndicator", "stopActivityIndicator", "reportSoftInputStr", "setSurfaceSize"})
         j.on(U + n, null);
     j.on(U + "getInternetReachability", num(0));
@@ -475,8 +530,15 @@ void UnityGame::install_java() {
         return 0;
     });
     j.on(U + "triggerResizeCall", [this](JCall &) -> uint64_t {
-        uint32_t w = static_cast<uint32_t>(egl.width), h = static_cast<uint32_t>(egl.height);
-        native("nativeResize", {w, h, w, h});
+        UnityGame::resize(egl.width, egl.height);
+        return 0;
+    });
+    j.on(U + "setScreenSize", [this](JCall &c) -> uint64_t {
+        int w = c.i(0), h = c.i(1);
+        if (w == -1 && h == -1) return 0;  // only about full screen
+        if (view_w_ && w == view_w_ && h == view_h_) w = h = 0;
+        rt.log("the game draws at %dx%d", w, h);
+        if (platform.set_screen_size) platform.set_screen_size(w, h);
         return 0;
     });
     j.on(U + "hideVideoPlayer", null);
@@ -512,7 +574,7 @@ void UnityGame::install_java() {
     j.on("getPackageInfo", [this](JCall &c) -> uint64_t {
         c.ret = c.java.instance("android/content/pm/PackageInfo");
         c.ret->num["versionCode"] = static_cast<uint64_t>(version_code);
-        c.ret->obj["versionName"] = c.java.string("1.0");
+        c.ret->obj["versionName"] = c.java.string(version_name);
         return 0;
     });
     j.on("getIntent", obj("android/content/Intent"));

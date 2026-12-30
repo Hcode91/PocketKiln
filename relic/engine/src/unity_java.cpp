@@ -276,18 +276,19 @@ uint64_t JavaWorld::invoke(Cpu &c, uint32_t self, uint32_t mid, ArgSource *src, 
 bool JavaWorld::has_native(const std::string &cls, const std::string &name) {
     if (natives_.count(short_name(cls) + "." + name)) return true;
     std::string sym = "Java_";
-    for (char ch : cls) sym += ch == '/' ? '_' : ch;
+    for (char ch : cls) { if (ch == '_') sym += "_1"; else sym += ch == '/' ? '_' : ch; }
     if (gaddr a = rt_.symbol(sym + "_" + name)) { natives_[short_name(cls) + "." + name] = a; return true; }
     return false;
 }
 
 uint64_t JavaWorld::call_native(Cpu &c, const std::string &cls, const std::string &name, const JRef &self,
-                                const std::vector<uint32_t> &args) {
+                                const std::vector<uint32_t> &args, JRef *object) {
     if (!has_native(cls, name)) { warn_once("java: the game has no native " + cls + "." + name); return 0; }
     t_java.frames.emplace_back();
     std::vector<uint32_t> a = {env_, local(self ? self : klass(cls))};
     a.insert(a.end(), args.begin(), args.end());
     uint64_t r = c.call(natives_[short_name(cls) + "." + name], a);
+    if (object) *object = get(static_cast<uint32_t>(r));
     std::vector<uint32_t> gone = std::move(t_java.frames.back());
     t_java.frames.pop_back();
     for (uint32_t x : gone) drop_ref(x);

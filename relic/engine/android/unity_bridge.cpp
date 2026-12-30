@@ -24,7 +24,7 @@ struct Host {
     std::condition_variable cv;
     // wanted by the activity; the game thread catches up and sets `have…`
     ANativeWindow *window = nullptr, *have_window = nullptr;
-    int width = 0, height = 0, have_w = 0, have_h = 0;
+    int width = 0, height = 0, have_w = 0, have_h = 0, view_w = 0, view_h = 0;
     bool paused = true, have_paused = true, quit = false, ended = false;
     bool first_frame = false;
     AAudioStream *audio = nullptr;
@@ -113,12 +113,13 @@ void *game_thread(void *) {
         if (h.quit) break;
         bool pause = h.paused;
         ANativeWindow *w = h.window;
-        int width = h.width, height = h.height;
+        int width = h.width, height = h.height, view_w = h.view_w, view_h = h.view_h;
         lk.unlock();
         if (pause && !h.have_paused) g.pause();
         if (w != h.have_window || (w && (width != h.have_w || height != h.have_h))) {
             if (h.have_window && w != h.have_window) g.surface(false, 0, 0);
             g.egl.window = w;
+            if (w) g.view_size(view_w, view_h);
             if (w && w == h.have_window) g.resize(width, height);
             else if (w) g.surface(true, width, height);
         }
@@ -186,6 +187,8 @@ FN(void, start)(JNIEnv *env, jclass cls, jstring apk, jstring dir, jstring pkg, 
     p.audio_close = [&h] { audio_close(h); };
     p.vibrate = [](int ms) { to_java("vibrate", "(I)V", [ms](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, ms); }); };
     p.open_url = [](const std::string &u) { to_java("openUrl", "(Ljava/lang/String;)V", [&u](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, e->NewStringUTF(u.c_str())); }); };
+    p.scene = [](int n) { to_java("scene", "(I)V", [n](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, n); }); };
+    p.set_screen_size = [](int w, int h2) { to_java("screenSize", "(II)V", [w, h2](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, w, h2); }); };
     p.play_video = [](const UnityPlatform::Video &v) {
         to_java("playVideo", "(Ljava/lang/String;JJIII)V", [&v](JNIEnv *e, jmethodID m) {
             e->CallStaticVoidMethod(g_cls, m, e->NewStringUTF(v.path.c_str()), static_cast<jlong>(v.offset), static_cast<jlong>(v.length),
@@ -209,7 +212,7 @@ FN(void, start)(JNIEnv *env, jclass cls, jstring apk, jstring dir, jstring pkg, 
 }
 
 // The window, or null when it's going away: then this returns only once the game has let go of it.
-FN(void, surface)(JNIEnv *env, jclass, jobject surface, jint w, jint h_) {
+FN(void, surface)(JNIEnv *env, jclass, jobject surface, jint w, jint h_, jint view_w, jint view_h) {
     if (!g_host) return;
     Host &h = *g_host;
     ANativeWindow *win = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
@@ -219,6 +222,8 @@ FN(void, surface)(JNIEnv *env, jclass, jobject surface, jint w, jint h_) {
     h.window = win;
     h.width = w;
     h.height = h_;
+    h.view_w = view_w;
+    h.view_h = view_h;
     h.cv.notify_all();
     if (!win) h.cv.wait_for(lk, std::chrono::seconds(4), [&] { return h.ended || !h.have_window; });
 }

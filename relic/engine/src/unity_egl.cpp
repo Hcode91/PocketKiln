@@ -33,7 +33,49 @@ std::vector<EGLint> attribs(Runtime &rt, gaddr p) {
 }
 }  // namespace
 
+static void own_window(Runtime &rt, UnityEgl &st) {
+    struct Own { EGLDisplay d = EGL_NO_DISPLAY; EGLConfig cfg = nullptr; EGLContext ctx = EGL_NO_CONTEXT; EGLSurface surf = EGL_NO_SURFACE; };
+    auto o = std::make_shared<Own>();
+    st.attach = [&rt, &st, o] {
+        if (o->d == EGL_NO_DISPLAY) {
+            o->d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+            eglInitialize(o->d, nullptr, nullptr);
+#ifdef __ANDROID__
+            const EGLint type = EGL_WINDOW_BIT;
+#else
+            const EGLint type = EGL_PBUFFER_BIT;
+#endif
+            EGLint a[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_SURFACE_TYPE, type, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+                          EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8, EGL_NONE};
+            EGLint n = 0;
+            if (!eglChooseConfig(o->d, a, &o->cfg, 1, &n) || n < 1) { rt.log("graphics: no fitting screen format (0x%x)", eglGetError()); return false; }
+            const EGLint v[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+            o->ctx = eglCreateContext(o->d, o->cfg, EGL_NO_CONTEXT, v);
+        }
+#ifdef __ANDROID__
+        o->surf = eglCreateWindowSurface(o->d, o->cfg, static_cast<ANativeWindow *>(st.window), nullptr);
+#else
+        EGLint size[] = {EGL_WIDTH, st.width, EGL_HEIGHT, st.height, EGL_NONE};
+        o->surf = eglCreatePbufferSurface(o->d, o->cfg, size);
+#endif
+        if (o->surf == EGL_NO_SURFACE || !eglMakeCurrent(o->d, o->surf, o->surf, o->ctx)) { rt.log("graphics: the window could not be opened (0x%x)", eglGetError()); return false; }
+        return true;
+    };
+    st.detach = [o] {
+        if (o->surf == EGL_NO_SURFACE) return;
+        eglMakeCurrent(o->d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroySurface(o->d, o->surf);
+        o->surf = EGL_NO_SURFACE;
+    };
+    st.present = [&st, o] {
+        if (st.before_swap) st.before_swap();
+        eglSwapBuffers(o->d, o->surf);
+        st.frames++;
+    };
+}
+
 void register_unity_egl(Runtime &rt, UnityEgl &st) {
+    own_window(rt, st);
     rt.def("eglGetDisplay", [](Cpu &c) { c.ret(handle(eglGetDisplay(EGL_DEFAULT_DISPLAY))); });
     rt.def("eglGetError", [](Cpu &c) { c.ret(static_cast<uint32_t>(eglGetError())); });
     rt.def("eglInitialize", [&rt](Cpu &c) {

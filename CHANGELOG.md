@@ -5,6 +5,8 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 ## Unreleased
 
 - **Old 32-bit Unity games play on phones that only run 64-bit apps** (new, work in progress). Add the game's original `.apk` under OUYA / Android: when Android can't install it, PocketKiln offers to keep a copy and run it itself, engine, scripts, sound, videos and saves. Touch and controllers go straight to the game. First game: **Back to Bed** (Unity 4.6). GameMaker games are offered the same way with the GameMaker engine (beta).
+- **4-Color Taxi** (GameStick, Unity 4.6) has touch steering: its TV-box version only took a controller in the levels. Hold the left or right side of the screen to steer; a small pause button shows while driving, and the picture keeps the TV's shape so nothing is cut off.
+- Old Unity games played inside PocketKiln have the **Controls** menu (Back, then Controls): your own on-screen buttons, gestures and controller mapping, saved per game.
 - The GameMaker engine (beta) stopped at a game's first thread-safe memory operation on ARM phones; those work now.
 - OUYA / Android games: a game made only for processors the phone doesn't have (a 32-bit game on a 64-bit-only phone) is turned down when you pick it, with the reason, instead of failing at the very end. When Android refuses an install, the reason stays on screen and goes in the log.
 - First piece of Wii U support, not usable in the app yet: a loader for Wii U programs (RPX/RPL) and a recompiler that turns their code into native code, with a tool that checks it against an emulated processor.

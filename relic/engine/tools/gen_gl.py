@@ -105,6 +105,7 @@ v glDrawElements e i e E
 v glFinish
 v glGenerateMipmap e
 v glGetBooleanv e p
+v glGetBufferParameteriv e e p
 v glGetFloatv e p
 v glGetRenderbufferParameteriv e e p
 v glGetShaderPrecisionFormat e e p p

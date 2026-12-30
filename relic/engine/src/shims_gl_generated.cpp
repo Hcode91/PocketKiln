@@ -110,6 +110,7 @@ void register_gl_generated(Runtime &rt, GlState &st) {
     rt.def("glFinish", [&rt, &st, P](Cpu &c) { (void)P; ::glFinish(); });
     rt.def("glGenerateMipmap", [&rt, &st, P](Cpu &c) { (void)P; ::glGenerateMipmap(static_cast<GLenum>(c.arg(0))); });
     rt.def("glGetBooleanv", [&rt, &st, P](Cpu &c) { (void)P; ::glGetBooleanv(static_cast<GLenum>(c.arg(0)), P(c.arg(1))); });
+    rt.def("glGetBufferParameteriv", [&rt, &st, P](Cpu &c) { (void)P; ::glGetBufferParameteriv(static_cast<GLenum>(c.arg(0)), static_cast<GLenum>(c.arg(1)), P(c.arg(2))); });
     rt.def("glGetFloatv", [&rt, &st, P](Cpu &c) { (void)P; ::glGetFloatv(static_cast<GLenum>(c.arg(0)), P(c.arg(1))); });
     rt.def("glGetRenderbufferParameteriv", [&rt, &st, P](Cpu &c) { (void)P; ::glGetRenderbufferParameteriv(static_cast<GLenum>(c.arg(0)), static_cast<GLenum>(c.arg(1)), P(c.arg(2))); });
     rt.def("glGetShaderPrecisionFormat", [&rt, &st, P](Cpu &c) { (void)P; ::glGetShaderPrecisionFormat(static_cast<GLenum>(c.arg(0)), static_cast<GLenum>(c.arg(1)), P(c.arg(2)), P(c.arg(3))); });

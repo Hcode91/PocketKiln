@@ -31,6 +31,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.hcode91.pocketkiln.UnityControls;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.util.ArrayList;
@@ -50,6 +52,9 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
     private TextView starting;
     private String name;
     private boolean ended, resumed;
+    private SurfaceView view;
+    private UnityControls controls;
+    private int taps;
     private InputManager inputs;
 
     @Override protected void onCreate(Bundle state) {
@@ -67,9 +72,26 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
-        SurfaceView view = new SurfaceView(this);
+        view = new SurfaceView(this) {
+            @Override protected void onMeasure(int w, int h) {  // some games draw a TV's shape only
+                int hh = MeasureSpec.getSize(h);
+                int ww = controls == null ? MeasureSpec.getSize(w) : controls.pictureWidth(MeasureSpec.getSize(w), hh);
+                setMeasuredDimension(ww, hh);
+            }
+        };
+        root.addView(view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        controls = new UnityControls(this, root, view, pkg, name, new UnityControls.Engine() {
+            @Override public void touch(int action, int index, int[] ids, float[] v, long time) {
+                if (video != null || ended) return;
+                if (action == MotionEvent.ACTION_DOWN && taps++ < 40)  // for the log: where taps land
+                    note("tap " + (int) v[index * 3] + "," + (int) v[index * 3 + 1] + " of " + view.getWidth() + "x" + view.getHeight());
+                UnityEngine.touch(action, index, ids, v, time);
+            }
+            @Override public void key(int action, int code, int unicode, long time) { if (video == null && !ended) UnityEngine.key(0, action, code, unicode, 0, time); }
+            @Override public void pause(boolean paused) { if (!paused) ui.postDelayed(() -> goOn(), 200); else if (!ended) UnityEngine.pause(true); }
+            @Override public void fullScreen() { UnityGameActivity.this.fullScreen(); }
+        });
         view.getHolder().addCallback(this);
-        root.addView(view, new FrameLayout.LayoutParams(-1, -1));
         starting = new TextView(this);
         starting.setText("Starting " + name + "…");
         starting.setTextColor(0xffcccccc);
@@ -101,18 +123,19 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
     // ---------------------------------------------------------------- the window and the activity's life
 
     @Override public void surfaceCreated(SurfaceHolder h) {}
-    @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int hh) { UnityEngine.surface(h.getSurface(), w, hh); }
-    @Override public void surfaceDestroyed(SurfaceHolder h) { UnityEngine.surface(null, 0, 0); }
+    @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int hh) { UnityEngine.surface(h.getSurface(), w, hh, view.getWidth(), view.getHeight()); }
+    @Override public void surfaceDestroyed(SurfaceHolder h) { UnityEngine.surface(null, 0, 0, 0, 0); }
 
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
         fullScreen();
         if (video != null) video.resume();
-        UnityEngine.pause(false);
+        if (!controls.getEditing()) UnityEngine.pause(false);
     }
     @Override protected void onPause() {
         resumed = false;
+        controls.releaseAll();
         if (video != null) video.pause();
         UnityEngine.pause(true);
         super.onPause();
@@ -126,24 +149,12 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
             android.os.Process.killProcess(android.os.Process.myPid());  // the engine can't be started twice in one process
         }
     }
-    @Override public void onWindowFocusChanged(boolean focus) { super.onWindowFocusChanged(focus); if (focus) fullScreen(); }
+    @Override public void onWindowFocusChanged(boolean focus) { super.onWindowFocusChanged(focus); if (focus) { fullScreen(); goOn(); } }
+
+    /** The game goes on, unless something is open over it (a menu, a dialog, the control editor). */
+    private void goOn() { if (resumed && !ended && !controls.getEditing() && hasWindowFocus()) UnityEngine.pause(false); }
 
     // ---------------------------------------------------------------- input
-
-    @Override public boolean dispatchTouchEvent(MotionEvent e) {
-        if (video != null || ended) return super.dispatchTouchEvent(e);
-        int n = e.getPointerCount();
-        int[] ids = new int[n];
-        float[] v = new float[n * 3];
-        for (int i = 0; i < n; i++) {
-            ids[i] = e.getPointerId(i);
-            v[i * 3] = e.getX(i);
-            v[i * 3 + 1] = e.getY(i);
-            v[i * 3 + 2] = e.getPressure(i);
-        }
-        UnityEngine.touch(e.getActionMasked(), e.getActionIndex(), ids, v, e.getEventTime());
-        return true;
-    }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         int code = e.getKeyCode();
@@ -154,13 +165,15 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
             if (e.getAction() == KeyEvent.ACTION_DOWN) video.input();
             return true;
         }
+        if (controls.key(e)) return true;
         if (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP)
             UnityEngine.key(pad ? e.getDeviceId() : 0, e.getAction(), code, e.getUnicodeChar(), e.getRepeatCount(), e.getEventTime());
         return true;
     }
 
     private static boolean isPad(InputDevice d) {
-        if (d == null || d.isVirtual()) return false;
+        // some phones list their fingerprint sensor or side buttons as a "gamepad": a real one has an A button or a stick
+        if (d == null || d.isVirtual() || !(d.hasKeys(KeyEvent.KEYCODE_BUTTON_A)[0] || d.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null)) return false;
         int s = d.getSources();
         return (s & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD || (s & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
     }
@@ -169,7 +182,7 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
         if ((e.getSource() & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK || e.getAction() != MotionEvent.ACTION_MOVE || video != null || ended)
             return super.dispatchGenericMotionEvent(e);
         InputDevice d = e.getDevice();
-        if (d == null) return true;
+        if (d == null || controls.axes(e)) return true;
         List<InputDevice.MotionRange> r = joystickRanges(d);
         int[] axes = new int[r.size()];
         float[] v = new float[r.size()];
@@ -209,6 +222,7 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
                 System.arraycopy(v, 0, axes[i], k * 5, 5);
             }
         }
+        note("controllers: " + java.util.Arrays.toString(names));
         UnityEngine.pads(ids, names, descriptors, sources, axes);
     }
     @Override public void onInputDeviceAdded(int id) { sendPads(); }
@@ -219,27 +233,32 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
     @Override public void onBackPressed() {
         if (video != null) { video.input(); return; }
         if (ended) { finish(); return; }
+        if (controls.backPressed()) return;
+        controls.releaseAll();
         UnityEngine.pause(true);
         new AlertDialog.Builder(this).setTitle(name)
-                .setItems(new String[]{"Keep playing", "Back, in the game", "Show log", "Quit"}, (d, which) -> {
-                    if (which == 1) {
-                        long t = android.os.SystemClock.uptimeMillis();
-                        UnityEngine.key(0, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0, 0, t);
-                        ui.postDelayed(() -> UnityEngine.key(0, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0, 0, t + 80), 80);
-                    } else if (which == 2) { showLog("Log", false); return; }
-                    else if (which == 3) finishGame();
+                .setItems(new String[]{"Keep playing", "Back, in the game", "Controls", "Show log", "Quit"}, (d, which) -> {
+                    if (which == 1) ui.postDelayed(controls::back, 300);
+                    else if (which == 2) controls.show();
+                    else if (which == 3) showLog("Log", false);
+                    else if (which == 4) finishGame();
                 })
-                .setOnDismissListener(d -> { if (resumed && !ended) UnityEngine.pause(false); fullScreen(); }).show();
+                .setOnDismissListener(d -> fullScreen()).show();  // the game goes on when this screen has the focus again
     }
+
+    /** Things this screen saw, for the game's log. */
+    private final StringBuilder notes = new StringBuilder();
+    private void note(String s) { notes.append(s).append('\n'); }
+    private String log() { return UnityEngine.log() + "\nscreen:\n" + notes; }
 
     private void finishGame() {
         ended = true;
-        LaunchLogging.append(this, name, "Unity engine closed", UnityEngine.log());
+        LaunchLogging.append(this, name, "Unity engine closed", log());
         finish();
     }
 
     private void showLog(String title, boolean thenClose) {
-        String text = UnityEngine.log();
+        String text = log();
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextIsSelectable(true);
@@ -265,10 +284,20 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
         ui.post(() -> {
             if (ended) return;
             ended = true;
-            LaunchLogging.append(this, name, error == null ? "Unity engine closed" : "Unity engine stopped", UnityEngine.log());
+            LaunchLogging.append(this, name, error == null ? "Unity engine closed" : "Unity engine stopped", log());
             if (error == null) finish();
             else showLog("The game stopped: " + error, true);
         });
+    }
+
+    @Override public void scene(int n) { ui.post(() -> { if (!ended) controls.scene(n); }); }
+    @Override public void screenSize(int w, int h) {
+        ui.post(() -> { if (w > 0 && h > 0) view.getHolder().setFixedSize(w, h); else view.getHolder().setSizeFromLayout(); });
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        controls.activityResult(request, result == RESULT_OK, data);
     }
 
     @Override public void vibrate(int ms) {

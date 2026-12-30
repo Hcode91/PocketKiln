@@ -79,7 +79,7 @@ public:
     // Call a native method the game registered (or exports): args as 32-bit words after env and this.
     bool has_native(const std::string &cls, const std::string &name);
     uint64_t call_native(Cpu &c, const std::string &cls, const std::string &name, const JRef &self,
-                         const std::vector<uint32_t> &args);
+                         const std::vector<uint32_t> &args, JRef *object = nullptr);  // object: what it returned, if that is one
     uint32_t reflect(const std::string &cls, const std::string &name, const std::string &sig, bool st, bool field) { return member(cls, name, sig, st, field); }
     // Call a method of an object whose Java interface the game's scripts implement (ReflectionHelper's proxies).
     void run_proxy(Cpu &c, const JRef &proxy, const std::string &method, const std::vector<JRef> &args = {});

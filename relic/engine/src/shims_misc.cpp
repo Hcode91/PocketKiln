@@ -85,19 +85,23 @@ void register_misc(Runtime &rt) {
     // ---- Android log ----
     auto prio = [](uint32_t p) { static const char *n[] = {"?", "V", "V", "D", "I", "W", "E", "F", "S"}; return n[p < 9 ? p : 0]; };
     rt.def("__android_log_write", [&rt, prio](Cpu &c) {
-        rt.log("[%s/%s] %s", prio(c.arg(0)), rt.read_string(c.arg(1)).c_str(), rt.read_string(c.arg(2)).c_str());
+        std::string tag = rt.read_string(c.arg(1)), text = rt.read_string(c.arg(2));
+        rt.log("[%s/%s] %s", prio(c.arg(0)), tag.c_str(), text.c_str());
+        if (rt.on_game_log) rt.on_game_log(tag, text);
         c.ret(1);
     });
     rt.def("__android_log_print", [&rt, prio](Cpu &c) {
         RegArgs a(c, 3);
-        rt.log("[%s/%s] %s", prio(c.arg(0)), rt.read_string(c.arg(1)).c_str(),
-               guest_format(rt, rt.mem.ptr<char>(c.arg(2)), a).c_str());
+        std::string tag = rt.read_string(c.arg(1)), text = guest_format(rt, rt.mem.ptr<char>(c.arg(2)), a);
+        rt.log("[%s/%s] %s", prio(c.arg(0)), tag.c_str(), text.c_str());
+        if (rt.on_game_log) rt.on_game_log(tag, text);
         c.ret(1);
     });
     rt.def("__android_log_vprint", [&rt, prio](Cpu &c) {
         VaArgs a(rt.mem, c.arg(3));
-        rt.log("[%s/%s] %s", prio(c.arg(0)), rt.read_string(c.arg(1)).c_str(),
-               guest_format(rt, rt.mem.ptr<char>(c.arg(2)), a).c_str());
+        std::string tag = rt.read_string(c.arg(1)), text = guest_format(rt, rt.mem.ptr<char>(c.arg(2)), a);
+        rt.log("[%s/%s] %s", prio(c.arg(0)), tag.c_str(), text.c_str());
+        if (rt.on_game_log) rt.on_game_log(tag, text);
         c.ret(1);
     });
 

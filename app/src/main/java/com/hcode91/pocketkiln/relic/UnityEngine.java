@@ -15,13 +15,18 @@ final class UnityEngine {
         void hideKeyboard();
         void vibrate(int ms);
         void openUrl(String url);
+        /** The game is now in this scene (its number in the game's build; -1 unknown). */
+        void scene(int number);
+        /** The game wants to draw at this size, scaled up to the screen (0, 0: the screen's own size). */
+        void screenSize(int width, int height);
         /** The game closed (null) or stopped with an error. */
         void ended(String error);
     }
     static volatile Host host;
 
     static native void start(String apk, String dir, String pkg, int versionCode, int dpi, String model, String maker, String language, String iso3, String country);
-    static native void surface(Surface surface, int width, int height);
+    /** The window, its size, and the size of the view it fills (touches are in the view's units). */
+    static native void surface(Surface surface, int width, int height, int viewWidth, int viewHeight);
     static native void pause(boolean paused);
     static native void quit();
     static native void touch(int action, int index, int[] ids, float[] xyPressure, long time);
@@ -43,5 +48,7 @@ final class UnityEngine {
     static void hideKeyboard() { Host h = host; if (h != null) h.hideKeyboard(); }
     static void vibrate(int ms) { Host h = host; if (h != null) h.vibrate(ms); }
     static void openUrl(String url) { Host h = host; if (h != null) h.openUrl(url); }
+    static void scene(int number) { Host h = host; if (h != null) h.scene(number); }
+    static void screenSize(int width, int height) { Host h = host; if (h != null) h.screenSize(width, height); }
     static void ended(String error) { Host h = host; if (h != null) h.ended(error); }
 }

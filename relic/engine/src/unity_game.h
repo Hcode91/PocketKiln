@@ -27,6 +27,17 @@ struct UnityPlatform {
     // A full-screen video from the game's assets (or a file path); the game waits until video_finished().
     struct Video { std::string path; bool url; uint32_t offset, length; uint32_t background; int control, scaling; };  // length 0: whole file
     std::function<void(const Video &)> play_video;
+    std::function<void()> stop_video;
+    // The scene the game has moved to (its number in the game's build; -1 unknown).
+    std::function<void(int)> scene;
+    // Draw at this size, scaled up to the screen (0, 0: the screen's own). resize() follows once the window has changed.
+    std::function<void(int width, int height)> set_screen_size;
+    // Achievements: progress in percent, to add to what there was or (absolute) to set. 100 unlocks.
+    std::function<void(const std::string &id, float percent, bool absolute)> achievement;
+    std::function<void()> show_achievements;
+    std::vector<std::string> achievements_done;  // ids unlocked before
+    // Sound files played by Android's players (MediaPlayer, SoundPool): "load", "play", "stop", "pause", ... on number `id`.
+    std::function<int(const std::string &op, int id, const std::string &path, float volume, bool loop, float pitch)> media;
     std::function<void(int ms)> vibrate;
     std::function<void(const std::string &url)> open_url;
     std::function<void(const std::string &text, int type, bool multiline, bool secure, const std::string &hint)> show_keyboard;
@@ -35,10 +46,12 @@ struct UnityPlatform {
     int sdk = 19, dpi = 320, heap_mb = 512;
 };
 
+// The Unity host is also the base for other engines' hosts (shiva_game.h): everything that isn't about Unity's own
+// classes - files, libraries, Android's answers, preferences, controllers - is the same for them.
 class UnityGame {
 public:
     UnityGame(std::string apk, std::string data_dir);
-    ~UnityGame();
+    virtual ~UnityGame();
 
     Runtime rt;
     UnityEgl egl;
@@ -46,28 +59,33 @@ public:
     std::function<void(Runtime &)> gl_setup;  // registers OpenGL ES
     std::string package = "com.unity.game";
     int version_code = 1;
+    std::string version_name = "1.0";
 
     // Everything below up to "any thread" is called on one thread, the game's main thread.
     bool boot();
-    void surface(bool available, int width, int height);  // a new window, or none
-    void resize(int width, int height);                   // the same window at another size
-    void resume();
-    void pause();
-    bool frame();  // one game frame; false when the game has ended or stopped
+    virtual void surface(bool available, int width, int height);  // a new window, or none
+    virtual void resize(int width, int height);                   // the same window at another size
+    // The view the window fills on the screen, in the units touches come in. The window can be smaller (setScreenSize).
+    void view_size(int width, int height) { view_w_ = width; view_h_ = height; }
+    virtual void resume();
+    virtual void pause();
+    virtual bool frame();  // one game frame; false when the game has ended or stopped
     void close();
 
     // Any thread.
     struct Touch { int id; float x, y, pressure; };
-    void touch(int action, int index, const std::vector<Touch> &points, int64_t time_ms);  // Android action codes
-    void key(int device, int action, int code, int unicode, int repeat, int64_t time_ms);
-    void joystick(int device, const std::vector<std::pair<int, float>> &axes, int64_t time_ms);
-    void pads(const std::vector<UnityPad> &p);
+    virtual void touch(int action, int index, const std::vector<Touch> &points, int64_t time_ms);  // Android action codes
+    virtual void key(int device, int action, int code, int unicode, int repeat, int64_t time_ms);
+    virtual void joystick(int device, const std::vector<std::pair<int, float>> &axes, int64_t time_ms);
+    virtual void pads(const std::vector<UnityPad> &p);
     void text_input(const std::string &text, bool done, bool canceled);
-    void video_finished();
+    virtual void video_finished();
     bool video_playing() const { return video_; }
     bool wants_quit() const { return quit_; }
 
-private:
+protected:
+    virtual bool start();  // after the common part of boot(): load the engine and start it
+
     std::string apk_path_, dir_;
     std::unique_ptr<Apk> apk_;
     std::unique_ptr<JavaWorld> java_;
@@ -75,6 +93,11 @@ private:
     JRef player_, activity_, fmod_, surface_ref_;
     std::atomic<bool> quit_{false}, video_{false};
     bool running_ = false, surface_ok_ = false;
+    int view_w_ = 0, view_h_ = 0;
+    int scene_ = -1;
+    uint32_t frames_ = 0;
+    gaddr scene_method_ = 0, mono_invoke_ = 0, mono_unbox_ = 0;
+    int loaded_scene();
 
     std::mutex mx_;
     std::deque<std::function<void()>> queue_;  // work for the main thread
@@ -82,7 +105,7 @@ private:
 
     std::thread audio_;
     std::atomic<bool> audio_run_{false};
-    void audio_start();
+    virtual void audio_start();
     void audio_stop();
     void audio_main();
 
@@ -100,7 +123,9 @@ private:
     void run_queue();
     void inject(const JRef &event);
     void install_libdl();
-    void install_java();
+    virtual void install_java();
+    // An achievement the game reports: its id there, and the progress added (or set) in percent.
+    void achievement(const std::string &id, float percent, bool absolute = false) { if (platform.achievement) platform.achievement(id, percent, absolute); }
     void install_reflection();
     void write_proc_files();
     std::string map_path(const std::string &p);
