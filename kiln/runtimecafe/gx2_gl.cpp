@@ -28,7 +28,7 @@ void P(uint32_t a, uint32_t v) { esp_st32(ESPMEM, a, v); }
 uint32_t fb(double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); return v; }
 float bf(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
 void (*g_log)(const char*) = nullptr;
-template <class... A> void note(const char* f, A... a) { if (!g_log) return; char b[600]; if constexpr (sizeof...(a) == 0) snprintf(b, sizeof b, "%s", f); else snprintf(b, sizeof b, f, a...); g_log(b); }
+template <class... A> void note(const char* f, A... a) { if (!g_log) return; char b[16000]; if constexpr (sizeof...(a) == 0) snprintf(b, sizeof b, "%s", f); else snprintf(b, sizeof b, f, a...); g_log(b); }
 
 // ---- recording
 enum Op : uint32_t { End, Call, Context, Viewport, Scissor, ColorBuf, DepthBuf, VS, PS, FS, Attrib, VReg, PReg, PTex, PSamp, VTex, VSamp, Blend, ColorCtl, DepthCtl, AlphaTest,
@@ -132,7 +132,7 @@ Image* target(const Surf& s, bool depth) {
     uint32_t n = std::max(1u, s.mips()), d = s.dim() == 3 || s.dim() == 5 || s.dim() == 2 ? std::max(1u, s.depth()) : 1;
     for (auto& m : g_img[s.image()]) if (m.gpu && m.w == s.width() && m.h == s.height() && m.in == k.in) { m.stamp = ++g_stamp; return &m; }
     Image m;
-    m.gpu = true; m.w = s.width(); m.h = s.height(); m.d = d; m.in = k.in; m.format = f; m.mips = n; m.stamp = ++g_stamp;
+    m.gpu = true; m.w = s.width(); m.h = s.height(); m.d = s.dim() == 3 ? 6 : d; m.in = k.in; m.format = f; m.mips = n; m.stamp = ++g_stamp;
     m.target = s.dim() == 3 ? GL_TEXTURE_CUBE_MAP : d > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
     glGenTextures(1, &m.tex);
     glBindTexture(m.target, m.tex);
@@ -281,10 +281,12 @@ const Prog* program(const std::vector<Attr>& at) {
 // ---- drawing
 GLuint g_fbo, g_fbo2, g_ub[2], g_vb, g_ib, g_vao, g_samp[36];
 PFNGLCLIPCONTROLEXTPROC g_clip = nullptr;
-void attach(GLenum fbo, GLenum at, Image* m) {
+void attach(GLenum fbo, GLenum at, Image* m, uint32_t mip = 0, uint32_t layer = 0) {
+    if (m) { mip = std::min(mip, m->mips - 1); layer = std::min(layer, std::max(1u, m->d) - 1); }
     if (!m) glFramebufferTexture2D(fbo, at, GL_TEXTURE_2D, 0, 0);
-    else if (m->target == GL_TEXTURE_2D) glFramebufferTexture2D(fbo, at, GL_TEXTURE_2D, m->tex, 0);
-    else glFramebufferTextureLayer(fbo, at, m->tex, 0, 0);
+    else if (m->target == GL_TEXTURE_2D) glFramebufferTexture2D(fbo, at, GL_TEXTURE_2D, m->tex, (int)mip);
+    else if (m->target == GL_TEXTURE_CUBE_MAP) glFramebufferTexture2D(fbo, at, GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer, m->tex, (int)mip);
+    else glFramebufferTextureLayer(fbo, at, m->tex, (int)mip, (int)layer);
 }
 bool has_stencil(GLenum f) { return f == GL_DEPTH24_STENCIL8 || f == GL_DEPTH32F_STENCIL8; }
 void attach_depth(GLenum fbo, Image* m) {
@@ -358,10 +360,29 @@ void bind_textures(const kiln::LatteShader& l, Tex* tx, uint32_t (*sm)[3], int f
     }
 }
 uint64_t g_draws = 0, g_skipped = 0;
+// for looking into one frame: every step into a picture, and nothing drawn at all before a given frame
+uint64_t g_trace = ~0ull, g_first = 0;
+int g_step = 0;
+uint32_t g_last_at = 0;
+void step(Image* m, uint32_t at, const char* what) {
+    if (!m || g_frame != g_trace) return;
+    note("step %03d %s %08X %ux%u gl %X", g_step, what, at, m->w, m->h, m->in);
+    if (gx2_on_step) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo2);
+        attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, m);
+        attach_depth(GL_READ_FRAMEBUFFER, nullptr);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        gx2_on_step(g_step, what, m->w, m->h, m->in == GL_RGBA16F || m->in == GL_R32F || m->in == GL_R11F_G11F_B10F || m->in == GL_RG16F || m->in == GL_RGBA32F || m->in == GL_R16F);
+    }
+    ++g_step;
+}
+Image* g_pend = nullptr;
+uint32_t g_pend_at = 0, g_pend_n = 0;
+void flush_step() { if (g_pend) { char b[40]; snprintf(b, sizeof b, "%u draws", g_pend_n); Image c = *g_pend; g_pend = nullptr; step(&c, g_pend_at, b); } }
 void draw(uint32_t prim, uint32_t count, bool indexed, uint32_t itype, uint32_t iat, uint32_t base, uint32_t inst) {
     static std::vector<uint32_t> ix, vb;
     static std::vector<Attr> at;
-    if (!count) return;
+    if (!count || g_frame < g_first) return;
     ++g_draws;
     at.clear();
     if (S->fs) {
@@ -405,7 +426,7 @@ void draw(uint32_t prim, uint32_t count, bool indexed, uint32_t itype, uint32_t 
     for (int k = 0; k < 8; ++k) {
         bool on = S->color[k].set && (S->cc[3] || true) && std::count(g->p->l.outputs.begin(), g->p->l.outputs.end(), (uint8_t)k) && k < 4;
         Image* m = on ? target(S->color[k].s(), false) : nullptr;
-        attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)k, m);
+        attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)k, m, S->color[k].w[29], S->color[k].w[30]);     // its mip level and side
         bufs[k] = m ? GL_COLOR_ATTACHMENT0 + (GLenum)k : GL_NONE;
         if (m) { nb = k + 1; tw = m->w; th = m->h; }
     }
@@ -476,6 +497,39 @@ void draw(uint32_t prim, uint32_t count, bool indexed, uint32_t itype, uint32_t 
     glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
     glDrawElementsInstanced(mode, (int)ix.size(), GL_UNSIGNED_INT, nullptr, (int)std::max(1u, inst));
     if (GLenum e = glGetError()) { static int n = 0; if (++n < 20) note("draw: GL error %X", e); }
+    if (g_frame == g_trace) {
+        Image* m = nb ? find(S->color[0].s().image(), S->color[0].s().width(), S->color[0].s().height(), 0, true) : nullptr;
+        if (g_pend && (!m || g_pend_at != S->color[0].s().image())) { flush_step(); }
+        if (m) { if (!g_pend) g_pend_n = 0; g_pend = m; g_pend_at = S->color[0].s().image(); ++g_pend_n; }
+        std::string t;
+        char b[120];
+        for (auto& x : g->p->l.textures) if (x.unit < 16) { const Surf& q = S->ptex[x.unit].s(); snprintf(b, sizeof b, " t%d=%08X %ux%u f%X", x.unit, q.image(), q.width(), q.height(), q.format()); t += b; }
+        snprintf(b, sizeof b, "draw -> %08X p%u n%u ps %08X blend %X/%u,%u,%u mask %X z%u%u view %g %g %g %g sci %u %u %u %u", S->color[0].s().image(), prim, count, W(S->ps + 0xA8), S->cc[1], S->blend[0][0], S->blend[0][1], S->blend[0][2], S->mask[0], S->dc[0], S->dc[1], S->view[0], S->view[1], S->view[2], S->view[3], S->sci[0], S->sci[1], S->sci[2], S->sci[3]);
+        if (gx2_probe[0] >= 0 && m && m->w == 1280) {      // what this draw did to one pixel
+            static uint8_t was[4];
+            uint8_t now[4] = {};
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glReadPixels(gx2_probe[0], gx2_probe[1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, now);
+            if (memcmp(was, now, 4)) {
+                memcpy(was, now, 4);
+                note("probe %d,%d now %u %u %u %u: %s%s", gx2_probe[0], gx2_probe[1], now[0], now[1], now[2], now[3], b, t.c_str());
+                note("probe shader %08X\n%s", W(S->ps + 0xA8), g->p->l.glsl.c_str());
+                for (auto& x : g->p->l.textures) if (x.unit < 16 && S->ptex[x.unit].set) if (Image* q = any_image(S->ptex[x.unit].s())) for (uint32_t z = 0; z < (q->target == GL_TEXTURE_CUBE_MAP ? 6u : 1u); ++z) {
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo2);
+                    attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, q, 0, z);
+                    uint8_t c[16] = {};
+                    glReadPixels((int)q->w / 4, (int)q->h / 4, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, c);
+                    const Surf& e = S->ptex[x.unit].s();
+                    note("probe texture %d side %u: %u %u %u %u, %u %u %u (gpu %d mode %u pitch %u size %X swizzle %X mips %u sel %X) mem %08X", x.unit, z, c[0], c[1], c[2], c[3], c[12], c[13], c[14], q->gpu, e.tile(), e.pitch(), e.w[8], e.swizzle(), e.mips(), S->ptex[x.unit].w[0x84 / 4], W(e.image() + e.w[8] / 6 * z + 64));
+                }
+                glGetError();
+                std::string u;
+                for (int k = 0; k < g->p->l.uniforms; ++k) { char q[90]; snprintf(q, sizeof q, " c%d=%g,%g,%g,%g", k, bf(S->preg[4 * k]), bf(S->preg[4 * k + 1]), bf(S->preg[4 * k + 2]), bf(S->preg[4 * k + 3])); u += q; if (k % 6 == 5) { note("probe%s", u.c_str()); u.clear(); } }
+                note("probe%s", u.c_str());
+            }
+        } else note("%s%s", b, t.c_str());
+    }
 }
 void copy_image(Image* a, Image* b) {       // same picture, possibly another size or format
     if (!a || !b) return;
@@ -499,7 +553,10 @@ void copy_image(Image* a, Image* b) {       // same picture, possibly another si
 }
 uint32_t g_scan_tv = 0;
 Tex g_tv;
-void load_tex(Tex& t, const uint32_t* w, uint32_t n) { memset(t.w, 0, sizeof t.w); memcpy(t.w, w, std::min<size_t>(n, TexWords) * 4); t.set = true; }
+void load_tex(Tex& t, const uint32_t* w, uint32_t n) { memset(t.w, 0, sizeof t.w); memcpy(t.w, w, std::min<size_t>(n, TexWords) * 4); t.set = true;
+    // six square images in a stack are a cube, whichever way the game describes them: shaders sample them as one
+    if (t.w[0] != 3 && t.w[0] != 2 && t.w[3] == 6 && t.w[1] == t.w[2]) { static int k = 0; if (++k < 4) note("cube %08X described as dim %u", t.w[9], t.w[0]); t.w[0] = 3; }
+}
 void play(const List& l) {
     for (size_t i = 0; i < l.size();) {
         uint32_t op = l[i] & 255, n = l[i] >> 8;
@@ -531,12 +588,12 @@ void play(const List& l) {
         case Masks: memcpy(S->mask, w, 32); break;
         case BlendColor: memcpy(S->bc, w, 16); break;
         case LineW: S->line = w[0]; break;
-        case ClearC: {
+        case ClearC: { if (g_frame < g_first) break; if (g_frame == g_trace) { flush_step(); note("clear %08X %g %g %g %g", w[4 + 9], bf(w[0]), bf(w[1]), bf(w[2]), bf(w[3])); }
             Tex t; load_tex(t, w + 4, n - 4);
             Image* m = target(t.s(), false);
             if (!m) break;
             glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
-            for (GLenum k = 0; k < 4; ++k) attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, k ? nullptr : m);
+            for (GLenum k = 0; k < 4; ++k) attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, k ? nullptr : m, t.w[29], t.w[30]);
             attach_depth(GL_FRAMEBUFFER, nullptr);
             GLenum c0 = GL_COLOR_ATTACHMENT0;
             glDrawBuffers(1, &c0);
@@ -561,15 +618,18 @@ void play(const List& l) {
         }
         case Draw: draw(w[0], w[1], false, 0, 0, w[2], w[3]); break;
         case DrawI: draw(w[0], w[1], true, w[2], w[3], w[4], w[5]); break;
-        case Copy: { Tex a, b; load_tex(a, w, 29); load_tex(b, w + 29, 29); Image* s = any_image(a.s()); if (s && !is_depth(s->in)) { Image* d = target(b.s(), false); s = any_image(a.s()); copy_image(s, d); } else if (s) { Image* d = target(b.s(), true); s = any_image(a.s()); copy_image(s, d); } break; }
-        case DepthCopy: { Tex a, b; load_tex(a, w, 29); load_tex(b, w + 29, 29); target(b.s(), true); Image* s = target(a.s(), true); s = target(a.s(), true); Image* d = target(b.s(), true); s = target(a.s(), true); d = find(b.s().image(), b.s().width(), b.s().height(), 0, true); s = find(a.s().image(), a.s().width(), a.s().height(), 0, true); copy_image(s, d); break; }
+        case Copy: { if (g_frame < g_first) break; if (g_frame == g_trace) { flush_step(); note("copy %08X %ux%u f%X -> %08X %ux%u f%X", w[9], w[1], w[2], w[5], w[38], w[30], w[31], w[34]); } Tex a, b; load_tex(a, w, 29); load_tex(b, w + 29, 29); Image* s = any_image(a.s()); if (s && !is_depth(s->in)) { Image* d = target(b.s(), false); s = any_image(a.s()); copy_image(s, d); } else if (s) { Image* d = target(b.s(), true); s = any_image(a.s()); copy_image(s, d); } break; }
+        case DepthCopy: { if (g_frame < g_first) break; if (g_frame == g_trace) note("depth copy %08X %ux%u f%X -> %08X %ux%u f%X", w[9], w[1], w[2], w[5], w[38], w[30], w[31], w[34]); Tex a, b; load_tex(a, w, 29); load_tex(b, w + 29, 29); target(b.s(), true); Image* s = target(a.s(), true); s = target(a.s(), true); Image* d = target(b.s(), true); s = target(a.s(), true); d = find(b.s().image(), b.s().width(), b.s().height(), 0, true); s = find(a.s().image(), a.s().width(), a.s().height(), 0, true); copy_image(s, d); break; }
         case Scan: if (w[0] == 1) load_tex(g_tv, w + 1, n - 1); break;
-        case Swap: ++g_frame; if (gx2_on_frame) { Image* m = g_tv.set ? find(g_tv.s().image(), g_tv.s().width(), g_tv.s().height(), 0, true) : nullptr; if (m) { glBindFramebuffer(GL_FRAMEBUFFER, g_fbo2); attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, m); attach_depth(GL_FRAMEBUFFER, nullptr); glReadBuffer(GL_COLOR_ATTACHMENT0); gx2_on_frame(g_frame, m->w, m->h, g_draws, g_skipped); } } break;
+        case Swap: flush_step(); ++g_frame; if (gx2_on_frame) { Image* m = g_tv.set ? find(g_tv.s().image(), g_tv.s().width(), g_tv.s().height(), 0, true) : nullptr; if (m) { glBindFramebuffer(GL_FRAMEBUFFER, g_fbo2); attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, m); attach_depth(GL_FRAMEBUFFER, nullptr); glReadBuffer(GL_COLOR_ATTACHMENT0); gx2_on_frame(g_frame, m->w, m->h, g_draws, g_skipped); } } break;
         }
     }
 }
 }
 void (*gx2_on_frame)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t) = nullptr;
+void (*gx2_on_step)(int, const char*, uint32_t, uint32_t, bool) = nullptr;
+int gx2_probe[2] = {-1, -1};
+void gx2_look(uint64_t first, uint64_t frame) { g_first = first; g_trace = frame; }
 void gx2_set_log(void (*f)(const char*)) { g_log = f; }
 void gx2_render_thread() {      // the GL context is current here
     note("graphics: %s, %s", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));

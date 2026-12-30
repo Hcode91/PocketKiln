@@ -5,7 +5,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 ## Unreleased
 
 - First piece of Wii U support, not usable in the app yet: a loader for Wii U programs (RPX/RPL) and a recompiler that turns their code into native code, with a tool that checks it against an emulated processor.
-- Wii U, still not usable in the app: the console's shaders are translated for the phone's graphics chip, and its drawing library runs on OpenGL ES. The first game tried reaches its title screen, menus and loading screen on a PC.
+- Wii U, still not usable in the app: the console's shaders are translated for the phone's graphics chip, and its drawing library runs on OpenGL ES. The first game tried plays its opening cutscene on a PC.
 
 ## 0.22.0
 
