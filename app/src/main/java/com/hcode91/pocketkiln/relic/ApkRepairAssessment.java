@@ -17,6 +17,8 @@ public final class ApkRepairAssessment {
         public final String packageName,report;
         public final Route suggested;
         public final List<Finding> findings;
+        /** The kinds of CPU the game was made for when this phone runs none of them: Android refuses to install it. Otherwise null. */
+        public String wrongCpu;
         Result(String pkg,Route route,List<Finding> findings){
             packageName=pkg;suggested=route;this.findings=Collections.unmodifiableList(new ArrayList<>(findings));
             StringBuilder out=new StringBuilder("Package: ").append(pkg).append("\n\n");
@@ -33,7 +35,7 @@ public final class ApkRepairAssessment {
     }
     private static void add(List<Finding> f,CompatibilityEvidence.Status s,String rule,String detail){f.add(new Finding(s,rule,detail));}
     public static Result inspect(File apk,int androidApi,String[] deviceAbis)throws IOException{
-        List<Finding> findings=new ArrayList<>();boolean blocker=false,startup=false,experimental=false,dexSkipped=false;
+        List<Finding> findings=new ArrayList<>();String wrongCpu=null;boolean blocker=false,startup=false,experimental=false,dexSkipped=false;
         Map<String,byte[]> dex=new LinkedHashMap<>();Set<String> names=new HashSet<>(),abis=new TreeSet<>();
         String pkg;long nativeBudget=64L*1024*1024,dexBudget=64L*1024*1024;int nativeCount=0;
         try(ZipFile zip=new ZipFile(apk)){
@@ -46,7 +48,7 @@ public final class ApkRepairAssessment {
             try{m=ManifestPatcher.patch(ApkRebuilder.readBounded(zip.getInputStream(manifest),4*1024*1024),ModernApkDoctor.minimumTarget(androidApi));}catch(RuntimeException bad){throw new IOException("Malformed or unsupported APK manifest",bad);}
             pkg=m.packageName;
             if(m.minSdk>androidApi){blocker=true;add(findings,CompatibilityEvidence.Status.UNSUPPORTED,"Android version","Requires API "+m.minSdk+"; phone is API "+androidApi+". Target conversion cannot supply newer APIs.");}
-            if(!abis.isEmpty()&&Collections.disjoint(abis,Arrays.asList(deviceAbis))){blocker=true;add(findings,CompatibilityEvidence.Status.UNSUPPORTED,"CPU architecture","APK ABIs "+abis+" do not match phone ABIs "+Arrays.toString(deviceAbis)+". Native repair does not translate the CPU.");}
+            if(!abis.isEmpty()&&Collections.disjoint(abis,Arrays.asList(deviceAbis))){blocker=true;wrongCpu=String.join(", ",abis);add(findings,CompatibilityEvidence.Status.UNSUPPORTED,"CPU architecture","APK ABIs "+abis+" do not match phone ABIs "+Arrays.toString(deviceAbis)+". Native repair does not translate the CPU.");}
             if(m.changed)add(findings,CompatibilityEvidence.Status.SUPPORTED,"Install target","Manifest target "+m.oldTarget+" can be raised to API "+m.newTarget+". This may expose further runtime differences.");
             else add(findings,CompatibilityEvidence.Status.SKIPPED,"Install target","No target increase required by this converter's policy.");
             if(androidApi>36)add(findings,CompatibilityEvidence.Status.UNKNOWN,"Android policy","Installation changes after API 36 are not modeled.");
@@ -86,7 +88,9 @@ public final class ApkRepairAssessment {
             if(experimental)add(findings,CompatibilityEvidence.Status.SUPPORTED,"Experimental Unity candidate",candidate.report);
             else if(names.contains("assets/libs/armeabi-v7a/libunity.so")||names.contains("assets/libs/armeabi-v7a/libmono.so"))add(findings,CompatibilityEvidence.Status.UNKNOWN,"Experimental Unity candidate",candidate.report);
         }
-        return new Result(pkg,blocker?Route.NONE:startup?Route.STARTUP:experimental?Route.EXPERIMENTAL:Route.STANDARD,findings);
+        Result result=new Result(pkg,blocker?Route.NONE:startup?Route.STARTUP:experimental?Route.EXPERIMENTAL:Route.STANDARD,findings);
+        result.wrongCpu=wrongCpu;
+        return result;
     }
     private ApkRepairAssessment(){}
 }

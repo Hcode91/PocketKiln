@@ -4,6 +4,7 @@ What changed in each version of PocketKiln. New changes go under **Unreleased** 
 
 ## Unreleased
 
+- OUYA / Android games: a game made only for processors the phone doesn't have (a 32-bit game on a 64-bit-only phone) is turned down when you pick it, with the reason, instead of failing at the very end. When Android refuses an install, the reason stays on screen and goes in the log.
 - First piece of Wii U support, not usable in the app yet: a loader for Wii U programs (RPX/RPL) and a recompiler that turns their code into native code, with a tool that checks it against an emulated processor.
 - Wii U, still not usable in the app: the console's shaders are translated for the phone's graphics chip, and its drawing library runs on OpenGL ES. The first game tried plays its opening cutscene on a PC.
 

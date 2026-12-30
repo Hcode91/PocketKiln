@@ -261,7 +261,8 @@ for anything that old, and many no longer start on a modern phone. This part of 
    logs, OBB data, the beta GameMaker engine).
 
 The ☰ menu's **DISCOVER** browses an OUYA community server. The phone must still run 32-bit apps (for example the Snapdragon 8
-Gen 2 in the Galaxy S23); some newer 64-bit-only phones can't, except for games the beta GameMaker engine runs. Games'
+Gen 2 in the Galaxy S23); newer 64-bit-only phones can't (the Snapdragon 8 Elite Gen 5 in the Galaxy S26 Ultra), and
+PocketKiln says so when you pick a game whose APK has only 32-bit code. Games'
 own purchase checks are always left unchanged. This part is GPL-3.0 (see [NOTICES.md](NOTICES.md)).
 
 ## Xbox Live Indie Games (XNA)

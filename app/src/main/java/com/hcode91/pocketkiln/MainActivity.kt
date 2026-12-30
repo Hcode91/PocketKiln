@@ -74,7 +74,11 @@ class MainActivity : Activity() {
     private var convertStarted = 0L
     private var convertPackage: String? = null
     private val relicRefresh = object : android.content.BroadcastReceiver() {
-        override fun onReceive(c: android.content.Context, i: Intent) { relicInstallChanged(); if (androidGames) refreshLibrary() }
+        override fun onReceive(c: android.content.Context, i: Intent) {
+            val error = i.getStringExtra(com.hcode91.pocketkiln.relic.InstallReceiver.EXTRA_ERROR)
+            if (error != null) { convertPackage = null; convertScreen?.failed(error) } else relicInstallChanged()
+            if (androidGames) refreshLibrary()
+        }
     }
     // games with a tile of their own: an expansion is shown under its base game
     private val shown get() = catalog.filter { it.section == section && !underAnother(it) }

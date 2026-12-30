@@ -374,6 +374,11 @@ public final class RelicLibrary extends ContextWrapper {
      * repair.
      */
     private void showApkAssessment(Uri uri,ApkRepairAssessment.Result assessment) {
+        if(assessment.wrongCpu!=null){   // no conversion changes this: Android would refuse the install at the very end
+            android.util.Log.i("PocketKiln","adding "+assessment.packageName+": made for "+assessment.wrongCpu+", this phone runs "+java.util.Arrays.toString(android.os.Build.SUPPORTED_ABIS));
+            new AlertDialog.Builder(activity).setTitle("This phone can't run this game").setMessage(InstallReceiver.wrongCpu(assessment.wrongCpu)).setPositiveButton("OK",null).show();
+            return;
+        }
         TextView text=new TextView(activity);text.setPadding(dp(20),dp(12),dp(20),dp(12));text.setText(assessment.report);text.setTextIsSelectable(true);
         android.widget.ScrollView scroll=new android.widget.ScrollView(activity);scroll.addView(text);
         AlertDialog.Builder dialog=new AlertDialog.Builder(activity).setTitle("APK assessment and suggested fixes").setView(scroll).setNegativeButton("Cancel",null);
