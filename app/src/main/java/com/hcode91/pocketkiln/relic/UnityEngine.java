@@ -2,7 +2,7 @@ package com.hcode91.pocketkiln.relic;
 
 import android.view.Surface;
 
-/** Runs a 32-bit Unity game's own engine inside PocketKiln (relic/engine/src/unity_game.h). One game per process. */
+/** Runs a 32-bit Unity or ShiVa game's own engine inside PocketKiln (relic/engine/src/unity_game.h, shiva_game.h). One game per process. */
 final class UnityEngine {
     static { System.loadLibrary("pocketouya_engine"); }
     private UnityEngine() {}
@@ -19,12 +19,19 @@ final class UnityEngine {
         void scene(int number);
         /** The game wants to draw at this size, scaled up to the screen (0, 0: the screen's own size). */
         void screenSize(int width, int height);
+        /** The game reports an achievement: its id for it and the percent to add to it or (absolute) to set. */
+        void achievement(String id, float percent, boolean absolute);
+        void showAchievements();
+        void stopVideo();
+        /** Sound files Android's own players play (EngineSounds). */
+        int media(String op, int id, String path, float volume, boolean loop, float pitch);
         /** The game closed (null) or stopped with an error. */
         void ended(String error);
     }
     static volatile Host host;
 
-    static native void start(String apk, String dir, String pkg, int versionCode, int dpi, String model, String maker, String language, String iso3, String country);
+    /** engine: "unity" or "shiva". done: the ids of the achievements unlocked before. */
+    static native void start(String engine, String apk, String dir, String pkg, int versionCode, String versionName, String[] done, int dpi, String model, String maker, String language, String iso3, String country);
     /** The window, its size, and the size of the view it fills (touches are in the view's units). */
     static native void surface(Surface surface, int width, int height, int viewWidth, int viewHeight);
     static native void pause(boolean paused);
@@ -48,6 +55,10 @@ final class UnityEngine {
     static void hideKeyboard() { Host h = host; if (h != null) h.hideKeyboard(); }
     static void vibrate(int ms) { Host h = host; if (h != null) h.vibrate(ms); }
     static void openUrl(String url) { Host h = host; if (h != null) h.openUrl(url); }
+    static void achievement(String id, float percent, boolean absolute) { Host h = host; if (h != null) h.achievement(id, percent, absolute); }
+    static void showAchievements() { Host h = host; if (h != null) h.showAchievements(); }
+    static void stopVideo() { Host h = host; if (h != null) h.stopVideo(); }
+    static int media(String op, int id, String path, float volume, boolean loop, float pitch) { Host h = host; return h == null ? 0 : h.media(op, id, path, volume, loop, pitch); }
     static void scene(int number) { Host h = host; if (h != null) h.scene(number); }
     static void screenSize(int width, int height) { Host h = host; if (h != null) h.screenSize(width, height); }
     static void ended(String error) { Host h = host; if (h != null) h.ended(error); }

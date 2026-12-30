@@ -19,7 +19,7 @@ public final class ApkRepairAssessment {
         public final List<Finding> findings;
         /** The kinds of CPU the game was made for when this phone runs none of them: Android refuses to install it. Otherwise null. */
         public String wrongCpu;
-        /** When {@link #wrongCpu} is set: the engine PocketKiln can run itself without installing the game ("unity", "gamemaker"), or null. */
+        /** When {@link #wrongCpu} is set: the engine PocketKiln can run itself without installing the game ("unity", "shiva", "gamemaker"), or null. */
         public String runsInside;
         Result(String pkg,Route route,List<Finding> findings){
             packageName=pkg;suggested=route;this.findings=Collections.unmodifiableList(new ArrayList<>(findings));
@@ -94,6 +94,7 @@ public final class ApkRepairAssessment {
         result.wrongCpu=wrongCpu;
         if(wrongCpu!=null)for(String dir:new String[]{"lib/armeabi-v7a/","lib/armeabi/"}){
             if(names.contains(dir+"libunity.so")&&names.contains(dir+"libmono.so")&&names.contains(dir+"libmain.so"))result.runsInside="unity";
+            else if(names.contains(dir+"libS3DClient.so")&&names.contains("assets/S3DMain.smf"))result.runsInside="shiva";
             else if(names.contains(dir+"libyoyo.so")&&names.contains("assets/game.droid"))result.runsInside="gamemaker";
             if(result.runsInside!=null)break;
         }

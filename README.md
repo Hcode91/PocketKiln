@@ -264,11 +264,11 @@ The ☰ menu's **DISCOVER** browses an OUYA community server. The phone must sti
 Gen 2 in the Galaxy S23); newer 64-bit-only phones can't (the Snapdragon 8 Elite Gen 5 in the Galaxy S26 Ultra), and
 PocketKiln says so when you pick a game whose APK has only 32-bit code.
 
-Some of those games play on 64-bit-only phones anyway, without being installed: when the game was made with **Unity 4** or
-GameMaker, PocketKiln offers to keep a copy of its APK and run it itself. The game's own 32-bit engine and scripts are
-translated as they run, and PocketKiln answers for Android around them (`relic/engine/src/unity_*.cpp`). The game gets touches
-and controllers directly; the back gesture opens a small menu. Online services are always offline. Tried so far: Back to Bed
-(Unity 4.6.4). Unity 5 and games built with IL2CPP aren't supported yet. Games'
+Some of those games play on 64-bit-only phones anyway, without being installed: when the game was made with **Unity 4**,
+**ShiVa3D** or GameMaker, PocketKiln offers to keep a copy of its APK and run it itself. The game's own 32-bit engine and scripts are
+translated as they run, and PocketKiln answers for Android around them (`relic/engine/src/unity_*.cpp`, `shiva_game.cpp`). The game gets touches
+and controllers directly; the back gesture opens a small menu. Online services are always offline. Tried so far: Back to Bed and
+4-Color Taxi (Unity 4.6), Prince of Persia: The Shadow and the Flame (ShiVa3D). Achievements are kept on the phone. Unity 5 and games built with IL2CPP aren't supported yet. Games'
 own purchase checks are always left unchanged. This part is GPL-3.0 (see [NOTICES.md](NOTICES.md)).
 
 ## Xbox Live Indie Games (XNA)

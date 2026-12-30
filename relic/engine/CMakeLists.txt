@@ -61,7 +61,8 @@ add_library(po_engine STATIC
     src/unity_threads.cpp
     src/unity_java.cpp
     src/unity_shims.cpp
-    src/unity_game.cpp)
+    src/unity_game.cpp
+    src/shiva_game.cpp)
 target_include_directories(po_engine PUBLIC src)
 target_link_libraries(po_engine PUBLIC dynarmic ZLIB::ZLIB)
 if(NOT ANDROID)

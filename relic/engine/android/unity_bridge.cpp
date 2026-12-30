@@ -1,7 +1,7 @@
 // PocketKiln - the phone side of the Unity host (relic/UnityEngine.java, UnityGameActivity.java): the game's main
 // thread, its window, sound through AAudio, and input coming in from the activity.
 #include "shims_gl.h"
-#include "unity_game.h"
+#include "shiva_game.h"
 
 #include <aaudio/AAudio.h>
 #include <android/log.h>
@@ -156,21 +156,24 @@ void *game_thread(void *) {
 
 #define FN(ret, name) extern "C" JNIEXPORT ret JNICALL Java_com_hcode91_pocketkiln_relic_UnityEngine_##name
 
-FN(void, start)(JNIEnv *env, jclass cls, jstring apk, jstring dir, jstring pkg, jint version_code, jint dpi, jstring model, jstring maker,
+FN(void, start)(JNIEnv *env, jclass cls, jstring engine, jstring apk, jstring dir, jstring pkg, jint version_code, jstring version_name, jobjectArray done, jint dpi, jstring model, jstring maker,
                 jstring lang, jstring iso3, jstring country) {
     if (g_host) return;
     env->GetJavaVM(&g_vm);
     g_cls = static_cast<jclass>(env->NewGlobalRef(cls));
     g_host = new Host;
     Host &h = *g_host;
-    h.game = std::make_unique<UnityGame>(jstr(env, apk), jstr(env, dir));
+    if (jstr(env, engine) == "shiva") h.game = std::make_unique<ShivaGame>(jstr(env, apk), jstr(env, dir));
+    else h.game = std::make_unique<UnityGame>(jstr(env, apk), jstr(env, dir));
     UnityGame &g = *h.game;
     g.package = jstr(env, pkg);
     g.version_code = version_code;
+    g.version_name = jstr(env, version_name);
     g.rt.log_sink = log_line;
     g.rt.trace_faults = true;
     UnityPlatform &p = g.platform;
     p.dpi = dpi;
+    for (jsize i = 0, n = env->GetArrayLength(done); i < n; i++) p.achievements_done.push_back(jstr(env, static_cast<jstring>(env->GetObjectArrayElement(done, i))));
     p.model = jstr(env, model);
     p.manufacturer = jstr(env, maker);
     p.language = jstr(env, lang);
@@ -187,6 +190,18 @@ FN(void, start)(JNIEnv *env, jclass cls, jstring apk, jstring dir, jstring pkg, 
     p.audio_close = [&h] { audio_close(h); };
     p.vibrate = [](int ms) { to_java("vibrate", "(I)V", [ms](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, ms); }); };
     p.open_url = [](const std::string &u) { to_java("openUrl", "(Ljava/lang/String;)V", [&u](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, e->NewStringUTF(u.c_str())); }); };
+    p.stop_video = [] { to_java("stopVideo", "()V", [](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m); }); };
+    p.achievement = [](const std::string &id, float percent, bool absolute) {
+        to_java("achievement", "(Ljava/lang/String;FZ)V", [&](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, e->NewStringUTF(id.c_str()), static_cast<double>(percent), absolute); });
+    };
+    p.show_achievements = [] { to_java("showAchievements", "()V", [](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m); }); };
+    p.media = [](const std::string &op, int id, const std::string &path, float volume, bool loop, float pitch) {
+        int r = 0;
+        to_java("media", "(Ljava/lang/String;ILjava/lang/String;FZF)I", [&](JNIEnv *e, jmethodID m) {
+            r = e->CallStaticIntMethod(g_cls, m, e->NewStringUTF(op.c_str()), id, e->NewStringUTF(path.c_str()), static_cast<double>(volume), loop, static_cast<double>(pitch));
+        });
+        return r;
+    };
     p.scene = [](int n) { to_java("scene", "(I)V", [n](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, n); }); };
     p.set_screen_size = [](int w, int h2) { to_java("screenSize", "(II)V", [w, h2](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, w, h2); }); };
     p.play_video = [](const UnityPlatform::Video &v) {

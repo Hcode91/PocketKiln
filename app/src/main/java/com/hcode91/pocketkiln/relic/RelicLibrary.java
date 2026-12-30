@@ -68,6 +68,7 @@ public final class RelicLibrary extends ContextWrapper {
         public File apk;
         public String engine;
         int version, orientation;
+        String versionName;
     }
 
     private final Activity activity;
@@ -181,7 +182,7 @@ public final class RelicLibrary extends ContextWrapper {
     private List<Game> insideGames() {
         List<Game> out = new ArrayList<>();
         File[] dirs = insideDir().listFiles();
-        if (dirs != null) for (File dir : dirs) for (String engine : new String[]{"unity", "gamemaker"}) {
+        if (dirs != null) for (File dir : dirs) for (String engine : new String[]{"unity", "shiva", "gamemaker"}) {
             File apk = new File(dir, engine + ".apk");
             if (!apk.isFile()) continue;
             String key = apk.getPath() + "|" + apk.lastModified() + "|" + apk.length();
@@ -210,6 +211,7 @@ public final class RelicLibrary extends ContextWrapper {
         if (info == null || info.applicationInfo == null) return g;
         info.applicationInfo.sourceDir = info.applicationInfo.publicSourceDir = apk.getPath();
         g.version = (int) info.getLongVersionCode();
+        g.versionName = info.versionName;
         g.label = pm.getApplicationLabel(info.applicationInfo);
         g.icon = pm.getApplicationIcon(info.applicationInfo);
         try {
@@ -225,20 +227,26 @@ public final class RelicLibrary extends ContextWrapper {
         return g;
     }
 
+    private static String engineName(String engine) { return "unity".equals(engine) ? "Unity" : "shiva".equals(engine) ? "ShiVa3D" : "GameMaker"; }
+
+    /** Whether a game kept here has a list of achievements PocketKiln knows, and showing it. */
+    public boolean hasAchievements(Game g) { return g.apk != null && com.hcode91.pocketkiln.EngineAchievements.forGame(g.pkg) != null; }
+    public void showAchievements(Game g) { com.hcode91.pocketkiln.EngineAchievements.show(activity, g.pkg, new File(RelicDirs.files(this), "unity/" + g.pkg), null); }
+
     private void launchInside(Game g) {
-        boolean unity = "unity".equals(g.engine);
-        LaunchLogging.begin(this, g.label.toString(), g.pkg, getPackageName(), unity ? "32-bit Unity engine" : "Translated GameMaker engine");
+        boolean unity = !"gamemaker".equals(g.engine);
+        LaunchLogging.begin(this, g.label.toString(), g.pkg, getPackageName(), unity ? "32-bit " + engineName(g.engine) + " engine" : "Translated GameMaker engine");
         Intent i = unity ? new Intent(this, UnityGameActivity.class) : new Intent(this, GameActivity.class);
         activity.startActivity(i.putExtra(GameActivity.EXTRA_APK, g.apk.getPath()).putExtra(GameActivity.EXTRA_PKG, g.pkg)
                 .putExtra(GameActivity.EXTRA_NAME, g.label.toString()).putExtra(UnityGameActivity.EXTRA_VERSION, g.version)
-                .putExtra(UnityGameActivity.EXTRA_ORIENTATION, g.orientation));
+                .putExtra(UnityGameActivity.EXTRA_ORIENTATION, g.orientation)
+                .putExtra(UnityGameActivity.EXTRA_ENGINE, g.engine).putExtra(UnityGameActivity.EXTRA_VERSION_NAME, g.versionName));
     }
 
     /** Offers to keep a game that can't be installed on this phone and run it here. */
     private void offerInside(Uri uri, ApkRepairAssessment.Result a) {
-        boolean unity = "unity".equals(a.runsInside);
         new AlertDialog.Builder(activity).setTitle("Play it inside PocketKiln?")
-                .setMessage("This game is 32-bit only, so Android can't install it on this phone. It's made with " + (unity ? "Unity" : "GameMaker")
+                .setMessage("This game is 32-bit only, so Android can't install it on this phone. It's made with " + engineName(a.runsInside)
                         + ", and PocketKiln has its own way to run those.\n\nPocketKiln keeps a copy of the game and plays it from this library. Nothing is installed.\n\n"
                         + "This is new: some games won't start or will have problems yet.")
                 .setPositiveButton("Add game", (d, w) -> addInside(uri, a)).setNegativeButton("Cancel", null).show();

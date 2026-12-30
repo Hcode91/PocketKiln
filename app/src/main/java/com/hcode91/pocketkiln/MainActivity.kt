@@ -454,6 +454,7 @@ class MainActivity : Activity() {
         if (g.apk != null) {   // kept and run inside PocketKiln: not an installed app, so none of the options for those
             p.addView(Ui.text(this, "Runs inside PocketKiln: this phone can't install 32-bit games.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
             p.addView(Ui.text(this, "This game", 13f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(20f), 0, 0) })
+            if (relic.hasAchievements(g)) p.addView(Ui.button(this, "Achievements", R.drawable.ic_info, false) { d.dismiss(); relic.showAchievements(g) }, gap())
             p.addView(Ui.button(this, "Game log", R.drawable.ic_report, false) { d.dismiss(); relic.openGlobalLog() }, gap())
             p.addView(Ui.button(this, "Remove", R.drawable.ic_close, false) { d.dismiss(); relic.uninstall(g) }, gap())
             sheet = d

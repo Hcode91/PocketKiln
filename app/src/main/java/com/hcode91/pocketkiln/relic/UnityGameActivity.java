@@ -31,6 +31,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.hcode91.pocketkiln.Achievements;
+import com.hcode91.pocketkiln.EngineAchievements;
 import com.hcode91.pocketkiln.UnityControls;
 
 import java.io.File;
@@ -40,12 +42,12 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Plays an old 32-bit Unity game (Unity 4, made for Android before 64-bit phones) inside PocketKiln, without installing
+ * Plays an old 32-bit Unity 4 or ShiVa3D game (made for Android before 64-bit phones) inside PocketKiln, without installing
  * it: the game's own engine runs through the 32-bit translator, and this screen gives it a window, touches, controllers,
  * its videos and a keyboard. Lives in its own process so each launch starts from a clean engine.
  */
 public class UnityGameActivity extends Activity implements SurfaceHolder.Callback, UnityEngine.Host, InputManager.InputDeviceListener {
-    static final String EXTRA_APK = "apk", EXTRA_PKG = "pkg", EXTRA_NAME = "name", EXTRA_VERSION = "version", EXTRA_ORIENTATION = "orientation";
+    static final String EXTRA_APK = "apk", EXTRA_PKG = "pkg", EXTRA_NAME = "name", EXTRA_VERSION = "version", EXTRA_ORIENTATION = "orientation", EXTRA_ENGINE = "engine", EXTRA_VERSION_NAME = "versionName";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FrameLayout root;
@@ -55,6 +57,10 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
     private SurfaceView view;
     private UnityControls controls;
     private int taps;
+    private String pkg;
+    private File saves;
+    private Achievements.Popup popup;
+    private final EngineSounds sounds = new EngineSounds();
     private InputManager inputs;
 
     @Override protected void onCreate(Bundle state) {
@@ -68,7 +74,7 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
         WindowManager.LayoutParams lp = getWindow().getAttributes();
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setAttributes(lp);
-        LaunchLogging.append(this, name, "Unity engine", "Game screen created; starting the 32-bit Unity engine.");
+        LaunchLogging.append(this, name, "Unity engine", "Game screen created; starting the game's own 32-bit engine.");
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -106,7 +112,12 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
         Locale l = Locale.getDefault();
         String iso3;
         try { iso3 = l.getISO3Language(); } catch (java.util.MissingResourceException e) { iso3 = "eng"; }
-        UnityEngine.start(in.getStringExtra(EXTRA_APK), dir.getAbsolutePath(), pkg, in.getIntExtra(EXTRA_VERSION, 1),
+        saves = dir;
+        this.pkg = pkg;
+        popup = EngineAchievements.popup(root, pkg);
+        String engine = in.getStringExtra(EXTRA_ENGINE), version = in.getStringExtra(EXTRA_VERSION_NAME);
+        UnityEngine.start(engine == null ? "unity" : engine, in.getStringExtra(EXTRA_APK), dir.getAbsolutePath(), pkg, in.getIntExtra(EXTRA_VERSION, 1),
+                version == null ? "1.0" : version, EngineAchievements.done(pkg, dir),
                 getResources().getDisplayMetrics().densityDpi, android.os.Build.MODEL, android.os.Build.MANUFACTURER, l.getLanguage(), iso3, l.getCountry());
         inputs = (InputManager) getSystemService(INPUT_SERVICE);
         inputs.registerInputDeviceListener(this, ui);
@@ -142,6 +153,7 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
     }
     @Override protected void onDestroy() {
         UnityEngine.host = null;
+        sounds.close();
         inputs.unregisterInputDeviceListener(this);
         super.onDestroy();
         if (isFinishing()) {
@@ -236,12 +248,19 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
         if (controls.backPressed()) return;
         controls.releaseAll();
         UnityEngine.pause(true);
+        List<String> items = new ArrayList<>(List.of("Keep playing", "Back, in the game", "Controls"));
+        if (EngineAchievements.forGame(pkg) != null) items.add("Achievements");
+        items.add("Show log");
+        items.add("Quit");
         new AlertDialog.Builder(this).setTitle(name)
-                .setItems(new String[]{"Keep playing", "Back, in the game", "Controls", "Show log", "Quit"}, (d, which) -> {
-                    if (which == 1) ui.postDelayed(controls::back, 300);
-                    else if (which == 2) controls.show();
-                    else if (which == 3) showLog("Log", false);
-                    else if (which == 4) finishGame();
+                .setItems(items.toArray(new String[0]), (d, which) -> {
+                    switch (items.get(which)) {
+                        case "Back, in the game": ui.postDelayed(controls::back, 300); break;
+                        case "Controls": controls.show(); break;
+                        case "Achievements": showAchievements(); break;
+                        case "Show log": showLog("Log", false); break;
+                        case "Quit": finishGame(); break;
+                    }
                 })
                 .setOnDismissListener(d -> fullScreen()).show();  // the game goes on when this screen has the focus again
     }
@@ -253,7 +272,7 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
 
     private void finishGame() {
         ended = true;
-        LaunchLogging.append(this, name, "Unity engine closed", log());
+        LaunchLogging.append(this, name, "Engine closed", log());
         finish();
     }
 
@@ -284,7 +303,7 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
         ui.post(() -> {
             if (ended) return;
             ended = true;
-            LaunchLogging.append(this, name, error == null ? "Unity engine closed" : "Unity engine stopped", log());
+            LaunchLogging.append(this, name, error == null ? "Engine closed" : "Engine stopped", log());
             if (error == null) finish();
             else showLog("The game stopped: " + error, true);
         });
@@ -294,6 +313,23 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
     @Override public void screenSize(int w, int h) {
         ui.post(() -> { if (w > 0 && h > 0) view.getHolder().setFixedSize(w, h); else view.getHolder().setSizeFromLayout(); });
     }
+
+    @Override public void achievement(String id, float percent, boolean absolute) {
+        ui.post(() -> {
+            int got = EngineAchievements.report(pkg, saves, id, percent, absolute);
+            note("achievement " + id + (absolute ? " at " : " +") + percent + "%" + (got >= 0 ? ", unlocked" : ""));
+            if (got >= 0 && popup != null) popup.show(got);
+        });
+    }
+    @Override public void showAchievements() {
+        ui.post(() -> {
+            if (EngineAchievements.forGame(pkg) == null || ended) return;
+            UnityEngine.pause(true);
+            EngineAchievements.show(this, pkg, saves, () -> { fullScreen(); goOn(); });
+        });
+    }
+    @Override public void stopVideo() { ui.post(() -> { if (video != null) video.end(); }); }
+    @Override public int media(String op, int id, String path, float volume, boolean loop, float pitch) { return sounds.run(op, id, path, volume, loop, pitch); }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
