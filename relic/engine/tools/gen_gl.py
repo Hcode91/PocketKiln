@@ -3,7 +3,7 @@
 
 Signature letters: e/u/i = 32-bit int, b = boolean, f = float (soft-float: bits in a core register),
 z = GLsizeiptr (32-bit in the guest), p = guest pointer (translated, 0 stays NULL),
-P = pointer-or-buffer-offset (glVertexAttribPointer: offset when a VBO is bound).
+P = pointer-or-buffer-offset (glVertexAttribPointer: offset when a VBO is bound), E = the same for index buffers.
 Return: v = void, i = int/uint, s = string (copied into guest memory).
 """
 import sys
@@ -89,6 +89,45 @@ v glUniformMatrix4fv i i b p
 v glUseProgram u
 v glVertexAttribPointer u i e b i P
 v glViewport i i i i
+v glBindAttribLocation u u p
+v glBlendColor f f f f
+v glBlendEquation e
+v glBlendEquationSeparate e e
+v glBlendFuncSeparate e e e e
+v glBufferSubData e i z p
+v glCompressedTexImage2D e i e i i i i p
+v glCompressedTexSubImage2D e i i i i i e i p
+v glCopyTexImage2D e i e i i i i i
+v glCopyTexSubImage2D e i i i i i i i
+v glCullFace e
+v glDetachShader u u
+v glDrawElements e i e E
+v glFinish
+v glGenerateMipmap e
+v glGetBooleanv e p
+v glGetFloatv e p
+v glGetRenderbufferParameteriv e e p
+v glGetShaderPrecisionFormat e e p p
+v glGetTexParameteriv e e p
+v glGetVertexAttribiv u e p
+v glGetVertexAttribfv u e p
+i glIsEnabled e
+v glLineWidth f
+v glPolygonOffset f f
+v glReleaseShaderCompiler
+v glSampleCoverage f b
+v glTexParameterfv e e p
+v glTexParameteriv e e p
+v glTexSubImage2D e i i i i i e e p
+v glUniform2f i f f
+v glUniform3f i f f f
+v glUniform4f i f f f f
+v glUniform2i i i i
+v glUniform3i i i i i
+v glUniform4i i i i i i
+v glValidateProgram u
+v glVertexAttrib4f u f f f f
+v glVertexAttrib4fv u p
 """
 # GLES1 names that alias GLES2 core functions.
 ALIASES = {
@@ -125,6 +164,8 @@ for line in GL2.strip().splitlines():
             exprs.append(f"P(c.arg({idx}))")
         elif a == "P":
             exprs.append(f"(st.array_buffer ? reinterpret_cast<const void *>(static_cast<uintptr_t>(c.arg({idx}))) : static_cast<const void *>(P(c.arg({idx}))))")
+        elif a == "E":
+            exprs.append(f"(st.element_array_buffer ? reinterpret_cast<const void *>(static_cast<uintptr_t>(c.arg({idx}))) : static_cast<const void *>(P(c.arg({idx}))))")
         elif a == "z":
             exprs.append(f"static_cast<GLsizeiptr>(static_cast<int32_t>(c.arg({idx})))")
         else:

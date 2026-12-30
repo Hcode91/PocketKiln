@@ -205,7 +205,10 @@ gaddr wrap_file(Runtime &rt, FILE *f) {
 }  // namespace
 
 // Guest paths are used as-is; the Android app passes real paths in (APK, save folder).
-static std::string path(Runtime &rt, gaddr p) { return rt.read_string(p); }
+static std::string path(Runtime &rt, gaddr p) {
+    std::string s = rt.read_string(p);
+    return rt.map_path ? rt.map_path(s) : s;
+}
 
 static void put_stat(Runtime &rt, gaddr out, const struct stat &st) {
     uint8_t *b = rt.mem.host(out);

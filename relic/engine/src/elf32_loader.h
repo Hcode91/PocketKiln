@@ -18,6 +18,7 @@ struct Import {
 
 struct Module {
     std::string name;
+    uint32_t text_size = 0;  // the read-only part at the start of the image
     gaddr base = 0;
     uint32_t size = 0;
     std::vector<std::string> needed;              // DT_NEEDED

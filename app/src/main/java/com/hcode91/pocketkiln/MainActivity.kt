@@ -451,6 +451,15 @@ class MainActivity : Activity() {
         val gap = { LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) } }
         p.addView(Ui.button(this, "Play", R.drawable.ic_play, true) { d.dismiss(); relic.launch(g) },
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20f) })
+        if (g.apk != null) {   // kept and run inside PocketKiln: not an installed app, so none of the options for those
+            p.addView(Ui.text(this, "Runs inside PocketKiln: this phone can't install 32-bit games.", 12f, Ui.TEXT_DIM).apply { setPadding(dp(4f), dp(8f), dp(4f), 0) })
+            p.addView(Ui.text(this, "This game", 13f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(20f), 0, 0) })
+            p.addView(Ui.button(this, "Game log", R.drawable.ic_report, false) { d.dismiss(); relic.openGlobalLog() }, gap())
+            p.addView(Ui.button(this, "Remove", R.drawable.ic_close, false) { d.dismiss(); relic.uninstall(g) }, gap())
+            sheet = d
+            d.show()
+            return
+        }
         p.addView(Ui.text(this, "Saves", 13f, Ui.TEXT_DIM, bold = true).apply { setPadding(dp(4f), dp(20f), 0, 0) })
         p.addView(Ui.button(this, "Back up saves", R.drawable.ic_download, false) { d.dismiss(); relic.backupSaves(g) }, gap())
         p.addView(Ui.button(this, "Restore saves", R.drawable.ic_folder, false) { d.dismiss(); relic.restoreSaves(g) }, gap())

@@ -84,6 +84,7 @@ Module Elf32Loader::load(const std::string &name, const std::vector<uint8_t> &f,
             if (p.offset + p.filesz > f.size()) throw std::runtime_error("segment outside file");
             std::memcpy(mem_.host(m.base + p.vaddr), f.data() + p.offset, p.filesz);
         }
+        if (p.type == PT_LOAD && !(p.flags & 2)) m.text_size = std::max(m.text_size, p.vaddr + p.memsz - lo);
         if (p.type == PT_DYNAMIC) dyn_vaddr = p.vaddr;
         if (p.type == 0x70000001) {  // PT_ARM_EXIDX
             m.exidx = m.base + p.vaddr;

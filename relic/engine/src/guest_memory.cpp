@@ -21,7 +21,22 @@ GuestMemory::~GuestMemory() {
 bool GuestMemory::commit(gaddr addr, uint32_t size) {
     uint64_t start = addr & ~0xfffull;
     uint64_t end = (static_cast<uint64_t>(addr) + size + 0xfff) & ~0xfffull;
-    return mprotect(base_ + start, end - start, PROT_READ | PROT_WRITE) == 0;
+    if (mprotect(base_ + start, end - start, PROT_READ | PROT_WRITE) != 0) return false;
+    mark(start, end, true);
+    return true;
+}
+
+void GuestMemory::mark(uint64_t start, uint64_t end, bool on) {
+    for (uint64_t p = start >> 12; p < end >> 12; p++) {
+        uint64_t bit = 1ull << (p & 63);
+        if (on) pages_[p >> 6].fetch_or(bit);
+        else pages_[p >> 6].fetch_and(~bit);
+    }
+}
+
+void GuestMemory::decommit(gaddr addr, uint32_t size) {
+    mark(addr, static_cast<uint64_t>(addr) + size, false);
+    mmap(base_ + addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
 }
 
 gaddr GuestMemory::reserve_region(uint32_t size, uint32_t align) {

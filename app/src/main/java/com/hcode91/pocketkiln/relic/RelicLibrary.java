@@ -64,6 +64,10 @@ public final class RelicLibrary extends ContextWrapper {
         public Drawable icon;
         /** The game's own OUYA tile (drawable "ouya_icon"), else its Android TV banner, else null. */
         public Drawable tile;
+        /** A game kept inside PocketKiln (not installed) and run by its 32-bit engine: its APK and engine. Otherwise null. */
+        public File apk;
+        public String engine;
+        int version, orientation;
     }
 
     private final Activity activity;
@@ -102,6 +106,7 @@ public final class RelicLibrary extends ContextWrapper {
     public List<Game> games() {
         PackageManager pm = getPackageManager();
         Map<String, Game> found = new LinkedHashMap<>();
+        for (Game g : insideGames()) found.put(g.pkg, g);
         for (ResolveInfo ri : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(OUYA_GAME), 0))
             addGame(found, pm, ri.activityInfo.packageName);
         for (String pkg : new HashSet<>(prefs().getStringSet("imported", new HashSet<>()))) addGame(found, pm, pkg);
@@ -149,6 +154,7 @@ public final class RelicLibrary extends ContextWrapper {
 
     /** Starts a game through its launch intent (or its OUYA launcher activity), with the launch recorded in the global log. */
     public void launch(Game g) {
+        if (g.apk != null) { launchInside(g); return; }
         LaunchLogging.begin(this,g.label.toString(),g.pkg,g.pkg,"Installed Android game");
         Intent i = getPackageManager().getLaunchIntentForPackage(g.pkg);
         if (i == null) {
@@ -166,10 +172,122 @@ public final class RelicLibrary extends ContextWrapper {
         catch(RuntimeException error){LaunchLogging.append(this,g.label.toString(),"Launch failed",error.toString());LaunchLogging.finish(this);Toast.makeText(this,"Could not launch game: "+error.getMessage(),Toast.LENGTH_LONG).show();}
     }
 
+    // ------------------------------------------------------------ games kept inside PocketKiln
+
+    private static final Map<String, Game> insideCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private File insideDir() { return new File(RelicDirs.files(this), "inside"); }
+
+    /** The games Android can't install here, which PocketKiln keeps and runs itself: files/relic/inside/<package>/<engine>.apk. */
+    private List<Game> insideGames() {
+        List<Game> out = new ArrayList<>();
+        File[] dirs = insideDir().listFiles();
+        if (dirs != null) for (File dir : dirs) for (String engine : new String[]{"unity", "gamemaker"}) {
+            File apk = new File(dir, engine + ".apk");
+            if (!apk.isFile()) continue;
+            String key = apk.getPath() + "|" + apk.lastModified() + "|" + apk.length();
+            Game g = insideCache.get(key);
+            if (g == null) {
+                g = readInside(apk, dir.getName(), engine);
+                insideCache.put(key, g);
+            }
+            out.add(g);
+        }
+        return out;
+    }
+
+    /** Name, icon and screen direction from the APK itself. */
+    private Game readInside(File apk, String pkg, String engine) {
+        PackageManager pm = getPackageManager();
+        Game g = new Game();
+        g.pkg = pkg;
+        g.apk = apk;
+        g.engine = engine;
+        g.label = pkg;
+        g.icon = pm.getDefaultActivityIcon();
+        g.version = 1;
+        g.orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+        android.content.pm.PackageInfo info = pm.getPackageArchiveInfo(apk.getPath(), PackageManager.GET_ACTIVITIES);
+        if (info == null || info.applicationInfo == null) return g;
+        info.applicationInfo.sourceDir = info.applicationInfo.publicSourceDir = apk.getPath();
+        g.version = (int) info.getLongVersionCode();
+        g.label = pm.getApplicationLabel(info.applicationInfo);
+        g.icon = pm.getApplicationIcon(info.applicationInfo);
+        try {
+            android.content.res.Resources res = pm.getResourcesForApplication(info.applicationInfo);
+            int id = res.getIdentifier("ouya_icon", "drawable", pkg);
+            if (id != 0) g.tile = res.getDrawable(id, null);
+        } catch (Exception | OutOfMemoryError ignored) {}
+        if (info.activities != null) for (android.content.pm.ActivityInfo a : info.activities)
+            if (a.screenOrientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    || a.screenOrientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT) {
+                if (a.name.toLowerCase(java.util.Locale.ROOT).contains("unity") || a.name.startsWith(pkg)) g.orientation = a.screenOrientation;
+            }
+        return g;
+    }
+
+    private void launchInside(Game g) {
+        boolean unity = "unity".equals(g.engine);
+        LaunchLogging.begin(this, g.label.toString(), g.pkg, getPackageName(), unity ? "32-bit Unity engine" : "Translated GameMaker engine");
+        Intent i = unity ? new Intent(this, UnityGameActivity.class) : new Intent(this, GameActivity.class);
+        activity.startActivity(i.putExtra(GameActivity.EXTRA_APK, g.apk.getPath()).putExtra(GameActivity.EXTRA_PKG, g.pkg)
+                .putExtra(GameActivity.EXTRA_NAME, g.label.toString()).putExtra(UnityGameActivity.EXTRA_VERSION, g.version)
+                .putExtra(UnityGameActivity.EXTRA_ORIENTATION, g.orientation));
+    }
+
+    /** Offers to keep a game that can't be installed on this phone and run it here. */
+    private void offerInside(Uri uri, ApkRepairAssessment.Result a) {
+        boolean unity = "unity".equals(a.runsInside);
+        new AlertDialog.Builder(activity).setTitle("Play it inside PocketKiln?")
+                .setMessage("This game is 32-bit only, so Android can't install it on this phone. It's made with " + (unity ? "Unity" : "GameMaker")
+                        + ", and PocketKiln has its own way to run those.\n\nPocketKiln keeps a copy of the game and plays it from this library. Nothing is installed.\n\n"
+                        + "This is new: some games won't start or will have problems yet.")
+                .setPositiveButton("Add game", (d, w) -> addInside(uri, a)).setNegativeButton("Cancel", null).show();
+    }
+
+    private void addInside(Uri uri, ApkRepairAssessment.Result a) {
+        if (!a.packageName.matches("[A-Za-z0-9_.]+")) return;
+        showProgress("Adding the game…");
+        new Thread(() -> {
+            File dir = new File(insideDir(), a.packageName), part = new File(dir, a.runsInside + ".part"), apk = new File(dir, a.runsInside + ".apk");
+            String error = null;
+            try {
+                if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("can't make the game's folder");
+                try (java.io.InputStream in = getContentResolver().openInputStream(uri); java.io.OutputStream out = new java.io.FileOutputStream(part)) {
+                    if (in == null) throw new java.io.IOException("can't open the file");
+                    byte[] buffer = new byte[1 << 16];
+                    for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
+                }
+                if (!part.renameTo(apk)) throw new java.io.IOException("can't save the game");
+            } catch (java.io.IOException | RuntimeException e) {
+                part.delete();
+                error = e.getMessage();
+            }
+            String failed = error;
+            hideProgress();
+            ui.post(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                host.refresh();
+                if (failed != null) new AlertDialog.Builder(activity).setTitle("The game wasn't added").setMessage(failed).setPositiveButton("OK", null).show();
+                else Toast.makeText(this, "Added. It's in your library.", Toast.LENGTH_LONG).show();
+            });
+        }, "relic-add-inside").start();
+    }
+
+    private void removeInside(Game g) {
+        new AlertDialog.Builder(activity).setTitle("Remove " + g.label + "?")
+                .setMessage("This removes PocketKiln's copy of the game. Its saves stay, so they're there if you add it again.")
+                .setPositiveButton("Remove", (d, w) -> {
+                    g.apk.delete();
+                    File dir = g.apk.getParentFile();
+                    if (dir != null) dir.delete();
+                    host.refresh();
+                }).setNegativeButton("Cancel", null).show();
+    }
+
     // ------------------------------------------------------------ a game's options
 
     public void appInfo(Game g) { activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + g.pkg))); }
-    public void uninstall(Game g) { activity.startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + g.pkg))); }
+    public void uninstall(Game g) { if (g.apk != null) removeInside(g); else activity.startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + g.pkg))); }
     public void captureLog(Game g) { activity.startActivity(new Intent(this, CrashCaptureActivity.class).putExtra("package", g.pkg).putExtra("capture", true)); }
     public void saveLog(Game g) { logFor = g.pkg; GameLogSave.choose(activity, g.pkg, g.label.toString(), SAVE_LOG); }
     public void report(Game g) { GameLogSave.report(activity, g.label.toString(), g.pkg); }
@@ -374,6 +492,7 @@ public final class RelicLibrary extends ContextWrapper {
      * repair.
      */
     private void showApkAssessment(Uri uri,ApkRepairAssessment.Result assessment) {
+        if(assessment.runsInside!=null){offerInside(uri,assessment);return;}
         if(assessment.wrongCpu!=null){   // no conversion changes this: Android would refuse the install at the very end
             android.util.Log.i("PocketKiln","adding "+assessment.packageName+": made for "+assessment.wrongCpu+", this phone runs "+java.util.Arrays.toString(android.os.Build.SUPPORTED_ABIS));
             new AlertDialog.Builder(activity).setTitle("This phone can't run this game").setMessage(InstallReceiver.wrongCpu(assessment.wrongCpu)).setPositiveButton("OK",null).show();

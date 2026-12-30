@@ -197,6 +197,14 @@
             android:screenOrientation="sensorLandscape"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation" />
+        <!-- 32-bit Unity games this phone can't install, run by PocketKiln's own copy of their engine's world -->
+        <activity
+            android:name=".relic.UnityGameActivity"
+            android:process=":relicunity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboardHidden|keyboard|navigation|touchscreen" />
         <activity android:name=".relic.StoreActivity" android:exported="false" android:theme="@style/RelicTheme"
             android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity android:name=".relic.StoreGameActivity" android:exported="false" android:theme="@style/RelicTheme"

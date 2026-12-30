@@ -20,6 +20,8 @@ public:
 
     // Call a guest function (ARM or Thumb) with up to N 32-bit args; returns r0 | r1 << 32.
     uint64_t call(gaddr fn, const std::vector<uint32_t> &args = {});
+    // The same, on a stack of its own choosing (used to run a signal handler below the interrupted code's frame).
+    uint64_t call_at(gaddr stack_top, gaddr fn, const std::vector<uint32_t> &args);
 
     // Registers of the current call.
     uint32_t &reg(int i);
@@ -42,6 +44,16 @@ public:
     gaddr errno_addr = 0;
     void set_errno(int e);
 
+    // Ask the CPU (and any nested one) to leave its run loop soon, from any thread; Runtime::on_interrupt then runs.
+    void interrupt();
+    // Leave every level of guest code on this thread (pthread_exit).
+    void unwind_thread();
+    bool unwinding = false;
+    void invalidate(gaddr start, uint32_t size);  // guest code changed; any thread
+    uint32_t cpsr() const;
+    void set_cpsr(uint32_t v);
+    gaddr tls = 0;         // the guest thread's TLS block (what "mrc p15, 0, rX, c13, c0, 3" reads)
+
     void halt();           // stop the JIT loop (used by the return sentinel / stops)
     bool returned = false; // set when the called guest function has returned
 
@@ -51,6 +63,7 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<Cpu> child_;
+    std::atomic<Cpu *> child_ptr_{nullptr};
     gaddr stack_top_;
     bool running_ = false;
 };

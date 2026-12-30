@@ -57,7 +57,11 @@ add_library(po_engine STATIC
     src/shims_misc.cpp
     src/fake_jni.cpp
     src/apk.cpp
-    src/yoyo.cpp)
+    src/yoyo.cpp
+    src/unity_threads.cpp
+    src/unity_java.cpp
+    src/unity_shims.cpp
+    src/unity_game.cpp)
 target_include_directories(po_engine PUBLIC src)
 target_link_libraries(po_engine PUBLIC dynarmic ZLIB::ZLIB)
 if(NOT ANDROID)
@@ -66,8 +70,9 @@ if(NOT ANDROID)
 endif()
 
 if(ANDROID)
-    add_library(pocketouya_engine SHARED android/jni_bridge.cpp src/shims_gl.cpp src/shims_gl_generated.cpp)
-    target_link_libraries(pocketouya_engine po_engine GLESv2 log)
+    add_library(pocketouya_engine SHARED android/jni_bridge.cpp android/unity_bridge.cpp
+                src/shims_gl.cpp src/shims_gl_generated.cpp src/unity_egl.cpp)
+    target_link_libraries(pocketouya_engine po_engine EGL GLESv2 aaudio android log)
 endif()
 
 if(NOT ANDROID)

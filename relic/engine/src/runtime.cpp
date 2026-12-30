@@ -15,7 +15,7 @@ static constexpr gaddr kHeapStart = 0x40000000;
 static constexpr gaddr kHeapEnd = 0xF0000000;
 static constexpr uint32_t kHeapCommitStep = 16 << 20;
 
-Runtime::Runtime() : monitor(std::make_unique<Dynarmic::ExclusiveMonitor>(64)) {
+Runtime::Runtime() : monitor(std::make_unique<Dynarmic::ExclusiveMonitor>(128)) {
     heap_start_ = heap_top_ = heap_committed_ = kHeapStart;
     heap_end_ = kHeapEnd;
     return_sentinel_ = thunks.function("__po_return", true);
@@ -51,6 +51,11 @@ void Runtime::alias(const std::string &name, const std::string &target) {
     gaddr t = thunks.function(target, true);
     uint32_t id = (t - thunks.all().front().addr) / 8;
     if (id < handlers_.size() && handlers_[id]) def(name, handlers_[id]);
+}
+
+HostFn Runtime::host_fn(const std::string &name) {
+    uint32_t id = (thunks.function(name, true) - thunks.all().front().addr) / 8;
+    return id < handlers_.size() ? handlers_[id] : HostFn();
 }
 
 gaddr Runtime::resolve_import(const std::string &name, bool is_function) {
@@ -97,7 +102,45 @@ void Runtime::hook(gaddr fn, const std::string &name, HostFn host) {
     }
 }
 
+void Runtime::add_cpu(Cpu *c) { std::lock_guard<std::mutex> lk(cpus_mutex_); cpus_.insert(c); }
+void Runtime::remove_cpu(Cpu *c) { std::lock_guard<std::mutex> lk(cpus_mutex_); cpus_.erase(c); }
+void Runtime::invalidate_code(gaddr start, uint32_t size) {
+    if (!size) return;
+    std::lock_guard<std::mutex> lk(cpus_mutex_);
+    for (Cpu *c : cpus_) c->invalidate(start, size);
+}
+
+gaddr Runtime::map_pages(uint32_t size) {
+    size = (size + 0xffff) & ~0xffffu;  // 64 KB steps: a whole number of pages on every phone
+    std::lock_guard<std::mutex> lk(pages_mutex_);
+    for (auto it = pages_.begin(); it != pages_.end(); ++it) {
+        if (it->second < size) continue;
+        gaddr a = it->first;
+        uint32_t left = it->second - size;
+        pages_.erase(it);
+        if (left) pages_[a + size] = left;
+        return mem.commit(a, size) ? a : 0;
+    }
+    return 0;
+}
+
+void Runtime::unmap_pages(gaddr a, uint32_t size) {
+    // Only whole 64 KB steps inside the range can be given back.
+    gaddr lo = (a + 0xffff) & ~0xffffu, hi = (a + size + 0xffff) & ~0xffffu;
+    if (hi <= lo) return;
+    mem.decommit(lo, hi - lo);
+    std::lock_guard<std::mutex> lk(pages_mutex_);
+    auto next = pages_.lower_bound(lo);
+    if (next != pages_.end() && next->first == hi) { hi += next->second; next = pages_.erase(next); }
+    if (next != pages_.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == lo) { prev->second = hi - prev->first; return; }
+    }
+    pages_[lo] = hi - lo;
+}
+
 void Runtime::dispatch(Cpu &cpu, uint32_t id) {
+    if (id == 0 && linux_syscall && cpu.reg(15) != return_sentinel_ + 4) { linux_syscall(cpu); return; }
     const Thunk *t = thunks.by_svc(id);
     if (id < handlers_.size() && handlers_[id]) {
         if (trace_calls && id != 0) log("-> %s", t ? t->name.c_str() : "?");
@@ -193,10 +236,22 @@ gaddr Runtime::malloc(uint32_t size) {
     return block + 16;  // 16-byte aligned payload
 }
 
+// A bigger block, with a second header just below the aligned address that leads free() back to the real one.
+gaddr Runtime::malloc_aligned(uint32_t align, uint32_t size) {
+    gaddr p = malloc(size + align + 16);
+    if (!p) return 0;
+    gaddr a = (p + 16 + align - 1) & ~(align - 1);
+    mem.write32(a - 16, alloc_size(p) - (a - p));
+    mem.write32(a - 12, 0xA119A119);
+    mem.write32(a - 8, p);
+    return a;
+}
+
 uint32_t Runtime::alloc_size(gaddr p) const { return p ? mem.read32(p - 16) : 0; }
 
 void Runtime::free(gaddr p) {
     if (!p) return;
+    if (mem.read32(p - 12) == 0xA119A119) p = mem.read32(p - 8);
     std::lock_guard<std::mutex> lk(heap_mutex_);
     gaddr block = p - 16;
     if (mem.read32(block + 4) != 0xA110CA7E) {
