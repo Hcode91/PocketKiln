@@ -51,6 +51,7 @@ namespace {
 Controls controls;
 std::mutex lock;                         // everything below that is reached from more than one thread
 std::atomic<int> screenW{2340}, screenH{1080}, quality{1080}, hz{60};
+std::atomic<bool> arms{false};   // walked by pushing off with the hands
 std::atomic<uint64_t> framesShown{0};
 std::atomic<int> state{0};               // 0 nothing asked for a headset yet, 1 started, 2 drawing, 3 wants Vulkan
 std::atomic<float> buzz[2];
@@ -526,19 +527,22 @@ XR WaitSwapchainImage(XrSwapchain, const XrSwapchainImageWaitInfo *) { return XR
 XR ReleaseSwapchainImage(XrSwapchain s, const XrSwapchainImageReleaseInfo *) { HOLD; NEED(s); auto *c = (Swapchain *)s; if (c->held.empty()) return XR_ERROR_CALL_ORDER_INVALID; c->last = c->held.front(); c->held.pop_front(); return XR_SUCCESS; }
 
 XR WaitFrame(XrSession, const XrFrameWaitInfo *, XrFrameState *st) {
-    XrTime period, due;
+    XrTime period, due, passed;
     {
         HOLD; NEED(session); if (!session->running) return XR_ERROR_SESSION_NOT_RUNNING;
-        rate = std::max(30, hz.load()); period = XrTime(1e9 / rate);
+        rate = std::max(30, hz.load());
+        if (arms) rate = std::min(rate, 60.f);                 // such a game works out its speed from its last few pictures: at 120 it walks at half speed
+        period = XrTime(1e9 / rate);
         XrTime t = now(); due = session->nextFrame ? session->nextFrame + period : t;
         if (due < t - period) due = t;                         // fell behind: go on from here
+        passed = session->nextFrame ? due - session->nextFrame : period;
         session->nextFrame = due;
     }
     timespec w{(time_t)(due / 1000000000), (long)(due % 1000000000)};
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &w, nullptr) == EINTR) {}
     HOLD; NEED(session);
     float tw, th; viewSize(tw, th); controls.view(tw, th);
-    before = frame; frame = controls.step(period * 1e-9f);
+    before = frame; frame = controls.step(passed * 1e-9f);
     st->predictedDisplayTime = due + 2 * period; st->predictedDisplayPeriod = period; st->shouldRender = XR_TRUE;
     return XR_SUCCESS;
 }
@@ -653,7 +657,7 @@ JAVA(void, surface)(JNIEnv *env, jclass, jobject s) {
 JAVA(jint, state)(JNIEnv *, jclass) { return state; }
 JAVA(jlong, frames)(JNIEnv *, jclass) { return framesShown; }
 JAVA(jfloat, buzz)(JNIEnv *, jclass, jint h) { return buzz[h & 1].exchange(0); }
-JAVA(void, style)(JNIEnv *, jclass, jint s, jboolean clicks, jboolean camera) { controls.style(s); controls.tapClicks(clicks); controls.camera(camera); }
+JAVA(void, style)(JNIEnv *, jclass, jint s, jboolean clicks, jboolean camera) { controls.style(s); arms = s == vr::ARMS; controls.tapClicks(clicks); controls.camera(camera); }
 JAVA(void, move)(JNIEnv *, jclass, jfloat x, jfloat y) { controls.move(x, y); }
 JAVA(void, turn)(JNIEnv *, jclass, jfloat x, jfloat y) { controls.turnStick(x, y); }
 JAVA(void, look)(JNIEnv *, jclass, jfloat x, jfloat y) { controls.look(x, y); }

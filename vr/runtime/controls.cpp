@@ -7,6 +7,11 @@ namespace {
 constexpr float PI = 3.14159265f;
 /** A holds its grip pose tilted against where it points, as a real controller does. */
 const Pose GRIP{axis({1, 0, 0}, .6f), {0, -.01f, .04f}};
+/** Walking with the arms: how far under the eyes the hands press the floor, how long a push is, how high a hand is lifted
+ *  (above the floor even for a player lying on it: the game only feels a hand that comes down from above),
+ *  how much deeper it presses towards the end of a push (or going uphill it would leave the ground and push nothing). */
+constexpr float STAND = .60f, STRIDE = .84f, LIFT = .32f, PRESS = .2f;
+constexpr float CLIMB_IN = .15f;
 float ease(float t) { t = std::clamp(t, 0.f, 1.f); return t * t * (3 - 2 * t); }
 }
 
@@ -47,11 +52,13 @@ V3 Controls::ray(float x, float y) const { return norm(rot(yawPitch(yaw, pitch),
 /**
  * Where a hand goes when nothing holds it, from the head and turned with the body, for games walked with the arms:
  * the stick makes both hands push the floor back in turn, Jump pushes down with both, Climb pulls down on what is in
- * front. The game does the rest: its own physics turn that into speed.
+ * front. The game does the rest: its own physics turn that into speed. Such a player has no feet and slides like ice,
+ * so standing still means leaning on both hands: that stops a walk, holds on a slope, and lets turning turn on the spot.
  */
 V3 Controls::armTarget(int h, float) {
     float side = h ? 1.f : -1.f;
-    V3 rest{side * .22f, -.32f, -.32f};
+    V3 rest{side * .24f, -STAND, -.02f};
+    if (lift[h] >= 0) rest.y += LIFT * .5f * (1 - std::cos(lift[h] * 2 * PI));
     if (jump >= 0) {                                     // up, then hard down and a little back
         float a = std::clamp(jump / .10f, 0.f, 1.f), b = std::clamp((jump - .10f) / .13f, 0.f, 1.f);
         V3 up{side * .25f, -.45f, -.12f}, down{side * .25f, -1.12f, -.12f};
@@ -66,23 +73,21 @@ V3 Controls::armTarget(int h, float) {
         float v = climb - (h ? .5f : 0);
         v -= std::floor(v);
         // reaching out slowly: a hand that hits the wall fast throws the player off it
-        float out = .30f + 1.2f * (1 - std::exp(-climbTime / 6));
+        float out = .12f + 1.4f * (1 - std::exp(-climbTime / 4));
         V3 high{side * .18f, .42f, -out}, low{side * .2f, -.42f, -out};
-        if (v < .56f) return mix(high, low, v / .56f);
-        float s = (v - .56f) / .44f;
-        V3 p = mix(low, high, ease(s));
-        p.z += .8f * out * std::min(1.f, 2.5f * std::sin(s * PI));   // well clear of the wall, or it would push the player back down
-        return p;
+        float s = std::max(0.f, (v - .56f) / .44f);
+        V3 p = v < .56f ? mix(high, low, v / .56f) : mix(low, high, ease(s));
+        if (v >= .56f) p.z += .8f * out * std::min(1.f, 2.5f * std::sin(s * PI));   // well clear of the wall, or it would push the player back down
+        return mix({rest.x, p.y, rest.z}, p, ease(climbTime / CLIMB_IN));                  // from the body up, and only then to the wall
     }
     if (moving > .01f) {
-        float speed = std::min(1.f, std::hypot(mx, my));
-        float dx = speed > .01f ? mx / speed : 0, dz = speed > .01f ? -my / speed : -1;
-        constexpr float LENGTH = .84f, DEPTH = -.86f;
-        float along, height;
-        if (u < .55f) { along = .5f - u / .55f; height = DEPTH; }
-        else { float s = (u - .55f) / .45f; along = -.5f + ease(s); height = DEPTH + .3f * std::sin(s * PI); }
-        V3 p{side * .24f + dx * along * LENGTH, height, dz * along * LENGTH - .02f};
-        return mix(rest, p, moving);
+        float along, height = -STAND;
+        if (u < .55f) { along = .5f - u / .55f; height -= PRESS * u / .55f; }
+        else {                                           // up, forwards while well clear of steps and slopes, down
+            float s = (u - .55f) / .45f;
+            along = -.5f + ease((s - .1f) / .7f); height += LIFT * std::min(ease(s / .3f), ease((1 - s) / .3f)) - PRESS * (1 - ease(s / .3f));
+        }
+        return {rest.x + wx * along * STRIDE, mix(rest, {0, height, 0}, moving).y, rest.z + wz * along * STRIDE};
     }
     return rest;
 }
@@ -96,13 +101,24 @@ const Frame &Controls::step(float dt) {
     // time passing for the arm movements
     float want = std::min(1.f, std::hypot(mx, my));
     if (mode == ARMS) {
-        if (want > .12f) { moving = std::min(1.f, moving + dt / .14f); phase += dt * (1.1f + 1.1f * want); phase -= std::floor(phase); }
-        else { moving = std::max(0.f, moving - dt / .10f); if (moving == 0) phase = .3f; }
+        bool go = want > .12f;
+        // the push grows and turns smoothly: whatever a hand on the floor does, the player does the other way
+        float grow = 1 - std::exp(-dt / (go ? .07f : .04f)), size = go ? std::min(1.f, .25f + .75f * want) / std::max(want, .01f) : 0;
+        wx += (mx * size - wx) * grow; wz += (-my * size - wz) * grow;
+        if (go) { moving = std::min(1.f, moving + dt / .14f); phase += dt * (1.1f + 1.1f * want); phase -= std::floor(phase); }
+        else { moving = std::max(0.f, moving - dt / .10f); if (moving == 0) phase = .275f, wx = wz = 0; }   // one hand mid push, the other passing it
         if (b & CLIMB) { climb += dt * 2; if (climb > 1) climb -= 1; climb = std::max(climb, .02f); climbTime += dt; } else climb = climbTime = 0;
         jumpWait -= dt;
+        // Standing still, one hand and then the other is lifted and put down again now and then: after the game moved
+        // the player somewhere else both may be under the floor, holding nothing. While turning it is both at once,
+        // because on one hand the player would swing round it.
+        bool turning = std::fabs(std::remainder(yaw - lastYaw, 2 * PI)) > 1e-4f; lastYaw = yaw;
+        for (float &l : lift) if (l >= 0 && (l += dt / .4f) >= 1) l = -1;
+        if (moving > 0 || climb > 0 || jump >= 0) again = 2;
+        else if ((again -= dt) <= 0) { again = 2; if (turning) lift[0] = lift[1] = 0; else lift[other] = 0, other = 1 - other; }
         if ((b & JUMP) && jump < 0 && jumpWait <= 0) jump = 0;
         if (jump >= 0) { jump += dt; if (jump > .245f) { jump = -1; jumpWait = .22f; } }
-    } else moving = climb = 0, jump = -1;
+    } else moving = climb = wx = wz = 0, jump = -1;
 
     Q body = axis({0, 1, 0}, yaw), headTurn = yawPitch(yaw, pitch);
     Pose head{headTurn, {0, HEAD, 0}};
@@ -120,7 +136,7 @@ const Frame &Controls::step(float dt) {
         c.age += dt;
         bool busy = mode == ARMS && (moving > .01f || climb > 0 || jump >= 0);
         V3 to; Q turn;
-        if (mode == ARMS) { to = armTarget(h, dt); turn = headTurn; }
+        if (mode == ARMS) { to = armTarget(h, dt); turn = body; }          // looking up or down moves no hand off the floor
         else { to = rot(conj(body), rot(headTurn, {side * .17f, -.2f, -.42f})); turn = headTurn; }   // held up in front, pointing where you look
         // follow quickly, but never jump: a hand is thrown by its speed
         float follow = busy ? 1.f : 1 - std::exp(-dt * 18);

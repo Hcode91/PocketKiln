@@ -90,7 +90,9 @@ private:
     Tap taps[2];
     Cam seen[2];
     V3 local[2] = {{-.2f, -.35f, -.35f}, {.2f, -.35f, -.35f}};   // hands from the head, turned with the body
-    float phase = 0, climb = 0, climbTime = 0, jump = -1, jumpWait = 0, moving = 0;
+    float phase = 0, climb = 0, climbTime = 0, jump = -1, jumpWait = 0, moving = 0, again = .3f, lastYaw = 0, lift[2] = {-1, -1};
+    int other = 0;
+    float wx = 0, wz = 0;            // which way the hands push, and how far (1 = a full push)
     Frame f;
     bool first = true;
 };

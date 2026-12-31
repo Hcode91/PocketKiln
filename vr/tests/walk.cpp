@@ -18,7 +18,7 @@ struct World { float wall = -1e9f; float R = .05f;
     }
 };
 struct Player {
-    World w; V3 head{0, .56f, 0}, vel, last[2], hist[8]; int hi = 0; bool was[2] = {}, init = false; float top = 0;
+    World w; V3 head{0, .49f, 0}, vel, last[2], hist[8]; int hi = 0; bool was[2] = {}, init = false; float top = 0;
     int touches = 0;
     void step(const Frame &f, float dt) {
         V3 cur[2], fin[2], move[2]; bool touch[2];
@@ -46,7 +46,7 @@ struct Player {
         if (was[0] || was[1]) { float s = len(avg); if (s > .4f) vel = s * 1.1f > 6.5f ? norm(avg) * 6.5f : avg * 1.1f; }
         vel.y -= 9.8f * dt;
         head = head + vel * dt;
-        if (head.y < .56f) { head.y = .56f; if (vel.y < 0) vel.y = 0; vel.x *= .9f; vel.z *= .9f; }   // the body lands, with friction
+        if (head.y < .49f) { head.y = .49f; if (vel.y < 0) vel.y = 0; }   // the body lands, and slides like ice
         if (head.z < w.wall + .15f) { head.z = w.wall + .15f; vel.z = std::max(0.f, vel.z); }
         top = std::max(top, head.y);
     }
@@ -63,6 +63,11 @@ int main() {
         check(std::fabs(p.head.x) < .8f, "keeps straight, metres aside", p.head.x);
         check(p.top < 1.6f, "doesn't bounce about, highest head", p.top);
         c.move(0, 0); run(p, c, 1); float z = p.head.z; run(p, c, 1); check(std::fabs(p.head.z - z) < .1f, "stops, metres after", p.head.z - z);
+    }
+    for (float down : {0.f, -.04f, .04f}) {              // standing still, looking about: nobody may go anywhere
+        Player p; Controls c; c.style(ARMS); run(p, c, 1); V3 from = p.head;
+        for (int i = 0; i < 400; ++i) { c.look(.03f, i < 30 ? down : 0); p.step(c.step(dt), dt); }
+        run(p, c, 5); check(std::hypot(p.head.x - from.x, p.head.z - from.z) < .5f && len(p.vel) < .3f, "looks about without going anywhere, metres", std::hypot(p.head.x - from.x, p.head.z - from.z));
     }
     { Player p; Controls c; c.style(ARMS); c.look(-1.5707963f, 0); c.move(0, 1); run(p, c, 3); check(p.head.x > 4, "walks where it looks (right)", p.head.x); }
     { Player p; Controls c; c.style(ARMS); c.move(-1, 0); run(p, c, 3); check(p.head.x < -4, "steps left", p.head.x); }
