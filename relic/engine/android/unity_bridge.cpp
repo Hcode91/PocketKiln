@@ -1,9 +1,11 @@
 // PocketKiln - the phone side of the Unity host (relic/UnityEngine.java, UnityGameActivity.java): the game's main
 // thread, its window, sound through AAudio, and input coming in from the activity.
 #include "shims_gl.h"
+#include "corona_game.h"
 #include "shiva_game.h"
 
 #include <aaudio/AAudio.h>
+#include <android/bitmap.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <condition_variable>
@@ -58,9 +60,55 @@ template <typename F> void to_java(const char *name, const char *sig, F call) {
         if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
         attached = true;
     }
+    env->PushLocalFrame(32);  // the game's thread never returns to Java, which would free these
     if (jmethodID m = env->GetStaticMethodID(g_cls, name, sig)) call(env, m);
     if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+    env->PopLocalFrame(nullptr);
     if (attached) g_vm->DetachCurrentThread();
+}
+
+// Copies a Bitmap's pixels out, row by row, and frees it.
+bool take_bitmap(JNIEnv *env, jobject b, UnityPlatform::Picture &out) {
+    if (!b) return false;
+    AndroidBitmapInfo i{};
+    void *p = nullptr;
+    bool ok = AndroidBitmap_getInfo(env, b, &i) == 0 && (i.format == ANDROID_BITMAP_FORMAT_RGBA_8888 || i.format == ANDROID_BITMAP_FORMAT_A_8) && AndroidBitmap_lockPixels(env, b, &p) == 0;
+    if (ok) {
+        out.width = static_cast<int>(i.width);
+        out.height = static_cast<int>(i.height);
+        out.alpha_only = i.format == ANDROID_BITMAP_FORMAT_A_8;
+        size_t row = i.width * (out.alpha_only ? 1u : 4u);
+        out.pixels.resize(row * i.height);
+        for (uint32_t y = 0; y < i.height; y++) std::memcpy(&out.pixels[y * row], static_cast<const uint8_t *>(p) + y * i.stride, row);
+        AndroidBitmap_unlockPixels(env, b);
+    }
+    env->CallVoidMethod(b, env->GetMethodID(env->GetObjectClass(b), "recycle", "()V"));
+    return ok;
+}
+jbyteArray jbytes(JNIEnv *env, const std::vector<uint8_t> &d) {
+    jbyteArray a = env->NewByteArray(static_cast<jsize>(d.size()));
+    if (a) env->SetByteArrayRegion(a, 0, static_cast<jsize>(d.size()), reinterpret_cast<const jbyte *>(d.data()));
+    return a;
+}
+// Text from a game: NewStringUTF only takes well-formed (modified) UTF-8, so it goes through UTF-16.
+jstring jtext(JNIEnv *env, const std::string &s) {
+    std::vector<jchar> u;
+    for (size_t i = 0; i < s.size();) {
+        auto c = static_cast<unsigned char>(s[i]);
+        int n = c < 0x80 ? 0 : c >= 0xc2 && c < 0xe0 ? 1 : c >= 0xe0 && c < 0xf0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : -1;
+        uint32_t v = n <= 0 ? c : c & (0x3f >> n);
+        bool good = n >= 0 && i + static_cast<size_t>(n) < s.size();
+        for (int k = 1; good && k <= n; k++) {
+            auto d = static_cast<unsigned char>(s[i + static_cast<size_t>(k)]);
+            good = (d & 0xc0) == 0x80;
+            v = v << 6 | (d & 0x3f);
+        }
+        if (!good) { u.push_back('?'); i++; continue; }
+        if (v >= 0x10000) { v -= 0x10000; u.push_back(static_cast<jchar>(0xd800 | v >> 10)); u.push_back(static_cast<jchar>(0xdc00 | (v & 0x3ff))); }
+        else u.push_back(static_cast<jchar>(v));
+        i += static_cast<size_t>(n) + 1;
+    }
+    return env->NewString(u.data(), static_cast<jsize>(u.size()));
 }
 
 bool audio_open(Host &h, int rate, int frames) {
@@ -163,7 +211,8 @@ FN(void, start)(JNIEnv *env, jclass cls, jstring engine, jstring apk, jstring di
     g_cls = static_cast<jclass>(env->NewGlobalRef(cls));
     g_host = new Host;
     Host &h = *g_host;
-    if (jstr(env, engine) == "shiva") h.game = std::make_unique<ShivaGame>(jstr(env, apk), jstr(env, dir));
+    if (jstr(env, engine) == "corona") h.game = std::make_unique<CoronaGame>(jstr(env, apk), jstr(env, dir));
+    else if (jstr(env, engine) == "shiva") h.game = std::make_unique<ShivaGame>(jstr(env, apk), jstr(env, dir));
     else h.game = std::make_unique<UnityGame>(jstr(env, apk), jstr(env, dir));
     UnityGame &g = *h.game;
     g.package = jstr(env, pkg);
@@ -201,6 +250,40 @@ FN(void, start)(JNIEnv *env, jclass cls, jstring engine, jstring apk, jstring di
             r = e->CallStaticIntMethod(g_cls, m, e->NewStringUTF(op.c_str()), id, e->NewStringUTF(path.c_str()), static_cast<double>(volume), loop, static_cast<double>(pitch));
         });
         return r;
+    };
+    p.decode_picture = [](const std::vector<uint8_t> &file, int sample, UnityPlatform::Picture &out) {
+        bool ok = false;
+        to_java("picture", "([BI)Landroid/graphics/Bitmap;", [&](JNIEnv *e, jmethodID m) {
+            jobject b = e->CallStaticObjectMethod(g_cls, m, jbytes(e, file), sample);
+            if (!e->ExceptionCheck()) ok = take_bitmap(e, b, out);
+        });
+        return ok;
+    };
+    p.draw_text = [](const UnityPlatform::Text &t, UnityPlatform::Picture &out) {
+        bool ok = false;
+        to_java("text", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;FZIIILjava/lang/String;)Landroid/graphics/Bitmap;", [&](JNIEnv *e, jmethodID m) {
+            jobject b = e->CallStaticObjectMethod(g_cls, m, jtext(e, t.text), jtext(e, t.font), jtext(e, t.font_file), static_cast<double>(t.size), t.bold, t.wrap, t.clip_width,
+                                                  t.clip_height, jtext(e, t.align));
+            if (!e->ExceptionCheck()) ok = take_bitmap(e, b, out);
+        });
+        return ok;
+    };
+    p.digest = [](const std::string &kind, const std::string &key, const std::vector<uint8_t> &data) {
+        std::vector<uint8_t> out;
+        to_java("digest", "(Ljava/lang/String;Ljava/lang/String;[B)[B", [&](JNIEnv *e, jmethodID m) {
+            auto r = static_cast<jbyteArray>(e->CallStaticObjectMethod(g_cls, m, jtext(e, kind), jtext(e, key), jbytes(e, data)));
+            if (e->ExceptionCheck() || !r) return;
+            out.resize(static_cast<size_t>(e->GetArrayLength(r)));
+            e->GetByteArrayRegion(r, 0, static_cast<jsize>(out.size()), reinterpret_cast<jbyte *>(out.data()));
+        });
+        return out;
+    };
+    p.show_alert = [](const std::string &title, const std::string &text, const std::vector<std::string> &buttons) {
+        to_java("alert", "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V", [&](JNIEnv *e, jmethodID m) {
+            jobjectArray b = e->NewObjectArray(static_cast<jsize>(buttons.size()), e->FindClass("java/lang/String"), nullptr);
+            for (size_t i = 0; i < buttons.size(); i++) e->SetObjectArrayElement(b, static_cast<jsize>(i), jtext(e, buttons[i]));
+            e->CallStaticVoidMethod(g_cls, m, jtext(e, title), jtext(e, text), b);
+        });
     };
     p.scene = [](int n) { to_java("scene", "(I)V", [n](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, n); }); };
     p.set_screen_size = [](int w, int h2) { to_java("screenSize", "(II)V", [w, h2](JNIEnv *e, jmethodID m) { e->CallStaticVoidMethod(g_cls, m, w, h2); }); };
@@ -318,6 +401,7 @@ FN(void, pads)(JNIEnv *env, jclass, jintArray ids, jobjectArray names, jobjectAr
 }
 
 FN(void, text)(JNIEnv *env, jclass, jstring s, jboolean done, jboolean canceled) { if (g_host) g_host->game->text_input(jstr(env, s), done, canceled); }
+FN(void, alertResult)(JNIEnv *, jclass, jint button) { if (g_host) g_host->game->alert_result(button); }
 FN(void, videoFinished)(JNIEnv *, jclass) { if (g_host) g_host->game->video_finished(); }
 
 FN(jstring, log)(JNIEnv *env, jclass) {

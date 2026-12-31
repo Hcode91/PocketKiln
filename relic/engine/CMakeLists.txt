@@ -63,7 +63,8 @@ add_library(po_engine STATIC
     src/unity_shims.cpp
     src/unity_game.cpp
     src/unity_old.cpp
-    src/shiva_game.cpp)
+    src/shiva_game.cpp
+    src/corona_game.cpp)
 target_include_directories(po_engine PUBLIC src)
 target_link_libraries(po_engine PUBLIC dynarmic ZLIB::ZLIB)
 if(NOT ANDROID)
@@ -74,7 +75,7 @@ endif()
 if(ANDROID)
     add_library(pocketouya_engine SHARED android/jni_bridge.cpp android/unity_bridge.cpp
                 src/shims_gl.cpp src/shims_gl_generated.cpp src/unity_egl.cpp)
-    target_link_libraries(pocketouya_engine po_engine EGL GLESv2 aaudio android log)
+    target_link_libraries(pocketouya_engine po_engine EGL GLESv2 aaudio android jnigraphics log)
 endif()
 
 if(NOT ANDROID)

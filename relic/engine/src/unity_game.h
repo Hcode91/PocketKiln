@@ -38,6 +38,15 @@ struct UnityPlatform {
     std::vector<std::string> achievements_done;  // ids unlocked before
     // Sound files played by Android's players (MediaPlayer, SoundPool): "load", "play", "stop", "pause", ... on number `id`.
     std::function<int(const std::string &op, int id, const std::string &path, float volume, bool loop, float pitch)> media;
+    // Pictures and text, drawn by Android: RGBA with the colours multiplied by the alpha, or (text) the alpha alone.
+    struct Picture { int width = 0, height = 0; bool alpha_only = false; std::vector<uint8_t> pixels; };
+    std::function<bool(const std::vector<uint8_t> &file, int sample, Picture &out)> decode_picture;  // sample: 1, 2, 4.. times smaller
+    struct Text { std::string text, font, font_file; float size; bool bold; int wrap, clip_width, clip_height; std::string align; };
+    std::function<bool(const Text &, Picture &out)> draw_text;
+    // A message with buttons over the game; alert_result() has the answer (-1: dismissed).
+    std::function<void(const std::string &title, const std::string &text, const std::vector<std::string> &buttons)> show_alert;
+    // A checksum of data ("MD5", "SHA-1", ...), or with a key its HMAC; empty if there is no such kind.
+    std::function<std::vector<uint8_t>(const std::string &kind, const std::string &key, const std::vector<uint8_t> &data)> digest;
     std::function<void(int ms)> vibrate;
     std::function<void(const std::string &url)> open_url;
     std::function<void(const std::string &text, int type, bool multiline, bool secure, const std::string &hint)> show_keyboard;
@@ -80,6 +89,7 @@ public:
     virtual void pads(const std::vector<UnityPad> &p);
     void text_input(const std::string &text, bool done, bool canceled);
     virtual void video_finished();
+    virtual void alert_result(int) {}
     bool video_playing() const { return video_; }
     bool wants_quit() const { return quit_; }
 
@@ -124,6 +134,7 @@ protected:
     void inject(const JRef &event);
     void install_libdl();
     virtual void install_java();
+    void install_audio_track();  // android.media.AudioTrack, for engines whose OpenAL plays through it
     // An achievement the game reports: its id there, and the progress added (or set) in percent.
     void achievement(const std::string &id, float percent, bool absolute = false) { if (platform.achievement) platform.achievement(id, percent, absolute); }
     void install_reflection();

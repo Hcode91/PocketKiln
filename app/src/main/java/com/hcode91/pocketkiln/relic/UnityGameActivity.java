@@ -42,7 +42,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Plays an old 32-bit Unity 4 or ShiVa3D game (made for Android before 64-bit phones) inside PocketKiln, without installing
+ * Plays an old 32-bit Unity, ShiVa3D or Corona game (made for Android before 64-bit phones) inside PocketKiln, without installing
  * it: the game's own engine runs through the 32-bit translator, and this screen gives it a window, touches, controllers,
  * its videos and a keyboard. Lives in its own process so each launch starts from a clean engine.
  */
@@ -88,8 +88,8 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
         };
         root.addView(view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         String engine = in.getStringExtra(EXTRA_ENGINE);
-        gameStick = (engine == null || engine.equals("unity")) && (pkg.endsWith(".gamestick") || madeForGameStick(in.getStringExtra(EXTRA_APK)));
-        controls = new UnityControls(this, root, view, pkg, name, gameStick, new UnityControls.Engine() {
+        gameStick = !"shiva".equals(engine) && (pkg.endsWith(".gamestick") || madeForGameStick(in.getStringExtra(EXTRA_APK)));
+        controls = new UnityControls(this, root, view, pkg, name, gameStick, "corona".equals(engine), new UnityControls.Engine() {
             @Override public void touch(int action, int index, int[] ids, float[] v, long time) {
                 if (video != null || ended) return;
                 if (action == MotionEvent.ACTION_DOWN && taps++ < 40)  // for the log: where taps land
@@ -364,6 +364,24 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
             if (EngineAchievements.forGame(pkg) == null || ended) return;
             UnityEngine.pause(true);
             EngineAchievements.show(this, pkg, saves, () -> { fullScreen(); goOn(); });
+        });
+    }
+    @Override public void alert(String title, String text, String[] buttons) {
+        ui.post(() -> {
+            if (isFinishing()) return;
+            controls.releaseAll();
+            boolean[] answered = {false};
+            java.util.function.IntConsumer done = k -> { if (!answered[0]) { answered[0] = true; UnityEngine.alertResult(k); } };
+            AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle(text.isEmpty() ? title : title + "\n\n" + text)  // a list has no room for a message
+                    .setOnDismissListener(d -> { done.accept(-1); fullScreen(); });
+            if (buttons.length > 3) b.setItems(buttons, (d, k) -> done.accept(k));
+            else {
+                b.setTitle(title).setMessage(text);
+                if (buttons.length > 0) b.setPositiveButton(buttons[0], (d, k) -> done.accept(0));
+                if (buttons.length > 1) b.setNeutralButton(buttons[1], (d, k) -> done.accept(1));
+                if (buttons.length > 2) b.setNegativeButton(buttons[2], (d, k) -> done.accept(2));
+            }
+            b.show();
         });
     }
     @Override public void stopVideo() { ui.post(() -> { if (video != null) video.end(); }); }

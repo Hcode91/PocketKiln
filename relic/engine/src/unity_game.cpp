@@ -466,6 +466,49 @@ JRef UnityGame::list(std::vector<JRef> items) {
 
 // ---- the questions Unity asks
 
+void UnityGame::install_audio_track() {
+    JavaWorld &j = *java_;
+    j.known_classes.insert("android/media/AudioTrack");
+    auto num = [](uint64_t v) { return [v](JCall &) -> uint64_t { return v; }; };
+    j.on("AudioTrack.getMinBufferSize", num(8192));
+    j.on("AudioTrack.<init>", [](JCall &c) -> uint64_t {
+        c.self->num["rate"] = static_cast<uint64_t>(c.i(1));
+        c.self->num["channels"] = c.i(2) == 4 || c.i(2) == 2 ? 1 : 2;
+        c.self->num["bytes"] = c.i(3) == 3 ? 1 : 2;
+        return 0;
+    });
+    j.on("AudioTrack.getState", num(1));
+    j.on("AudioTrack.play", [this](JCall &c) -> uint64_t {
+        int rate = static_cast<int>(c.self->num["rate"]);
+        rt.log("sound: %d Hz, %d channels", rate, static_cast<int>(c.self->num["channels"]));
+        c.self->num["open"] = platform.audio_open && platform.audio_open(rate, 1024);
+        return 0;
+    });
+    j.on("AudioTrack.write", [this](JCall &c) -> uint64_t {
+        int len = c.i(2), ch = static_cast<int>(c.self->num["channels"]), bytes = static_cast<int>(c.self->num["bytes"]);
+        if (!c.o[0] || len <= 0) return 0;
+        int frames = len / (ch * bytes);
+        if (!running_ || !c.self->num["open"]) {  // in the background: time passes, in silence
+            usleep(static_cast<useconds_t>(1000000ll * frames / std::max<int>(static_cast<int>(c.self->num["rate"]), 8000)));
+            return static_cast<uint64_t>(len);
+        }
+        const uint8_t *p = rt.mem.host(c.o[0]->data + static_cast<uint32_t>(c.i(1)));
+        std::vector<int16_t> out(static_cast<size_t>(frames) * 2);
+        for (int f = 0; f < frames; f++)
+            for (int k = 0; k < 2; k++) {
+                int at = f * ch + (ch == 2 ? k : 0);
+                int16_t v;
+                if (bytes == 1) v = static_cast<int16_t>((p[at] - 128) << 8);
+                else std::memcpy(&v, p + at * 2, 2);
+                out[static_cast<size_t>(f * 2 + k)] = v;
+            }
+        platform.audio_write(out.data(), frames);
+        return static_cast<uint64_t>(len);
+    });
+    j.on("AudioTrack.stop", [this](JCall &c) -> uint64_t { if (c.self->num["open"] && platform.audio_close) platform.audio_close(); c.self->num["open"] = 0; return 0; });
+    for (const char *n : {"release", "flush", "pause", "setStereoVolume"}) j.on(std::string("AudioTrack.") + n, num(0));
+}
+
 void UnityGame::install_java() {
     JavaWorld &j = *java_;
     // classes: the game's own, and the parts of Android Unity uses

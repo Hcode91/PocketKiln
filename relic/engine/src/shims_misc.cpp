@@ -141,8 +141,10 @@ void register_misc(Runtime &rt) {
         c.ret(val);
     };
     rt.def("setjmp", save);
+    rt.def("_setjmp", save);
     rt.def("sigsetjmp", save);
     rt.def("longjmp", jump);
+    rt.def("_longjmp", jump);
     rt.def("siglongjmp", jump);
 
     // ---- zlib ----

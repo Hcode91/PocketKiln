@@ -266,9 +266,9 @@ PocketKiln says so when you pick a game whose APK has only 32-bit code.
 
 Some of those games play on 64-bit-only phones anyway, without being installed: when the game was made with **Unity 3.5 to 4**,
 **ShiVa3D** or GameMaker, PocketKiln offers to keep a copy of its APK and run it itself. The game's own 32-bit engine and scripts are
-translated as they run, and PocketKiln answers for Android around them (`relic/engine/src/unity_*.cpp`, `shiva_game.cpp`). The game gets touches
+translated as they run, and PocketKiln answers for Android around them (`relic/engine/src/unity_*.cpp`, `shiva_game.cpp`, `corona_game.cpp`). The game gets touches
 and controllers directly; the back gesture opens a small menu. Online services are always offline. Tried so far: Back to Bed and
-4-Color Taxi (Unity 4.6), Gridlock, Falling Bird, Beat Drift, Codestorm (Unity 4.3), Asteroid 2012 3D (Unity 4.2), Cube Defender (Unity 3.5), Prince of Persia: The Shadow and the Flame (ShiVa3D). Achievements are kept on the phone. Unity 5 and games built with IL2CPP aren't supported yet. Games'
+4-Color Taxi (Unity 4.6), Gridlock, Falling Bird, Beat Drift, Codestorm (Unity 4.3), Asteroid 2012 3D (Unity 4.2), Cube Defender (Unity 3.5), Prince of Persia: The Shadow and the Flame (ShiVa3D), Bloo Kid (Corona SDK). Achievements are kept on the phone. Unity 5 and games built with IL2CPP aren't supported yet. Games'
 own purchase checks are always left unchanged. This part is GPL-3.0 (see [NOTICES.md](NOTICES.md)).
 
 ## Xbox Live Indie Games (XNA)

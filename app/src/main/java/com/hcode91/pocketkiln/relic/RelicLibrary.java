@@ -182,7 +182,7 @@ public final class RelicLibrary extends ContextWrapper {
     private List<Game> insideGames() {
         List<Game> out = new ArrayList<>();
         File[] dirs = insideDir().listFiles();
-        if (dirs != null) for (File dir : dirs) for (String engine : new String[]{"unity", "shiva", "gamemaker"}) {
+        if (dirs != null) for (File dir : dirs) for (String engine : new String[]{"unity", "shiva", "corona", "gamemaker"}) {
             File apk = new File(dir, engine + ".apk");
             if (!apk.isFile()) continue;
             String key = apk.getPath() + "|" + apk.lastModified() + "|" + apk.length();
@@ -222,12 +222,12 @@ public final class RelicLibrary extends ContextWrapper {
         if (info.activities != null) for (android.content.pm.ActivityInfo a : info.activities)
             if (a.screenOrientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     || a.screenOrientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT) {
-                if (a.name.toLowerCase(java.util.Locale.ROOT).contains("unity") || a.name.startsWith(pkg)) g.orientation = a.screenOrientation;
+                if (a.name.toLowerCase(java.util.Locale.ROOT).contains("unity") || a.name.endsWith(".CoronaActivity") || a.name.startsWith(pkg)) g.orientation = a.screenOrientation;
             }
         return g;
     }
 
-    private static String engineName(String engine) { return "unity".equals(engine) ? "Unity" : "shiva".equals(engine) ? "ShiVa3D" : "GameMaker"; }
+    private static String engineName(String engine) { return "unity".equals(engine) ? "Unity" : "shiva".equals(engine) ? "ShiVa3D" : "corona".equals(engine) ? "the Corona SDK" : "GameMaker"; }
 
     /** Whether a game kept here has a list of achievements PocketKiln knows, and showing it. */
     public boolean hasAchievements(Game g) { return g.apk != null && com.hcode91.pocketkiln.EngineAchievements.forGame(g.pkg) != null; }

@@ -278,6 +278,7 @@ void register_stdio(Runtime &rt) {
     rt.def("ftell", [F](Cpu &c) { FILE *f = F(c, 0); c.ret(f ? static_cast<uint32_t>(std::ftell(f)) : -1u); });
     rt.def("ftello", [F](Cpu &c) { FILE *f = F(c, 0); c.ret(f ? static_cast<uint32_t>(ftello(f)) : -1u); });
     rt.def("fgetpos", [&rt, F](Cpu &c) { FILE *f = F(c, 0); rt.mem.write32(c.arg(1), f ? static_cast<uint32_t>(std::ftell(f)) : 0); c.ret(0); });
+    rt.def("fsetpos", [&rt, F](Cpu &c) { FILE *f = F(c, 0); c.ret(f ? static_cast<uint32_t>(std::fseek(f, static_cast<long>(rt.mem.read32(c.arg(1))), SEEK_SET)) : -1u); });
     rt.def("fflush", [F](Cpu &c) { FILE *f = F(c, 0); c.ret(static_cast<uint32_t>(std::fflush(f))); });
     rt.def("fgetc", [F](Cpu &c) { FILE *f = F(c, 0); c.ret(f ? static_cast<uint32_t>(std::fgetc(f)) : -1u); });
     rt.def("ungetc", [F](Cpu &c) { FILE *f = F(c, 1); c.ret(f ? static_cast<uint32_t>(std::ungetc(static_cast<int>(c.arg(0)), f)) : -1u); });

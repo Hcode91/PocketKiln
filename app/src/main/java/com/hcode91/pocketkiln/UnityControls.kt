@@ -24,9 +24,9 @@ import kotlin.math.hypot
  * Touch for the old Unity games PocketKiln plays itself (relic/UnityGameActivity): fingers on the picture go to the game
  * as they are; a game that was made for a controller only also gets its moves from the same fingers ([Layout], [Pad]); and
  * on top of either, the player's own control profile (on-screen buttons, gestures, remapped controllers), as every other
- * game has. [gameStick]: the game was made for the GameStick, a TV box that only had a controller.
+ * game has. [corona]: a Corona game, whose scenes aren't known. [gameStick]: the game was made for the GameStick, a TV box that only had a controller.
  */
-class UnityControls(private val a: Activity, private val root: FrameLayout, private val picture: View, private val pkg: String, title: String, gameStick: Boolean, private val out: Engine) {
+class UnityControls(private val a: Activity, private val root: FrameLayout, private val picture: View, private val pkg: String, title: String, gameStick: Boolean, corona: Boolean, private val out: Engine) {
     /** The game's own input. */
     interface Engine {
         fun touch(action: Int, index: Int, ids: IntArray, xyPressure: FloatArray, time: Long)
@@ -49,15 +49,15 @@ class UnityControls(private val a: Activity, private val root: FrameLayout, priv
     private class Layout(val menus: Set<Int>, val steer: Boolean, val clear: FloatArray?, val wide: Float, val hint: String, val pad: Pad? = null)
 
     /**
-     * Fingers as a controller, for a game that knows nothing else. [left]: a finger on the left half is the left stick,
-     * from wherever it lands. [right]: a finger on the right half (or anywhere, without a left stick) holds A ([FIRE]) or
+     * Fingers as a controller, for a game that knows nothing else. [left]: a finger on the left half is the left stick
+     * ([STICK]), the d-pad ([DPAD]) or both, from wherever it lands. [right]: a finger on the right half (or anywhere, without a left stick) holds A ([FIRE]) or
      * is the right stick ([STICK]). [up]: the button held as well while that finger is pushed up. [menuTouch]: the menus
      * take touches; if not, a tap there is A and a swipe the d-pad. [touch]: the game gets the touches while playing too.
      * [buttons]: the rest, as on-screen buttons the player can move or remove.
      */
-    private class Pad(val left: Boolean, val right: Int, val up: Int, val menuTouch: Boolean, val touch: Boolean, val buttons: List<ControlProfile.TouchButton>)
+    private class Pad(val left: Int, val right: Int, val up: Int, val menuTouch: Boolean, val touch: Boolean, val buttons: List<ControlProfile.TouchButton>)
 
-    private val moves = LAYOUTS[pkg] ?: if (gameStick && pkg !in TOUCH_GAMES) ANY_GAMESTICK else null
+    private val moves = LAYOUTS[pkg] ?: if (gameStick && pkg !in TOUCH_GAMES) (if (corona) ANY_CORONA else ANY_GAMESTICK) else null
     /** The fingers' controller, unless a real one is connected. */
     private val pad get() = if (realPad) null else moves?.pad
     private var realPad = false
@@ -208,7 +208,7 @@ class UnityControls(private val a: Activity, private val root: FrameLayout, priv
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                     if (e.actionMasked == MotionEvent.ACTION_DOWN) letGo()
                     val k = e.actionIndex
-                    val left = p.left && e.getX(k) < width / 2f
+                    val left = p.left != NONE && e.getX(k) < width / 2f
                     val f = Finger(e.getPointerId(k), !playing, left, e.getX(k), e.getY(k))
                     // one finger to a stick, and none where the game's menus take the touches themselves
                     if (!(f.menu && p.menuTouch) && !(isStick(p, f) && fingers.any { isStick(p, it) && it.left == left })) fingers += f
@@ -251,8 +251,13 @@ class UnityControls(private val a: Activity, private val root: FrameLayout, priv
         private fun apply(p: Pad) {
             val r = REACH * density
             val l = fingers.find { isStick(p, it) && it.left }
-            axis(MotionEvent.AXIS_X, if (l == null) 0f else ((l.x - l.x0) / r).coerceIn(-1f, 1f))
-            axis(MotionEvent.AXIS_Y, if (l == null) 0f else ((l.y - l.y0) / r).coerceIn(-1f, 1f))
+            val x = if (l == null) 0f else ((l.x - l.x0) / r).coerceIn(-1f, 1f)
+            val y = if (l == null) 0f else ((l.y - l.y0) / r).coerceIn(-1f, 1f)
+            if (p.left and STICK != 0) { axis(MotionEvent.AXIS_X, x); axis(MotionEvent.AXIS_Y, y) }
+            if (p.left and DPAD != 0) {
+                arrows(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, if (abs(x) < 0.3f || abs(x) * 2 < abs(y)) 0 else if (x < 0) -1 else 1, 0)
+                arrows(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, if (abs(y) < 0.45f || abs(y) * 2 < abs(x)) 0 else if (y < 0) -1 else 1, 1)
+            }
             if (p.right == STICK) {
                 val s = fingers.find { isStick(p, it) && !it.left }
                 axis(MotionEvent.AXIS_Z, if (s == null) 0f else ((s.x - s.x0) / r).coerceIn(-1f, 1f))
@@ -265,6 +270,14 @@ class UnityControls(private val a: Activity, private val root: FrameLayout, priv
             invalidate()
         }
         private var pushing = false
+        private val arrow = IntArray(2)
+        private fun arrows(less: Int, more: Int, now: Int, k: Int) {
+            val was = arrow[k]
+            if (now == was) return
+            arrow[k] = now
+            if (was != 0) padKey(if (was < 0) less else more, false)
+            if (now != 0) padKey(if (now < 0) less else more, true)
+        }
 
         private fun letGo() {
             fingers.clear()
@@ -506,6 +519,7 @@ class UnityControls(private val a: Activity, private val root: FrameLayout, priv
         private const val NONE = 0
         private const val FIRE = 1
         private const val STICK = 2
+        private const val DPAD = 4
 
         private const val REQ_EXPORT = 7101
         private const val REQ_IMPORT = 7102
@@ -526,16 +540,19 @@ class UnityControls(private val a: Activity, private val root: FrameLayout, priv
             "net.ShadowBrain.FourColorTaxi" to Layout(setOf(0, 1), true, floatArrayOf(0.70f, 0.78f, 0.84f, 1f), 16f / 9f, "Hold the left or right side to steer"),
             // Falling Bird (GameStick): scenes 0, 1 logos, 2 title, 3 the game; one button, and left/right for its questions
             "com.oneleggedseagull.fallingbird" to Layout(setOf(0, 1, 2), false, null, WIDE, "Tap to flap. The arrows choose an answer, a tap takes it",
-                Pad(false, FIRE, 0, false, false, listOf(button(1, "LEFT", 0.06f, 0.88f, 48, "\u25C0"), button(2, "RIGHT", 0.14f, 0.88f, 48, "\u25B6"), button(3, "B", 0.94f, 0.12f, 44)))),
+                Pad(NONE, FIRE, 0, false, false, listOf(button(1, "LEFT", 0.06f, 0.88f, 48, "\u25C0"), button(2, "RIGHT", 0.14f, 0.88f, 48, "\u25B6"), button(3, "B", 0.94f, 0.12f, 44)))),
             // Asteroid 2012 3D (GameStick): scenes 0 loading, 1 its menus and the game; R1 is the engine
             "com.mspacemedia.asteroid2012gs" to Layout(setOf(0), false, null, WIDE, "Left thumb flies, right thumb fires; push it up for the engine.\nB: secondary weapon   X: bomb   Y: hyperspace",
-                Pad(true, FIRE, KeyEvent.KEYCODE_BUTTON_R1, false, false, listOf(button(1, "Y", 0.95f, 0.36f, 52), button(2, "X", 0.95f, 0.54f, 52), button(3, "B", 0.95f, 0.72f, 52)))),
+                Pad(STICK, FIRE, KeyEvent.KEYCODE_BUTTON_R1, false, false, listOf(button(1, "Y", 0.95f, 0.36f, 52), button(2, "X", 0.95f, 0.54f, 52), button(3, "B", 0.95f, 0.72f, 52)))),
             // Cube Defender (GameStick): scenes 0 logo, 6 menus, 7 tutorial, 1..5 levels; one stick moves, the other shoots
             "com.parkpossegames.cubedefender.gamestick" to Layout(setOf(0, 6), false, null, 16f / 9f, "Left thumb moves, right thumb shoots that way. A tap is A",
-                Pad(true, STICK, 0, false, false, listOf(button(1, "B", 0.94f, 0.12f, 44)))),
+                Pad(STICK, STICK, 0, false, false, listOf(button(1, "B", 0.94f, 0.12f, 44)))),
+            // Bloo Kid (GameStick, Corona): the d-pad walks and moves through the menus, A jumps (held: higher) and chooses
+            "de.eiswuxe.blookid" to Layout(emptySet(), false, null, 16f / 9f, "Left thumb walks, right thumb jumps: hold for higher.\nIn menus the left thumb moves, a tap on the right chooses",
+                Pad(DPAD, FIRE, 0, false, false, listOf(button(1, "B", 0.94f, 0.12f, 44)))),
             // Gridlock (GameStick): scenes 2 cover (takes taps), 3 the game: all four guns move together
             "com.ludometrics.gridlock" to Layout(setOf(0, 1, 2), false, null, WIDE, "Left thumb moves the guns, right thumb fires",
-                Pad(true, FIRE, 0, true, false, listOf(button(1, "B", 0.94f, 0.12f, 44)))),
+                Pad(STICK, FIRE, 0, true, false, listOf(button(1, "B", 0.94f, 0.12f, 44)))),
         )
 
         /** GameStick games with touch controls of their own. */
@@ -543,7 +560,9 @@ class UnityControls(private val a: Activity, private val root: FrameLayout, priv
 
         /** Any other GameStick game: it gets the touches, and a controller on the screen. */
         private val ANY_GAMESTICK = Layout(emptySet(), false, null, WIDE, "This game was made for a controller. Left thumb: the stick",
-            Pad(true, NONE, 0, true, true, listOf(button(1, "A", 0.90f, 0.86f, 56), button(2, "B", 0.96f, 0.68f, 56), button(3, "X", 0.84f, 0.68f, 56), button(4, "Y", 0.90f, 0.50f, 56))))
+            Pad(STICK, NONE, 0, true, true, listOf(button(1, "A", 0.90f, 0.86f, 56), button(2, "B", 0.96f, 0.68f, 56), button(3, "X", 0.84f, 0.68f, 56), button(4, "Y", 0.90f, 0.50f, 56))))
+        /** The same for Corona, where many know the d-pad only (Android made one of the stick for them). */
+        private val ANY_CORONA = Layout(emptySet(), false, null, WIDE, ANY_GAMESTICK.hint, Pad(STICK or DPAD, NONE, 0, true, true, ANY_GAMESTICK.pad!!.buttons))
         private const val WIDE = 99f
     }
 }

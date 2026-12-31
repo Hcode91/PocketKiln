@@ -211,6 +211,7 @@ void register_unity_shims(Runtime &rt, const std::map<std::string, std::string> 
         c.ret(static_cast<uint32_t>(sum));
     });
     rt.alias("getc", "fgetc");
+    rt.alias("__srget", "fgetc");
     rt.alias("putc", "fputc");
     rt.def("putchar", [](Cpu &c) { c.ret(c.arg(0)); });
     rt.def("ferror", ok);
@@ -219,6 +220,30 @@ void register_unity_shims(Runtime &rt, const std::map<std::string, std::string> 
     rt.def("isalnum", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isalnum(static_cast<int>(c.arg(0)))); });
     rt.def("isalpha", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isalpha(static_cast<int>(c.arg(0)))); });
     rt.def("isdigit", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isdigit(static_cast<int>(c.arg(0)))); });
+    rt.def("isprint", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isprint(static_cast<int>(c.arg(0)))); });
+    rt.def("isgraph", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isgraph(static_cast<int>(c.arg(0)))); });
+    static const std::pair<const char *, int (*)(int)> wide[] = {{"iswalpha", ::isalpha}, {"iswcntrl", ::iscntrl}, {"iswdigit", ::isdigit}, {"iswlower", ::islower}, {"iswprint", ::isprint},
+        {"iswpunct", ::ispunct}, {"iswspace", ::isspace}, {"iswupper", ::isupper}, {"iswxdigit", ::isxdigit}};
+    for (auto &w : wide) { auto f = w.second; rt.def(w.first, [f](Cpu &c) { c.ret(c.arg(0) < 128 && f(static_cast<int>(c.arg(0)))); }); }
+    rt.def("wcscmp", [&rt](Cpu &c) {
+        gaddr a = c.arg(0), b = c.arg(1);
+        for (;; a += 4, b += 4) {
+            uint32_t x = rt.mem.read32(a), y = rt.mem.read32(b);
+            if (x != y || !x) { c.ret(static_cast<uint32_t>(x < y ? -1 : x > y)); return; }
+        }
+    });
+    rt.def("wcsncpy", [&rt](Cpu &c) {
+        bool end = false;
+        for (uint32_t i = 0; i < c.arg(2); i++) {
+            uint32_t v = end ? 0 : rt.mem.read32(c.arg(1) + i * 4);
+            end |= !v;
+            rt.mem.write32(c.arg(0) + i * 4, v);
+        }
+        c.ret(c.arg(0));
+    });
+    rt.def("difftime", [](Cpu &c) { c.retd(static_cast<double>(static_cast<int32_t>(c.arg(0))) - static_cast<double>(static_cast<int32_t>(c.arg(1)))); });
+    rt.def("link", fail);
+    rt.def("symlink", fail);
     rt.def("isspace", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isspace(static_cast<int>(c.arg(0)))); });
     rt.def("isxdigit", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::isxdigit(static_cast<int>(c.arg(0)))); });
     rt.def("islower", [](Cpu &c) { c.ret(c.arg(0) < 128 && ::islower(static_cast<int>(c.arg(0)))); });
