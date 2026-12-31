@@ -528,6 +528,15 @@ public final class RelicLibrary extends ContextWrapper {
     private void offerQuest(Uri uri,QuestConverter.Game game) {
         android.util.Log.i("PocketKiln","Quest game "+game.pkg+": "+(game.problem==null?"can be converted, moves by "+(game.arms?"arms":"thumbstick"):game.problem));
         if(game.problem!=null){new AlertDialog.Builder(activity).setTitle("This Quest game can't be added").setMessage(game.problem).setPositiveButton("OK",null).show();return;}
+        if(game.metaAccount){
+            new AlertDialog.Builder(activity).setTitle("This game will probably close by itself")
+                .setMessage("It uses Meta's account library. When that finds none of Meta's headset software, it shuts the game down, and phones don't have that software. PocketKiln doesn't take the library out.\n\nA few games only use it later on, so you can still add this one to see.")
+                .setPositiveButton("Cancel",null).setNegativeButton("Add anyway",(d,w)->chooseQuest(uri,game)).show();
+            return;
+        }
+        chooseQuest(uri,game);
+    }
+    private void chooseQuest(Uri uri,QuestConverter.Game game) {
         LinearLayout content=new LinearLayout(activity);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(22),dp(10),dp(22),dp(8));
         TextView info=new TextView(activity);
         info.setText("PocketKiln gives the game a stand-in headset, so it can be played on this phone's screen. This is experimental: some games won't start.\n\nHow do you want to play?");
@@ -540,7 +549,6 @@ public final class RelicLibrary extends ContextWrapper {
         TextView notes=new TextView(activity);
         StringBuilder n=new StringBuilder("You can change this later with the ⚙ button in the game.");
         if(game.wasOnline)n.append("\n\nIt will run offline. Moving by touch around other players could look like cheating and get your account banned, so online play is left out.");
-        for(String s:game.notes)n.append("\n\n").append(s);
         n.append("\n\nThe copy is signed by this phone. If the original is installed, uninstall it first.");
         notes.setText(n);notes.setAlpha(.8f);content.addView(notes);
         android.widget.ScrollView scroll=new android.widget.ScrollView(activity);scroll.addView(content);
@@ -560,11 +568,12 @@ public final class RelicLibrary extends ContextWrapper {
                 if(!dir.mkdirs())throw new java.io.IOException("can't make a folder to work in");
                 ApkRebuilder.copy(getContentResolver().openInputStream(uri),original);
                 if(dir.getUsableSpace()<original.length()*2+(200L<<20))throw new java.io.IOException("there isn't enough free space on the phone ("+((original.length()*3>>20)+200)+" MB is needed while converting)");
-                byte[] headset,overlay;
+                byte[] headset,overlay,bridge;
                 try(java.io.InputStream in=getResources().openRawResource(R.raw.vr_headset)){headset=ApkRebuilder.readAll(in);}
                 try(java.io.InputStream in=getResources().openRawResource(R.raw.vr_overlay)){overlay=ApkRebuilder.readAll(in);}
+                try(java.io.InputStream in=getResources().openRawResource(R.raw.game_bridge)){bridge=ApkRebuilder.readAll(in);}
                 converting("Adding the stand-in headset…",30);
-                QuestConverter.convert(original,patched,headset,overlay,game.arms,camera,p->converting("Adding the stand-in headset…",30+p*4/10));
+                QuestConverter.convert(original,patched,headset,overlay,bridge,game.arms,camera,p->converting("Adding the stand-in headset…",30+p*4/10));
                 original.delete();
                 converting("Signing it with this phone's key…",75);
                 GameSigner.sign(this,patched,signed);

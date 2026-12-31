@@ -30,7 +30,7 @@ final class QuestConverter {
     static final class Game {
         String pkg = "", problem;                       // problem: why it can't be converted, or null
         boolean arms, wasOnline;                        // walked by pushing off things with the hands; asks for the internet
-        final List<String> notes = new ArrayList<>();
+        boolean metaAccount;                            // has Meta's account library, which closes a game that has none of Meta's software around it
     }
 
     /** What a Quest game is made of, or null when it isn't one. */
@@ -63,7 +63,7 @@ final class QuestConverter {
             if (thirty2 && !loader && g.problem == null) g.problem = "Its headset part is 32-bit only.";
             for (BinaryXml.Node p : root.all("uses-permission")) g.wasOnline |= "android.permission.INTERNET".equals(p.text("name"));
             g.arms = armGame(zip);
-            if (libs.contains("arm64-v8a/libovrplatformloader.so")) g.notes.add("It has Meta's account check. PocketKiln leaves that alone, so if the game insists on it, it may close or stay on its first screen.");
+            g.metaAccount = libs.contains("arm64-v8a/libovrplatformloader.so");
             return g;
         }
     }
@@ -128,6 +128,9 @@ final class QuestConverter {
         if (!start) throw new IllegalArgumentException("The game has no screen to start with");
         app.children.add(new BinaryXml.Node("provider").set("name", BinaryXml.NAME, "com.hcode91.pocketkiln.vr.VrProvider")
                 .set("exported", BinaryXml.EXPORTED, false).set("authorities", BinaryXml.AUTHORITIES, pkg + ".pocketkilnvr").set("initOrder", BinaryXml.INIT_ORDER, BinaryXml.INT, 1000, null));
+        // the game keeps its own log, which PocketKiln can read after a crash (GameLog in the bridge; it answers nobody else)
+        app.children.add(new BinaryXml.Node("provider").set("name", BinaryXml.NAME, GameLogProviderRule.CLASS)
+                .set("exported", BinaryXml.EXPORTED, true).set("authorities", BinaryXml.AUTHORITIES, GameLogProviderRule.authority(pkg)).set("initOrder", BinaryXml.INIT_ORDER, BinaryXml.INT, 1001, null));
         return xml.write();
     }
     private static String name(BinaryXml.Node n) { String s = n.text("name"); return s == null ? "" : s; }
@@ -136,14 +139,15 @@ final class QuestConverter {
     interface Progress { void at(int percent); }
 
     /** Everything but the changed files is copied as it is, still packed: these games are large. Unsigned. */
-    static void convert(File in, File out, byte[] headset, byte[] overlay, boolean arms, boolean camera, Progress progress) throws IOException {
+    static void convert(File in, File out, byte[] headset, byte[] overlay, byte[] bridge, boolean arms, boolean camera, Progress progress) throws IOException {
         Map<String, byte[]> put = new LinkedHashMap<>();
         try (ZipFile zip = new ZipFile(in)) {
             put.put("AndroidManifest.xml", manifest(ApkRebuilder.readBounded(zip.getInputStream(zip.getEntry("AndroidManifest.xml")), 4 << 20)));
             if (zip.getEntry(LOADER) == null) throw new IOException("The game has no OpenXR loader");
             put.put(LOADER, headset);
             int n = 2; while (zip.getEntry("classes" + n + ".dex") != null) n++;
-            put.put(zip.getEntry("classes.dex") == null ? "classes.dex" : "classes" + n + ".dex", overlay);
+            if (zip.getEntry("classes.dex") == null) { put.put("classes.dex", overlay); put.put("classes2.dex", bridge); }
+            else { put.put("classes" + n + ".dex", overlay); put.put("classes" + (n + 1) + ".dex", bridge); }
             put.put(SETTINGS, ("{\"walk\":\"" + (arms ? "arms" : "sticks") + "\",\"play\":\"" + (camera ? "camera" : "touch") + "\"}").getBytes(StandardCharsets.UTF_8));
             put.put(ConversionRecord.ENTRY, ConversionRecord.build(false, true, false, "Quest game: stand-in headset added, offline"));
         } catch (IllegalArgumentException e) { throw new IOException(e.getMessage(), e); }
