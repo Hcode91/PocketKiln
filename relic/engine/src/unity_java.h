@@ -78,6 +78,7 @@ public:
 
     // Call a native method the game registered (or exports): args as 32-bit words after env and this.
     bool has_native(const std::string &cls, const std::string &name);
+    std::string native_sig(const std::string &cls, const std::string &name);  // as registered, "(II)V"
     uint64_t call_native(Cpu &c, const std::string &cls, const std::string &name, const JRef &self,
                          const std::vector<uint32_t> &args, JRef *object = nullptr);  // object: what it returned, if that is one
     uint32_t reflect(const std::string &cls, const std::string &name, const std::string &sig, bool st, bool field) { return member(cls, name, sig, st, field); }
@@ -98,6 +99,7 @@ private:
     std::unordered_map<std::string, JFn> methods_;
     std::map<std::string, std::string> supers_;
     std::map<std::string, gaddr> natives_;
+    std::map<std::string, std::string> native_sigs_;
     std::map<gaddr, gaddr> chars_;  // copies handed out by GetString…Chars
     std::set<std::string> warned_;
 

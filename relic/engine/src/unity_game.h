@@ -127,6 +127,20 @@ protected:
     // An achievement the game reports: its id there, and the progress added (or set) in percent.
     void achievement(const std::string &id, float percent, bool absolute = false) { if (platform.achievement) platform.achievement(id, percent, absolute); }
     void install_reflection();
+
+    // Unity 4.2 and older (unity_old.cpp)
+    bool old_ = false, old_context_ = false;
+    int old_loaded_ = 0;  // 0 nothing, 1 the splash screen was drawn, 2 the game is loaded
+    bool start_old();
+    void surface_old(bool available, int width, int height);
+    bool frame_old();
+    void touch_old(int action, int index, const std::vector<Touch> &points, int64_t time_ms);
+    void key_old(int device, int action, int code, int unicode);
+    void joystick_old(int device, const std::vector<std::pair<int, float>> &axes);
+    void install_java_old();
+    int setting(const std::string &name, int def);
+    std::vector<int> axes_of(int device), pad_ids();
+
     void write_proc_files();
     std::string map_path(const std::string &p);
     JRef device_ref(int id);

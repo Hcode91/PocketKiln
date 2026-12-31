@@ -57,6 +57,7 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
     private SurfaceView view;
     private UnityControls controls;
     private int taps;
+    private boolean gameStick;
     private String pkg;
     private File saves;
     private Achievements.Popup popup;
@@ -86,7 +87,9 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
             }
         };
         root.addView(view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-        controls = new UnityControls(this, root, view, pkg, name, new UnityControls.Engine() {
+        String engine = in.getStringExtra(EXTRA_ENGINE);
+        gameStick = (engine == null || engine.equals("unity")) && (pkg.endsWith(".gamestick") || madeForGameStick(in.getStringExtra(EXTRA_APK)));
+        controls = new UnityControls(this, root, view, pkg, name, gameStick, new UnityControls.Engine() {
             @Override public void touch(int action, int index, int[] ids, float[] v, long time) {
                 if (video != null || ended) return;
                 if (action == MotionEvent.ACTION_DOWN && taps++ < 40)  // for the log: where taps land
@@ -94,6 +97,8 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
                 UnityEngine.touch(action, index, ids, v, time);
             }
             @Override public void key(int action, int code, int unicode, long time) { if (video == null && !ended) UnityEngine.key(0, action, code, unicode, 0, time); }
+            @Override public void padKey(int action, int code, long time) { if (video == null && !ended) UnityEngine.key(UnityControls.PAD_ID, action, code, 0, 0, time); }
+            @Override public void padAxes(float[] v, long time) { if (!ended) UnityEngine.joystick(UnityControls.PAD_ID, UnityControls.PAD_AXES, v, time); }
             @Override public void pause(boolean paused) { if (!paused) ui.postDelayed(() -> goOn(), 200); else if (!ended) UnityEngine.pause(true); }
             @Override public void fullScreen() { UnityGameActivity.this.fullScreen(); }
         });
@@ -115,13 +120,31 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
         saves = dir;
         this.pkg = pkg;
         popup = EngineAchievements.popup(root, pkg);
-        String engine = in.getStringExtra(EXTRA_ENGINE), version = in.getStringExtra(EXTRA_VERSION_NAME);
+        String version = in.getStringExtra(EXTRA_VERSION_NAME);
         UnityEngine.start(engine == null ? "unity" : engine, in.getStringExtra(EXTRA_APK), dir.getAbsolutePath(), pkg, in.getIntExtra(EXTRA_VERSION, 1),
                 version == null ? "1.0" : version, EngineAchievements.done(pkg, dir),
-                getResources().getDisplayMetrics().densityDpi, android.os.Build.MODEL, android.os.Build.MANUFACTURER, l.getLanguage(), iso3, l.getCountry());
+                getResources().getDisplayMetrics().densityDpi, gameStick ? "GameStick" : android.os.Build.MODEL, gameStick ? "PlayJam" : android.os.Build.MANUFACTURER, l.getLanguage(), iso3, l.getCountry());
         inputs = (InputManager) getSystemService(INPUT_SERVICE);
         inputs.registerInputDeviceListener(this, ui);
         sendPads();
+    }
+
+    /** Whether the game was built for the GameStick (PlayJam's TV box): its Java code then has the box's own services in it. */
+    private static boolean madeForGameStick(String apk) {
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk)) {
+            java.util.zip.ZipEntry e = zip.getEntry("classes.dex");
+            if (e == null) return false;
+            byte[] find = "com/playjam/".getBytes(java.nio.charset.StandardCharsets.US_ASCII), buffer = new byte[1 << 16];
+            int at = 0;
+            try (java.io.InputStream in = zip.getInputStream(e)) {
+                for (int n; (n = in.read(buffer)) != -1; )
+                    for (int i = 0; i < n; i++) {
+                        at = buffer[i] == find[at] ? at + 1 : buffer[i] == find[0] ? 1 : 0;
+                        if (at == find.length) return true;
+                    }
+            }
+        } catch (java.io.IOException | RuntimeException ignored) {}
+        return false;
     }
 
     private void fullScreen() {
@@ -212,10 +235,25 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
         return out;
     }
 
+    private static final String GAMESTICK_PAD = "GameStick Controller ";
+
     /** Tells the game which controllers are connected. */
     private void sendPads() {
         List<InputDevice> pads = new ArrayList<>();
         for (int id : InputDevice.getDeviceIds()) { InputDevice d = InputDevice.getDevice(id); if (isPad(d)) pads.add(d); }
+        controls.realPad(!pads.isEmpty());
+        if (pads.isEmpty() && controls.getWantsPad()) {  // the fingers' own
+            float[] axes = new float[UnityControls.PAD_AXES.length * 5];
+            for (int k = 0; k < UnityControls.PAD_AXES.length; k++) {
+                axes[k * 5] = UnityControls.PAD_AXES[k];
+                axes[k * 5 + 1] = -1;
+                axes[k * 5 + 2] = 1;
+            }
+            note("controllers: on the screen");
+            UnityEngine.pads(new int[]{UnityControls.PAD_ID}, new String[]{GAMESTICK_PAD + 1}, new String[]{"touch"},
+                    new int[]{InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK}, new float[][]{axes});
+            return;
+        }
         int n = pads.size();
         int[] ids = new int[n], sources = new int[n];
         String[] names = new String[n], descriptors = new String[n];
@@ -224,7 +262,7 @@ public class UnityGameActivity extends Activity implements SurfaceHolder.Callbac
             InputDevice d = pads.get(i);
             ids[i] = d.getId();
             sources[i] = d.getSources();
-            names[i] = d.getName();
+            names[i] = gameStick ? GAMESTICK_PAD + (i + 1) : d.getName();  // some of its games know no other
             descriptors[i] = d.getDescriptor();
             List<InputDevice.MotionRange> r = joystickRanges(d);
             axes[i] = new float[r.size() * 5];

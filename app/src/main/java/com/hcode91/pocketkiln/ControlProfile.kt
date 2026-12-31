@@ -309,6 +309,9 @@ object ControlProfiles {
     /** The profile the game plays with. */
     fun active(c: Context, gameId: String): ControlProfile = load(c, gameId).let { (l, a) -> l.first { it.name == a } }
 
+    /** What a game starts with, until the player has changed anything of its controls. */
+    fun seed(c: Context, gameId: String, p: ControlProfile) { if (!file(c, gameId).exists()) save(c, gameId, listOf(p), p.name) }
+
     fun setActive(c: Context, gameId: String, name: String) {
         val (l, _) = load(c, gameId)
         if (l.any { it.name == name }) save(c, gameId, l, name)

@@ -107,6 +107,7 @@ void register_misc(Runtime &rt) {
 
     // ---- C++ ABI ----
     rt.def("__cxa_atexit", ok);
+    rt.def("atexit", ok);
     rt.def("__aeabi_atexit", ok);
     rt.def("__cxa_finalize", [](Cpu &) {});
     rt.def("__gnu_Unwind_Find_exidx", [&rt](Cpu &c) {

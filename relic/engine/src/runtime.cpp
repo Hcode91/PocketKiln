@@ -18,6 +18,16 @@ static constexpr uint32_t kHeapCommitStep = 16 << 20;
 Runtime::Runtime() : monitor(std::make_unique<Dynarmic::ExclusiveMonitor>(128)) {
     heap_start_ = heap_top_ = heap_committed_ = kHeapStart;
     heap_end_ = kHeapEnd;
+    // The helpers 32-bit ARM Linux keeps at the top of memory; code built before 2014 calls them by address.
+    if (mem.commit(0xffff0000, 0x1000)) {
+        const std::pair<gaddr, std::vector<uint32_t>> helpers[] = {
+            {0xffff0fa0, {0xf57ff05b, 0xe12fff1e}},                          // memory barrier: dmb ish; bx lr
+            {0xffff0fc0, {0xf57ff05b, 0xe1923f9f, 0xe0533000, 0x01823f91,    // compare and swap: r0 old, r1 new, r2 where
+                          0x03330001, 0x0afffffa, 0xe2730000, 0xeaffffef}},
+            {0xffff0fe0, {0xee1d0f70, 0xe12fff1e}},                          // thread pointer: mrc p15,0,r0,c13,c0,3; bx lr
+            {0xffff0ffc, {3}}};                                              // how many there are
+        for (auto &h : helpers) for (size_t i = 0; i < h.second.size(); i++) mem.write32(h.first + 4 * static_cast<gaddr>(i), h.second[i]);
+    }
     return_sentinel_ = thunks.function("__po_return", true);
     handlers_.resize(1);
     handlers_[0] = [](Cpu &cpu) {

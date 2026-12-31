@@ -103,8 +103,10 @@ struct Cpu::Impl final : public Dynarmic::A32::UserCallbacks {
     }
 
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A32::VAddr a) override {
+        // a call to nowhere (a function the game didn't find): an undefined instruction, so it ends in ExceptionRaised
+        if (!rt.mem.usable(a, 4)) return (jit->Cpsr() & 0x20) ? 0xde00de00u : 0xe7f000f0u;
         uint32_t v;
-        std::memcpy(&v, rt.mem.host(a), 4);  // code pages are always committed
+        std::memcpy(&v, rt.mem.host(a), 4);
         return v;
     }
     std::uint8_t MemoryRead8(Dynarmic::A32::VAddr a) override { return rd<uint8_t>(a); }
@@ -127,7 +129,7 @@ struct Cpu::Impl final : public Dynarmic::A32::UserCallbacks {
     void CallSVC(std::uint32_t swi) override { rt.dispatch(cpu, swi); }
     void ExceptionRaised(Dynarmic::A32::VAddr pc, Dynarmic::A32::Exception e) override {
         rt.stop(StopReason::CpuException,
-                "CPU exception " + std::to_string(static_cast<int>(e)) + " at 0x" + hex(pc));
+                "CPU exception " + std::to_string(static_cast<int>(e)) + " at 0x" + hex(pc) + " (called from 0x" + hex(jit->Regs()[14]) + ")");
         jit->HaltExecution();
     }
     void AddTicks(std::uint64_t) override {}

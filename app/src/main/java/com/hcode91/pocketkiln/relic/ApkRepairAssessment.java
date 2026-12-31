@@ -93,7 +93,7 @@ public final class ApkRepairAssessment {
         Result result=new Result(pkg,blocker?Route.NONE:startup?Route.STARTUP:experimental?Route.EXPERIMENTAL:Route.STANDARD,findings);
         result.wrongCpu=wrongCpu;
         if(wrongCpu!=null)for(String dir:new String[]{"lib/armeabi-v7a/","lib/armeabi/"}){
-            if(names.contains(dir+"libunity.so")&&names.contains(dir+"libmono.so")&&names.contains(dir+"libmain.so"))result.runsInside="unity";
+            if(names.contains(dir+"libunity.so")&&names.contains(dir+"libmono.so"))result.runsInside="unity";
             else if(names.contains(dir+"libS3DClient.so")&&names.contains("assets/S3DMain.smf"))result.runsInside="shiva";
             else if(names.contains(dir+"libyoyo.so")&&names.contains("assets/game.droid"))result.runsInside="gamemaker";
             if(result.runsInside!=null)break;

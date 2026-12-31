@@ -281,6 +281,11 @@ bool JavaWorld::has_native(const std::string &cls, const std::string &name) {
     return false;
 }
 
+std::string JavaWorld::native_sig(const std::string &cls, const std::string &name) {
+    auto it = native_sigs_.find(short_name(cls) + "." + name);
+    return it == native_sigs_.end() ? "" : it->second;
+}
+
 uint64_t JavaWorld::call_native(Cpu &c, const std::string &cls, const std::string &name, const JRef &self,
                                 const std::vector<uint32_t> &args, JRef *object) {
     if (!has_native(cls, name)) { warn_once("java: the game has no native " + cls + "." + name); return 0; }
@@ -531,6 +536,7 @@ void JavaWorld::install_table() {
             gaddr e = c.arg(2) + 12 * i;
             std::string n = rt.read_string(rt.mem.read32(e));
             natives_[short_name(k->cls) + "." + n] = rt.mem.read32(e + 8);
+            native_sigs_[short_name(k->cls) + "." + n] = rt.read_string(rt.mem.read32(e + 4));
         }
         c.ret(0);
     };

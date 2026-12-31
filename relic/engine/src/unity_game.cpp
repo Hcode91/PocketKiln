@@ -107,7 +107,8 @@ uint32_t UnityGame::open_library(const std::string &path, Cpu &c) {
     if (n.rfind("lib", 0) != 0) n = "lib" + n;
     auto it = libs_.find(n);
     if (it != libs_.end()) return it->second;
-    for (const char *dir : {"lib/armeabi-v7a/", "lib/armeabi/"}) {
+    // Unity 4.2 and older: the libraries in lib/ only load the real ones from assets/libs/.
+    for (const char *dir : {"assets/libs/armeabi-v7a/", "lib/armeabi-v7a/", "assets/libs/armeabi/", "lib/armeabi/"}) {
         if (!apk_->has(dir + n)) continue;
         size_t from = rt.modules.size();
         Module &m = rt.load(n, apk_->read(dir + n));
@@ -216,21 +217,26 @@ bool UnityGame::start() {
     };
     try {
         for (const char *lib : {"libmain.so", "libmono.so", "libunity.so"})
-            if (!open_library(lib, c)) { rt.stop(StopReason::Exit, std::string("this game has no 32-bit ") + lib); return false; }
+            if (!open_library(lib, c)) {
+                if (!std::strcmp(lib, "libmain.so")) continue;  // Unity 3 has none
+ rt.stop(StopReason::Exit, std::string("this game has no 32-bit ") + lib); return false; }
     } catch (const std::exception &e) {
         rt.stop(StopReason::Exit, std::string("can't load the game's engine: ") + e.what());
         return false;
     }
     if (rt.stop_reason != StopReason::None) return false;
 
-    gaddr onload = rt.modules[0].find("JNI_OnLoad");
+    bool loader = libs_.count("libmain.so");
+    gaddr onload = (loader ? rt.modules[0] : rt.modules[libs_["libunity.so"] - 0x7F000001]).find("JNI_OnLoad");
     if (onload) c.call(onload, {java_->vm(), 0});
     auto str = [this](const std::string &s) { return java_->local(java_->string(s)); };
-    uint64_t ok = java_->call_native(c, "com/unity3d/player/NativeLoader", "load", nullptr, {str("/data/app-lib/" + package)});
+    uint64_t ok = !loader || java_->call_native(c, "com/unity3d/player/NativeLoader", "load", nullptr, {str("/data/app-lib/" + package)});
     if (!(ok & 0xff)) { rt.stop(StopReason::Exit, "Unity's loader refused to start"); return false; }
 
     player_ = java_->instance(kPlayer);
     java_->static_obj["UnityPlayer.currentActivity"] = activity_;
+    old_ = !java_->has_native("com/unity3d/player/UnityPlayer", "nativeInjectEvent");
+    if (old_) return start_old();
     native("nativeForwardEventsToDalvik", {0});
     native("nativeFile", {str(apk_path_)});
     native("initJni", {java_->local(activity_)});
@@ -240,6 +246,7 @@ bool UnityGame::start() {
 }
 
 void UnityGame::surface(bool available, int width, int height) {
+    if (old_) { surface_old(available, width, height); return; }
     if (!available) {
         if (surface_ok_) native("nativeRecreateGfxState", {0});
         surface_ok_ = false;
@@ -263,6 +270,7 @@ void UnityGame::resize(int width, int height) {
 
 void UnityGame::resume() {
     if (running_ || video_) return;  // after a video, video_finished resumes
+    if (old_ && old_loaded_ < 2) { running_ = true; return; }  // frame_old does the rest once the game is loaded
     native("nativeResume");
     native("nativeFocusChanged", {1});
     audio_start();
@@ -270,6 +278,7 @@ void UnityGame::resume() {
 }
 void UnityGame::pause() {
     if (!running_) return;
+    if (old_ && old_loaded_ < 2) { running_ = false; return; }
     native("nativeFocusChanged", {0});
     if (native("nativePause") & 0xff) quit_ = true;
     audio_stop();
@@ -290,7 +299,8 @@ bool UnityGame::frame() {
     run_queue();
     if (quit_ || rt.stop_reason != StopReason::None) return false;
     if (!running_ || !surface_ok_ || video_) return true;
-    if (!(native("nativeRender") & 0xff)) quit_ = true;
+    if (old_ && (!frame_old() || old_loaded_ < 2)) return !quit_ && rt.stop_reason == StopReason::None;
+    if (!old_ && !(native("nativeRender") & 0xff)) quit_ = true;
     if (platform.scene && !quit_ && rt.stop_reason == StopReason::None && ++frames_ % 8 == 0) {
         int s = loaded_scene();
         if (s != scene_) { scene_ = s; platform.scene(s); }
@@ -381,6 +391,7 @@ void UnityGame::inject(const JRef &e) { native("nativeInjectEvent", {java_->loca
 
 void UnityGame::touch(int action, int index, const std::vector<Touch> &pts, int64_t t) {
     post([=, this] {
+        if (old_) { if (old_loaded_ == 2) touch_old(action, index, pts, t); return; }
         JRef e = java_->instance("android/view/MotionEvent");
         e->num["action"] = static_cast<uint64_t>(action | index << 8);
         e->num["source"] = 0x1002;
@@ -398,6 +409,7 @@ void UnityGame::touch(int action, int index, const std::vector<Touch> &pts, int6
 }
 void UnityGame::key(int device, int action, int code, int unicode, int repeat, int64_t t) {
     post([=, this] {
+        if (old_) { if (old_loaded_ == 2) key_old(device, action, code, unicode); return; }
         JRef e = java_->instance("android/view/KeyEvent");
         e->num["action"] = static_cast<uint64_t>(action);
         e->num["source"] = device ? 0x501 : 0x101;
@@ -411,6 +423,7 @@ void UnityGame::key(int device, int action, int code, int unicode, int repeat, i
 }
 void UnityGame::joystick(int device, const std::vector<std::pair<int, float>> &axes, int64_t t) {
     post([=, this] {
+        if (old_) { if (old_loaded_ == 2) joystick_old(device, axes); return; }
         JRef e = java_->instance("android/view/MotionEvent");
         e->num["action"] = 2;
         e->num["source"] = 0x01000010;
@@ -618,6 +631,7 @@ void UnityGame::install_java() {
     j.on("getContentResolver", obj("android/content/ContentResolver"));
     j.on("getApplicationContext", [this](JCall &c) -> uint64_t { c.ret = activity_; return 0; });
     j.on("getWindow", obj("android/view/Window"));
+    j.on("getWindowManager", obj("android/view/WindowManager"));
 
     // files
     auto file = [](std::string p) { return [p](JCall &c) -> uint64_t { c.ret = c.java.instance("java/io/File"); c.ret->text = p; return 0; }; };
