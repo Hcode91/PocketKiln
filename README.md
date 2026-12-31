@@ -247,13 +247,25 @@ Launchers and frontends can start an installed game directly:
 
 If the game hasn't been added on the phone yet, PocketKiln opens its library and says so.
 
+## Meta Quest games (experimental)
+
+A Quest game is an ordinary Android app that looks for a headset. PocketKiln makes a copy of yours in which it finds a
+stand-in one (`vr/`), so the game draws on the phone's screen and is played by **touch**, or with your real hands in front of the
+**camera**. Add its original `.apk` under **OUYA / Android / Quest VR**; the copy installs as an app of its own.
+
+- The game's own code isn't changed, and nothing it checks is taken out. If it insists on a real Quest or on Meta's
+  account check, it won't run.
+- Converted games are offline.
+- 64-bit OpenXR games that draw with OpenGL ES. Not yet: Vulkan games, and games from before OpenXR.
+- ⚙ in the game: touch or camera, how the game is walked, picture size, and moving the buttons about.
+
 ## OUYA / 32-bit Android games
 
 The OUYA ran Android 4.1, so its games are ordinary Android apps, but current Android refuses to install apps built
 for anything that old, and many no longer start on a modern phone. This part of PocketKiln comes from
 [PocketRelic](https://github.com/Hcode91/PocketRelic) and works the same way:
 
-1. Open the platform list and pick **OUYA / Android (32-bit)**.
+1. Open the platform list and pick **OUYA / Android / Quest VR**.
 2. Tap **+** and pick the game's original, complete `.apk`.
 3. PocketKiln raises the app's target Android version, applies any known compatibility repairs, optionally adds
    on-screen controls and a cheat menu, and signs it with a key made on your phone.

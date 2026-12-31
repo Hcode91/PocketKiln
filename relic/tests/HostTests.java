@@ -41,6 +41,7 @@ public final class HostTests {
         com.hcode91.pocketkiln.relic.EngineInputTest.main(new String[0]);
         com.hcode91.pocketkiln.relic.ArmLiteralPicRepairTest.main(new String[0]);
         com.hcode91.pocketkiln.relic.ModernApkDoctorTest.main(new String[0]);
+        com.hcode91.pocketkiln.relic.QuestConverterTest.main(new String[0]);
         VirtualPadTest.main(new String[0]);
         OuyaPadSinkTest.main(new String[0]);
         MarmaladePadSinkTest.main(new String[0]);

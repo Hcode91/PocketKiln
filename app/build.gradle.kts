@@ -72,6 +72,9 @@ android {
 
     buildFeatures { buildConfig = true }
 
+    // This rule comes with CameraX's LiveData library and crashes this Android plugin's lint; PocketKiln has no LiveData of its own.
+    lint { disable += "NullSafeMutableLiveData" }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -167,6 +170,11 @@ dependencies {
     implementation("com.google.guava:guava:33.3.1-android")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    // Camera VR (Quest games): finding hands in the camera's pictures (MediaPipe and CameraX, Apache-2.0). MediaPipe's small
+    // protobuf is left out: JavaSteam brings the full one, which has the same classes.
+    implementation("com.google.mediapipe:tasks-vision:1.5.0") { exclude(group = "com.google.protobuf") }
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")   // the real org.json (android.jar only has stubs)
 }
@@ -244,6 +252,46 @@ val relicHelpers = listOf(
 )
 android.sourceSets["main"].res.srcDir(relicRes)
 
+// Quest games (vr/): what a converted one gets. The stand-in headset, which takes the place of its OpenXR loader, and the
+// controls shown over it, as one library and one DEX file in res/raw. PocketKiln itself doesn't load either.
+val vrDir = rootProject.file("vr")
+val buildVrHeadset by tasks.registering(Exec::class) {
+    inputs.dir("$vrDir/runtime")
+    val out = relicRes.map { it.file("raw/vr_headset.so") }
+    outputs.file(out)
+    doFirst {
+        val file = out.get().asFile
+        file.parentFile.mkdirs()
+        val clang = ndkClang()
+        commandLine(File(clang.parentFile, clang.name.replace("clang", "clang++")).path, "--target=aarch64-linux-android29", "-shared", "-fPIC", "-O2", "-Wall", "-Werror",
+            "-std=c++17", "-static-libstdc++", "-fvisibility=hidden", "-s", "-Wl,-soname,libopenxr_loader.so", "-Wl,-z,max-page-size=16384", "-Wl,-z,noexecstack", "-Wl,--build-id=sha1",
+            "-I", "$vrDir/runtime", "-o", file.path, "$vrDir/runtime/runtime.cpp", "$vrDir/runtime/controls.cpp", "-lEGL", "-lGLESv3", "-llog", "-landroid")
+    }
+}
+val vrOverlayClasses = layout.buildDirectory.dir("vr/classes")
+val compileVrOverlay by tasks.registering(JavaCompile::class) {
+    source(fileTree("$vrDir/overlay/src") { include("**/*.java") })
+    classpath = files(android.bootClasspath)
+    destinationDirectory.set(vrOverlayClasses)
+    sourceCompatibility = "1.8"
+    targetCompatibility = "1.8"
+    options.compilerArgs.add("-Xlint:-options")
+}
+val dexVrOverlay by tasks.registering(JavaExec::class) {
+    dependsOn(compileVrOverlay)
+    classpath = dexRelicBridge.get().classpath
+    mainClass.set("com.android.tools.r8.D8")
+    inputs.dir(vrOverlayClasses)
+    outputs.file(relicRes.map { it.file("raw/vr_overlay.dex") })
+    val dir = layout.buildDirectory.dir("vr/dex")
+    doFirst {
+        dir.get().asFile.mkdirs()
+        args = listOf("--release", "--min-api", "26", "--lib", android.bootClasspath[0].path, "--output", dir.get().asFile.path) +
+            fileTree(vrOverlayClasses.get().asFile).matching { include("**/*.class") }.files.map { it.path }
+    }
+    doLast { copy { from(File(dir.get().asFile, "classes.dex")); into(relicRes.get().dir("raw").asFile); rename { "vr_overlay.dex" } } }
+}
+
 // The engine: its own CMake build (with the SDK's CMake and Ninja and the app's NDK) into a jniLibs folder.
 val relicEngineBuild = layout.buildDirectory.dir("relic/engine")
 val relicEngineLibs = layout.buildDirectory.dir("generated/relic/jniLibs")
@@ -266,7 +314,7 @@ val buildRelicEngine by tasks.registering {
     }
 }
 android.sourceSets["main"].jniLibs.srcDir(relicEngineLibs)
-tasks.named("preBuild") { dependsOn(dexRelicBridge, buildRelicEngine); relicHelpers.forEach { dependsOn(it) } }
+tasks.named("preBuild") { dependsOn(dexRelicBridge, buildRelicEngine, dexVrOverlay, buildVrHeadset); relicHelpers.forEach { dependsOn(it) } }
 
 // PocketRelic's host tests for the conversion rules (pure JVM, with test-only stand-ins for the Android, Unity and
 // game classes in relic/tests/bridge-stubs): gradlew :app:testRelicHost
@@ -284,6 +332,8 @@ val compileRelicHostTests by tasks.registering(JavaCompile::class) {
         "GameMakerPadPatcher.java",
         "ModernApkDoctor.java",
         "ApkRepairAssessment.java",
+        "BinaryXml.java",
+        "QuestConverter.java",
         "CompatibilityEvidence.java",
         "WritableRelocationRule.java",
         "OuyaServiceCleanupRule.java",
@@ -374,6 +424,7 @@ val compileRelicHostTests by tasks.registering(JavaCompile::class) {
         "AirLoaderDiagnosticsTest.java",
         "SharedCompatibilityRulesTest.java",
         "ModernApkDoctorTest.java",
+        "QuestConverterTest.java",
         "NativeRuntimeRepairTest.java",
         "MarmaladeRuntimeRepairTest.java",
         "ArmLiteralPicRepairTest.java",

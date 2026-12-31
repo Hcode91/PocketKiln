@@ -488,6 +488,8 @@ public final class RelicLibrary extends ContextWrapper {
                     if(in==null)throw new java.io.IOException("Cannot open selected APK");
                     while((count=in.read(buffer))!=-1){total+=count;if(total>2L*1024*1024*1024)throw new java.io.IOException("APK exceeds 2 GiB assessment limit");out.write(buffer,0,count);}
                 }
+                QuestConverter.Game quest=QuestConverter.inspect(cached,android.os.Build.VERSION.SDK_INT);
+                if(quest!=null){ui.post(()->{if(!activity.isFinishing()&&!activity.isDestroyed())offerQuest(uri,quest);});return;}
                 ApkRepairAssessment.Result assessment=ApkRepairAssessment.inspect(cached,android.os.Build.VERSION.SDK_INT,android.os.Build.SUPPORTED_ABIS);
                 ui.post(()->{if(!activity.isFinishing()&&!activity.isDestroyed())showApkAssessment(uri,assessment);});
             }catch(Exception error){ui.post(()->{if(!activity.isFinishing()&&!activity.isDestroyed())new AlertDialog.Builder(activity).setTitle("APK assessment unavailable").setMessage(error.toString()+"\n\nNo compatibility recommendation or installation was performed. Choose the original complete APK.").setPositiveButton("OK",null).show();});}
@@ -518,6 +520,66 @@ public final class RelicLibrary extends ContextWrapper {
             }).setNeutralButton("All conversion options",(d,w)->chooseImportMode(uri));
         }
         dialog.show();
+    }
+
+    // ------------------------------------------------------------ Quest games (QuestConverter, vr/)
+
+    /** Asks how a Quest game should be played, and says what will be different about it. */
+    private void offerQuest(Uri uri,QuestConverter.Game game) {
+        android.util.Log.i("PocketKiln","Quest game "+game.pkg+": "+(game.problem==null?"can be converted, moves by "+(game.arms?"arms":"thumbstick"):game.problem));
+        if(game.problem!=null){new AlertDialog.Builder(activity).setTitle("This Quest game can't be added").setMessage(game.problem).setPositiveButton("OK",null).show();return;}
+        LinearLayout content=new LinearLayout(activity);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(22),dp(10),dp(22),dp(8));
+        TextView info=new TextView(activity);
+        info.setText("PocketKiln gives the game a stand-in headset, so it can be played on this phone's screen. This is experimental: some games won't start.\n\nHow do you want to play?");
+        content.addView(info);
+        android.widget.RadioGroup how=new android.widget.RadioGroup(activity);
+        android.widget.RadioButton touch=new android.widget.RadioButton(activity),camera=new android.widget.RadioButton(activity);
+        touch.setId(1);camera.setId(2);touch.setText("Touch\nEverything on the screen, no camera");camera.setText("Camera VR (experimental)\nThe front camera follows your real hands");
+        touch.setPadding(dp(6),dp(8),0,dp(8));camera.setPadding(dp(6),dp(8),0,dp(8));
+        how.addView(touch);how.addView(camera);how.check(1);content.addView(how);
+        TextView notes=new TextView(activity);
+        StringBuilder n=new StringBuilder("You can change this later with the ⚙ button in the game.");
+        if(game.wasOnline)n.append("\n\nIt will run offline. Moving by touch around other players could look like cheating and get your account banned, so online play is left out.");
+        for(String s:game.notes)n.append("\n\n").append(s);
+        n.append("\n\nThe copy is signed by this phone. If the original is installed, uninstall it first.");
+        notes.setText(n);notes.setAlpha(.8f);content.addView(notes);
+        android.widget.ScrollView scroll=new android.widget.ScrollView(activity);scroll.addView(content);
+        new AlertDialog.Builder(activity).setTitle("Quest VR game").setView(scroll).setPositiveButton("Add game",(d,w)->{
+            boolean cam=how.getCheckedRadioButtonId()==2;
+            if(cam&&checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED)activity.requestPermissions(new String[]{android.Manifest.permission.CAMERA},7317);
+            importQuest(uri,game,cam);
+        }).setNegativeButton("Cancel",null).show();
+    }
+
+    private void importQuest(Uri uri,QuestConverter.Game game,boolean camera) {
+        converting("Copying the game…",5);
+        new Thread(()->{
+            File dir=new File(getCacheDir(),"import-"+java.util.UUID.randomUUID()),original=new File(dir,"original.apk"),patched=new File(dir,"patched.apk"),signed=new File(dir,"signed.apk");
+            boolean installing=false;
+            try {
+                if(!dir.mkdirs())throw new java.io.IOException("can't make a folder to work in");
+                ApkRebuilder.copy(getContentResolver().openInputStream(uri),original);
+                if(dir.getUsableSpace()<original.length()*2+(200L<<20))throw new java.io.IOException("there isn't enough free space on the phone ("+((original.length()*3>>20)+200)+" MB is needed while converting)");
+                byte[] headset,overlay;
+                try(java.io.InputStream in=getResources().openRawResource(R.raw.vr_headset)){headset=ApkRebuilder.readAll(in);}
+                try(java.io.InputStream in=getResources().openRawResource(R.raw.vr_overlay)){overlay=ApkRebuilder.readAll(in);}
+                converting("Adding the stand-in headset…",30);
+                QuestConverter.convert(original,patched,headset,overlay,game.arms,camera,p->converting("Adding the stand-in headset…",30+p*4/10));
+                original.delete();
+                converting("Signing it with this phone's key…",75);
+                GameSigner.sign(this,patched,signed);
+                patched.delete();
+                installing=true;
+                installConverted(signed,game.pkg);
+            }catch(Throwable t){
+                String msg=t.getMessage()!=null?t.getMessage():t.toString();
+                android.util.Log.w("PocketKiln","Quest game",t);
+                ui.post(()->host.conversionEnded(null,"Couldn't add this game: "+msg));
+            }finally {
+                original.delete();patched.delete();
+                if(!installing){signed.delete();dir.delete();}
+            }
+        },"import-quest").start();
     }
 
     private void chooseImportMode(Uri uri) {

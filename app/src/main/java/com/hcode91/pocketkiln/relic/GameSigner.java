@@ -46,6 +46,8 @@ final class GameSigner {
         ApkSigning.signWithHandover(shared, device, in, out);
     }
 
+    static byte[] deviceCertificate(Context ctx) throws Exception { return deviceKeys(ctx).cert.getEncoded(); }
+
     private static ApkSigning.Keys sharedKeys(Context ctx) throws Exception {
         KeyStore ks = KeyStore.getInstance("PKCS12");
         try (InputStream is = ctx.getAssets().open("relic/games.p12")) {

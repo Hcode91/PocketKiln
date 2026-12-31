@@ -1303,7 +1303,7 @@ class MainActivity : Activity() {
         p.addView(row(R.drawable.ic_console, "Xbox Live Indie Games (XNA)", "${count("xna")} · from your game's Xbox 360 package (or its .zip)", "xna"))
         // OUYA and other old 32-bit Android games (from PocketRelic): converted, not recompiled
         val androidCount = relic.games().size.let { n -> "$n ${if (n == 1) "game" else "games"}" }
-        p.addView(row(R.drawable.ic_console, "OUYA / Android (32-bit)", "$androidCount · from your game's original .apk", "android"))
+        p.addView(row(R.drawable.ic_console, "OUYA / Android / Quest VR", "$androidCount · from your game's original .apk", "android"))
         p.addView(Ui.text(this, "More platforms are on the way.", 13f, Ui.TEXT_DIM).apply { setPadding(dp(8f), dp(6f), 0, 0) })
         d.show()
     }

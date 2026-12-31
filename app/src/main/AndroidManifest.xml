@@ -187,6 +187,13 @@
                 android:resource="@xml/log_paths" />
         </provider>
 
+        <!-- Camera VR: tells a converted Quest game where the player's hands are. Open to other apps because those games are
+             apps of their own; it answers only the ones this PocketKiln converted (checked by their signature). -->
+        <service
+            android:name=".vr.HandCameraService"
+            android:exported="true"
+            android:process=":hands" />
+
         <!-- OUYA / 32-bit Android games, brought over from PocketRelic (relic/): the library shows them as a
              platform of its own. The converted copy of a game is installed as its own app and started from the
              library. The GameMaker engine runs in a process of its own. -->
