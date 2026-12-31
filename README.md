@@ -253,8 +253,9 @@ A Quest game is an ordinary Android app that looks for a headset. PocketKiln mak
 stand-in one (`vr/`), so the game draws on the phone's screen and is played by **touch**, or with your real hands in front of the
 **camera**. Add its original `.apk` under **OUYA / Android / Quest VR**; the copy installs as an app of its own.
 
-- The game's own code isn't changed, and nothing it checks is taken out. Many Quest games have Meta's
-  account library, which closes the game when Meta's software isn't on the device: those won't run, and PocketKiln says so first.
+- The game's own code isn't changed. Meta's software doesn't exist for phones, and its account library would close the
+  game for that reason alone; in the copy, a game that asks Meta is told "Meta isn't available, ownership not confirmed".
+  PocketKiln never says a game is owned, so a game that insists on that check won't run.
 - Converted games are offline.
 - 64-bit OpenXR games that draw with OpenGL ES. Not yet: Vulkan games, and games from before OpenXR.
 - ⚙ in the game: touch or camera, how the game is walked, picture size, and moving the buttons about.

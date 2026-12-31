@@ -21,16 +21,17 @@ import java.util.zip.ZipFile;
 /**
  * Makes a phone copy of a Meta Quest game. The game's own code is left as it is: the OpenXR loader it came with (the
  * piece that looks for a headset) is replaced by PocketKiln's stand-in headset (vr/runtime), the on-screen side
- * (vr/overlay) is added, and the manifest is changed so a phone installs and starts it. Whatever the game checks about
- * itself or its owner it still checks. No Android classes, so it's tested on a computer (relic/tests/QuestConverterTest).
+ * (vr/overlay) is added, and the manifest is changed so a phone installs and starts it. Meta's account library, which
+ * would close the game for want of Meta's software, gives way to one that answers "Meta isn't available, ownership not
+ * confirmed" (vr/meta); what the game does about that is up to the game. No Android classes, so it's tested on a computer (relic/tests/QuestConverterTest).
  */
 final class QuestConverter {
-    static final String LOADER = "lib/arm64-v8a/libopenxr_loader.so", SETTINGS = "assets/pocketkiln/vr.json", KILN = "com.hcode91.pocketkiln";
+    static final String LOADER = "lib/arm64-v8a/libopenxr_loader.so", META = "lib/arm64-v8a/libovrplatformloader.so", SETTINGS = "assets/pocketkiln/vr.json", KILN = "com.hcode91.pocketkiln";
 
     static final class Game {
         String pkg = "", problem;                       // problem: why it can't be converted, or null
         boolean arms, wasOnline;                        // walked by pushing off things with the hands; asks for the internet
-        boolean metaAccount;                            // has Meta's account library, which closes a game that has none of Meta's software around it
+        boolean metaAccount;                            // has Meta's account library: gets the one that says Meta isn't available (vr/meta)
     }
 
     /** What a Quest game is made of, or null when it isn't one. */
@@ -63,7 +64,7 @@ final class QuestConverter {
             if (thirty2 && !loader && g.problem == null) g.problem = "Its headset part is 32-bit only.";
             for (BinaryXml.Node p : root.all("uses-permission")) g.wasOnline |= "android.permission.INTERNET".equals(p.text("name"));
             g.arms = armGame(zip);
-            g.metaAccount = libs.contains("arm64-v8a/libovrplatformloader.so");
+            g.metaAccount = libs.contains(META.substring(4));
             return g;
         }
     }
@@ -139,12 +140,13 @@ final class QuestConverter {
     interface Progress { void at(int percent); }
 
     /** Everything but the changed files is copied as it is, still packed: these games are large. Unsigned. */
-    static void convert(File in, File out, byte[] headset, byte[] overlay, byte[] bridge, boolean arms, boolean camera, Progress progress) throws IOException {
+    static void convert(File in, File out, byte[] headset, byte[] overlay, byte[] bridge, byte[] meta, boolean arms, boolean camera, Progress progress) throws IOException {
         Map<String, byte[]> put = new LinkedHashMap<>();
         try (ZipFile zip = new ZipFile(in)) {
             put.put("AndroidManifest.xml", manifest(ApkRebuilder.readBounded(zip.getInputStream(zip.getEntry("AndroidManifest.xml")), 4 << 20)));
             if (zip.getEntry(LOADER) == null) throw new IOException("The game has no OpenXR loader");
             put.put(LOADER, headset);
+            if (zip.getEntry(META) != null) put.put(META, meta);
             int n = 2; while (zip.getEntry("classes" + n + ".dex") != null) n++;
             if (zip.getEntry("classes.dex") == null) { put.put("classes.dex", overlay); put.put("classes2.dex", bridge); }
             else { put.put("classes" + n + ".dex", overlay); put.put("classes" + (n + 1) + ".dex", bridge); }

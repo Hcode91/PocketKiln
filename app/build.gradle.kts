@@ -255,19 +255,22 @@ android.sourceSets["main"].res.srcDir(relicRes)
 // Quest games (vr/): what a converted one gets. The stand-in headset, which takes the place of its OpenXR loader, and the
 // controls shown over it, as one library and one DEX file in res/raw. PocketKiln itself doesn't load either.
 val vrDir = rootProject.file("vr")
-val buildVrHeadset by tasks.registering(Exec::class) {
-    inputs.dir("$vrDir/runtime")
-    val out = relicRes.map { it.file("raw/vr_headset.so") }
+fun vrLibrary(name: String, res: String, soname: String, dir: String, sources: List<String>, libs: List<String>) = tasks.register<Exec>(name) {
+    inputs.dir("$vrDir/$dir")
+    val out = relicRes.map { it.file("raw/$res.so") }
     outputs.file(out)
     doFirst {
         val file = out.get().asFile
         file.parentFile.mkdirs()
         val clang = ndkClang()
-        commandLine(File(clang.parentFile, clang.name.replace("clang", "clang++")).path, "--target=aarch64-linux-android29", "-shared", "-fPIC", "-O2", "-Wall", "-Werror",
-            "-std=c++17", "-static-libstdc++", "-fvisibility=hidden", "-s", "-Wl,-soname,libopenxr_loader.so", "-Wl,-z,max-page-size=16384", "-Wl,-z,noexecstack", "-Wl,--build-id=sha1",
-            "-I", "$vrDir/runtime", "-o", file.path, "$vrDir/runtime/runtime.cpp", "$vrDir/runtime/controls.cpp", "-lEGL", "-lGLESv3", "-llog", "-landroid")
+        commandLine(listOf(File(clang.parentFile, clang.name.replace("clang", "clang++")).path, "--target=aarch64-linux-android29", "-shared", "-fPIC", "-O2", "-Wall", "-Werror",
+            "-std=c++17", "-static-libstdc++", "-fvisibility=hidden", "-s", "-Wl,-soname,$soname", "-Wl,-z,max-page-size=16384", "-Wl,-z,noexecstack", "-Wl,--build-id=sha1",
+            "-I", "$vrDir/$dir", "-o", file.path) + sources.map { "$vrDir/$dir/$it" } + libs)
     }
 }
+val buildVrHeadset = vrLibrary("buildVrHeadset", "vr_headset", "libopenxr_loader.so", "runtime", listOf("runtime.cpp", "controls.cpp"), listOf("-lEGL", "-lGLESv3", "-llog", "-landroid"))
+// the one that tells a game Meta isn't available
+val buildVrMeta = vrLibrary("buildVrMeta", "vr_meta", "libovrplatformloader.so", "meta", listOf("platform.cpp"), listOf("-llog"))
 val vrOverlayClasses = layout.buildDirectory.dir("vr/classes")
 val compileVrOverlay by tasks.registering(JavaCompile::class) {
     source(fileTree("$vrDir/overlay/src") { include("**/*.java") })
@@ -314,7 +317,7 @@ val buildRelicEngine by tasks.registering {
     }
 }
 android.sourceSets["main"].jniLibs.srcDir(relicEngineLibs)
-tasks.named("preBuild") { dependsOn(dexRelicBridge, buildRelicEngine, dexVrOverlay, buildVrHeadset); relicHelpers.forEach { dependsOn(it) } }
+tasks.named("preBuild") { dependsOn(dexRelicBridge, buildRelicEngine, dexVrOverlay, buildVrHeadset, buildVrMeta); relicHelpers.forEach { dependsOn(it) } }
 
 // PocketRelic's host tests for the conversion rules (pure JVM, with test-only stand-ins for the Android, Unity and
 // game classes in relic/tests/bridge-stubs): gradlew :app:testRelicHost

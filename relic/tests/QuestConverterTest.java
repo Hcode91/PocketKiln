@@ -16,7 +16,7 @@ public final class QuestConverterTest {
  static void apk(Path p,byte[] manifest,Map<String,byte[]> files)throws Exception{try(ZipOutputStream z=new ZipOutputStream(Files.newOutputStream(p))){z.putNextEntry(new ZipEntry("AndroidManifest.xml"));z.write(manifest);for(var e:files.entrySet()){ZipEntry t=new ZipEntry(e.getKey());if(e.getKey().endsWith(".arsc")||e.getKey().endsWith("raw.so")){t.setMethod(ZipEntry.STORED);CRC32 c=new CRC32();c.update(e.getValue());t.setCrc(c.getValue());t.setSize(e.getValue().length);}z.putNextEntry(t);z.write(e.getValue());}}}
  public static void main(String[]a)throws Exception{
   if(a.length>0){File in=new File(a[0]);QuestConverter.Game g=QuestConverter.inspect(in,36);System.out.println(g==null?"not a Quest game":g.pkg+" arms="+g.arms+" online="+g.wasOnline+" problem="+g.problem+" metaAccount="+g.metaAccount);
-   if(a.length>4){long t=System.nanoTime();QuestConverter.convert(in,new File(a[1]),Files.readAllBytes(Path.of(a[2])),Files.readAllBytes(Path.of(a[3])),Files.readAllBytes(Path.of(a[4])),g.arms,false,null);System.out.println("converted in "+(System.nanoTime()-t)/1000000+" ms");}return;}
+   if(a.length>5){long t=System.nanoTime();QuestConverter.convert(in,new File(a[1]),Files.readAllBytes(Path.of(a[2])),Files.readAllBytes(Path.of(a[3])),Files.readAllBytes(Path.of(a[4])),Files.readAllBytes(Path.of(a[5])),g.arms,false,null);System.out.println("converted in "+(System.nanoTime()-t)/1000000+" ms");}return;}
   Path d=Files.createTempDirectory("quest-test-"),in=d.resolve("in.apk"),out=d.resolve("out.apk");
   try{
    byte[] big=new byte[300000];new Random(1).nextBytes(big);byte[] meta="..GorillaLocomotion..".getBytes();
@@ -25,10 +25,10 @@ public final class QuestConverterTest {
     apk(in,quest(launcher),files);byte[] before=Files.readAllBytes(in);
     QuestConverter.Game g=QuestConverter.inspect(in.toFile(),34);check(g!=null&&g.problem==null&&g.arms&&g.wasOnline&&!g.metaAccount&&g.pkg.equals("com.example.apes"),"recognised");
     check(QuestConverter.inspect(in.toFile(),28).problem!=null,"too new for the phone");
-    QuestConverter.convert(in.toFile(),out.toFile(),new byte[]{7},new byte[]{8},new byte[]{6},true,true,null);check(Arrays.equals(before,Files.readAllBytes(in)),"the original is untouched");
+    QuestConverter.convert(in.toFile(),out.toFile(),new byte[]{7},new byte[]{8},new byte[]{6},new byte[]{5},true,true,null);check(Arrays.equals(before,Files.readAllBytes(in)),"the original is untouched");
     try(ZipFile z=new ZipFile(out.toFile())){
      java.util.function.Function<String,byte[]> get=n->{try{return z.getInputStream(z.getEntry(n)).readAllBytes();}catch(Exception e){throw new AssertionError(n,e);}};
-     check(Arrays.equals(get.apply(QuestConverter.LOADER),new byte[]{7})&&Arrays.equals(get.apply("classes3.dex"),new byte[]{8})&&Arrays.equals(get.apply("classes4.dex"),new byte[]{6})&&Arrays.equals(get.apply("classes2.dex"),new byte[]{2}),"headset and controls put in");
+     check(Arrays.equals(get.apply(QuestConverter.LOADER),new byte[]{7})&&Arrays.equals(get.apply("classes3.dex"),new byte[]{8})&&Arrays.equals(get.apply("classes4.dex"),new byte[]{6})&&Arrays.equals(get.apply("classes2.dex"),new byte[]{2}),"headset and controls put in");check(z.getEntry(QuestConverter.META)==null,"no account library where there was none");
      check(Arrays.equals(get.apply("assets/x/déjà.bin"),big)&&Arrays.equals(get.apply("lib/arm64-v8a/raw.so"),big)&&Arrays.equals(get.apply("META-INF/services/keep"),new byte[]{4})&&z.getEntry("META-INF/CERT.RSA")==null,"everything else kept");
      check(new String(get.apply(QuestConverter.SETTINGS)).equals("{\"walk\":\"arms\",\"play\":\"camera\"}"),"how it's played");
      BinaryXml.Node r=BinaryXml.read(get.apply("AndroidManifest.xml")).root,app=r.all("application").get(0),act=app.all("activity").get(0);List<String> perms=new ArrayList<>();for(var p:r.all("uses-permission"))perms.add(p.text("name"));
@@ -40,7 +40,8 @@ public final class QuestConverterTest {
      check(ManifestPatcher.patch(get.apply("AndroidManifest.xml")).packageName.equals("com.example.apes"),"read by the other reader");
     }
    }
-   files.put("lib/arm64-v8a/libovrplatformloader.so",new byte[]{1});apk(in,quest(true),files);check(QuestConverter.inspect(in.toFile(),34).metaAccount,"Meta's account library is noticed");files.remove("lib/arm64-v8a/libovrplatformloader.so");
+   files.put("lib/arm64-v8a/libovrplatformloader.so",new byte[]{1});apk(in,quest(true),files);check(QuestConverter.inspect(in.toFile(),34).metaAccount,"Meta's account library is noticed");
+   QuestConverter.convert(in.toFile(),out.toFile(),new byte[]{7},new byte[]{8},new byte[]{6},new byte[]{5},true,false,null);try(ZipFile z=new ZipFile(out.toFile())){check(z.getInputStream(z.getEntry(QuestConverter.META)).read()==5,"and gives way");}files.remove("lib/arm64-v8a/libovrplatformloader.so");
    files.remove(QuestConverter.LOADER);files.put("lib/armeabi-v7a/libvrapi.so",new byte[]{1});files.remove("lib/arm64-v8a/raw.so");apk(in,quest(true),files);check(QuestConverter.inspect(in.toFile(),34).problem.contains("32-bit"),"32-bit");
    files.put("lib/arm64-v8a/libvrapi.so",new byte[]{1});apk(in,quest(true),files);check(QuestConverter.inspect(in.toFile(),34).problem.contains("before OpenXR"),"VrApi");
    apk(in,GeneralCompatibilityTest.manifest(false),Map.of("classes.dex",new byte[]{1}));check(QuestConverter.inspect(in.toFile(),34)==null,"an ordinary game isn't one");
