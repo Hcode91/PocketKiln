@@ -526,7 +526,7 @@ public final class RelicLibrary extends ContextWrapper {
 
     /** Asks how a Quest game should be played, and says what will be different about it. */
     private void offerQuest(Uri uri,QuestConverter.Game game) {
-        android.util.Log.i("PocketKiln","Quest game "+game.pkg+": "+(game.problem==null?"can be converted, moves by "+(game.arms?"arms":"thumbstick"):game.problem));
+        android.util.Log.i("PocketKiln","Quest game "+game.pkg+": "+(game.problem==null?"can be converted, moves by "+game.walk:game.problem));
         if(game.problem!=null){new AlertDialog.Builder(activity).setTitle("This Quest game can't be added").setMessage(game.problem).setPositiveButton("OK",null).show();return;}
         LinearLayout content=new LinearLayout(activity);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(22),dp(10),dp(22),dp(8));
         TextView info=new TextView(activity);
@@ -539,6 +539,7 @@ public final class RelicLibrary extends ContextWrapper {
         how.addView(touch);how.addView(camera);how.check(1);content.addView(how);
         TextView notes=new TextView(activity);
         StringBuilder n=new StringBuilder("You can change this later with the ⚙ button in the game.");
+        if("hands".equals(game.walk))n.append("\n\nThis game is played with bare hands, no controllers. By touch, your fingers are the hands.");
         if(game.wasOnline)n.append("\n\nIt will run offline. Moving by touch around other players could look like cheating and get your account banned, so online play is left out.");
         if(game.metaAccount)n.append("\n\nIt asks Meta who owns it. Meta's software isn't on phones, so it will be told that Meta isn't available and ownership isn't confirmed. Many paid games close when they hear that.");
         n.append("\n\nThe copy is signed by this phone. If the original is installed, uninstall it first.");
@@ -566,7 +567,7 @@ public final class RelicLibrary extends ContextWrapper {
                 try(java.io.InputStream in=getResources().openRawResource(R.raw.game_bridge)){bridge=ApkRebuilder.readAll(in);}
                 try(java.io.InputStream in=getResources().openRawResource(R.raw.vr_meta)){meta=ApkRebuilder.readAll(in);}
                 converting("Adding the stand-in headset…",30);
-                QuestConverter.convert(original,patched,headset,overlay,bridge,meta,game.arms,camera,p->converting("Adding the stand-in headset…",30+p*4/10));
+                QuestConverter.convert(original,patched,headset,overlay,bridge,meta,game.walk,game.knowsHands,camera,p->converting("Adding the stand-in headset…",30+p*4/10));
                 original.delete();
                 converting("Signing it with this phone's key…",75);
                 GameSigner.sign(this,patched,signed);

@@ -28,9 +28,15 @@ import java.util.zip.ZipFile;
 final class QuestConverter {
     static final String LOADER = "lib/arm64-v8a/libopenxr_loader.so", META = "lib/arm64-v8a/libovrplatformloader.so", SETTINGS = "assets/pocketkiln/vr.json", KILN = "com.hcode91.pocketkiln";
 
+    /** Games that only follow bare hands but don't say so in their manifest. */
+    private static final List<String> HANDS_ONLY = java.util.Arrays.asList("com.digitallove.ourspace");
+    private static final int REQUIRED = 0x0101028e;      // android:required
+
     static final class Game {
         String pkg = "", problem;                       // problem: why it can't be converted, or null
-        boolean arms, wasOnline;                        // walked by pushing off things with the hands; asks for the internet
+        boolean wasOnline;                              // asks for the internet
+        String walk = "sticks";                         // how it's played: "sticks", "arms" (pushing off things with the hands) or "hands" (bare hands, no controllers)
+        boolean knowsHands;                             // it can follow bare hands
         boolean metaAccount;                            // has Meta's account library: gets the one that says Meta isn't available (vr/meta)
     }
 
@@ -63,7 +69,11 @@ final class QuestConverter {
             }
             if (thirty2 && !loader && g.problem == null) g.problem = "Its headset part is 32-bit only.";
             for (BinaryXml.Node p : root.all("uses-permission")) g.wasOnline |= "android.permission.INTERNET".equals(p.text("name"));
-            g.arms = armGame(zip);
+            boolean onlyHands = HANDS_ONLY.contains(g.pkg);
+            for (BinaryXml.Node p : root.all("uses-permission")) g.knowsHands |= String.valueOf(p.text("name")).endsWith("permission.HAND_TRACKING");
+            for (BinaryXml.Node f : root.all("uses-feature")) if ("oculus.software.handtracking".equals(f.text("name"))) { BinaryXml.Attr must = f.attr(REQUIRED); onlyHands |= must != null && must.data != 0; }
+            g.knowsHands |= onlyHands;
+            g.walk = onlyHands ? "hands" : armGame(zip) ? "arms" : "sticks";
             g.metaAccount = libs.contains(META.substring(4));
             return g;
         }
@@ -95,6 +105,10 @@ final class QuestConverter {
         String pkg = root.text("package");
         // offline: the player's touches would look like cheating to others, and these games report who plays them
         root.children.removeIf(n -> "uses-permission".equals(n.name) && "android.permission.INTERNET".equals(n.text("name")));
+        // the room behind the game: a phone's back camera can show it, if the player says so
+        boolean room = showsRoom(root), camera = false;
+        for (BinaryXml.Node p : root.all("uses-permission")) camera |= "android.permission.CAMERA".equals(p.text("name"));
+        if (room && !camera) root.children.add(0, new BinaryXml.Node("uses-permission").set("name", BinaryXml.NAME, "android.permission.CAMERA"));
         // things only a headset has
         root.children.removeIf(n -> "uses-feature".equals(n.name) && (name(n).startsWith("android.hardware.vr.") || name(n).startsWith("com.oculus.") || name(n).startsWith("oculus.")));
         boolean vibrate = false;
@@ -134,23 +148,27 @@ final class QuestConverter {
                 .set("exported", BinaryXml.EXPORTED, true).set("authorities", BinaryXml.AUTHORITIES, GameLogProviderRule.authority(pkg)).set("initOrder", BinaryXml.INIT_ORDER, BinaryXml.INT, 1001, null));
         return xml.write();
     }
+    /** It shows the player's own room behind its world. */
+    private static boolean showsRoom(BinaryXml.Node root) { for (BinaryXml.Node f : root.all("uses-feature")) if ("com.oculus.feature.PASSTHROUGH".equals(f.text("name"))) return true; return false; }
     private static String name(BinaryXml.Node n) { String s = n.text("name"); return s == null ? "" : s; }
 
     // ------------------------------------------------------------ the new APK
     interface Progress { void at(int percent); }
 
     /** Everything but the changed files is copied as it is, still packed: these games are large. Unsigned. */
-    static void convert(File in, File out, byte[] headset, byte[] overlay, byte[] bridge, byte[] meta, boolean arms, boolean camera, Progress progress) throws IOException {
+    static void convert(File in, File out, byte[] headset, byte[] overlay, byte[] bridge, byte[] meta, String walk, boolean knowsHands, boolean camera, Progress progress) throws IOException {
         Map<String, byte[]> put = new LinkedHashMap<>();
         try (ZipFile zip = new ZipFile(in)) {
-            put.put("AndroidManifest.xml", manifest(ApkRebuilder.readBounded(zip.getInputStream(zip.getEntry("AndroidManifest.xml")), 4 << 20)));
+            byte[] manifest = ApkRebuilder.readBounded(zip.getInputStream(zip.getEntry("AndroidManifest.xml")), 4 << 20);
+            boolean room = showsRoom(BinaryXml.read(manifest).root);
+            put.put("AndroidManifest.xml", manifest(manifest));
             if (zip.getEntry(LOADER) == null) throw new IOException("The game has no OpenXR loader");
             put.put(LOADER, headset);
             if (zip.getEntry(META) != null) put.put(META, meta);
             int n = 2; while (zip.getEntry("classes" + n + ".dex") != null) n++;
             if (zip.getEntry("classes.dex") == null) { put.put("classes.dex", overlay); put.put("classes2.dex", bridge); }
             else { put.put("classes" + n + ".dex", overlay); put.put("classes" + (n + 1) + ".dex", bridge); }
-            put.put(SETTINGS, ("{\"walk\":\"" + (arms ? "arms" : "sticks") + "\",\"play\":\"" + (camera ? "camera" : "touch") + "\"}").getBytes(StandardCharsets.UTF_8));
+            put.put(SETTINGS, ("{\"walk\":\"" + walk + "\",\"hands\":" + knowsHands + ",\"room\":" + room + ",\"play\":\"" + (camera ? "camera" : "touch") + "\"}").getBytes(StandardCharsets.UTF_8));
             put.put(ConversionRecord.ENTRY, ConversionRecord.build(false, true, false, "Quest game: stand-in headset added, offline"));
         } catch (IllegalArgumentException e) { throw new IOException(e.getMessage(), e); }
         try (RandomAccessFile r = new RandomAccessFile(in, "r"); RandomAccessFile w = new RandomAccessFile(out, "rw")) {

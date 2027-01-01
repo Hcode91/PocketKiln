@@ -268,7 +268,7 @@ fun vrLibrary(name: String, res: String, soname: String, dir: String, sources: L
             "-I", "$vrDir/$dir", "-o", file.path) + sources.map { "$vrDir/$dir/$it" } + libs)
     }
 }
-val buildVrHeadset = vrLibrary("buildVrHeadset", "vr_headset", "libopenxr_loader.so", "runtime", listOf("runtime.cpp", "controls.cpp"), listOf("-lEGL", "-lGLESv3", "-llog", "-landroid"))
+val buildVrHeadset = vrLibrary("buildVrHeadset", "vr_headset", "libopenxr_loader.so", "runtime", listOf("runtime.cpp", "controls.cpp", "hand.cpp", "bare.cpp"), listOf("-lEGL", "-lGLESv3", "-llog", "-landroid"))
 // the one that tells a game Meta isn't available
 val buildVrMeta = vrLibrary("buildVrMeta", "vr_meta", "libovrplatformloader.so", "meta", listOf("platform.cpp"), listOf("-llog"))
 val vrOverlayClasses = layout.buildDirectory.dir("vr/classes")

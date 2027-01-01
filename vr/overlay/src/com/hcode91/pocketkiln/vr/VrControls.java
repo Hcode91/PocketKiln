@@ -21,6 +21,7 @@ import java.util.List;
 /**
  * A VR game by touch. Drag on the left to move, drag anywhere else to look round, tap a thing to touch or click it, hold
  * a thing to reach out and take it. The rest is buttons, which can be moved, resized and hidden (Edit controls).
+ * In a game for bare hands every finger is a hand or turns the view, and there is hardly a button (bare.cpp).
  */
 final class VrControls extends View {
     /** x and y from 0 to 1 across the screen; r in dp. */
@@ -34,7 +35,7 @@ final class VrControls extends View {
         }
     }
     private static final int GEAR = 1 << 30, MORE = 1 << 29;
-    private static final int STICK = 1, LOOK = 2, REACH = 3, BUTTON = 4, IDLE = 5;
+    private static final int STICK = 1, LOOK = 2, REACH = 3, BUTTON = 4, IDLE = 5, BARE = 6;
     private static final class Finger { int what; float x0, y0, x, y; long down; Btn btn; int hand; }
 
     private final Activity activity;
@@ -62,6 +63,12 @@ final class VrControls extends View {
     void reload() {
         letGo();
         buttons.clear();
+        if (VrSettings.hands()) {
+            add("menu", "Menu", Native.MENU, false, .935f, .10f, 24, true);
+            buttons.add(new Btn("gear", "⚙", GEAR, false, .065f, .10f, 20, true));
+            place();
+            return;
+        }
         if (VrSettings.arms()) {
             add("jump", "Jump", Native.JUMP, false, .915f, .77f, 40, true);
             add("climb", "Climb", Native.CLIMB, false, .80f, .87f, 32, true);
@@ -85,6 +92,10 @@ final class VrControls extends View {
         add("clickR", "R3", Native.CLICK_R, false, .67f, .09f, 21, false);
         buttons.add(new Btn("more", "•••", MORE, false, .53f, .075f, 18, true));
         buttons.add(new Btn("gear", "⚙", GEAR, false, .46f, .075f, 18, true));
+        place();
+    }
+    /** Where the player put them. */
+    private void place() {
         try {
             JSONObject o = new JSONObject(VrSettings.prefs.getString(layoutKey(), "{}"));
             for (Btn b : buttons) {
@@ -97,7 +108,7 @@ final class VrControls extends View {
         hint = SystemClock.uptimeMillis() + 9000;
         invalidate();
     }
-    private String layoutKey() { return VrSettings.arms() ? "layout_arms" : "layout_sticks"; }
+    private String layoutKey() { return VrSettings.hands() ? "layout_hands" : VrSettings.arms() ? "layout_arms" : "layout_sticks"; }
     private void add(String id, String label, int bit, boolean latch, float x, float y, float r, boolean shown) { buttons.add(new Btn(id, label, bit, latch, x, y, r, shown)); }
     private void save() {
         JSONObject o = new JSONObject();
@@ -134,7 +145,7 @@ final class VrControls extends View {
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: case MotionEvent.ACTION_POINTER_DOWN: down(id, e.getX(i), e.getY(i)); break;
             case MotionEvent.ACTION_MOVE:
-                for (int k = 0; k < e.getPointerCount(); k++) { Finger f = fingers.get(e.getPointerId(k)); if (f != null) moved(f, e.getX(k), e.getY(k)); }
+                for (int k = 0; k < e.getPointerCount(); k++) { Finger f = fingers.get(e.getPointerId(k)); if (f != null) { moved(f, e.getX(k), e.getY(k)); if (f.what == BARE) Native.finger(e.getPointerId(k), 1, nx(e.getX(k)), ny(e.getY(k))); } }
                 break;
             case MotionEvent.ACTION_UP: case MotionEvent.ACTION_POINTER_UP: up(id, true); break;
             case MotionEvent.ACTION_CANCEL: while (fingers.size() > 0) up(fingers.keyAt(0), false); break;
@@ -156,6 +167,7 @@ final class VrControls extends View {
             else if (b.finger < 0) { b.finger = id; press(b, true); }
             return;
         }
+        if (VrSettings.hands()) { f.what = BARE; Native.finger(id, 0, nx(x), ny(y)); return; }
         boolean stick = false;
         for (int k = 0; k < fingers.size(); k++) stick |= fingers.valueAt(k).what == STICK;
         if (!stick && x < getWidth() * .40f && y > getHeight() * .30f) { f.what = STICK; return; }
@@ -191,6 +203,7 @@ final class VrControls extends View {
                 Native.look(-dx * k, -dy * k);
                 break;
             case REACH: Native.reach(f.hand, true, nx(x), ny(y)); break;
+            case BARE: break;                                  // in onTouchEvent, which knows its number
         }
     }
     private void up(int id, boolean real) {
@@ -200,6 +213,7 @@ final class VrControls extends View {
         switch (f.what) {
             case STICK: Native.move(0, 0); break;
             case REACH: Native.reach(f.hand, false, 0, 0); break;
+            case BARE: Native.finger(id, real ? 2 : 3, 0, 0); break;
             case BUTTON: if (!f.btn.latch && f.btn.finger == id) { f.btn.finger = -1; press(f.btn, false); } break;
             case LOOK:
                 if (real && !far(f) && SystemClock.uptimeMillis() - f.down < 230) Native.tap(VrSettings.arms() && f.x < getWidth() * .5f ? 0 : 1, nx(f.x0), ny(f.y0));
@@ -229,25 +243,38 @@ final class VrControls extends View {
     // ---------------------------------------------------------------- the menu
     private void menu() {
         letGo();
-        boolean cam = VrSettings.camera(), arms = VrSettings.arms();
+        boolean cam = VrSettings.camera(), arms = VrSettings.arms(), bare = VrSettings.hands();
+        String[] behinds = {"Night sky", "Day sky", "Your room (camera)\nThe back camera's picture, as a headset shows it. Uses more battery."};
         String[] items = {
                 "Play with: " + (cam ? "Camera VR (experimental)" : "Touch"),
-                "Move by: " + (arms ? "arms (push off floors and walls)" : "thumbstick"),
+                "Move by: " + (bare ? "bare hands" : arms ? "arms (push off floors and walls)" : "thumbstick"),
                 "Look speed: " + Math.round(VrSettings.lookSpeed() * 100) + "%",
                 "Picture: " + VrSettings.quality() + "p",
                 "Smoothness: " + VrSettings.hz() + " pictures a second",
                 "Vibration: " + (VrSettings.vibrate() ? "on" : "off"),
-                "Edit controls", "How to play" };
+                "Edit controls", "How to play", "Background: " + behinds[VrSettings.behind()].split("\n")[0] };
+        if (!VrSettings.showsRoom()) items = java.util.Arrays.copyOf(items, items.length - 1);
         new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("VR controls").setItems(items, (d, i) -> {
             switch (i) {
                 case 0: pick("Play with", new String[]{"Touch\nEverything on the screen, no camera", "Camera VR (experimental)\nThe front camera follows your real hands"}, cam ? 1 : 0, n -> { VrSettings.prefs.edit().putString("play", n == 1 ? "camera" : "touch").apply(); overlay.playChanged(); }); break;
-                case 1: pick("Move by", new String[]{"Thumbstick\nMost VR games", "Arms\nGames where you push off the floor and climb with your hands"}, arms ? 1 : 0, n -> { VrSettings.prefs.edit().putString("walk", n == 1 ? "arms" : "sticks").apply(); overlay.playChanged(); }); break;
-                case 2: { float[] v = {.5f, .75f, 1, 1.35f, 1.75f, 2.25f}; String[] s = new String[v.length]; int now = 2; for (int k = 0; k < v.length; k++) { s[k] = Math.round(v[k] * 100) + "%"; if (v[k] == VrSettings.lookSpeed()) now = k; } pick("Look speed", s, now, n -> VrSettings.prefs.edit().putFloat("look", v[n]).apply()); break; }
+                case 1: {
+                    String[] ways = {"sticks", "arms", "hands"}, all = {"Thumbstick\nMost VR games", "Arms\nGames where you push off the floor and climb with your hands", "Bare hands (from the next start)\nGames without controllers, where your hands take hold of things in front of you"};
+                    int many = VrSettings.knowsHands() ? 3 : 2;
+                    pick("Move by", java.util.Arrays.copyOf(all, many), bare ? 2 : arms ? 1 : 0, n -> {
+                        boolean other = (n == 2) != bare;
+                        VrSettings.prefs.edit().putString("walk", ways[n]).commit();
+                        if (!other) overlay.playChanged();
+                        else new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert).setMessage("Close the game and open it again: it only looks for hands or controllers when it starts.").setPositiveButton("OK", null).show();
+                    });
+                    break;
+                }
+                case 2: { float[] v = {.5f, .75f, 1, 1.35f, 1.75f, 2.25f}; String[] s = new String[v.length]; int now = 2; for (int k = 0; k < v.length; k++) { s[k] = Math.round(v[k] * 100) + "%"; if (v[k] == VrSettings.lookSpeed()) now = k; } pick("Look speed", s, now, n -> { VrSettings.prefs.edit().putFloat("look", v[n]).apply(); VrSettings.apply(); }); break; }
                 case 3: { int[] v = {720, 900, 1080, 1440}; pick("Picture (from the next start)", new String[]{"720p, fastest", "900p", "1080p", "1440p, sharpest"}, index(v, VrSettings.quality()), n -> { VrSettings.prefs.edit().putInt("quality", v[n]).apply(); }); break; }
                 case 4: { int[] v = {60, 90, 120}; pick("Pictures a second", new String[]{"60, coolest", "90", "120"}, index(v, VrSettings.hz()), n -> { VrSettings.prefs.edit().putInt("hz", v[n]).apply(); VrSettings.apply(); }); break; }
                 case 5: VrSettings.prefs.edit().putBoolean("vibrate", !VrSettings.vibrate()).apply(); break;
                 case 6: editing = true; more = false; chosen = null; invalidate(); break;
                 case 7: help(); break;
+                case 8: pick("Background", behinds, VrSettings.behind(), n -> { VrSettings.prefs.edit().putInt("behind", n).apply(); VrSettings.apply(); overlay.roomChanged(); }); break;
             }
         }).setNegativeButton("Close", null).show();
     }
@@ -258,7 +285,8 @@ final class VrControls extends View {
                 .setSingleChoiceItems(what, now, (d, n) -> { d.dismiss(); p.at(n); invalidate(); }).setNegativeButton("Cancel", null).show();
     }
     private void help() {
-        String s = "Move: drag on the left.\nLook: drag anywhere else.\nTouch or click something: tap it.\nPick something up: hold your finger on it. It stays in that hand until you tap Grab for that side.\n\n"
+        String bare = "On the cube\nDrag with one finger: your hand takes it and carries it.\nTwo fingers, apart or together: both hands take it and stretch or shrink what is inside.\n\nBeside the cube\nDrag with one finger: go round it, or look from above.\nTwo fingers, apart or together: nearer or further away. Two fingers side by side: push the view along.\n\nTap a button to press it. Menu opens the game's own menu.";
+        String s = VrSettings.hands() ? bare : "Move: drag on the left.\nLook: drag anywhere else.\nTouch or click something: tap it.\nPick something up: hold your finger on it. It stays in that hand until you tap Grab for that side.\n\n"
                 + (VrSettings.arms() ? "Jump: Jump. Push the stick as well to leap that way.\nClimb: face a wall and hold Climb.\n" : "")
                 + "The buttons on the left are the left hand, those on the right the right hand. ••• shows the rest.";
         new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("How to play").setMessage(s).setPositiveButton("OK", null).show();
@@ -301,7 +329,7 @@ final class VrControls extends View {
             return;
         }
         String s = status;
-        if (s == null && SystemClock.uptimeMillis() < hint) { s = "Left: move   ·   Drag: look   ·   Tap: touch   ·   Hold: pick up"; postInvalidateDelayed(1000); }
+        if (s == null && SystemClock.uptimeMillis() < hint) { s = VrSettings.hands() ? "On the cube: drag it, or stretch it with two fingers   ·   Beside it: turn the view" : "Left: move   ·   Drag: look   ·   Tap: touch   ·   Hold: pick up"; postInvalidateDelayed(1000); }
         if (s != null) {
             float half = text.measureText(s) / 2 + 14 * dp, y = h - 26 * dp;
             fill.setColor(0x88000000); c.drawRoundRect(w / 2f - half, y - 17 * dp, w / 2f + half, y + 13 * dp, 15 * dp, 15 * dp, fill);

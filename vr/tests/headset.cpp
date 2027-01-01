@@ -1,5 +1,5 @@
 // Plays the part of a game (the calls Unity makes, in its order) against the stand-in headset, on a computer:
-//   g++ -std=c++17 -I../runtime headset.cpp ../runtime/runtime.cpp ../runtime/controls.cpp -lEGL -lGLESv2 -o headset && ./headset
+//   g++ -std=c++17 -I../runtime headset.cpp ../runtime/*.cpp -lEGL -lGLESv2 -ldl -o headset && ./headset
 #include "controls.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>

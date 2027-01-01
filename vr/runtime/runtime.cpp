@@ -3,15 +3,19 @@
 // gives the game a head and two controllers moved by touch or by hands seen by the camera (controls.cpp).
 // Written from the OpenXR specification; OpenGL ES games only.
 #include "controls.h"
+#include "hand.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
 #include <GLES2/gl2ext.h>
 #include <time.h>
+#include <dlfcn.h>
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <android/surface_texture.h>
+#include <android/surface_texture_jni.h>
 #include <jni.h>
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "KilnVR", __VA_ARGS__)
 #else
@@ -31,6 +35,7 @@ struct ANativeWindow;
 #define XR_USE_TIMESPEC
 #include "openxr/openxr.h"
 #include "openxr/openxr_platform.h"
+#include <cstddef>
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +56,7 @@ namespace {
 Controls controls;
 std::mutex lock;                         // everything below that is reached from more than one thread
 std::atomic<int> screenW{2340}, screenH{1080}, quality{1080}, hz{60};
+std::atomic<bool> bareHands{false};      // played with bare hands: no controllers
 std::atomic<bool> arms{false};   // walked by pushing off with the hands
 std::atomic<uint64_t> framesShown{0};
 std::atomic<int> state{0};               // 0 nothing asked for a headset yet, 1 started, 2 drawing, 3 wants Vulkan
@@ -83,6 +89,7 @@ std::map<XrPath, std::vector<XrActionSuggestedBinding>> suggested;
 std::vector<Binding> bindings;
 XrPath profile = 0;
 bool attached = false;
+int appSpace = XR_REFERENCE_SPACE_TYPE_STAGE; Pose appOffset;   // what the game measures its eyes from
 Frame frame, before;                     // the pose of this frame, and the one before it
 std::map<std::pair<XrAction, int>, std::pair<std::vector<float>, bool>> states;   // value(s), changed
 float rate = 60;
@@ -113,8 +120,8 @@ XrResult text(const std::string &s, uint32_t cap, uint32_t *n, char *out) {
 Pose from(const XrPosef &p) { return {{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w}, {p.position.x, p.position.y, p.position.z}}; }
 XrPosef to(const Pose &p) { return {{p.q.x, p.q.y, p.q.z, p.q.w}, {p.p.x, p.p.y, p.p.z}}; }
 
-/** Half the picture's width and height at one metre: a 62 degree tall view, as wide as the screen's shape makes it. */
-void viewSize(float &tw, float &th) { th = .60f; tw = th * std::max(1, screenW.load()) / std::max(1, screenH.load()); }
+/** Half the picture's width and height at one metre: a 62 degree tall view (70 over a small world close by), as wide as the screen's shape makes it. */
+void viewSize(float &tw, float &th) { th = bareHands ? .70f : .60f; tw = th * std::max(1, screenW.load()) / std::max(1, screenH.load()); }
 
 // ------------------------------------------------------------------ extensions
 const char *const EXTENSIONS[] = {
@@ -123,7 +130,9 @@ const char *const EXTENSIONS[] = {
     XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME, XR_FB_COLOR_SPACE_EXTENSION_NAME,
     XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME, XR_EXT_USER_PRESENCE_EXTENSION_NAME,
 };
-constexpr uint32_t EXTENSION_COUNT = sizeof EXTENSIONS / sizeof *EXTENSIONS;
+/** Meta's own plugin is in the game: it only works with a runtime and a headset that it knows by name. */
+bool metaPlugin = false;
+const std::vector<const char *> &extensions();
 
 // ------------------------------------------------------------------ showing the picture
 constexpr const char *VERTEX = R"(#version 300 es
@@ -135,6 +144,30 @@ std::string fragment(bool array, bool encode) {
         "void main() { c = " + (array ? "texture(t, vec3(uv, layer))" : "texture(t, uv)") + ";\n" +
         (encode ? "c.rgb = mix(c.rgb * 12.92, 1.055 * pow(max(c.rgb, vec3(0.)), vec3(1. / 2.4)) - .055, step(.0031308, c.rgb));\n" : "") + "}";
 }
+// Where a game shows the room behind its world, the player chooses what is there: a night or a day sky, which turn with the
+// head, or the real room through the phone's back camera (VrRoom.java gives its pictures as a SurfaceTexture).
+enum Behind { NIGHT = 0, DAY = 1, ROOM = 2 };            // the same numbers as VrSettings.java
+std::atomic<int> behind{NIGHT};
+constexpr const char *SKY = R"(#version 300 es
+precision highp float; in vec2 uv; out vec4 c; uniform vec3 x, y, z; uniform float day;
+float h(vec3 p) { p = fract(p * vec3(.1031, .1030, .0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
+void main() {
+    vec3 d = normalize(x * (uv.x * 2. - 1.) + y * (uv.y * 2. - 1.) + z);
+    if (day > .5) {
+        vec3 up = mix(vec3(.87, .96, .97), mix(vec3(.60, .69, .84), vec3(.37, .44, .59), smoothstep(.15, .9, d.y)), smoothstep(.0, .28, d.y));
+        c = vec4(mix(mix(vec3(.43, .42, .43), vec3(.39, .37, .35), smoothstep(0., -.5, d.y)), up, smoothstep(-.035, .01, d.y)), 1.);
+        return;
+    }
+    vec3 g = d * 90., i = floor(g); float s = h(i), r = length(fract(g) - .5);
+    vec3 sky = mix(vec3(.050, .062, .098), vec3(.018, .022, .042), smoothstep(-.7, .6, d.y));
+    c = vec4(sky + step(.985, s) * smoothstep(.30, .0, r) * (.25 + .5 * fract(s * 977.)), 1.);
+})";
+constexpr const char *CAMERA = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float; uniform samplerExternalOES t; uniform mat4 st; uniform vec4 fit; in vec2 uv; out vec4 c;
+void main() { vec2 s = uv - .5; c = vec4(texture(t, (st * vec4(vec2(dot(s, fit.xy), dot(s, fit.zw)) + .5, 0., 1.)).xy).rgb, 1.); })";
+GLuint skyProgram = 0, cameraProgram = 0;
+
 struct Show {
     EGLSurface surface = EGL_NO_SURFACE; int serial = -1; EGLConfig config = nullptr;
     GLuint program[4] = {}, vao = 0, sampler = 0;
@@ -204,6 +237,60 @@ void quad(const XrSwapchainSubImage &sub, const float *matrix) {
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
+GLuint link(const char *fragment) {
+    GLuint v = compile(GL_VERTEX_SHADER, VERTEX), f = compile(GL_FRAGMENT_SHADER, fragment), p = glCreateProgram();
+    glAttachShader(p, v); glAttachShader(p, f); glLinkProgram(p); glDeleteShader(v); glDeleteShader(f);
+    return p;
+}
+#ifdef __ANDROID__
+// guarded by windowLock
+ASurfaceTexture *roomNext = nullptr, *room = nullptr;     // given by the phone's side; being shown
+bool roomNew = false;
+int roomTurn = 0, roomW = 1, roomH = 1;                   // how far the screen is turned (quarters), the picture's size held upright
+GLuint roomTexture = 0;
+/** The camera's picture over the whole screen, or false while there is none. */
+bool camera(int w, int h) {
+    if (roomNew) {
+        if (room) { ASurfaceTexture_detachFromGLContext(room); ASurfaceTexture_release(room); }
+        room = roomNext; roomNext = nullptr; roomNew = false; roomTexture = 0;
+        if (room) {
+            glGenTextures(1, &roomTexture);
+            if (ASurfaceTexture_attachToGLContext(room, roomTexture)) LOG("the camera's pictures can't be drawn here");
+        }
+    }
+    if (!room) return false;
+    GLint was = 0; glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, &was);
+    bool ok = !ASurfaceTexture_updateTexImage(room) && ASurfaceTexture_getTimestamp(room) != 0;
+    if (ok) {
+        if (!cameraProgram) cameraProgram = link(CAMERA);
+        const float full[16]{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; float st[16], fit[4];
+        ASurfaceTexture_getTransformMatrix(room, st); cover(roomTurn, (float)w / h, (float)roomW / roomH, fit);
+        glUseProgram(cameraProgram); glBindTexture(GL_TEXTURE_EXTERNAL_OES, roomTexture); glBindSampler(0, 0); glDisable(GL_BLEND);
+        glUniformMatrix4fv(glGetUniformLocation(cameraProgram, "at"), 1, GL_FALSE, full); glUniform4f(glGetUniformLocation(cameraProgram, "part"), 0, 0, 1, 1);
+        glUniformMatrix4fv(glGetUniformLocation(cameraProgram, "st"), 1, GL_FALSE, st); glUniform4fv(glGetUniformLocation(cameraProgram, "fit"), 1, fit); glUniform1i(glGetUniformLocation(cameraProgram, "t"), 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindSampler(0, show.sampler);
+    }
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, was);
+    return ok;
+}
+#else
+bool camera(int, int) { return false; }
+#endif
+/** What is behind a game's world. */
+void backdrop(const Pose &head, float tw, float th, int w, int h) {
+    if (camera(w, h) && behind == ROOM) return;
+    if (!skyProgram) skyProgram = link(SKY);
+    const float full[16]{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    V3 x = rot(head.q, {tw, 0, 0}), y = rot(head.q, {0, th, 0}), z = rot(head.q, {0, 0, -1});
+    auto at = [](const char *n) { return glGetUniformLocation(skyProgram, n); };
+    glUseProgram(skyProgram);
+    glUniformMatrix4fv(at("at"), 1, GL_FALSE, full); glUniform4f(at("part"), 0, 0, 1, 1); glUniform1f(at("day"), behind == DAY ? 1 : 0);
+    glUniform3f(at("x"), x.x, x.y, x.z); glUniform3f(at("y"), y.x, y.y, y.z); glUniform3f(at("z"), z.x, z.y, z.z);
+    glDisable(GL_BLEND);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
 Pose spacePose(const Space &s, bool &tracked, const Frame &f) {
     Pose base{{}, {0, 0, 0}};
     if (s.kind == -1) { tracked = f.hand[s.hand].tracked; base = s.aim ? f.hand[s.hand].aim : f.hand[s.hand].grip; }
@@ -252,6 +339,7 @@ void present(const XrFrameEndInfo *info, const Frame &at) {
     for (uint32_t i = 0; i < info->layerCount; ++i) {
         const XrCompositionLayerBaseHeader *l = info->layers[i];
         if (!l) continue;
+        if ((int)l->type == XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB) { backdrop(at.head, tw, th, w, h); continue; }
         if (l->layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT) {
             glEnable(GL_BLEND);
             glBlendFunc(l->layerFlags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT ? GL_SRC_ALPHA : GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -347,11 +435,22 @@ bool actionValue(XrAction a, int hand, std::vector<float> &v, bool &changed) {
 #define NEED(x) if (!(x)) return XR_ERROR_HANDLE_INVALID
 #define HOLD std::lock_guard<std::mutex> hold(lock)
 
+#include "bare.inc"
+#include "game.inc"
+
+/** What this game may use. Bare hands are only offered to a game that is played with them: others would put the controllers away. */
+const std::vector<const char *> &extensions() {
+    static const std::vector<const char *> all[2] = {
+        {std::begin(EXTENSIONS), std::end(EXTENSIONS)},
+        [] { std::vector<const char *> v(std::begin(EXTENSIONS), std::end(EXTENSIONS)); v.insert(v.end(), std::begin(BARE_EXTENSIONS), std::end(BARE_EXTENSIONS)); return v; }()};
+    return all[bareHands];
+}
+
 XR EnumerateApiLayerProperties(uint32_t, uint32_t *n, XrApiLayerProperties *) { return fill(0, n, 0); }
 XR EnumerateInstanceExtensionProperties(const char *layer, uint32_t cap, uint32_t *n, XrExtensionProperties *out) {
     if (layer && *layer) return XR_ERROR_API_LAYER_NOT_PRESENT;
-    XrResult r = fill(cap, n, EXTENSION_COUNT);
-    if (r == XR_SUCCESS && cap && out) for (uint32_t i = 0; i < EXTENSION_COUNT; ++i) { snprintf(out[i].extensionName, sizeof out[i].extensionName, "%s", EXTENSIONS[i]); out[i].extensionVersion = 1; }
+    XrResult r = fill(cap, n, extensions().size());
+    if (r == XR_SUCCESS && cap && out) for (uint32_t i = 0; i < extensions().size(); ++i) { snprintf(out[i].extensionName, sizeof out[i].extensionName, "%s", extensions()[i]); out[i].extensionVersion = 1; }
     return r;
 }
 XR InitializeLoaderKHR(const void *) { return XR_SUCCESS; }
@@ -359,11 +458,13 @@ XR CreateInstance(const XrInstanceCreateInfo *i, XrInstance *out) {
     if (!i || !out) return XR_ERROR_VALIDATION_FAILURE;
     if (XR_VERSION_MAJOR(i->applicationInfo.apiVersion) != 1) return XR_ERROR_API_VERSION_UNSUPPORTED;
     HOLD;
+    bool meta = strstr(i->applicationInfo.applicationName, "Oculus VR Plugin") != nullptr;   // Meta's plugin having a look round before the game does: it names Vulkan whatever the game draws with
     for (uint32_t k = 0; k < i->enabledExtensionCount; ++k) {
-        const char *e = i->enabledExtensionNames[k]; bool ok = false;
-        for (const char *x : EXTENSIONS) ok |= !strcmp(x, e);
-        if (!ok) { LOG("%s asks for %s, which there is none of here", i->applicationInfo.applicationName, e); if (strstr(e, "vulkan")) state = 3; return XR_ERROR_EXTENSION_NOT_PRESENT; }
+        const char *e = i->enabledExtensionNames[k]; bool vulkan = strstr(e, "vulkan") != nullptr, ok = meta && vulkan;
+        for (const char *x : extensions()) ok |= !strcmp(x, e);
+        if (!ok) { LOG("%s asks for %s, which there is none of here", i->applicationInfo.applicationName, e); if (vulkan) state = 3; return XR_ERROR_EXTENSION_NOT_PRESENT; }
     }
+    metaPlugin |= meta;
     LOG("%s (%s) found its headset", i->applicationInfo.applicationName, i->applicationInfo.engineName);
     instanceMade = true; events.clear(); suggested.clear(); bindings.clear(); states.clear(); attached = false; profile = 0;
     if (state == 0) state = 1;
@@ -371,16 +472,22 @@ XR CreateInstance(const XrInstanceCreateInfo *i, XrInstance *out) {
     return XR_SUCCESS;
 }
 XR DestroyInstance(XrInstance) { HOLD; instanceMade = false; return XR_SUCCESS; }
-XR GetInstanceProperties(XrInstance, XrInstanceProperties *p) { p->runtimeVersion = XR_MAKE_VERSION(1, 0, 0); snprintf(p->runtimeName, sizeof p->runtimeName, "PocketKiln VR"); return XR_SUCCESS; }
+XR GetInstanceProperties(XrInstance, XrInstanceProperties *p) { p->runtimeVersion = XR_MAKE_VERSION(1, 0, 0); snprintf(p->runtimeName, sizeof p->runtimeName, metaPlugin ? "PocketKiln VR (Oculus compatible)" : "PocketKiln VR"); return XR_SUCCESS; }
 XR PollEvent(XrInstance, XrEventDataBuffer *e) { HOLD; if (events.empty()) return XR_EVENT_UNAVAILABLE; *e = events.front(); events.pop_front(); return XR_SUCCESS; }
 XR ResultToString(XrInstance, XrResult r, char *s) { snprintf(s, XR_MAX_RESULT_STRING_SIZE, r < 0 ? "XR_UNKNOWN_FAILURE_%d" : "XR_UNKNOWN_SUCCESS_%d", r < 0 ? -r : r); return XR_SUCCESS; }
 XR StructureTypeToString(XrInstance, XrStructureType t, char *s) { snprintf(s, XR_MAX_STRUCTURE_NAME_SIZE, "XR_UNKNOWN_STRUCTURE_TYPE_%d", (int)t); return XR_SUCCESS; }
 XR GetSystem(XrInstance, const XrSystemGetInfo *i, XrSystemId *id) { if (i->formFactor != XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY) return XR_ERROR_FORM_FACTOR_UNSUPPORTED; *id = 1; return XR_SUCCESS; }
 XR GetSystemProperties(XrInstance, XrSystemId, XrSystemProperties *p) {
-    p->systemId = 1; p->vendorId = 0x4b49; snprintf(p->systemName, sizeof p->systemName, "PocketKiln VR");
+    p->systemId = 1; p->vendorId = 0x4b49; snprintf(p->systemName, sizeof p->systemName, metaPlugin ? "Meta Quest 3" : "PocketKiln VR");
     p->graphicsProperties = {4096, 4096, 16}; p->trackingProperties = {XR_TRUE, XR_TRUE};
     for (auto *n = (XrBaseOutStructure *)p->next; n; n = n->next)
-        if (n->type == XR_TYPE_SYSTEM_USER_PRESENCE_PROPERTIES_EXT) ((XrSystemUserPresencePropertiesEXT *)n)->supportsUserPresence = XR_TRUE;
+        switch ((int)n->type) {
+            case XR_TYPE_SYSTEM_USER_PRESENCE_PROPERTIES_EXT: ((XrSystemUserPresencePropertiesEXT *)n)->supportsUserPresence = XR_TRUE; break;
+            case XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT: ((XrSystemHandTrackingPropertiesEXT *)n)->supportsHandTracking = bareHands; break;
+            case XR_TYPE_SYSTEM_HEADSET_ID_PROPERTIES_META: { const uint8_t quest3[]{0x08, 0x27, 0x46, 0xba, 0xa0, 0x71, 0x4c, 0xf7, 0x8f, 0x87, 0xba, 0xde, 0x5c, 0xce, 0x43, 0xce}; memcpy(((XrSystemHeadsetIdPropertiesMETA *)n)->id.data, quest3, 16); break; }
+            case XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB: ((XrSystemPassthroughPropertiesFB *)n)->supportsPassthrough = bareHands; break;
+            case XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES2_FB: ((XrSystemPassthroughProperties2FB *)n)->capabilities = bareHands ? XR_PASSTHROUGH_CAPABILITY_BIT_FB | XR_PASSTHROUGH_CAPABILITY_COLOR_BIT_FB : 0; break;
+        }
     return XR_SUCCESS;
 }
 XR EnumerateEnvironmentBlendModes(XrInstance, XrSystemId, XrViewConfigurationType, uint32_t cap, uint32_t *n, XrEnvironmentBlendMode *o) { XrResult r = fill(cap, n, 1); if (r == XR_SUCCESS && cap) *o = XR_ENVIRONMENT_BLEND_MODE_OPAQUE; return r; }
@@ -412,7 +519,7 @@ XR CreateSession(XrInstance, const XrSessionCreateInfo *i, XrSession *out) {
     }
     if (!ok) { LOG("the game gave no OpenGL ES drawing to show"); return XR_ERROR_GRAPHICS_DEVICE_INVALID; }
     session = std::move(s);
-    show.program[0] = show.program[1] = show.program[2] = show.program[3] = show.vao = show.sampler = 0; show.config = nullptr; show.serial = -1;
+    show.program[0] = show.program[1] = show.program[2] = show.program[3] = skyProgram = cameraProgram = show.vao = show.sampler = 0; show.config = nullptr; show.serial = -1;
     *out = (XrSession)session.get();
     toState(XR_SESSION_STATE_IDLE); toState(XR_SESSION_STATE_READY);
     LOG("session made");
@@ -457,6 +564,7 @@ XR CreateActionSpace(XrSession, const XrActionSpaceCreateInfo *i, XrSpace *out) 
 XR DestroySpace(XrSpace s) { delete (Space *)s; return XR_SUCCESS; }
 XR LocateSpace(XrSpace s, XrSpace base, XrTime, XrSpaceLocation *l) {
     HOLD; NEED(s && base);
+    if (frame.bare && (((Space *)s)->kind == -1 || ((Space *)base)->kind == -1)) { l->locationFlags = 0; l->pose = to(Pose{}); return XR_SUCCESS; }   // there are no controllers
     bool ok = true, dummy = true;
     Pose b = spacePose(*(Space *)base, dummy, frame), at = spacePose(*(Space *)s, ok, frame), p = inverse(b) * at;
     l->pose = to(p);
@@ -478,6 +586,7 @@ XR LocateViews(XrSession, const XrViewLocateInfo *i, XrViewState *st, uint32_t c
     if (r != XR_SUCCESS) return r;
     st->viewStateFlags = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT;
     if (!cap) return r;
+    if (((Space *)i->space)->kind > 0 && ((Space *)i->space)->kind != XR_REFERENCE_SPACE_TYPE_VIEW) { appSpace = ((Space *)i->space)->kind; appOffset = ((Space *)i->space)->offset; }
     bool ok = true; Pose head = inverse(spacePose(*(Space *)i->space, ok, frame)) * frame.head;
     float tw, th; viewSize(tw, th);
     for (int e = 0; e < 2; ++e) {                              // both eyes in nearly one place: only the left one is shown
@@ -571,8 +680,9 @@ XR AttachSessionActionSets(XrSession, const XrSessionActionSetsAttachInfo *) {
     XrEventDataInteractionProfileChanged e{XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED}; e.session = (XrSession)session.get(); sendEvent(e);
     return XR_SUCCESS;
 }
-XR GetCurrentInteractionProfile(XrSession, XrPath top, XrInteractionProfileState *s) { HOLD; s->interactionProfile = attached && handOf(top) >= 0 ? profile : 0; return XR_SUCCESS; }
+XR GetCurrentInteractionProfile(XrSession, XrPath top, XrInteractionProfileState *s) { HOLD; s->interactionProfile = attached && !bareHands && handOf(top) >= 0 ? profile : 0; return XR_SUCCESS; }
 XR SyncActions(XrSession, const XrActionsSyncInfo *) {
+    if (bareHands) { Pose room, head; { HOLD; head = frame.head; bool ok; Space s{appSpace, appOffset}; room = spacePose(s, ok, frame); } asker.ask(room, head); }   // not while holding the lock: it runs the game's code
     HOLD; NEED(session);
     std::map<std::pair<XrAction, int>, std::vector<float>> fresh;
     for (auto &b : bindings) {
@@ -584,14 +694,14 @@ XR SyncActions(XrSession, const XrActionsSyncInfo *) {
     return session->state == XR_SESSION_STATE_FOCUSED ? XR_SUCCESS : XR_SESSION_NOT_FOCUSED;
 }
 template <class S> XrResult get(XrSession, const XrActionStateGetInfo *i, S *s, std::vector<float> &v) {
-    bool changed = false; bool found = actionValue(i->action, handOf(i->subactionPath), v, changed);
+    bool changed = false; bool found = actionValue(i->action, handOf(i->subactionPath), v, changed) && !bareHands;
     s->isActive = found; s->changedSinceLastSync = found && changed; s->lastChangeTime = found ? now() : 0;
     return XR_SUCCESS;
 }
 XR GetActionStateBoolean(XrSession s, const XrActionStateGetInfo *i, XrActionStateBoolean *o) { HOLD; std::vector<float> v; get(s, i, o, v); o->currentState = v[0] > .5f; return XR_SUCCESS; }
 XR GetActionStateFloat(XrSession s, const XrActionStateGetInfo *i, XrActionStateFloat *o) { HOLD; std::vector<float> v; get(s, i, o, v); o->currentState = v[0]; return XR_SUCCESS; }
 XR GetActionStateVector2f(XrSession s, const XrActionStateGetInfo *i, XrActionStateVector2f *o) { HOLD; std::vector<float> v; get(s, i, o, v); o->currentState = {v[0], v[1]}; return XR_SUCCESS; }
-XR GetActionStatePose(XrSession, const XrActionStateGetInfo *i, XrActionStatePose *o) { HOLD; int h = handOf(i->subactionPath); o->isActive = XR_FALSE; for (auto &b : bindings) if (b.action == i->action && (h < 0 || h == b.hand)) o->isActive = XR_TRUE; return XR_SUCCESS; }
+XR GetActionStatePose(XrSession, const XrActionStateGetInfo *i, XrActionStatePose *o) { HOLD; int h = handOf(i->subactionPath); o->isActive = XR_FALSE; if (!bareHands) for (auto &b : bindings) if (b.action == i->action && (h < 0 || h == b.hand)) o->isActive = XR_TRUE; return XR_SUCCESS; }
 XR EnumerateBoundSourcesForAction(XrSession, const XrBoundSourcesForActionEnumerateInfo *i, uint32_t cap, uint32_t *n, XrPath *o) {
     HOLD; std::vector<XrPath> all; for (auto &b : bindings) if (b.action == i->action) all.push_back(pathOf((b.hand ? "/user/hand/right/" : "/user/hand/left/") + b.part));
     XrResult r = fill(cap, n, all.size()); if (r == XR_SUCCESS && cap) std::copy(all.begin(), all.end(), o); return r;
@@ -627,6 +737,8 @@ const std::map<std::string, void *> &functions() {
     X(DestroyActionSet) X(CreateAction) X(DestroyAction) X(SuggestInteractionProfileBindings) X(AttachSessionActionSets) X(GetCurrentInteractionProfile) X(GetActionStateBoolean) \
     X(GetActionStateFloat) X(GetActionStateVector2f) X(GetActionStatePose) X(SyncActions) X(EnumerateBoundSourcesForAction) X(GetInputSourceLocalizedName) X(ApplyHapticFeedback) X(StopHapticFeedback)
         CORE(F) F(InitializeLoaderKHR) F(GetOpenGLESGraphicsRequirementsKHR) F(EnumerateDisplayRefreshRatesFB) F(GetDisplayRefreshRateFB) F(RequestDisplayRefreshRateFB)
+        F(CreateHandTrackerEXT) F(DestroyHandTrackerEXT) F(LocateHandJointsEXT) F(GetHandMeshFB) F(CreatePassthroughFB) F(DestroyPassthroughFB) F(PassthroughStartFB) F(PassthroughPauseFB)
+        F(CreatePassthroughLayerFB) F(DestroyPassthroughLayerFB) F(PassthroughLayerPauseFB) F(PassthroughLayerResumeFB) F(PassthroughLayerSetStyleFB) F(CreateGeometryInstanceFB) F(DestroyGeometryInstanceFB) F(GeometryInstanceSetTransformFB)
         F(PerfSettingsSetPerformanceLevelEXT) F(EnumerateColorSpacesFB) F(SetColorSpaceFB) F(SetAndroidApplicationThreadKHR) F(ConvertTimespecTimeToTimeKHR) F(ConvertTimeToTimespecTimeKHR)
 #undef F
     };
@@ -657,13 +769,22 @@ JAVA(void, surface)(JNIEnv *env, jclass, jobject s) {
 JAVA(jint, state)(JNIEnv *, jclass) { return state; }
 JAVA(jlong, frames)(JNIEnv *, jclass) { return framesShown; }
 JAVA(jfloat, buzz)(JNIEnv *, jclass, jint h) { return buzz[h & 1].exchange(0); }
-JAVA(void, style)(JNIEnv *, jclass, jint s, jboolean clicks, jboolean camera) { controls.style(s); arms = s == vr::ARMS; controls.tapClicks(clicks); controls.camera(camera); }
+JAVA(void, style)(JNIEnv *, jclass, jint s, jboolean clicks, jboolean camera) { controls.style(s); arms = s == vr::ARMS; bareHands = s == vr::HANDS; controls.tapClicks(clicks); controls.camera(camera); }
 JAVA(void, move)(JNIEnv *, jclass, jfloat x, jfloat y) { controls.move(x, y); }
 JAVA(void, turn)(JNIEnv *, jclass, jfloat x, jfloat y) { controls.turnStick(x, y); }
 JAVA(void, look)(JNIEnv *, jclass, jfloat x, jfloat y) { controls.look(x, y); }
 JAVA(void, press)(JNIEnv *, jclass, jint b, jboolean d) { controls.press(b, d); }
 JAVA(void, reach)(JNIEnv *, jclass, jint h, jboolean on, jfloat x, jfloat y) { controls.reach(h, on, x, y); }
 JAVA(void, tap)(JNIEnv *, jclass, jint h, jfloat x, jfloat y) { controls.tap(h, x, y); }
+JAVA(void, finger)(JNIEnv *, jclass, jint id, jint what, jfloat x, jfloat y) { controls.finger(id, what, x, y); }
+JAVA(void, behind)(JNIEnv *, jclass, jint what) { behind = what; }
+JAVA(void, room)(JNIEnv *env, jclass, jobject texture, jint turn, jint w, jint h) {
+    std::lock_guard<std::mutex> hold(windowLock);
+    if (roomNext) ASurfaceTexture_release(roomNext);          // nobody took it
+    roomNext = texture ? ASurfaceTexture_fromSurfaceTexture(env, texture) : nullptr; roomNew = true;
+    roomTurn = turn; roomW = std::max(1, w); roomH = std::max(1, h);
+}
+JAVA(void, speed)(JNIEnv *, jclass, jfloat s) { controls.speed(s); }
 JAVA(void, release)(JNIEnv *, jclass) { controls.release(); }
 JAVA(void, hand)(JNIEnv *, jclass, jint h, jfloat x, jfloat y, jfloat z, jfloat yaw, jfloat pitch, jfloat roll, jfloat trigger, jfloat squeeze) { controls.cameraHand(h, true, {x, y, z}, yawPitch(yaw, pitch) * axis({0, 0, 1}, roll), trigger, squeeze); }
 #else
@@ -671,4 +792,7 @@ JAVA(void, hand)(JNIEnv *, jclass, jint h, jfloat x, jfloat y, jfloat z, jfloat 
 void kilnTestWindow(void *w) { std::lock_guard<std::mutex> hold(windowLock); window = (ANativeWindow *)w; ++windowSerial; }
 Controls &kilnTestControls() { return controls; }
 uint64_t kilnTestFrames() { return framesShown; }
+void kilnTestScreen(int w, int h, int q, int r) { screenW = w; screenH = h; quality = q; hz = r; }
+void kilnTestBehind(int b) { behind = b; }
+void kilnTestStyle(int s) { controls.style(s); arms = s == vr::ARMS; bareHands = s == vr::HANDS; }
 #endif

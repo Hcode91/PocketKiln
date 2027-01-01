@@ -1,6 +1,6 @@
 // Plays the touch controls against the hand physics such games use (hands that stick to what they touch and push the
 // player the other way), with the numbers of a real one: does the stick walk, does Jump jump, does Climb climb?
-//   g++ -std=c++17 -I../runtime walk.cpp ../runtime/controls.cpp -o walk && ./walk
+//   g++ -std=c++17 -I../runtime walk.cpp ../runtime/controls.cpp ../runtime/hand.cpp ../runtime/bare.cpp -o walk && ./walk
 #include "controls.h"
 #include <cstdio>
 #include <cstdlib>

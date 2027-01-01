@@ -33,11 +33,22 @@ final class VrSettings {
     }
     static void apply() {
         Native.screen(width, height, quality(), hz());
-        Native.style(arms() ? Native.ARMS : Native.STICKS, true, camera());
+        Native.style(hands() ? Native.HANDS : arms() ? Native.ARMS : Native.STICKS, true, camera());
+        Native.speed(lookSpeed());
+        Native.behind(behind());
     }
 
-    static boolean arms() { return "arms".equals(prefs.getString("walk", made.optString("walk", "sticks"))); }
+    /** Played with a thumbstick, by pushing off with the arms, or with bare hands and no controllers. */
+    private static String walk() { return prefs.getString("walk", made.optString("walk", "sticks")); }
+    static boolean arms() { return "arms".equals(walk()); }
+    static boolean hands() { return "hands".equals(walk()); }
+    /** The game says that it can follow bare hands. */
+    static boolean knowsHands() { return made.optBoolean("hands") || hands(); }
     static boolean camera() { return "camera".equals(prefs.getString("play", made.optString("play", "touch"))); }
+    /** The game shows the player's room behind its world. */
+    static boolean showsRoom() { return made.optBoolean("room"); }
+    static final int NIGHT = 0, DAY = 1, ROOM = 2;
+    static int behind() { return prefs.getInt("behind", NIGHT); }
     static int quality() { return prefs.getInt("quality", 1080); }
     static int hz() { return prefs.getInt("hz", 60); }
     static float lookSpeed() { return prefs.getFloat("look", 1f); }

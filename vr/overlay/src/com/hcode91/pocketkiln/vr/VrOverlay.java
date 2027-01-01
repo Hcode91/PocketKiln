@@ -25,6 +25,7 @@ final class VrOverlay implements SurfaceHolder.Callback, Runnable {
     private SurfaceView picture;
     private VrControls controls;
     private VrCamera camera;
+    private VrRoom room;
     private final long started = SystemClock.uptimeMillis();
     private boolean told, running;
 
@@ -36,6 +37,7 @@ final class VrOverlay implements SurfaceHolder.Callback, Runnable {
         ui.removeCallbacks(this);
         ui.post(this);
         if (camera != null) camera.on(VrSettings.camera());
+        if (room != null) room.on(VrSettings.behind() == VrSettings.ROOM);
     }
     void pause() {
         running = false;
@@ -43,6 +45,7 @@ final class VrOverlay implements SurfaceHolder.Callback, Runnable {
         if (controls != null) controls.letGo();
         Native.release();
         if (camera != null) camera.on(false);
+        if (room != null) room.on(false);
     }
     void leave() {
         pause();
@@ -81,8 +84,10 @@ final class VrOverlay implements SurfaceHolder.Callback, Runnable {
         layer.bringToFront();
         camera = new VrCamera(activity, controls);
         camera.on(VrSettings.camera());
+        if (VrSettings.showsRoom()) { room = new VrRoom(activity, controls); room.on(VrSettings.behind() == VrSettings.ROOM); }
     }
 
+    void roomChanged() { if (room != null) { room.again(); room.on(VrSettings.behind() == VrSettings.ROOM); } }
     void playChanged() { VrSettings.apply(); controls.reload(); if (camera != null) camera.on(VrSettings.camera()); }
 
     @Override public void surfaceCreated(SurfaceHolder h) {}

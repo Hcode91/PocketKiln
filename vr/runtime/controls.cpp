@@ -44,6 +44,7 @@ void Controls::release() {
     mx = my = rx = ry = 0;
     buttons = pressed = 0;
     for (auto &r : reaching) r.on = false;
+    for (auto &t : touches) { if (t.hand >= 0) grip[t.hand].want = false; t = {}; }
 }
 
 /** The way a point of the picture lies from the eyes, in the room. */
@@ -97,6 +98,7 @@ const Frame &Controls::step(float dt) {
     dt = std::clamp(dt, .001f, .05f);
     uint32_t b = buttons | pressed;                      // a press shorter than a frame still counts
     pressed = 0;
+    if (mode == HANDS) return stepHands(dt, b);
 
     // time passing for the arm movements
     float want = std::min(1.f, std::hypot(mx, my));
