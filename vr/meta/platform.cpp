@@ -3,6 +3,7 @@
 // on or stops as it was written to. Every question is answered "Meta isn't available". It never says that the game is
 // owned, never gives a user, a purchase or a proof, and must not be made to: those answers are Meta's.
 #include <cstdint>
+#include <cinttypes>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
@@ -24,11 +25,14 @@ struct Message { uint64_t request; uint32_t type; };
 std::mutex lock;
 std::deque<Message *> waiting;
 uint64_t last = 0;
+// Trace startup only. IDs are local queue numbers. Never log arguments or account data.
+constexpr uint64_t TRACE_LIMIT = 32;
 
 uint64_t ask(const char *what, uint32_t type) {
     std::lock_guard<std::mutex> hold(lock);
-    LOG("%s: Meta isn't available", what);
     waiting.push_back(new Message{++last, type});
+    if (last <= TRACE_LIMIT)
+        LOG("%s: Meta isn't available, queued error #%" PRIu64 " (%zu pending)", what, last, waiting.size());
     return last;
 }
 }
@@ -54,12 +58,17 @@ PUBLIC Message *ovr_PopMessage() {
     if (waiting.empty()) return nullptr;
     Message *m = waiting.front();
     waiting.pop_front();
+    if (m->request <= TRACE_LIMIT)
+        LOG("Game retrieved Meta error #%" PRIu64 " (%zu pending)", m->request, waiting.size());
     return m;
 }
 PUBLIC void ovr_FreeMessage(Message *m) { delete m; }
 PUBLIC uint32_t ovr_Message_GetType(const Message *m) { return m ? m->type : 0; }
 PUBLIC uint64_t ovr_Message_GetRequestID(const Message *m) { return m ? m->request : 0; }
-PUBLIC bool ovr_Message_IsError(const Message *) { return true; }
+PUBLIC bool ovr_Message_IsError(const Message *m) {
+    if (m && m->request <= TRACE_LIMIT) LOG("Game checked Meta error #%" PRIu64, m->request);
+    return true;
+}
 PUBLIC const void *ovr_Message_GetError(const Message *m) { return m; }
 PUBLIC const void *ovr_Message_GetNativeMessage(const Message *m) { return m; }
 PUBLIC int ovr_Error_GetCode(const void *) { return 1; }
