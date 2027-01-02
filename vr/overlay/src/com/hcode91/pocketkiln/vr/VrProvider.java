@@ -24,6 +24,8 @@ public final class VrProvider extends ContentProvider implements Application.Act
         try {
             System.loadLibrary("openxr_loader");
             VrSettings.start(c);
+            if (VrSettings.made.optBoolean("originalMeta"))
+                Log.i(TAG, "Original Meta library retained (offline). The game handles platform initialization.");
             ((Application) c.getApplicationContext()).registerActivityLifecycleCallbacks(this);
         } catch (Throwable t) {   // the game goes on without us
             Log.e(TAG, "the headset's screen side didn't start", t);

@@ -21,7 +21,7 @@ import java.util.zip.ZipFile;
 /**
  * Makes a phone copy of a Meta Quest game. The game's own code is left as it is: the OpenXR loader it came with (the
  * piece that looks for a headset) is replaced by PocketKiln's stand-in headset (vr/runtime), the on-screen side
- * (vr/overlay) is added, and the manifest is changed so a phone installs and starts it. Meta's account library, which
+ * (vr/overlay) is added, and the manifest is changed so a phone installs and starts it. By default Meta's account library, which
  * would close the game for want of Meta's software, gives way to one that answers "Meta isn't available, ownership not
  * confirmed" (vr/meta); what the game does about that is up to the game. No Android classes, so it's tested on a computer (relic/tests/QuestConverterTest).
  */
@@ -40,7 +40,7 @@ final class QuestConverter {
         String walk = "sticks";                         // how it's played: "sticks", "arms" (pushing off things with the hands) or "hands" (bare hands, no controllers)
         boolean knowsHands;                             // it can follow bare hands
         boolean files;                                  // its data comes beside the APK (an obb folder): asked for when it first starts
-        boolean metaAccount;                            // has Meta's account library: gets the one that says Meta isn't available (vr/meta)
+        boolean metaAccount;                            // has Meta's account library
     }
 
     /** What a Quest game is made of, or null when it isn't one. */
@@ -190,6 +190,10 @@ final class QuestConverter {
 
     /** Everything but the changed files is copied as it is, still packed: these games are large. Unsigned. */
     static void convert(File in, File out, byte[] headset, byte[] overlay, byte[] bridge, byte[] meta, String walk, boolean knowsHands, boolean camera, Progress progress) throws IOException {
+        convert(in, out, headset, overlay, bridge, meta, walk, knowsHands, camera, false, progress);
+    }
+
+    static void convert(File in, File out, byte[] headset, byte[] overlay, byte[] bridge, byte[] meta, String walk, boolean knowsHands, boolean camera, boolean keepMeta, Progress progress) throws IOException {
         Map<String, byte[]> put = new LinkedHashMap<>();
         try (ZipFile zip = new ZipFile(in)) {
             byte[] manifest = ApkRebuilder.readBounded(zip.getInputStream(zip.getEntry("AndroidManifest.xml")), 4 << 20);
@@ -198,13 +202,16 @@ final class QuestConverter {
             put.put("AndroidManifest.xml", manifest(manifest, files));
             if (zip.getEntry(LOADER) == null) throw new IOException("The game has no OpenXR loader");
             put.put(LOADER, headset);
-            if (zip.getEntry(META) != null) put.put(META, meta);
+            if (keepMeta && zip.getEntry(META) == null) throw new IOException("The original Meta library is missing.");
+            // Leave the original entry to the normal ZIP copy loop in diagnostic mode.
+            if (!keepMeta && zip.getEntry(META) != null) put.put(META, meta);
             int n = 2; while (zip.getEntry("classes" + n + ".dex") != null) n++;
             if (zip.getEntry("classes.dex") == null) { put.put("classes.dex", overlay); put.put("classes2.dex", bridge); }
             else { put.put("classes" + n + ".dex", overlay); put.put("classes" + (n + 1) + ".dex", bridge); }
             put.put(SETTINGS, ("{\"walk\":\"" + walk + "\",\"hands\":" + knowsHands + ",\"room\":" + room + ",\"play\":\"" + (camera ? "camera" : "touch") + "\"" + (needsVulkan(was) ? ",\"vulkan\":true" : "") + (asksForMetasDevice(zip) ? ",\"device\":true" : "")
+                    + (keepMeta ? ",\"originalMeta\":true" : "")
                     + (files ? ",\"start\":\"" + first(was) + "\"" : "") + "}").getBytes(StandardCharsets.UTF_8));
-            put.put(ConversionRecord.ENTRY, ConversionRecord.build(false, true, false, "Quest game: stand-in headset added, offline"));
+            put.put(ConversionRecord.ENTRY, ConversionRecord.build(false, true, false, keepMeta ? "Quest game: original Meta library, offline" : "Quest game: stand-in headset added, offline"));
         } catch (IllegalArgumentException e) { throw new IOException(e.getMessage(), e); }
         try (RandomAccessFile r = new RandomAccessFile(in, "r"); RandomAccessFile w = new RandomAccessFile(out, "rw")) {
             w.setLength(0);

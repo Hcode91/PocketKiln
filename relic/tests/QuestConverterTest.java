@@ -16,7 +16,7 @@ public final class QuestConverterTest {
  static void apk(Path p,byte[] manifest,Map<String,byte[]> files)throws Exception{try(ZipOutputStream z=new ZipOutputStream(Files.newOutputStream(p))){z.putNextEntry(new ZipEntry("AndroidManifest.xml"));z.write(manifest);for(var e:files.entrySet()){ZipEntry t=new ZipEntry(e.getKey());if(e.getKey().endsWith(".arsc")||e.getKey().endsWith("raw.so")){t.setMethod(ZipEntry.STORED);CRC32 c=new CRC32();c.update(e.getValue());t.setCrc(c.getValue());t.setSize(e.getValue().length);}z.putNextEntry(t);z.write(e.getValue());}}}
  public static void main(String[]a)throws Exception{
   if(a.length>0){File in=new File(a[0]);QuestConverter.Game g=QuestConverter.inspect(in,36);System.out.println(g==null?"not a Quest game":g.pkg+" walk="+g.walk+" hands="+g.knowsHands+" online="+g.wasOnline+" problem="+g.problem+" metaAccount="+g.metaAccount);
-   if(a.length>5){long t=System.nanoTime();QuestConverter.convert(in,new File(a[1]),Files.readAllBytes(Path.of(a[2])),Files.readAllBytes(Path.of(a[3])),Files.readAllBytes(Path.of(a[4])),Files.readAllBytes(Path.of(a[5])),g.walk,g.knowsHands,false,null);System.out.println("converted in "+(System.nanoTime()-t)/1000000+" ms");}return;}
+   if(a.length>5){long t=System.nanoTime();QuestConverter.convert(in,new File(a[1]),Files.readAllBytes(Path.of(a[2])),Files.readAllBytes(Path.of(a[3])),Files.readAllBytes(Path.of(a[4])),Files.readAllBytes(Path.of(a[5])),g.walk,g.knowsHands,false,a.length>6 && "--original-meta".equals(a[6]),null);System.out.println("converted in "+(System.nanoTime()-t)/1000000+" ms");}return;}
   Path d=Files.createTempDirectory("quest-test-"),in=d.resolve("in.apk"),out=d.resolve("out.apk");
   try{
    byte[] big=new byte[300000];new Random(1).nextBytes(big);byte[] meta="..GorillaLocomotion..".getBytes();
@@ -41,7 +41,15 @@ public final class QuestConverterTest {
     }
    }
    files.put("lib/arm64-v8a/libovrplatformloader.so",new byte[]{1});apk(in,quest(true),files);check(QuestConverter.inspect(in.toFile(),34).metaAccount,"Meta's account library is noticed");
-   QuestConverter.convert(in.toFile(),out.toFile(),new byte[]{7},new byte[]{8},new byte[]{6},new byte[]{5},"hands",true,false,null);try(ZipFile z=new ZipFile(out.toFile())){check(z.getInputStream(z.getEntry(QuestConverter.META)).read()==5,"and gives way");}files.remove("lib/arm64-v8a/libovrplatformloader.so");
+   QuestConverter.convert(in.toFile(),out.toFile(),new byte[]{7},new byte[]{8},new byte[]{6},new byte[]{5},"hands",true,false,null);try(ZipFile z=new ZipFile(out.toFile())){check(z.getInputStream(z.getEntry(QuestConverter.META)).read()==5,"and gives way");}
+   QuestConverter.convert(in.toFile(),out.toFile(),new byte[]{7},new byte[]{8},new byte[]{6},new byte[]{5},"hands",true,false,true,null);
+   try(ZipFile z=new ZipFile(out.toFile())){
+    check(Arrays.equals(z.getInputStream(z.getEntry(QuestConverter.META)).readAllBytes(),files.get(QuestConverter.META)),"original Meta loader retained");
+    check(new String(z.getInputStream(z.getEntry(QuestConverter.SETTINGS)).readAllBytes()).contains("\"originalMeta\":true"),"diagnostic mode recorded");
+    for(var perm:BinaryXml.read(z.getInputStream(z.getEntry("AndroidManifest.xml")).readAllBytes()).root.all("uses-permission"))
+     check(!"android.permission.INTERNET".equals(perm.text("name")),"original Meta test stays offline");
+   }
+   files.remove(QuestConverter.META);
    {BinaryXml x=BinaryXml.read(quest(true));x.root.children.add(named("uses-feature","oculus.software.handtracking").set("required",BinaryXml.REQUIRED,false));x.root.children.add(named("uses-permission","com.oculus.permission.HAND_TRACKING"));apk(in,x.write(),files);QuestConverter.Game g=QuestConverter.inspect(in.toFile(),34);check(g.knowsHands&&g.walk.equals("arms"),"may use bare hands");
     x.root.all("uses-feature").get(x.root.all("uses-feature").size()-1).set("required",BinaryXml.REQUIRED,true);apk(in,x.write(),files);g=QuestConverter.inspect(in.toFile(),34);check(g.knowsHands&&g.walk.equals("hands"),"bare hands only");
     x.root.children.add(named("uses-feature","com.oculus.feature.PASSTHROUGH"));apk(in,x.write(),files);QuestConverter.convert(in.toFile(),out.toFile(),new byte[]{7},new byte[]{8},new byte[]{6},new byte[]{5},"hands",true,false,null);

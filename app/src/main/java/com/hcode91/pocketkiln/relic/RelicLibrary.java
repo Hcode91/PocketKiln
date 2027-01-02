@@ -541,7 +541,12 @@ public final class RelicLibrary extends ContextWrapper {
         StringBuilder n=new StringBuilder("You can change this later with the ⚙ button in the game.");
         if("hands".equals(game.walk))n.append("\n\nThis game is played with bare hands, no controllers. By touch, your fingers are the hands.");
         if(game.wasOnline)n.append("\n\nIt will run offline. Moving by touch around other players could look like cheating and get your account banned, so online play is left out.");
-        if(game.metaAccount)n.append("\n\nIt asks Meta who owns it. Meta's software isn't on phones, so it will be told that Meta isn't available and ownership isn't confirmed. Many paid games close when they hear that.");
+        android.widget.CheckBox keepMeta=new android.widget.CheckBox(activity);
+        if(game.metaAccount){
+            keepMeta.setText("Keep original Meta library (test)");
+            content.addView(keepMeta);
+            n.append("\n\nBy default PocketKiln reports Meta as unavailable. Check this to let the game try its own Meta library offline. It may close if Quest services are missing. To undo this, add the original APK again with the box unchecked.");
+        }
         if(game.files)n.append("\n\nIts data isn't in the APK. When you first start it, it asks for the folder the data is in ("+game.pkg+", usually inside \"obb\") and copies it, so the phone needs room for all of it.");
         n.append("\n\nThe copy is signed by this phone. If the original is installed, uninstall it first.");
         notes.setText(n);notes.setAlpha(.8f);content.addView(notes);
@@ -549,11 +554,11 @@ public final class RelicLibrary extends ContextWrapper {
         new AlertDialog.Builder(activity).setTitle("Quest VR game").setView(scroll).setPositiveButton("Add game",(d,w)->{
             boolean cam=how.getCheckedRadioButtonId()==2;
             if(cam&&checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED)activity.requestPermissions(new String[]{android.Manifest.permission.CAMERA},7317);
-            importQuest(uri,game,cam);
+            importQuest(uri,game,cam,game.metaAccount && keepMeta.isChecked());
         }).setNegativeButton("Cancel",null).show();
     }
 
-    private void importQuest(Uri uri,QuestConverter.Game game,boolean camera) {
+    private void importQuest(Uri uri,QuestConverter.Game game,boolean camera,boolean keepMeta) {
         converting("Copying the game…",5);
         new Thread(()->{
             File dir=new File(getCacheDir(),"import-"+java.util.UUID.randomUUID()),original=new File(dir,"original.apk"),patched=new File(dir,"patched.apk"),signed=new File(dir,"signed.apk");
@@ -568,7 +573,7 @@ public final class RelicLibrary extends ContextWrapper {
                 try(java.io.InputStream in=getResources().openRawResource(R.raw.game_bridge)){bridge=ApkRebuilder.readAll(in);}
                 try(java.io.InputStream in=getResources().openRawResource(R.raw.vr_meta)){meta=ApkRebuilder.readAll(in);}
                 converting("Adding the stand-in headset…",30);
-                QuestConverter.convert(original,patched,headset,overlay,bridge,meta,game.walk,game.knowsHands,camera,p->converting("Adding the stand-in headset…",30+p*4/10));
+                QuestConverter.convert(original,patched,headset,overlay,bridge,meta,game.walk,game.knowsHands,camera,keepMeta,p->converting("Adding the stand-in headset…",30+p*4/10));
                 original.delete();
                 converting("Signing it with this phone's key…",75);
                 GameSigner.sign(this,patched,signed);
