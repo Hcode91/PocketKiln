@@ -29,6 +29,8 @@ final class VrSettings {
         DisplayManager dm = (DisplayManager) c.getSystemService(Context.DISPLAY_SERVICE);
         Display d = dm == null ? null : dm.getDisplay(Display.DEFAULT_DISPLAY);
         if (d != null) { DisplayMetrics m = new DisplayMetrics(); d.getRealMetrics(m); width = Math.max(m.widthPixels, m.heightPixels); height = Math.min(m.widthPixels, m.heightPixels); }
+        Native.vulkan(made.optBoolean("vulkan") || prefs.getBoolean("vulkan", false));
+        if (made.optBoolean("device")) Native.device();
         apply();
     }
     static void apply() {

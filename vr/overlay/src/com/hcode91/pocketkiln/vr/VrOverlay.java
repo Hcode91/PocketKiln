@@ -60,8 +60,9 @@ final class VrOverlay implements SurfaceHolder.Callback, Runnable {
         if (state == Native.DRAWING && layer == null) show();
         if (layer == null && !told && (state == Native.VULKAN || SystemClock.uptimeMillis() - started > PATIENCE)) {
             told = true;
+            if (state == Native.VULKAN) VrSettings.prefs.edit().putBoolean("vulkan", true).commit();
             message(state == Native.VULKAN
-                    ? "This game draws with Vulkan. PocketKiln's VR support only does OpenGL games so far, so it can't be shown yet."
+                    ? "This game draws with Vulkan, which PocketKiln didn't know before. It does now: close the game and start it again."
                     : state == Native.FOUND ? "The game found the stand-in headset but hasn't drawn anything for it. It may need something only a real headset has."
                     : "The game hasn't looked for a headset. It may be waiting for something, or stopped at a check that needs a real Quest.");
         }

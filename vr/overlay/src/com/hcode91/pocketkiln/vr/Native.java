@@ -13,6 +13,10 @@ final class Native {
     static native void screen(int w, int h, int quality, int hz);
     static native void surface(Surface s);
     static native int state();
+    /** The game is made for headsets that draw with Vulkan: offer that, and what comes with it. */
+    static native void vulkan(boolean on);
+    /** Android says it's running on a Quest 3, for games whose headset plugin only starts on one of Meta's. */
+    static native void device();
     static native long frames();
     static native float buzz(int hand);
     static native void style(int style, boolean tapClicks, boolean camera);

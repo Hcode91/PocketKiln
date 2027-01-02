@@ -4,6 +4,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <vulkan/vulkan.h>
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #define XR_USE_PLATFORM_EGL
 #include "openxr/openxr.h"
@@ -15,6 +16,7 @@
 void kilnTestWindow(void *); vr::Controls &kilnTestControls(); uint64_t kilnTestFrames();
 static unsigned char px[8][4]; static int pw, ph;
 void kilnTestPicture(int w, int h) { pw = w; ph = h; int at[8][2] = {{w / 4, h / 4}, {w * 3 / 4, h / 4}, {w / 4, h * 3 / 4}, {w * 3 / 4, h * 3 / 4}, {w / 2, h / 2}, {2, 2}, {w - 3, h - 3}, {w / 2, h * 9 / 10}}; for (int i = 0; i < 8; ++i) glReadPixels(at[i][0], at[i][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[i]); }
+void kilnTestVulkan(VkPhysicalDevice, VkDevice, VkQueue, uint32_t, VkImage, VkFormat, int, int) {}   // vulkan.cpp is that one's test
 static int bad = 0;
 static void check(bool ok, const char *w) { printf("%s %s\n", ok ? "ok  " : "FAIL", w); bad += !ok; }
 #define FN(n) PFN_xr##n n = nullptr; xrGetInstanceProcAddr(inst, "xr" #n, (PFN_xrVoidFunction *)&n); if (!n) check(false, "function xr" #n)

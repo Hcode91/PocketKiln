@@ -1,7 +1,7 @@
 // A headset for games that have none to look for: the OpenXR runtime a converted Quest game finds in place of the
 // loader it came with (lib/arm64-v8a/libopenxr_loader.so). It draws the left eye's picture on the phone's screen and
 // gives the game a head and two controllers moved by touch or by hands seen by the camera (controls.cpp).
-// Written from the OpenXR specification; OpenGL ES games only.
+// Written from the OpenXR specification. OpenGL ES games are shown from here, Vulkan ones from vulkan.inc.
 #include "controls.h"
 #include "hand.h"
 
@@ -17,11 +17,15 @@
 #include <android/surface_texture.h>
 #include <android/surface_texture_jni.h>
 #include <jni.h>
+#define VK_USE_PLATFORM_ANDROID_KHR
+#include <vulkan/vulkan.h>
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "KilnVR", __VA_ARGS__)
 #else
 #include <cstdio>
 #define LOG(...) (fprintf(stderr, "KilnVR: "), fprintf(stderr, __VA_ARGS__), fputc('\n', stderr))
 void kilnTestPicture(int, int);
+#include <vulkan/vulkan.h>
+void kilnTestVulkan(VkPhysicalDevice, VkDevice, VkQueue, uint32_t, VkImage, VkFormat, int, int);
 struct ANativeWindow;
 #undef EGL_WINDOW_BIT
 #define EGL_WINDOW_BIT EGL_PBUFFER_BIT
@@ -32,6 +36,7 @@ struct ANativeWindow;
 #else
 #define XR_USE_PLATFORM_EGL
 #endif
+#define XR_USE_GRAPHICS_API_VULKAN
 #define XR_USE_TIMESPEC
 #include "openxr/openxr.h"
 #include "openxr/openxr_platform.h"
@@ -58,6 +63,7 @@ std::mutex lock;                         // everything below that is reached fro
 std::atomic<int> screenW{2340}, screenH{1080}, quality{1080}, hz{60};
 std::atomic<bool> bareHands{false};      // played with bare hands: no controllers
 std::atomic<bool> arms{false};   // walked by pushing off with the hands
+std::atomic<bool> vulkan{false};         // the game is made for Vulkan headsets
 std::atomic<uint64_t> framesShown{0};
 std::atomic<int> state{0};               // 0 nothing asked for a headset yet, 1 started, 2 drawing, 3 wants Vulkan
 std::atomic<float> buzz[2];
@@ -71,11 +77,13 @@ XrTime now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec *
 struct Action { XrActionType type; std::string name; std::vector<XrPath> subs; };
 struct ActionSet { std::string name; };
 struct Space { int kind; Pose offset; int hand = -1; bool aim = false; };   // kind: XrReferenceSpaceType, or -1 for a controller
-struct Swapchain { std::vector<GLuint> tex; int w, h, layers, faces; int64_t format; uint32_t next = 0, last = 0; std::deque<uint32_t> held; bool depth; int samples; };
+struct VkPics;
+struct Swapchain { std::vector<GLuint> tex; int w, h, layers, faces; int64_t format; uint32_t next = 0, last = 0; std::deque<uint32_t> held; bool depth; int samples; std::unique_ptr<VkPics> vk; };   // tex: OpenGL's names, or just counted when vk has the pictures
 struct Session {
     EGLDisplay display = EGL_NO_DISPLAY; EGLConfig config = nullptr; EGLContext context = EGL_NO_CONTEXT;
     XrSessionState state = XR_SESSION_STATE_IDLE; bool running = false, exiting = false;
     XrTime nextFrame = 0;
+    bool vulkan = false;
 };
 struct Binding { XrAction action; int hand; std::string part; };   // part: "input/trigger/value"
 
@@ -132,6 +140,7 @@ const char *const EXTENSIONS[] = {
 };
 /** Meta's own plugin is in the game: it only works with a runtime and a headset that it knows by name. */
 bool metaPlugin = false;
+const char *const VULKAN_EXTENSIONS[] = {"XR_KHR_vulkan_enable", "XR_KHR_vulkan_enable2", XR_FB_FOVEATION_EXTENSION_NAME, XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME};
 const std::vector<const char *> &extensions();
 
 // ------------------------------------------------------------------ showing the picture
@@ -299,6 +308,25 @@ Pose spacePose(const Space &s, bool &tracked, const Frame &f) {
     return base * s.offset;
 }
 
+/** Where a layer goes on the screen, and its picture; null for a kind that isn't shown. */
+const XrSwapchainSubImage *placed(const XrCompositionLayerBaseHeader *l, const Frame &at, float tw, float th, float *mat) {
+    if (l->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+        auto *p = (const XrCompositionLayerProjection *)l;
+        const float full[16]{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        memcpy(mat, full, sizeof full);
+        return p->viewCount ? &p->views[0].subImage : nullptr;
+    }
+    if (l->type != XR_TYPE_COMPOSITION_LAYER_QUAD) return nullptr;
+    auto *q = (const XrCompositionLayerQuad *)l;
+    bool ok = true;
+    Pose m = inverse(at.head) * (q->space ? spacePose(*(Space *)q->space, ok, at) : Pose{}) * from(q->pose);
+    V3 x = rot(m.q, {q->size.width, 0, 0}), y = rot(m.q, {0, q->size.height, 0});
+    const float panel[16]{x.x / tw, x.y / th, 0, -x.z, y.x / tw, y.y / th, 0, -y.z, 0, 0, 0, 0, m.p.x / tw, m.p.y / th, 0, -m.p.z};
+    memcpy(mat, panel, sizeof panel);
+    return &q->subImage;
+}
+VkInstance madeInstance = VK_NULL_HANDLE;                  // made for the game by CreateVulkanInstanceKHR
+
 void present(const XrFrameEndInfo *info, const Frame &at) {
     Session &s = *session;
     EGLContext was = eglGetCurrentContext(); EGLSurface wasDraw = eglGetCurrentSurface(EGL_DRAW), wasRead = eglGetCurrentSurface(EGL_READ);
@@ -344,19 +372,8 @@ void present(const XrFrameEndInfo *info, const Frame &at) {
             glEnable(GL_BLEND);
             glBlendFunc(l->layerFlags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT ? GL_SRC_ALPHA : GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         } else glDisable(GL_BLEND);
-        if (l->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-            auto *p = (const XrCompositionLayerProjection *)l;
-            if (!p->viewCount) continue;
-            const float full[16]{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-            quad(p->views[0].subImage, full);
-        } else if (l->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
-            auto *q = (const XrCompositionLayerQuad *)l;
-            bool ok = true;
-            Pose m = inverse(at.head) * (q->space ? spacePose(*(Space *)q->space, ok, at) : Pose{}) * from(q->pose);
-            V3 x = rot(m.q, {q->size.width, 0, 0}), y = rot(m.q, {0, q->size.height, 0});
-            const float mat[16]{x.x / tw, x.y / th, 0, -x.z, y.x / tw, y.y / th, 0, -y.z, 0, 0, 0, 0, m.p.x / tw, m.p.y / th, 0, -m.p.z};
-            quad(q->subImage, mat);
-        }
+        float mat[16]; const XrSwapchainSubImage *sub = placed(l, at, tw, th, mat);
+        if (sub) quad(*sub, mat);
     }
 #ifndef __ANDROID__
     ::kilnTestPicture(w, h);
@@ -435,15 +452,21 @@ bool actionValue(XrAction a, int hand, std::vector<float> &v, bool &changed) {
 #define NEED(x) if (!(x)) return XR_ERROR_HANDLE_INVALID
 #define HOLD std::lock_guard<std::mutex> hold(lock)
 
+#include "vulkan.inc"
 #include "bare.inc"
 #include "game.inc"
 
 /** What this game may use. Bare hands are only offered to a game that is played with them: others would put the controllers away. */
 const std::vector<const char *> &extensions() {
-    static const std::vector<const char *> all[2] = {
-        {std::begin(EXTENSIONS), std::end(EXTENSIONS)},
-        [] { std::vector<const char *> v(std::begin(EXTENSIONS), std::end(EXTENSIONS)); v.insert(v.end(), std::begin(BARE_EXTENSIONS), std::end(BARE_EXTENSIONS)); return v; }()};
-    return all[bareHands];
+    static std::vector<const char *> all[4]; static std::once_flag once;
+    std::call_once(once, [] {
+        for (int k = 0; k < 4; ++k) {
+            all[k].assign(std::begin(EXTENSIONS), std::end(EXTENSIONS));
+            if (k & 1) all[k].insert(all[k].end(), std::begin(BARE_EXTENSIONS), std::end(BARE_EXTENSIONS));
+            if (k & 2) all[k].insert(all[k].end(), std::begin(VULKAN_EXTENSIONS), std::end(VULKAN_EXTENSIONS));
+        }
+    });
+    return all[bareHands + 2 * vulkan];
 }
 
 XR EnumerateApiLayerProperties(uint32_t, uint32_t *n, XrApiLayerProperties *) { return fill(0, n, 0); }
@@ -511,13 +534,18 @@ XR CreateSession(XrInstance, const XrSessionCreateInfo *i, XrSession *out) {
     auto s = std::make_unique<Session>();
     bool ok = false;
     for (auto *n = (const XrBaseInStructure *)i->next; n; n = n->next) {
+        if (n->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) {
+            std::lock_guard<std::mutex> w(windowLock);
+            if (!vks.start(*(const XrGraphicsBindingVulkanKHR *)n)) { vks.stop(); return XR_ERROR_GRAPHICS_DEVICE_INVALID; }
+            s->vulkan = ok = true; LOG("the game draws with Vulkan");
+        }
 #ifdef __ANDROID__
         if (n->type == XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR) { auto *b = (const XrGraphicsBindingOpenGLESAndroidKHR *)n; s->display = b->display; s->config = b->config; s->context = b->context; ok = true; }
 #else
         if (n->type == XR_TYPE_GRAPHICS_BINDING_EGL_MNDX) { auto *b = (const XrGraphicsBindingEGLMNDX *)n; s->display = b->display; s->config = b->config; s->context = b->context; ok = true; }
 #endif
     }
-    if (!ok) { LOG("the game gave no OpenGL ES drawing to show"); return XR_ERROR_GRAPHICS_DEVICE_INVALID; }
+    if (!ok) { LOG("the game gave no OpenGL ES or Vulkan drawing to show"); return XR_ERROR_GRAPHICS_DEVICE_INVALID; }
     session = std::move(s);
     show.program[0] = show.program[1] = show.program[2] = show.program[3] = skyProgram = cameraProgram = show.vao = show.sampler = 0; show.config = nullptr; show.serial = -1;
     *out = (XrSession)session.get();
@@ -527,7 +555,8 @@ XR CreateSession(XrInstance, const XrSessionCreateInfo *i, XrSession *out) {
 }
 XR DestroySession(XrSession) {
     HOLD; if (!session) return XR_ERROR_HANDLE_INVALID;
-    { std::lock_guard<std::mutex> w(windowLock); if (show.surface != EGL_NO_SURFACE) eglDestroySurface(session->display, show.surface); show.surface = EGL_NO_SURFACE; show.serial = -1; }
+    if (session->vulkan) { std::lock_guard<std::mutex> w(windowLock); vks.stop(); }
+    else { std::lock_guard<std::mutex> w(windowLock); if (show.surface != EGL_NO_SURFACE) eglDestroySurface(session->display, show.surface); show.surface = EGL_NO_SURFACE; show.serial = -1; }
     session.reset(); attached = false; states.clear();
     return XR_SUCCESS;
 }
@@ -547,6 +576,9 @@ XR EnumerateReferenceSpaces(XrSession, uint32_t cap, uint32_t *n, XrReferenceSpa
     XrResult r = fill(cap, n, 4); if (r == XR_SUCCESS && cap) memcpy(o, all, sizeof all); return r;
 }
 XR CreateReferenceSpace(XrSession, const XrReferenceSpaceCreateInfo *i, XrSpace *out) {
+    // two of Meta's own, measured from the floor: its plugin asks for them without looking, and has nothing to measure from when refused
+    bool metas = session && session->vulkan && (i->referenceSpaceType == 1000043000 || i->referenceSpaceType == 1000043001);
+    if (metas) { *out = (XrSpace) new Space{XR_REFERENCE_SPACE_TYPE_STAGE, from(i->poseInReferenceSpace)}; return XR_SUCCESS; }
     if (i->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_VIEW && i->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_LOCAL && i->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_STAGE && i->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT) return XR_ERROR_REFERENCE_SPACE_UNSUPPORTED;
     *out = (XrSpace) new Space{i->referenceSpaceType, from(i->poseInReferenceSpace)}; return XR_SUCCESS;
 }
@@ -597,14 +629,31 @@ XR LocateViews(XrSession, const XrViewLocateInfo *i, XrViewState *st, uint32_t c
 }
 
 XR EnumerateSwapchainFormats(XrSession, uint32_t cap, uint32_t *n, int64_t *o) {
+    if (session && session->vulkan) {
+        std::vector<int64_t> v;
+        for (VkFormat f : {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R16G16B16A16_SFLOAT,
+                           VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) {
+            bool depth = f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D16_UNORM;
+            VkFormatProperties p; vk.GetPhysicalDeviceFormatProperties(vks.gpu, f, &p); VkFormatFeatureFlags need = depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            if ((p.optimalTilingFeatures & need) == need) v.push_back(f);
+        }
+        XrResult r = fill(cap, n, v.size()); if (r == XR_SUCCESS && cap) std::copy(v.begin(), v.end(), o); return r;
+    }
     const int64_t all[]{GL_SRGB8_ALPHA8, GL_RGBA8, GL_RGB10_A2, GL_R11F_G11F_B10F, GL_RGBA16F, GL_DEPTH24_STENCIL8, GL_DEPTH32F_STENCIL8, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT16};
     XrResult r = fill(cap, n, sizeof all / 8); if (r == XR_SUCCESS && cap) memcpy(o, all, sizeof all); return r;
 }
 XR CreateSwapchain(XrSession, const XrSwapchainCreateInfo *i, XrSwapchain *out) {
     HOLD; NEED(session);
     if (i->faceCount != 1) return XR_ERROR_FEATURE_UNSUPPORTED;
-    auto *c = new Swapchain{{}, (int)i->width, (int)i->height, (int)i->arraySize, 1, i->format};
+    auto *c = new Swapchain{}; c->w = i->width; c->h = i->height; c->layers = i->arraySize; c->faces = 1; c->format = i->format;
     c->depth = i->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; c->samples = 1;
+    if (session->vulkan) {
+        c->tex.resize(i->createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT ? 1 : 3);
+        c->vk = vks.make(*i, c->tex.size());
+        LOG("pictures: %d of %dx%d, %d deep, Vulkan format %d%s", (int)c->tex.size(), c->w, c->h, c->layers, (int)c->format, c->vk ? "" : " FAILED");
+        if (!c->vk) { delete c; return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED; }
+        *out = (XrSwapchain)c; return XR_SUCCESS;
+    }
     bool borrowed = eglGetCurrentContext() == EGL_NO_CONTEXT;
     if (borrowed && !eglMakeCurrent(session->display, EGL_NO_SURFACE, EGL_NO_SURFACE, session->context)) LOG("no drawing here to make pictures with: 0x%x", eglGetError());
     while (glGetError()) {}
@@ -625,13 +674,14 @@ XR CreateSwapchain(XrSession, const XrSwapchainCreateInfo *i, XrSwapchain *out) 
     if (e) { delete c; return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED; }
     *out = (XrSwapchain)c; return XR_SUCCESS;
 }
-XR DestroySwapchain(XrSwapchain s) { HOLD; NEED(s); auto *c = (Swapchain *)s; if (eglGetCurrentContext() != EGL_NO_CONTEXT) glDeleteTextures(c->tex.size(), c->tex.data()); delete c; return XR_SUCCESS; }
+XR DestroySwapchain(XrSwapchain s) { HOLD; NEED(s); auto *c = (Swapchain *)s; if (c->vk) vks.retire(std::move(c->vk)); else if (eglGetCurrentContext() != EGL_NO_CONTEXT) glDeleteTextures(c->tex.size(), c->tex.data()); delete c; return XR_SUCCESS; }
 XR EnumerateSwapchainImages(XrSwapchain s, uint32_t cap, uint32_t *n, XrSwapchainImageBaseHeader *o) {
     NEED(s); auto *c = (Swapchain *)s; XrResult r = fill(cap, n, c->tex.size());
+    if (r == XR_SUCCESS && cap && c->vk) { for (size_t i = 0; i < c->tex.size(); ++i) ((XrSwapchainImageVulkanKHR *)o)[i].image = c->vk->image[i]; return r; }
     if (r == XR_SUCCESS && cap) for (size_t i = 0; i < c->tex.size(); ++i) ((XrSwapchainImageOpenGLESKHR *)o)[i].image = c->tex[i];
     return r;
 }
-XR AcquireSwapchainImage(XrSwapchain s, const XrSwapchainImageAcquireInfo *, uint32_t *i) { HOLD; NEED(s); auto *c = (Swapchain *)s; if (c->held.size() >= c->tex.size()) return XR_ERROR_CALL_ORDER_INVALID; *i = c->next; c->held.push_back(c->next); c->next = (c->next + 1) % c->tex.size(); return XR_SUCCESS; }
+XR AcquireSwapchainImage(XrSwapchain s, const XrSwapchainImageAcquireInfo *, uint32_t *i) { HOLD; NEED(s); auto *c = (Swapchain *)s; if (c->held.size() >= c->tex.size()) return XR_ERROR_CALL_ORDER_INVALID; if (c->vk) vks.ready(*c->vk, c->next); *i = c->next; c->held.push_back(c->next); c->next = (c->next + 1) % c->tex.size(); return XR_SUCCESS; }
 XR WaitSwapchainImage(XrSwapchain, const XrSwapchainImageWaitInfo *) { return XR_SUCCESS; }
 XR ReleaseSwapchainImage(XrSwapchain s, const XrSwapchainImageReleaseInfo *) { HOLD; NEED(s); auto *c = (Swapchain *)s; if (c->held.empty()) return XR_ERROR_CALL_ORDER_INVALID; c->last = c->held.front(); c->held.pop_front(); return XR_SUCCESS; }
 
@@ -658,7 +708,7 @@ XR WaitFrame(XrSession, const XrFrameWaitInfo *, XrFrameState *st) {
 XR BeginFrame(XrSession, const XrFrameBeginInfo *) { HOLD; NEED(session); return session->running ? XR_SUCCESS : XR_ERROR_SESSION_NOT_RUNNING; }
 XR EndFrame(XrSession, const XrFrameEndInfo *i) {
     HOLD; NEED(session); if (!session->running) return XR_ERROR_SESSION_NOT_RUNNING;
-    if (i->layerCount) { present(i, frame); if (state != 2) { state = 2; LOG("first picture: %u layers", i->layerCount); } }
+    if (i->layerCount) { if (session->vulkan) vks.present(i, frame); else present(i, frame); if (state != 2) { state = 2; LOG("first picture: %u layers", i->layerCount); } }
     return XR_SUCCESS;
 }
 
@@ -736,7 +786,8 @@ const std::map<std::string, void *> &functions() {
     X(ReleaseSwapchainImage) X(BeginSession) X(EndSession) X(RequestExitSession) X(WaitFrame) X(BeginFrame) X(EndFrame) X(LocateViews) X(StringToPath) X(PathToString) X(CreateActionSet) \
     X(DestroyActionSet) X(CreateAction) X(DestroyAction) X(SuggestInteractionProfileBindings) X(AttachSessionActionSets) X(GetCurrentInteractionProfile) X(GetActionStateBoolean) \
     X(GetActionStateFloat) X(GetActionStateVector2f) X(GetActionStatePose) X(SyncActions) X(EnumerateBoundSourcesForAction) X(GetInputSourceLocalizedName) X(ApplyHapticFeedback) X(StopHapticFeedback)
-        CORE(F) F(InitializeLoaderKHR) F(GetOpenGLESGraphicsRequirementsKHR) F(EnumerateDisplayRefreshRatesFB) F(GetDisplayRefreshRateFB) F(RequestDisplayRefreshRateFB)
+        CORE(F) F(GetVulkanInstanceExtensionsKHR) F(GetVulkanDeviceExtensionsKHR) F(GetVulkanGraphicsDeviceKHR) F(GetVulkanGraphicsDevice2KHR) F(GetVulkanGraphicsRequirementsKHR) {"xrGetVulkanGraphicsRequirements2KHR", (void *)GetVulkanGraphicsRequirementsKHR},
+        F(CreateVulkanInstanceKHR) F(CreateVulkanDeviceKHR) F(CreateFoveationProfileFB) F(DestroyFoveationProfileFB) F(UpdateSwapchainFB) F(GetSwapchainStateFB) F(InitializeLoaderKHR) F(GetOpenGLESGraphicsRequirementsKHR) F(EnumerateDisplayRefreshRatesFB) F(GetDisplayRefreshRateFB) F(RequestDisplayRefreshRateFB)
         F(CreateHandTrackerEXT) F(DestroyHandTrackerEXT) F(LocateHandJointsEXT) F(GetHandMeshFB) F(CreatePassthroughFB) F(DestroyPassthroughFB) F(PassthroughStartFB) F(PassthroughPauseFB)
         F(CreatePassthroughLayerFB) F(DestroyPassthroughLayerFB) F(PassthroughLayerPauseFB) F(PassthroughLayerResumeFB) F(PassthroughLayerSetStyleFB) F(CreateGeometryInstanceFB) F(DestroyGeometryInstanceFB) F(GeometryInstanceSetTransformFB)
         F(PerfSettingsSetPerformanceLevelEXT) F(EnumerateColorSpacesFB) F(SetColorSpaceFB) F(SetAndroidApplicationThreadKHR) F(ConvertTimespecTimeToTimeKHR) F(ConvertTimeToTimespecTimeKHR)
@@ -766,6 +817,15 @@ JAVA(void, surface)(JNIEnv *env, jclass, jobject s) {
     window = s ? ANativeWindow_fromSurface(env, s) : nullptr;
     ++windowSerial;
 }
+JAVA(void, vulkan)(JNIEnv *, jclass, jboolean on) { vulkan = on; }
+JAVA(void, device)(JNIEnv *env, jclass) {                     // as the headset that the OpenXR side says it is
+    jclass build = env->FindClass("android/os/Build");
+    for (auto [field, value] : {std::pair<const char *, const char *>{"MANUFACTURER", "Oculus"}, {"BRAND", "oculus"}, {"MODEL", "Quest 3"}, {"DEVICE", "eureka"}, {"PRODUCT", "eureka"}}) {
+        jfieldID f = build ? env->GetStaticFieldID(build, field, "Ljava/lang/String;") : nullptr;
+        if (f) env->SetStaticObjectField(build, f, env->NewStringUTF(value));
+        if (env->ExceptionCheck()) { env->ExceptionClear(); LOG("Android's %s stays as it is", field); }
+    }
+}
 JAVA(jint, state)(JNIEnv *, jclass) { return state; }
 JAVA(jlong, frames)(JNIEnv *, jclass) { return framesShown; }
 JAVA(jfloat, buzz)(JNIEnv *, jclass, jint h) { return buzz[h & 1].exchange(0); }
@@ -790,6 +850,7 @@ JAVA(void, hand)(JNIEnv *, jclass, jint h, jfloat x, jfloat y, jfloat z, jfloat 
 #else
 // for the test on a computer
 void kilnTestWindow(void *w) { std::lock_guard<std::mutex> hold(windowLock); window = (ANativeWindow *)w; ++windowSerial; }
+void kilnTestStyle(bool v, bool hands) { vulkan = v; bareHands = hands; }
 Controls &kilnTestControls() { return controls; }
 uint64_t kilnTestFrames() { return framesShown; }
 void kilnTestScreen(int w, int h, int q, int r) { screenW = w; screenH = h; quality = q; hz = r; }

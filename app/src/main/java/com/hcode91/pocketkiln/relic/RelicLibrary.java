@@ -542,6 +542,7 @@ public final class RelicLibrary extends ContextWrapper {
         if("hands".equals(game.walk))n.append("\n\nThis game is played with bare hands, no controllers. By touch, your fingers are the hands.");
         if(game.wasOnline)n.append("\n\nIt will run offline. Moving by touch around other players could look like cheating and get your account banned, so online play is left out.");
         if(game.metaAccount)n.append("\n\nIt asks Meta who owns it. Meta's software isn't on phones, so it will be told that Meta isn't available and ownership isn't confirmed. Many paid games close when they hear that.");
+        if(game.files)n.append("\n\nIts data isn't in the APK. When you first start it, it asks for the folder the data is in ("+game.pkg+", usually inside \"obb\") and copies it, so the phone needs room for all of it.");
         n.append("\n\nThe copy is signed by this phone. If the original is installed, uninstall it first.");
         notes.setText(n);notes.setAlpha(.8f);content.addView(notes);
         android.widget.ScrollView scroll=new android.widget.ScrollView(activity);scroll.addView(content);

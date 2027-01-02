@@ -32,6 +32,7 @@ public final class VrProvider extends ContentProvider implements Application.Act
     }
 
     @Override public void onActivityResumed(Activity a) {
+        if (a instanceof VrFiles) return;                       // not the game yet
         try {
             if (overlay == null || overlay.activity != a) {
                 if (overlay != null) overlay.leave();

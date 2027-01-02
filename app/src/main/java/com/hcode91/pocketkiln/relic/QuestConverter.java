@@ -31,12 +31,15 @@ final class QuestConverter {
     /** Games that only follow bare hands but don't say so in their manifest. */
     private static final List<String> HANDS_ONLY = java.util.Arrays.asList("com.digitallove.ourspace");
     private static final int REQUIRED = 0x0101028e;      // android:required
+    /** Unity leaves this in an APK whose data is outside it. */
+    private static final String OUTSIDE = "assets/unity_obb_guid", FILES = "com.hcode91.pocketkiln.vr.VrFiles";
 
     static final class Game {
         String pkg = "", problem;                       // problem: why it can't be converted, or null
         boolean wasOnline;                              // asks for the internet
         String walk = "sticks";                         // how it's played: "sticks", "arms" (pushing off things with the hands) or "hands" (bare hands, no controllers)
         boolean knowsHands;                             // it can follow bare hands
+        boolean files;                                  // its data comes beside the APK (an obb folder): asked for when it first starts
         boolean metaAccount;                            // has Meta's account library: gets the one that says Meta isn't available (vr/meta)
     }
 
@@ -75,6 +78,7 @@ final class QuestConverter {
             g.knowsHands |= onlyHands;
             g.walk = onlyHands ? "hands" : armGame(zip) ? "arms" : "sticks";
             g.metaAccount = libs.contains(META.substring(4));
+            g.files = zip.getEntry(OUTSIDE) != null;
             return g;
         }
     }
@@ -99,7 +103,9 @@ final class QuestConverter {
     }
 
     // ------------------------------------------------------------ the manifest
-    static byte[] manifest(byte[] original) {
+    static byte[] manifest(byte[] original) { return manifest(original, false); }
+    /** files: VrFiles comes before the game, to bring its data in. */
+    static byte[] manifest(byte[] original, boolean files) {
         BinaryXml xml = BinaryXml.read(original);
         BinaryXml.Node root = xml.root;
         String pkg = root.text("package");
@@ -122,6 +128,7 @@ final class QuestConverter {
         BinaryXml.Node app = apps.get(0);
         app.children.removeIf(n -> ("uses-native-library".equals(n.name) || "uses-library".equals(n.name)) && (name(n).contains("openxr") || name(n).contains("oculus")));
         boolean start = false;
+        if (files) for (BinaryXml.Node a : app.children) for (BinaryXml.Node f : a.all("intent-filter")) f.children.removeIf(c -> "category".equals(c.name) && "android.intent.category.LAUNCHER".equals(c.text("name")));
         for (BinaryXml.Node a : app.children) {
             if (!"activity".equals(a.name) && !"activity-alias".equals(a.name)) continue;
             boolean main = false;
@@ -130,7 +137,7 @@ final class QuestConverter {
                 for (BinaryXml.Node c : f.children) { isMain |= "action".equals(c.name) && "android.intent.action.MAIN".equals(c.text("name")); launcher |= "category".equals(c.name) && "android.intent.category.LAUNCHER".equals(c.text("name")); }
                 if (!isMain) continue;
                 main = true;
-                if (!launcher && !start) f.children.add(new BinaryXml.Node("category").set("name", BinaryXml.NAME, "android.intent.category.LAUNCHER"));   // a headset lists it without
+                if (!files && !launcher && !start) f.children.add(new BinaryXml.Node("category").set("name", BinaryXml.NAME, "android.intent.category.LAUNCHER"));   // a headset lists it without
             }
             if (!main) continue;
             start = true;
@@ -141,12 +148,38 @@ final class QuestConverter {
             }
         }
         if (!start) throw new IllegalArgumentException("The game has no screen to start with");
+        if (files) {
+            BinaryXml.Node first = new BinaryXml.Node("activity").set("theme", 0x01010000, 1, 0x01030010, null)          // Theme.Translucent.NoTitleBar: nothing to see when it only passes on
+                    .set("name", BinaryXml.NAME, FILES).set("exported", BinaryXml.EXPORTED, true).set("configChanges", 0x0101001f, 0x11, 0x1fb0, null), f = new BinaryXml.Node("intent-filter");
+            f.children.add(new BinaryXml.Node("action").set("name", BinaryXml.NAME, "android.intent.action.MAIN"));
+            f.children.add(new BinaryXml.Node("category").set("name", BinaryXml.NAME, "android.intent.category.LAUNCHER"));
+            first.children.add(f); app.children.add(first);
+        }
         app.children.add(new BinaryXml.Node("provider").set("name", BinaryXml.NAME, "com.hcode91.pocketkiln.vr.VrProvider")
                 .set("exported", BinaryXml.EXPORTED, false).set("authorities", BinaryXml.AUTHORITIES, pkg + ".pocketkilnvr").set("initOrder", BinaryXml.INIT_ORDER, BinaryXml.INT, 1000, null));
         // the game keeps its own log, which PocketKiln can read after a crash (GameLog in the bridge; it answers nobody else)
         app.children.add(new BinaryXml.Node("provider").set("name", BinaryXml.NAME, GameLogProviderRule.CLASS)
                 .set("exported", BinaryXml.EXPORTED, true).set("authorities", BinaryXml.AUTHORITIES, GameLogProviderRule.authority(pkg)).set("initOrder", BinaryXml.INIT_ORDER, BinaryXml.INT, 1001, null));
         return xml.write();
+    }
+    /** The full name of the screen a game starts with. */
+    private static String first(BinaryXml.Node root) {
+        for (BinaryXml.Node a : root.all("application").get(0).children) for (BinaryXml.Node f : a.all("intent-filter")) for (BinaryXml.Node c : f.children)
+            if ("action".equals(c.name) && "android.intent.action.MAIN".equals(c.text("name"))) { String n = name(a); return n.startsWith(".") ? root.text("package") + n : n.contains(".") ? n : root.text("package") + "." + n; }
+        return "";
+    }
+    /** Only runs where there's Vulkan. */
+    private static boolean needsVulkan(BinaryXml.Node root) {
+        for (BinaryXml.Node f : root.all("uses-feature")) if (name(f).startsWith("android.hardware.vulkan")) { BinaryXml.Attr must = f.attr(REQUIRED); if (must == null || must.data != 0) return true; }
+        return false;
+    }
+    /** Its headset plugin asks Android whether this is one of Meta's devices, and doesn't start anywhere else. */
+    private static boolean asksForMetasDevice(ZipFile zip) throws IOException {
+        for (int n = 1; ; n++) {
+            ZipEntry e = zip.getEntry("classes" + (n == 1 ? "" : n) + ".dex");
+            if (e == null) return false;
+            if (e.getSize() <= 64L << 20 && find(ApkRebuilder.readBounded(zip.getInputStream(e), 64 << 20), "getIsOnOculusHardware")) return true;
+        }
     }
     /** It shows the player's own room behind its world. */
     private static boolean showsRoom(BinaryXml.Node root) { for (BinaryXml.Node f : root.all("uses-feature")) if ("com.oculus.feature.PASSTHROUGH".equals(f.text("name"))) return true; return false; }
@@ -160,15 +193,17 @@ final class QuestConverter {
         Map<String, byte[]> put = new LinkedHashMap<>();
         try (ZipFile zip = new ZipFile(in)) {
             byte[] manifest = ApkRebuilder.readBounded(zip.getInputStream(zip.getEntry("AndroidManifest.xml")), 4 << 20);
-            boolean room = showsRoom(BinaryXml.read(manifest).root);
-            put.put("AndroidManifest.xml", manifest(manifest));
+            BinaryXml.Node was = BinaryXml.read(manifest).root;
+            boolean room = showsRoom(was), files = zip.getEntry(OUTSIDE) != null;
+            put.put("AndroidManifest.xml", manifest(manifest, files));
             if (zip.getEntry(LOADER) == null) throw new IOException("The game has no OpenXR loader");
             put.put(LOADER, headset);
             if (zip.getEntry(META) != null) put.put(META, meta);
             int n = 2; while (zip.getEntry("classes" + n + ".dex") != null) n++;
             if (zip.getEntry("classes.dex") == null) { put.put("classes.dex", overlay); put.put("classes2.dex", bridge); }
             else { put.put("classes" + n + ".dex", overlay); put.put("classes" + (n + 1) + ".dex", bridge); }
-            put.put(SETTINGS, ("{\"walk\":\"" + walk + "\",\"hands\":" + knowsHands + ",\"room\":" + room + ",\"play\":\"" + (camera ? "camera" : "touch") + "\"}").getBytes(StandardCharsets.UTF_8));
+            put.put(SETTINGS, ("{\"walk\":\"" + walk + "\",\"hands\":" + knowsHands + ",\"room\":" + room + ",\"play\":\"" + (camera ? "camera" : "touch") + "\"" + (needsVulkan(was) ? ",\"vulkan\":true" : "") + (asksForMetasDevice(zip) ? ",\"device\":true" : "")
+                    + (files ? ",\"start\":\"" + first(was) + "\"" : "") + "}").getBytes(StandardCharsets.UTF_8));
             put.put(ConversionRecord.ENTRY, ConversionRecord.build(false, true, false, "Quest game: stand-in headset added, offline"));
         } catch (IllegalArgumentException e) { throw new IOException(e.getMessage(), e); }
         try (RandomAccessFile r = new RandomAccessFile(in, "r"); RandomAccessFile w = new RandomAccessFile(out, "rw")) {
