@@ -44,7 +44,7 @@ int main() {
     for (float dt : {1 / 30.f, 1 / 60.f, 1 / 120.f}) for (bool known : {true, false}) {
         printf("-- %d a second, the game %s\n", int(1 / dt + .5f), known ? "says where its box is" : "can't be asked");
         Controls c; Box b; c.style(HANDS); c.view(1.3f, .6f); Frame f;
-        auto run = [&](float secs, std::function<void(float)> each = nullptr) { for (float t = 0; t < secs; t += dt) { if (each) each(t / secs); if (known) c.target(true, b.c, {b.half, b.half, b.half}); f = c.step(dt); b.step(f); } };
+        auto run = [&](float secs, std::function<void(float)> each = nullptr) { for (float t = 0; t < secs; t += dt) { if (each) each(t / secs); if (known) { Controls::Thing t{b.c, {b.half, b.half, b.half}}; c.targets(&t, 1); } f = c.step(dt); b.step(f); } };
         auto seen = [&](V3 p) { V3 q = rot(conj(f.head.q), p - f.head.p); return V3{q.x / -q.z / 1.3f, q.y / -q.z / .6f, -q.z}; };
         run(1); V3 s = seen(b.c); check(std::fabs(s.x) < .1f && std::fabs(s.y) < .3f && s.z > .3f, "the box is in the middle of the picture"); check(b.grabs == 0, "hands at rest take nothing");
         check(!f.hand[0].tracked && f.bare, "there are no controllers");
@@ -72,6 +72,31 @@ int main() {
             check(back.x > .99f && f.bareHand[1].pinch == 1 && f.bareHand[0].pinch == 0, "a hand seen by the camera pinches, thumb up"); check(len(at - V3{.1f, -.2f, -.45f}) < .01f, "where it is");
         }
         c.finger(1, 0, seen(b.c).x, seen(b.c).y); run(.4f); c.release(); run(.5f); check(!b.held[0] && !b.held[1], "leaving the game lets go");
+    }
+    for (float half : {.045f, .013f}) {               // a puzzle with two boxes, big and small
+        printf("-- two boxes, %.0f cm\n", half * 200);
+        Controls c; Box b[2]; c.style(HANDS); c.view(1.5f, .7f); Frame f; const float dt = 1 / 60.f;
+        b[0].c = {-.15f, 1.40f, -.50f}; b[1].c = {.14f, 1.35f, -.38f}; b[0].half = b[1].half = half;
+        auto run = [&](float secs, std::function<void(float)> each = nullptr) { for (float t = 0; t < secs; t += dt) { if (each) each(t / secs); Controls::Thing all[2]; for (int i = 0; i < 2; ++i) all[i] = {b[i].c, {half, half, half}}; c.targets(all, 2); f = c.step(dt); for (auto &x : b) x.step(f); } };
+        auto seen = [&](V3 p) { V3 q = rot(conj(f.head.q), p - f.head.p); return V3{q.x / -q.z / 1.5f, q.y / -q.z / .7f, -q.z}; };
+        run(1);
+        for (int i : {0, 1}) {
+            V3 s = seen(b[i].c), other = b[1 - i].c, was = b[i].c; float still = b[1 - i].scale, at = b[i].scale;
+            c.finger(1, 0, s.x, s.y); run(.5f, [&](float t) { c.finger(1, 1, s.x, s.y + .25f * t); }); c.finger(1, 2, 0, 0); run(.5f);
+            check(len(b[i].c - was) > .04f && len(b[1 - i].c - other) < .001f, i ? "one finger carries the second box alone" : "one finger carries the first box alone");
+            s = seen(b[i].c); c.finger(1, 0, s.x - .08f, s.y + .02f); run(.05f); c.finger(2, 0, s.x + .1f, s.y); run(.4f); run(.5f, [&](float t) { c.finger(1, 1, s.x - .08f - .1f * t, s.y + .02f); c.finger(2, 1, s.x + .1f + .1f * t, s.y); });
+            check(b[i].scale > at * 1.6f && b[1 - i].scale == still, "two fingers stretch it alone"); c.finger(1, 2, 0, 0); c.finger(2, 2, 0, 0); run(.5f);
+            s = seen(b[i].c); at = b[i].scale; c.finger(1, 0, s.x, s.y); run(.6f, [&](float t) { c.finger(1, 1, s.x - .1f * t, s.y); }); V3 held = b[i].c; c.finger(2, 0, s.x + .1f, s.y); run(.4f); check(len(b[i].c - held) < .02f, "a second finger doesn't pull it away");
+            run(.5f, [&](float t) { c.finger(1, 1, s.x - .1f - .1f * t, s.y); c.finger(2, 1, s.x + .1f + .1f * t, s.y); }); check(b[i].scale > at * 1.5f, "and stretches what the first one held"); c.finger(1, 2, 0, 0); c.finger(2, 2, 0, 0); run(.5f);
+        }
+    }
+    {
+        printf("-- a planet further away\n");
+        Controls c; Box b; b.half = .045f; c.style(HANDS); c.view(1.5f, .7f); Frame f; const float dt = 1 / 60.f; V3 planet{.16f, 1.42f, -.66f}, start = b.c;
+        auto run = [&](float secs, std::function<void(float)> each = nullptr) { for (float t = 0; t < secs; t += dt) { if (each) each(t / secs); Controls::Thing one{b.c, {b.half, b.half, b.half}}; c.targets(&one, 1); c.spots(&planet, 1); f = c.step(dt); b.step(f); } };
+        auto seen = [&](V3 p) { V3 q = rot(conj(f.head.q), p - f.head.p); return V3{q.x / -q.z / 1.5f, q.y / -q.z / .7f, -q.z}; };
+        run(1); V3 s = seen(b.c), to = seen(planet); c.finger(1, 0, s.x + .03f, s.y); run(.3f); check(len(b.c - start) < .003f, "taken, it stays where it is");
+        run(.8f, [&](float t) { c.finger(1, 1, s.x + .03f + (to.x - s.x) * t, s.y + (to.y - s.y) * t); }); run(.5f); check(len(b.c - planet) < .02f, "carried over a planet it goes round the planet, not in front of it"); V3 there = b.c; c.finger(1, 2, 0, 0); run(.5f); check(len(b.c - there) < .006f, "and stays there");
     }
     for (int turn = 0; turn < 4; ++turn) {            // the room's camera: covers the screen, the right way up, not stretched
         float wide = turn & 1 ? 2.17f : .46f, narrow = .5625f, m[4]; cover(turn, wide, narrow, m);

@@ -97,8 +97,14 @@ public:
     void finger(int id, int what, float x, float y);
     void speed(float s) { std::lock_guard<std::mutex> l(m); turnSpeed = s; }
 
-    // ---- the thing the hands are for, if the game could be asked (the room's metres; half = half its size)
-    void target(bool known, V3 centre, V3 half) { std::lock_guard<std::mutex> l(m); thing = {known, centre, half}; }
+    /** Something the hands are for (the room's metres; half = half its size). */
+    struct Thing { V3 c, half; };
+    static constexpr int MOST = 12;
+    /** All of them, if the game could be asked; n = 0: it couldn't, or there are none now. */
+    void targets(const Thing *t, int n) { std::lock_guard<std::mutex> l(m); many = n < MOST ? n : MOST; for (int i = 0; i < many; ++i) things[i] = t[i]; }
+    /** What a thing is carried to (planets): it goes to their depth when it's in front of them or behind them on the picture. */
+    static constexpr int SPOTS = 24;
+    void spots(const V3 *p, int n) { std::lock_guard<std::mutex> l(m); spotted = n < SPOTS ? n : SPOTS; for (int i = 0; i < spotted; ++i) spot[i] = p[i]; }
     /** The middle of the small world the head moves round. */
     void middle(V3 p) { std::lock_guard<std::mutex> l(m); centre = p; }
     bool bare() { std::lock_guard<std::mutex> l(m); return mode == HANDS; }
@@ -112,9 +118,8 @@ private:
     struct Tap { float t = -1, x = 0, y = 0; };
     struct Cam { bool seen = false; V3 p; Q q; float trigger = 0, squeeze = 0, age = 9; };
     /** A finger on the screen while the hands are bare. */
-    struct Touch { int id = -1; float x = 0, y = 0, x0 = 0, y0 = 0, age = 0; bool gone = false, moved = false, on = false; int hand = -1; };
-    struct Thing { bool known = false; V3 c, half; };
-    struct Grip { V3 at, to, from, about; float pinch = 0, hover = 0, less = 1, depth = 0; bool want = false, busy = false; };   // to = about + (the finger's place - from) * less
+    struct Touch { int id = -1; float x = 0, y = 0, x0 = 0, y0 = 0, age = 0; bool gone = false, moved = false, on = false; int hand = -1, thing = -1; };
+    struct Grip { V3 at, to, start, from, about; V3 thing; float pinch = 0, hover = 0, shut = 0, deeper = 1, less = 1, depth = 0; bool want = false, busy = false; };   // to = about + (the finger's place - from) * less
     struct Click { float t = -1, x = 0, y = 0; };
     const Frame &stepHands(float dt, uint32_t b);
     V3 onPlane(float x, float y, float depth) const;
@@ -134,7 +139,9 @@ private:
     int other = 0;
     float wx = 0, wz = 0;            // which way the hands push, and how far (1 = a full push)
     Touch touches[2];
-    Thing thing;
+    Thing things[MOST];
+    V3 spot[SPOTS];
+    int many = 0, spotted = 0;
     Grip grip[2];
     Click click;
     V3 centre{0, HEAD - .22f, -.45f}, pivot = centre;   // where such games put their world for somebody who sits: then they and we agree
